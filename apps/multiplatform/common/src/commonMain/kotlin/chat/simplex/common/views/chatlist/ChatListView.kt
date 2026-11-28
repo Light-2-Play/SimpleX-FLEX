@@ -336,7 +336,11 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
   val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
   val listState = rememberLazyListState(lazyListState.first, lazyListState.second)
   val chatListBackdropState = rememberChatBackdropState()
-  CompositionLocalProvider(LocalChatBackdrop provides chatListBackdropState) {
+  val liquidMenuHostState = rememberLiquidMenuHostState()
+  CompositionLocalProvider(
+    LocalChatBackdrop provides chatListBackdropState,
+    LocalLiquidMenuHost provides liquidMenuHostState
+  ) {
     Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
       Box(
         Modifier
@@ -368,6 +372,7 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
           NewChatSheetFloatingButton(oneHandUI, stopped)
         }
       }
+      LiquidMenuOverlay(liquidMenuHostState)
     }
   }
 
@@ -947,8 +952,10 @@ fun SubscriptionStatusIndicator(click: (() -> Unit)) {
 @Composable
 fun UserProfileButton(image: String?, allRead: Boolean, onButtonClicked: () -> Unit) {
   Row(verticalAlignment = Alignment.CenterVertically) {
-    RichHaptics.perform(HapticPattern.CLICK)
-    IconButton(onClick = onButtonClicked) {
+    IconButton(onClick = {
+      RichHaptics.perform(HapticPattern.CLICK)
+      onButtonClicked()
+    }) {
       Box {
         ProfileImage(
           image = image,
