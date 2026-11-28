@@ -761,6 +761,8 @@ fun TemporaryContentStoryViewer(
     var showReactionPicker by remember(currentItem.id) { mutableStateOf(false) }
     val now = System.currentTimeMillis()
     val primary = MaterialTheme.colors.primary
+    val storyLiquidTint = Color(0xFF0A141C).copy(alpha = 0.36f)
+    val activeLiquidTint = primary.copy(alpha = 0.72f)
 
     fun onToggleReaction(emoji: String) {
         val added = TemporaryContentManager.toggleLocalReaction(currentItem.id, emoji) ?: return
@@ -772,347 +774,349 @@ fun TemporaryContentStoryViewer(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-                .pointerInput(safeIndex, items.size, showReactionPicker) {
-                    detectTapGestures { offset ->
-                        if (showReactionPicker) {
-                            showReactionPicker = false
-                            return@detectTapGestures
-                        }
-                        if (offset.x < size.width * 0.35f) {
-                            if (safeIndex > 0) {
-                                RichHaptics.perform(HapticPattern.TICK)
-                                currentIndex = safeIndex - 1
-                            }
-                        } else {
-                            if (safeIndex < items.lastIndex) {
-                                RichHaptics.perform(HapticPattern.TICK)
-                                currentIndex = safeIndex + 1
-                            } else {
-                                onDismiss()
-                            }
-                        }
-                    }
-                }
-        ) {
-            val mediaFile = remember(currentItem.filePath) { File(currentItem.filePath) }
-            val isFileReady = mediaFile.exists() && mediaFile.length() > 1000L
-
-            // 1. Медиа-контент
-            if (currentItem.mediaType == TemporaryMediaType.VIDEO) {
-                val videoPlayer = LocalStoryVideoPlayer.current
-                if (videoPlayer != null && isFileReady) {
-                    videoPlayer(currentItem.filePath, Modifier.fillMaxSize())
-                } else {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Color.White)
-                    }
-                }
-            } else {
-                val imageViewer = LocalStoryImageViewer.current
-                if (imageViewer != null && isFileReady) {
-                    imageViewer(currentItem.filePath, Modifier.fillMaxSize())
-                } else {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Color.White)
-                    }
-                }
-            }
-
-            // 2. Верхняя панель со статусом и таймером (Плавающий M3-контейнер)
-            Column(
+        val storyBackdropState = rememberChatBackdropState()
+        CompositionLocalProvider(LocalChatBackdrop provides storyBackdropState) {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 16.dp, start = 16.dp, end = 16.dp)
-            ) {
-                // Индикаторы прогресса
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    items.forEachIndexed { idx, it ->
-                        val progress = when {
-                            idx < safeIndex -> 1f
-                            idx == safeIndex -> it.remainingProgress(now)
-                            else -> 0f
-                        }
-                        LinearProgressIndicator(
-                            progress = progress,
-                            color = Color.White,
-                            backgroundColor = Color.White.copy(alpha = 0.3f),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                // Информация об авторе и кнопки
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    // Остров с таймером и именем
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.35f),
-                        shape = RoundedCornerShape(percent = 50),
-                        elevation = 0.dp
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Icon(rememberVectorPainter(Icons.Default.Schedule), null, tint = Color.White, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            val authorLabel = currentItem.authorDisplayName ?: "You"
-                            Text("$authorLabel • ${currentItem.remainingTimeText(now)}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    // Острова с кнопками управления
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.35f),
-                            shape = CircleShape,
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            IconButton(
-                                onClick = {
-                                    RichHaptics.perform(HapticPattern.TOGGLE_OFF)
-                                    onDeleteStory(currentItem.id)
-                                    if (items.size <= 1) onDismiss()
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .pointerInput(safeIndex, items.size, showReactionPicker) {
+                        detectTapGestures { offset ->
+                            if (showReactionPicker) {
+                                showReactionPicker = false
+                                return@detectTapGestures
+                            }
+                            if (offset.x < size.width * 0.35f) {
+                                if (safeIndex > 0) {
+                                    RichHaptics.perform(HapticPattern.TICK)
+                                    currentIndex = safeIndex - 1
                                 }
-                            ) {
-                                Icon(rememberVectorPainter(Icons.Default.Delete), null, tint = Color(0xFFFF5252), modifier = Modifier.size(18.dp))
+                            } else {
+                                if (safeIndex < items.lastIndex) {
+                                    RichHaptics.perform(HapticPattern.TICK)
+                                    currentIndex = safeIndex + 1
+                                } else {
+                                    onDismiss()
+                                }
                             }
                         }
+                    }
+            ) {
+                val mediaFile = remember(currentItem.filePath) { File(currentItem.filePath) }
+                val isFileReady = mediaFile.exists() && mediaFile.length() > 1000L
 
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.35f),
-                            shape = CircleShape,
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            IconButton(onClick = onDismiss) {
-                                Icon(rememberVectorPainter(Icons.Default.Close), null, tint = Color.White, modifier = Modifier.size(18.dp))
+                // 1. Медиа-контент (захватываем в буфер для преломления жидкостью)
+                Box(Modifier.fillMaxSize().captureChatBackdrop(storyBackdropState)) {
+                    if (currentItem.mediaType == TemporaryMediaType.VIDEO) {
+                        val videoPlayer = LocalStoryVideoPlayer.current
+                        if (videoPlayer != null && isFileReady) {
+                            videoPlayer(currentItem.filePath, Modifier.fillMaxSize())
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = Color.White)
+                            }
+                        }
+                    } else {
+                        val imageViewer = LocalStoryImageViewer.current
+                        if (imageViewer != null && isFileReady) {
+                            imageViewer(currentItem.filePath, Modifier.fillMaxSize())
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = Color.White)
                             }
                         }
                     }
                 }
-            }
 
-            // 3. Нижний оверлей: подпись + Public Reactions в левом нижнем углу
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomStart)
-                    .navigationBarsPadding()
-                    .padding(start = 16.dp, end = 16.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // Плавающая подпись (если есть)
-                if (currentItem.caption.isNotBlank()) {
-                    Box(
+                // 2. Верхняя панель со статусом и таймером
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 16.dp, start = 16.dp, end = 16.dp)
+                ) {
+                    // Индикаторы прогресса
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.Center
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.48f),
-                            shape = RoundedCornerShape(16.dp),
-                            elevation = 0.dp
-                        ) {
-                            Text(
-                                text = currentItem.caption,
+                        items.forEachIndexed { idx, it ->
+                            val progress = when {
+                                idx < safeIndex -> 1f
+                                idx == safeIndex -> it.remainingProgress(now)
+                                else -> 0f
+                            }
+                            LinearProgressIndicator(
+                                progress = progress,
                                 color = Color.White,
-                                fontSize = 15.sp,
-                                textAlign = TextAlign.Center,
-                                maxLines = 4,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                backgroundColor = Color.White.copy(alpha = 0.3f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(4.dp)
+                                    .clip(CircleShape)
                             )
                         }
                     }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // Информация об авторе и кнопки
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        // Остров с таймером и именем
+                        LiquidGlassSurface(
+                            shape = RoundedCornerShape(percent = 50),
+                            cornerRadius = 18.dp,
+                            tintColor = storyLiquidTint,
+                            contentColor = Color.White
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(rememberVectorPainter(Icons.Default.Schedule), null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                val authorLabel = currentItem.authorDisplayName ?: "You"
+                                Text("$authorLabel • ${currentItem.remainingTimeText(now)}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        // Острова с кнопками управления
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            LiquidGlassSurface(
+                                modifier = Modifier.size(36.dp),
+                                shape = CircleShape,
+                                cornerRadius = 18.dp,
+                                tintColor = storyLiquidTint,
+                                contentColor = Color.White,
+                                contentAlignment = Alignment.Center
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        RichHaptics.perform(HapticPattern.TOGGLE_OFF)
+                                        onDeleteStory(currentItem.id)
+                                        if (items.size <= 1) onDismiss()
+                                    }
+                                ) {
+                                    Icon(rememberVectorPainter(Icons.Default.Delete), null, tint = Color(0xFFFF5252), modifier = Modifier.size(18.dp))
+                                }
+                            }
+
+                            LiquidGlassSurface(
+                                modifier = Modifier.size(36.dp),
+                                shape = CircleShape,
+                                cornerRadius = 18.dp,
+                                tintColor = storyLiquidTint,
+                                contentColor = Color.White,
+                                contentAlignment = Alignment.Center
+                            ) {
+                                IconButton(onClick = onDismiss) {
+                                    Icon(rememberVectorPainter(Icons.Default.Close), null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // Public Reactions в левом нижнем углу
-                if (currentItem.allowReactions) {
-                    val groupedReactions = remember(currentItem.reactions) {
-                        currentItem.reactions
-                            .groupBy { it.emoji }
-                            .map { (emoji, list) ->
-                                Triple(
-                                    emoji,
-                                    list.size,
-                                    list.any { it.senderContactId == null }
+                // 3. Нижний оверлей: подпись + Public Reactions в левом нижнем углу
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomStart)
+                        .navigationBarsPadding()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Плавающая подпись (если есть)
+                    if (currentItem.caption.isNotBlank()) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            LiquidGlassSurface(
+                                shape = RoundedCornerShape(16.dp),
+                                cornerRadius = 16.dp,
+                                tintColor = storyLiquidTint,
+                                contentColor = Color.White
+                            ) {
+                                Text(
+                                    text = currentItem.caption,
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 4,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                                 )
                             }
+                        }
                     }
 
-                    // Выезжающая панель выбора Emoji
-                    AnimatedVisibility(
-                        visible = showReactionPicker,
-                        enter = fadeIn(tween(180)) + expandVertically(expandFrom = Alignment.Bottom),
-                        exit = fadeOut(tween(150)) + shrinkVertically(shrinkTowards = Alignment.Bottom)
-                    ) {
-                        Surface(
-                            color = Color(0xFF141418).copy(alpha = 0.88f),
-                            shape = RoundedCornerShape(percent = 50),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
-                            elevation = 4.dp,
-                            modifier = Modifier
-                                .pointerInput(Unit) {
-                                    detectTapGestures { /* перехватываем клики внутри панели */ }
+                    // Public Reactions в левом нижнем углу
+                    if (currentItem.allowReactions) {
+                        val groupedReactions = remember(currentItem.reactions) {
+                            currentItem.reactions
+                                .groupBy { it.emoji }
+                                .map { (emoji, list) ->
+                                    Triple(
+                                        emoji,
+                                        list.size,
+                                        list.any { it.senderContactId == null }
+                                    )
                                 }
+                        }
+
+                        // Выезжающая панель выбора Emoji
+                        AnimatedVisibility(
+                            visible = showReactionPicker,
+                            enter = fadeIn(tween(180)) + expandVertically(expandFrom = Alignment.Bottom),
+                            exit = fadeOut(tween(150)) + shrinkVertically(shrinkTowards = Alignment.Bottom)
                         ) {
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            LiquidGlassSurface(
+                                shape = RoundedCornerShape(percent = 50),
+                                cornerRadius = 24.dp,
+                                blurRadius = 5.5.dp,
+                                tintColor = Color(0xFF0A141C).copy(alpha = 0.52f),
+                                contentColor = Color.White,
+                                modifier = Modifier
+                                    .pointerInput(Unit) {
+                                        detectTapGestures { /* перехватываем клики внутри панели */ }
+                                    }
                             ) {
-                                items(STORY_REACTION_EMOJIS) { emoji ->
-                                    val alreadySelected = groupedReactions.any { it.first == emoji && it.third }
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (alreadySelected) primary.copy(alpha = 0.35f) else Color.Transparent
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    items(STORY_REACTION_EMOJIS) { emoji ->
+                                        val alreadySelected = groupedReactions.any { it.first == emoji && it.third }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (alreadySelected) primary.copy(alpha = 0.40f) else Color.Transparent
+                                                )
+                                                .clickable {
+                                                    onToggleReaction(emoji)
+                                                    showReactionPicker = false
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = emoji,
+                                                fontSize = 21.sp
                                             )
-                                            .clickable {
-                                                onToggleReaction(emoji)
-                                                showReactionPicker = false
-                                            },
-                                        contentAlignment = Alignment.Center
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Ряд активных публичных реакций + кнопка добавления реакции слева снизу
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // Кнопка открытия выбора Emoji
+                            LiquidGlassSurface(
+                                shape = RoundedCornerShape(percent = 50),
+                                cornerRadius = 20.dp,
+                                tintColor = if (showReactionPicker) activeLiquidTint else storyLiquidTint,
+                                contentColor = if (showReactionPicker) MaterialTheme.colors.onPrimary else Color.White,
+                                modifier = Modifier
+                                    .clickable {
+                                        RichHaptics.perform(HapticPattern.CLICK)
+                                        showReactionPicker = !showReactionPicker
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "😊",
+                                        fontSize = 15.sp
+                                    )
+                                    Icon(
+                                        painter = rememberVectorPainter(
+                                            if (showReactionPicker) Icons.Default.Close else Icons.Default.Add
+                                        ),
+                                        contentDescription = "Add reaction",
+                                        tint = if (showReactionPicker) MaterialTheme.colors.onPrimary else Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+
+                            // Капсулы с публичными Emoji-реакциями и счётчиками
+                            groupedReactions.forEach { (emoji, count, isMine) ->
+                                val textColor = if (isMine) {
+                                    MaterialTheme.colors.onPrimary
+                                } else {
+                                    Color.White
+                                }
+
+                                LiquidGlassSurface(
+                                    shape = RoundedCornerShape(percent = 50),
+                                    cornerRadius = 20.dp,
+                                    tintColor = if (isMine) activeLiquidTint else storyLiquidTint,
+                                    contentColor = textColor,
+                                    modifier = Modifier
+                                        .clickable { onToggleReaction(emoji) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
                                         Text(
                                             text = emoji,
-                                            fontSize = 21.sp
+                                            fontSize = 15.sp
+                                        )
+                                        Text(
+                                            text = count.toString(),
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = textColor
                                         )
                                     }
                                 }
                             }
                         }
-                    }
-
-                    // Ряд активных публичных реакций + кнопка добавления реакции слева снизу
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Кнопка открытия выбора Emoji
-                        Surface(
-                            color = if (showReactionPicker) primary else Color.Black.copy(alpha = 0.50f),
+                    } else if (currentItem.authorContactId == null) {
+                        // Для автора показываем аккуратный индикатор, что реакции отключены
+                        LiquidGlassSurface(
                             shape = RoundedCornerShape(percent = 50),
-                            border = BorderStroke(
-                                1.dp,
-                                if (showReactionPicker) primary else Color.White.copy(alpha = 0.24f)
-                            ),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(percent = 50))
-                                .clickable {
-                                    RichHaptics.perform(HapticPattern.CLICK)
-                                    showReactionPicker = !showReactionPicker
-                                }
+                            cornerRadius = 18.dp,
+                            tintColor = storyLiquidTint,
+                            contentColor = Color.White
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(
-                                    text = "😊",
-                                    fontSize = 15.sp
-                                )
                                 Icon(
-                                    painter = rememberVectorPainter(
-                                        if (showReactionPicker) Icons.Default.Close else Icons.Default.Add
-                                    ),
-                                    contentDescription = "Add reaction",
-                                    tint = if (showReactionPicker) MaterialTheme.colors.onPrimary else Color.White,
-                                    modifier = Modifier.size(14.dp)
+                                    painter = rememberVectorPainter(Icons.Default.Lock),
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "Reactions restricted",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
-                        }
-
-                        // Капсулы с публичными Emoji-реакциями и счётчиками
-                        groupedReactions.forEach { (emoji, count, isMine) ->
-                            val chipBg = if (isMine) {
-                                primary.copy(alpha = 0.85f)
-                            } else {
-                                Color.Black.copy(alpha = 0.50f)
-                            }
-                            val chipBorder = if (isMine) {
-                                primary
-                            } else {
-                                Color.White.copy(alpha = 0.22f)
-                            }
-                            val textColor = if (isMine) {
-                                MaterialTheme.colors.onPrimary
-                            } else {
-                                Color.White
-                            }
-
-                            Surface(
-                                color = chipBg,
-                                shape = RoundedCornerShape(percent = 50),
-                                border = BorderStroke(1.dp, chipBorder),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(percent = 50))
-                                    .clickable { onToggleReaction(emoji) }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text(
-                                        text = emoji,
-                                        fontSize = 15.sp
-                                    )
-                                    Text(
-                                        text = count.toString(),
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = textColor
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else if (currentItem.authorContactId == null) {
-                    // Для автора показываем аккуратный индикатор, что реакции отключены
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.45f),
-                        shape = RoundedCornerShape(percent = 50),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                painter = rememberVectorPainter(Icons.Default.Lock),
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.75f),
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = "Reactions restricted",
-                                color = Color.White.copy(alpha = 0.8f),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
                         }
                     }
                 }
