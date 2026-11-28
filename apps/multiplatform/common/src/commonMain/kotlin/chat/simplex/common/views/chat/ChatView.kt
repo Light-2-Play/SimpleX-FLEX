@@ -1011,8 +1011,12 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
         },
       )
   ) {
-    val chatBackdropState = rememberChatBackdropState()
-    CompositionLocalProvider(LocalChatBackdrop provides chatBackdropState) {
+   val chatBackdropState = rememberChatBackdropState()
+    val liquidMenuHostState = rememberLiquidMenuHostState()
+    CompositionLocalProvider(
+      LocalChatBackdrop provides chatBackdropState,
+      LocalLiquidMenuHost provides liquidMenuHostState
+    ) {
     ModalBottomSheetLayout(
       scrimColor = Color.Black.copy(alpha = 0.16F),
       sheetElevation = 0.dp,
@@ -1224,7 +1228,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
                   SelectedItemsCounterToolbar(selectedChatItems, !oneHandUI.value || !chatBottomBar.value)
                 }
               }
-              if (
+             if (
                 chatInfo is ChatInfo.Group
                 && (reportsCount > 0 || supportUnreadCount > 0)
                 && (!oneHandUI.value || !chatBottomBar.value)
@@ -1234,6 +1238,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
           }
         }
+        LiquidMenuOverlay(liquidMenuHostState)
       }
       }
     }
