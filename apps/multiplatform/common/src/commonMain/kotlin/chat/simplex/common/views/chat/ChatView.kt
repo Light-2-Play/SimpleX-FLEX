@@ -59,17 +59,22 @@ data class ItemSeparation(val timestamp: Boolean, val largeGap: Boolean, val dat
 
 @Composable
 fun ConnectInProgressView(s: String) {
-  Surface(color = MaterialTheme.colors.background) {
-    Divider()
+  LiquidGlassSurface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 8.dp, vertical = 3.dp),
+    shape = RoundedCornerShape(22.dp),
+    cornerRadius = 22.dp
+  ) {
     Row(
       Modifier
-        .height(60.dp)
+        .height(54.dp)
         .fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically
     ) {
       Row(
         Modifier
-          .padding(start = 10.dp)
+          .padding(start = 14.dp)
           .fillMaxWidth()
           .weight(1F),
         verticalAlignment = Alignment.CenterVertically,
@@ -1006,21 +1011,37 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
         },
       )
   ) {
+    val chatBackdropState = rememberChatBackdropState()
+    CompositionLocalProvider(LocalChatBackdrop provides chatBackdropState) {
     ModalBottomSheetLayout(
-      scrimColor = Color.Black.copy(alpha = 0.12F),
+      scrimColor = Color.Black.copy(alpha = 0.16F),
       sheetElevation = 0.dp,
+      sheetBackgroundColor = Color.Transparent,
+      sheetContentColor = MaterialTheme.colors.onSurface,
       sheetContent = {
-        ChooseAttachmentView(
-          attachmentOption,
-          hide = { scope.launch { attachmentBottomSheetState.hide() } }
-        )
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+        ) {
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+            cornerRadius = 28.dp,
+            blurRadius = 6.dp
+          ) {
+            ChooseAttachmentView(
+              attachmentOption,
+              hide = { scope.launch { attachmentBottomSheetState.hide() } }
+            )
+          }
+        }
       },
       sheetState = attachmentBottomSheetState,
-      sheetShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+      sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
-     val composeViewHeight = remember { mutableStateOf(0.dp) }
-      val chatBackdropState = rememberChatBackdropState()
-      CompositionLocalProvider(LocalChatBackdrop provides chatBackdropState) {
+      val composeViewHeight = remember { mutableStateOf(0.dp) }
       Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
         val remoteHostId = remember { remoteHostId }.value
         val chat = remember { chat }.value
@@ -1617,137 +1638,137 @@ fun BoxScope.ChatInfoToolbar(
   }
 
   // Динамический тональный контейнер для выпадающих меню (M3 Menu)
-  val menuContainerColor = if (MaterialTheme.colors.isLight) {
-    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.08f)
-  } else {
-    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.12f)
-  }
-
-  MaterialTheme(
-    colors = MaterialTheme.colors.copy(surface = menuContainerColor),
-    shapes = MaterialTheme.shapes.copy(medium = RoundedCornerShape(20.dp))
+ val menuTopOffset = 58.dp
+  Box(
+    Modifier
+      .fillMaxWidth()
+      .then(if (oneHandUI.value && chatBottomBar.value) Modifier.navigationBarsPadding() else Modifier.statusBarsPadding())
+      .wrapContentSize(Alignment.TopEnd)
   ) {
-    Box(Modifier.fillMaxWidth().wrapContentSize(Alignment.TopEnd)) {
-      val density = LocalDensity.current
-      val width = remember { mutableStateOf(250.dp) }
-      val height = remember { mutableStateOf(0.dp) }
-      DefaultDropdownMenu(
-        showMenu,
-        modifier = Modifier.onSizeChanged { with(density) {
-          width.value = it.width.toDp().coerceAtLeast(250.dp)
-          if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) height.value = it.height.toDp()
-        } },
-        offset = DpOffset(-width.value, if (oneHandUI.value && chatBottomBar.value) -height.value else AppBarHeight)
-      ) {
+    val density = LocalDensity.current
+    val width = remember { mutableStateOf(250.dp) }
+    val height = remember { mutableStateOf(0.dp) }
+    LiquidGlassDropdownMenu(
+      expanded = showMenu.value,
+      onDismissRequest = { showMenu.value = false },
+      modifier = Modifier.onSizeChanged { with(density) {
+        width.value = it.width.toDp().coerceAtLeast(250.dp)
+        if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) height.value = it.height.toDp()
+      } },
+      offset = DpOffset(-width.value, if (oneHandUI.value && chatBottomBar.value) -height.value else menuTopOffset)
+    ) {
+      if (oneHandUI.value && chatBottomBar.value) {
+        menuItems.asReversed().forEach { it() }
+      } else {
+        menuItems.forEach { it() }
+      }
+    }
+
+    val contentFilterWidth = remember { mutableStateOf(250.dp) }
+    val contentFilterHeight = remember { mutableStateOf(0.dp) }
+    LiquidGlassDropdownMenu(
+      expanded = showContentFilterMenu.value,
+      onDismissRequest = { showContentFilterMenu.value = false },
+      modifier = Modifier.onSizeChanged { with(density) {
+        contentFilterWidth.value = it.width.toDp().coerceAtLeast(250.dp)
+        if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) contentFilterHeight.value = it.height.toDp()
+      } },
+      offset = DpOffset(-contentFilterWidth.value, if (oneHandUI.value && chatBottomBar.value) -contentFilterHeight.value else menuTopOffset)
+    ) {
+      val contentFilterMenuItems: List<@Composable () -> Unit> = buildList {
+        val dynamicLabelColor = androidx.compose.ui.graphics.lerp(
+          MaterialTheme.colors.onSurface,
+          MaterialTheme.colors.primary,
+          0.15f
+        ).copy(alpha = 0.85f)
+
+        availableContent.value.forEach { filter ->
+          val isSelected = contentFilter.value == filter
+          val itemColor = if (isSelected) MaterialTheme.colors.primary else dynamicLabelColor
+
+          add {
+            ItemAction(
+              stringResource(filter.label),
+              painterResource(if (isSelected) filter.iconFilled else filter.icon),
+              color = itemColor,
+              onClick = {
+                showContentFilterMenu.value = false
+                if (contentFilter.value == filter) return@ItemAction
+                contentFilter.value = filter
+                showSearch.value = true
+                scope.launch {
+                  val c = chatModel.getChat(chatInfo.id)
+                  if (c != null) {
+                    apiFindMessages(chatsCtx, c, filter.contentTag, "")
+                  }
+                }
+              }
+            )
+          }
+        }
+        if (showSearch.value) {
+          add {
+            ItemAction(
+              stringResource(MR.strings.content_filter_all_messages),
+              painterResource(MR.images.ic_forum),
+              color = dynamicLabelColor,
+              onClick = {
+                showContentFilterMenu.value = false
+                contentFilter.value = null
+                showSearch.value = false
+                scope.launch {
+                  val c = chatModel.getChat(chatInfo.id)
+                  if (c != null) {
+                    apiFindMessages(chatsCtx, c, null, "")
+                  }
+                }
+              }
+            )
+          }
+        }
+      }
+      if (oneHandUI.value && chatBottomBar.value) {
+        contentFilterMenuItems.asReversed().forEach { it() }
+      } else {
+        contentFilterMenuItems.forEach { it() }
+      }
+    }
+
+    val callMenuWidth = remember { mutableStateOf(250.dp) }
+    val callMenuHeight = remember { mutableStateOf(0.dp) }
+    LiquidGlassDropdownMenu(
+      expanded = showCallMenu.value,
+      onDismissRequest = { showCallMenu.value = false },
+      modifier = Modifier.onSizeChanged { with(density) {
+        callMenuWidth.value = it.width.toDp().coerceAtLeast(250.dp)
+        if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) callMenuHeight.value = it.height.toDp()
+      } },
+      offset = DpOffset(-callMenuWidth.value, if (oneHandUI.value && chatBottomBar.value) -callMenuHeight.value else menuTopOffset)
+    ) {
+      if (chatInfo is ChatInfo.Direct) {
+        val callMenuItems: List<@Composable () -> Unit> = buildList {
+          add {
+            ItemAction(stringResource(MR.strings.icon_descr_audio_call).capitalize(Locale.current), painterResource(MR.images.ic_call_500), onClick = {
+              showCallMenu.value = false
+              startCall(CallMediaType.Audio)
+            })
+          }
+          add {
+            ItemAction(stringResource(MR.strings.icon_descr_video_call).capitalize(Locale.current), painterResource(MR.images.ic_videocam), onClick = {
+              showCallMenu.value = false
+              startCall(CallMediaType.Video)
+            })
+          }
+        }
         if (oneHandUI.value && chatBottomBar.value) {
-          menuItems.asReversed().forEach { it() }
+          callMenuItems.asReversed().forEach { it() }
         } else {
-          menuItems.forEach { it() }
+          callMenuItems.forEach { it() }
         }
       }
-      val contentFilterWidth = remember { mutableStateOf(250.dp) }
-      val contentFilterHeight = remember { mutableStateOf(0.dp) }
-      DefaultDropdownMenu(
-        showContentFilterMenu,
-        modifier = Modifier.onSizeChanged { with(density) {
-          contentFilterWidth.value = it.width.toDp().coerceAtLeast(250.dp)
-          if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) contentFilterHeight.value = it.height.toDp()
-        } },
-        offset = DpOffset(-contentFilterWidth.value, if (oneHandUI.value && chatBottomBar.value) -contentFilterHeight.value else AppBarHeight)
-      ) {
-       val contentFilterMenuItems: List<@Composable () -> Unit> = buildList {
-         // Мягкий динамический цвет для неактивных пунктов меню
-         val dynamicLabelColor = androidx.compose.ui.graphics.lerp(
-           MaterialTheme.colors.onSurface,
-           MaterialTheme.colors.primary,
-           0.15f
-         ).copy(alpha = 0.85f)
-
-         availableContent.value.forEach { filter ->
-           val isSelected = contentFilter.value == filter
-           val itemColor = if (isSelected) MaterialTheme.colors.primary else dynamicLabelColor
-
-           add {
-             ItemAction(
-               stringResource(filter.label),
-               painterResource(if (isSelected) filter.iconFilled else filter.icon),
-               color = itemColor,
-               onClick = {
-                 showContentFilterMenu.value = false
-                 if (contentFilter.value == filter) return@ItemAction
-                 contentFilter.value = filter
-                 showSearch.value = true
-                 scope.launch {
-                   val c = chatModel.getChat(chatInfo.id)
-                   if (c != null) {
-                     apiFindMessages(chatsCtx, c, filter.contentTag, "")
-                   }
-                 }
-               }
-             )
-           }
-         }
-         if (showSearch.value) {
-           add {
-             ItemAction(
-               stringResource(MR.strings.content_filter_all_messages),
-               painterResource(MR.images.ic_forum),
-               color = dynamicLabelColor,
-               onClick = {
-                 showContentFilterMenu.value = false
-                 contentFilter.value = null
-                 showSearch.value = false
-                 scope.launch {
-                   val c = chatModel.getChat(chatInfo.id)
-                   if (c != null) {
-                     apiFindMessages(chatsCtx, c, null, "")
-                   }
-                 }
-               }
-             )
-           }
-         }
-       }
-       if (oneHandUI.value && chatBottomBar.value) {
-         contentFilterMenuItems.asReversed().forEach { it() }
-       } else {
-         contentFilterMenuItems.forEach { it() }
-       }
-      }
-      val callMenuWidth = remember { mutableStateOf(250.dp) }
-      val callMenuHeight = remember { mutableStateOf(0.dp) }
-      DefaultDropdownMenu(
-        showCallMenu,
-        modifier = Modifier.onSizeChanged { with(density) {
-          callMenuWidth.value = it.width.toDp().coerceAtLeast(250.dp)
-          if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) callMenuHeight.value = it.height.toDp()
-        } },
-        offset = DpOffset(-callMenuWidth.value, if (oneHandUI.value && chatBottomBar.value) -callMenuHeight.value else AppBarHeight)
-      ) {
-        if (chatInfo is ChatInfo.Direct) {
-          val callMenuItems: List<@Composable () -> Unit> = buildList {
-            add {
-              ItemAction(stringResource(MR.strings.icon_descr_audio_call).capitalize(Locale.current), painterResource(MR.images.ic_call_500), onClick = {
-                showCallMenu.value = false
-                startCall(CallMediaType.Audio)
-              })
-            }
-            add {
-              ItemAction(stringResource(MR.strings.icon_descr_video_call).capitalize(Locale.current), painterResource(MR.images.ic_videocam), onClick = {
-                showCallMenu.value = false
-                startCall(CallMediaType.Video)
-              })
-            }
-          }
-         if (oneHandUI.value && chatBottomBar.value) {
-            callMenuItems.asReversed().forEach { it() }
-          } else {
-            callMenuItems.forEach { it() }
-          }
-        }
-      } 
-    }   
-  }     
+    }
+  }
+}
 }// 4. закрывает саму функцию fun BoxScope.ChatInfoToolbar(...)
   
 fun subscriberCountStr(count: Long): String =
@@ -2970,8 +2991,9 @@ val allowToShowBottomWithArrow = remember { mutableStateOf(true) }
   Box(Modifier.fillMaxWidth().wrapContentSize(Alignment.TopEnd).align(Alignment.TopEnd)) {
     val density = LocalDensity.current
     val width = remember { mutableStateOf(250.dp) }
-    DefaultDropdownMenu(
-      showDropDown,
+    LiquidGlassDropdownMenu(
+      expanded = showDropDown.value,
+      onDismissRequest = { showDropDown.value = false },
       modifier = Modifier.onSizeChanged { with(density) { width.value = it.width.toDp().coerceAtLeast(250.dp) } },
       offset = DpOffset(-DEFAULT_PADDING - width.value, 24.dp + fabSize + topPaddingToContent)
     ) {
