@@ -1768,7 +1768,6 @@ fun BoxScope.ChatInfoToolbar(
       }
     }
   }
-}
 }// 4. закрывает саму функцию fun BoxScope.ChatInfoToolbar(...)
   
 fun subscriberCountStr(count: Long): String =
