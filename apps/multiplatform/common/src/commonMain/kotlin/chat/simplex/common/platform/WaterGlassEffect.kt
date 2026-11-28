@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.translate
@@ -56,7 +57,8 @@ expect class WaterGlassShaderHolder() {
 
 @Stable
 class ChatBackdropState(val layer: GraphicsLayer) {
-  var rootOffsetInWindow: Offset = Offset.Zero
+  // Реактивное состояние: при сдвиге окна/клавиатуры drawBehind сразу перерисовывает нужную область
+  var rootOffsetInWindow by mutableStateOf(Offset.Zero)
 
   private var pendingScrollDeltaY: Float = 0f
 
@@ -84,7 +86,6 @@ class ChatBackdropState(val layer: GraphicsLayer) {
 }
 
 val LocalChatBackdrop = staticCompositionLocalOf<ChatBackdropState?> { null }
-val LocalPopupWindowOffset = staticCompositionLocalOf<State<Offset>?> { null }
 
 @Composable
 fun rememberChatBackdropState(): ChatBackdropState {
@@ -149,7 +150,10 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
   return this
     .nestedScroll(state.nestedScrollConnection)
     .onGloballyPositioned { coords ->
-      state.rootOffsetInWindow = coords.positionInWindow()
+      val pos = coords.positionInWindow()
+      if (state.rootOffsetInWindow != pos) {
+        state.rootOffsetInWindow = pos
+      }
     }
     .drawWithContent {
       if (size.width > 0f && size.height > 0f) {
@@ -163,10 +167,6 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
     }
 }
 
-private class ElementOffsetHolder {
-  var offsetInWindow: Offset = Offset.Zero
-}
-
 @Composable
 fun LiquidGlassSurface(
   modifier: Modifier = Modifier,
@@ -176,12 +176,13 @@ fun LiquidGlassSurface(
   tintColor: Color? = null,
   contentColor: Color = MaterialTheme.colors.onSurface,
   contentAlignment: Alignment = Alignment.TopStart,
+  useBackdrop: Boolean = true,
   content: @Composable BoxScope.() -> Unit
 ) {
-  val backdropState = LocalChatBackdrop.current
-  val popupOffsetState = LocalPopupWindowOffset.current
+  val backdropState = if (useBackdrop) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
-  val offsetHolder = remember { ElementOffsetHolder() }
+  // Читается только в drawBehind — не вызывает рекомпозиций, но мгновенно обновляет позицию при анимации клавиатуры
+  var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
   val isDarkFloat = if (isLight) 0f else 1f
@@ -194,9 +195,9 @@ fun LiquidGlassSurface(
   val hasFluidShader = backdropState != null && shaderHolder.supportsFluidShader
 
   val resolvedTint = tintColor ?: if (isLight) {
-    lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.16f else 0.84f)
+    lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.16f else 0.92f)
   } else {
-    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.24f else 0.86f)
+    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.24f else 0.94f)
   }
 
   val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
@@ -204,15 +205,15 @@ fun LiquidGlassSurface(
     Brush.linearGradient(
       colors = if (isLight) {
         listOf(
-          Color.White.copy(alpha = 0.50f * alphaMult),
-          primary.copy(alpha = 0.16f * alphaMult),
-          Color.White.copy(alpha = 0.28f * alphaMult)
+          Color.White.copy(alpha = 0.55f * alphaMult),
+          primary.copy(alpha = 0.18f * alphaMult),
+          Color.White.copy(alpha = 0.30f * alphaMult)
         )
       } else {
         listOf(
-          Color.White.copy(alpha = 0.26f * alphaMult),
-          primary.copy(alpha = 0.18f * alphaMult),
-          Color.White.copy(alpha = 0.08f * alphaMult)
+          Color.White.copy(alpha = 0.28f * alphaMult),
+          primary.copy(alpha = 0.20f * alphaMult),
+          Color.White.copy(alpha = 0.10f * alphaMult)
         )
       }
     )
@@ -222,7 +223,10 @@ fun LiquidGlassSurface(
     modifier = modifier
       .clip(shape)
       .onGloballyPositioned { coords ->
-        offsetHolder.offsetInWindow = coords.positionInWindow()
+        val pos = coords.positionInWindow()
+        if (elementOffsetInWindow != pos) {
+          elementOffsetInWindow = pos
+        }
       },
     contentAlignment = contentAlignment
   ) {
@@ -251,9 +255,8 @@ fun LiquidGlassSurface(
           .drawBehind {
             val layer = backdropState.layer
             if (layer.size.width > 0 && layer.size.height > 0) {
-              val popupOffset = popupOffsetState?.value ?: Offset.Zero
-              val dx = popupOffset.x + offsetHolder.offsetInWindow.x - backdropState.rootOffsetInWindow.x
-              val dy = popupOffset.y + offsetHolder.offsetInWindow.y - backdropState.rootOffsetInWindow.y
+              val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
+              val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
               translate(left = -dx, top = -dy) {
                 drawLayer(layer)
               }
@@ -276,7 +279,8 @@ fun LiquidGlassSurface(
 }
 
 /**
- * Прозрачное всплывающее меню с эффектом вязкой жидкости (замена стандартного DropdownMenu).
+ * Стабильное всплывающее меню в стиле жидкого стекла для Popup-окон
+ * (без кросс-оконного GraphicsLayer и без конфликта IntrinsicSize.Max).
  */
 @Composable
 fun LiquidGlassDropdownMenu(
@@ -291,12 +295,14 @@ fun LiquidGlassDropdownMenu(
   if (!expanded) return
 
   val density = LocalDensity.current
-  val popupWindowOffset = remember { mutableStateOf(Offset.Zero) }
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
   val xOffsetPx = with(density) { offset.x.roundToPx() }
   val yOffsetPx = with(density) { offset.y.roundToPx() }
-  val edgeMarginPx = with(density) { 8.dp.roundToPx() }
+  val edgeMarginPx = with(density) { 12.dp.roundToPx() }
+  val topBottomMarginPx = with(density) { 24.dp.roundToPx() }
 
-  val positionProvider = remember(xOffsetPx, yOffsetPx, edgeMarginPx) {
+  val positionProvider = remember(xOffsetPx, yOffsetPx, edgeMarginPx, topBottomMarginPx) {
     object : PopupPositionProvider {
       override fun calculatePosition(
         anchorBounds: IntRect,
@@ -307,16 +313,36 @@ fun LiquidGlassDropdownMenu(
         val rawX = anchorBounds.left + xOffsetPx
         val rawY = anchorBounds.top + yOffsetPx
         val maxX = (windowSize.width - popupContentSize.width - edgeMarginPx).coerceAtLeast(edgeMarginPx)
-        val maxY = (windowSize.height - popupContentSize.height - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        val maxY = (windowSize.height - popupContentSize.height - topBottomMarginPx).coerceAtLeast(topBottomMarginPx)
         val finalX = rawX.coerceIn(edgeMarginPx, maxX)
-        val finalY = rawY.coerceIn(edgeMarginPx, maxY)
-        val newOffset = Offset(finalX.toFloat(), finalY.toFloat())
-        if (popupWindowOffset.value != newOffset) {
-          popupWindowOffset.value = newOffset
-        }
+        val finalY = rawY.coerceIn(topBottomMarginPx, maxY)
         return IntOffset(finalX, finalY)
       }
     }
+  }
+
+  val shape = RoundedCornerShape(cornerRadius)
+  val popupTint = if (isLight) {
+    lerp(Color(0xFFF3FAFF), primary, 0.10f).copy(alpha = 0.93f)
+  } else {
+    lerp(Color(0xFF0E1821), primary, 0.14f).copy(alpha = 0.94f)
+  }
+  val sheenBrush = remember(isLight, primary) {
+    Brush.verticalGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.45f),
+          Color.Transparent,
+          primary.copy(alpha = 0.06f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.10f),
+          Color.Transparent,
+          Color.Black.copy(alpha = 0.18f)
+        )
+      }
+    )
   }
 
   Popup(
@@ -324,18 +350,24 @@ fun LiquidGlassDropdownMenu(
     onDismissRequest = onDismissRequest,
     properties = PopupProperties(focusable = true)
   ) {
-    CompositionLocalProvider(LocalPopupWindowOffset provides popupWindowOffset) {
+    Box(
+      modifier = modifier
+        .shadow(elevation = 10.dp, shape = shape, clip = false)
+        .widthIn(min = 220.dp, max = 268.dp)
+    ) {
       LiquidGlassSurface(
-        modifier = modifier
-          .widthIn(min = 210.dp, max = 280.dp)
-          .width(IntrinsicSize.Max),
-        shape = RoundedCornerShape(cornerRadius),
+        modifier = Modifier.fillMaxWidth(),
+        shape = shape,
         cornerRadius = cornerRadius,
-        blurRadius = blurRadius
+        blurRadius = blurRadius,
+        tintColor = popupTint,
+        useBackdrop = false
       ) {
         Column(
           modifier = Modifier
             .fillMaxWidth()
+            .background(sheenBrush)
+            .heightIn(max = 460.dp)
             .verticalScroll(rememberScrollState())
             .padding(vertical = 6.dp),
           content = content
