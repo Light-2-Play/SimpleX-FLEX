@@ -3,7 +3,9 @@ package chat.simplex.common.platform
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.LocalContentColor
 import androidx.compose.material.MaterialTheme
 import androidx.compose.runtime.*
@@ -24,7 +26,15 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import kotlin.math.abs
 import kotlin.math.exp
 
@@ -48,10 +58,8 @@ expect class WaterGlassShaderHolder() {
 class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow: Offset = Offset.Zero
 
-  // Накопитель сдвига прокрутки за текущий кадр (px)
   private var pendingScrollDeltaY: Float = 0f
 
-  // Живое состояние вязкой жидкости (читается внутри graphicsLayer без рекомпозиций)
   var sloshOffsetY by mutableFloatStateOf(0f)
   var sloshVelocityY by mutableFloatStateOf(0f)
   var flowPhase by mutableFloatStateOf(0f)
@@ -63,7 +71,6 @@ class ChatBackdropState(val layer: GraphicsLayer) {
       available: Offset,
       source: NestedScrollSource
     ): Offset {
-      // Реальная прокрутка списка + мягкий вязкий отклик при упоре в край чата
       pendingScrollDeltaY += consumed.y + available.y * 0.35f
       return Offset.Zero
     }
@@ -77,6 +84,7 @@ class ChatBackdropState(val layer: GraphicsLayer) {
 }
 
 val LocalChatBackdrop = staticCompositionLocalOf<ChatBackdropState?> { null }
+val LocalPopupWindowOffset = staticCompositionLocalOf<State<Offset>?> { null }
 
 @Composable
 fun rememberChatBackdropState(): ChatBackdropState {
@@ -84,7 +92,6 @@ fun rememberChatBackdropState(): ChatBackdropState {
   val state = remember(layer) { ChatBackdropState(layer) }
   val supportsFluid = remember { WaterGlassShaderHolder().supportsFluidShader }
 
-  // Единый физический цикл инерции жидкости на весь чат (только там, где работает AGSL-шейдер)
   if (supportsFluid) {
     LaunchedEffect(state) {
       var lastFrameNanos = 0L
@@ -104,14 +111,11 @@ fun rememberChatBackdropState(): ChatBackdropState {
           lastFrameNanos = frameTimeNanos
 
           val deltaPx = state.consumeScrollDelta()
-          // Нормализованная скорость прокрутки (~2200 px/s -> 1.0)
           val rawSpeed = ((deltaPx / dt) / 2200f).coerceIn(-2.6f, 2.6f)
 
-          // Вязкое сцепление: жидкость плавно подхватывает импульс прокрутки
           val speedSmoothing = 1f - exp(-14f * dt)
           smoothedScrollSpeed += (rawSpeed - smoothedScrollSpeed) * speedSmoothing
 
-          // Пружинно-демпферная модель густой жидкости (тяжёлый наклон + мягкий откат после остановки)
           val stiffness = 20f
           val damping = 5.6f
           val targetOffset = smoothedScrollSpeed.coerceIn(-1.45f, 1.45f)
@@ -119,13 +123,11 @@ fun rememberChatBackdropState(): ChatBackdropState {
           currentVel += accel * dt
           currentOffset += currentVel * dt
 
-          // Накопленная фаза вязкого течения (медленное дыхание в покое + разгон по инерции)
           val idleDrift = 0.24f
           currentPhase += (idleDrift + currentOffset * 2.9f + currentVel * 0.45f) * dt
           if (currentPhase > 628.3185f) currentPhase -= 628.3185f
           if (currentPhase < -628.3185f) currentPhase += 628.3185f
 
-          // Энергия деформации жидкости: быстро нарастает при рывке, медленно успокаивается
           val targetEnergy = (abs(currentOffset) * 0.78f + abs(currentVel) * 0.28f).coerceIn(0f, 1.25f)
           val energyRate = if (targetEnergy > currentEnergy) 10f else 3.0f
           currentEnergy += (targetEnergy - currentEnergy) * (1f - exp(-energyRate * dt))
@@ -142,11 +144,6 @@ fun rememberChatBackdropState(): ChatBackdropState {
   return state
 }
 
-/**
- * Вешается на контейнер с обоями и списком сообщений (LazyColumn):
- * 1) Захватывает живой слой чата для преломления;
- * 2) Слушает скорость прокрутки для расчёта инерции вязкой жидкости.
- */
 fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
   if (state == null) return this
   return this
@@ -170,10 +167,6 @@ private class ElementOffsetHolder {
   var offsetInWindow: Offset = Offset.Zero
 }
 
-/**
- * Плавающий контейнер с эффектом прозрачной вязкой жидкости, преломлением,
- * отражением света и инерцией от скорости прокрутки чата.
- */
 @Composable
 fun LiquidGlassSurface(
   modifier: Modifier = Modifier,
@@ -186,6 +179,7 @@ fun LiquidGlassSurface(
   content: @Composable BoxScope.() -> Unit
 ) {
   val backdropState = LocalChatBackdrop.current
+  val popupOffsetState = LocalPopupWindowOffset.current
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val offsetHolder = remember { ElementOffsetHolder() }
   val density = LocalDensity.current
@@ -199,14 +193,12 @@ fun LiquidGlassSurface(
   val hasLiveBackdrop = backdropState != null && shaderHolder.supportsRealBlur
   val hasFluidShader = backdropState != null && shaderHolder.supportsFluidShader
 
-  // Очень лёгкая тонировка, чтобы преломлённый фон и блики жидкости были на первом плане
   val resolvedTint = tintColor ?: if (isLight) {
     lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.16f else 0.84f)
   } else {
     lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.24f else 0.86f)
   }
 
-  // Тонкий влажный контур поверхностного натяжения (для Android 12 чуть плотнее, для 13+ еле заметный)
   val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
     val alphaMult = if (hasFluidShader) 0.65f else 1.0f
     Brush.linearGradient(
@@ -234,7 +226,6 @@ fun LiquidGlassSurface(
       },
     contentAlignment = contentAlignment
   ) {
-    // 1. Живой слой вязкой жидкости: преломление + отражение + инерция скролла
     if (backdropState != null && shaderHolder.supportsRealBlur) {
       Box(
         modifier = Modifier
@@ -260,8 +251,9 @@ fun LiquidGlassSurface(
           .drawBehind {
             val layer = backdropState.layer
             if (layer.size.width > 0 && layer.size.height > 0) {
-              val dx = offsetHolder.offsetInWindow.x - backdropState.rootOffsetInWindow.x
-              val dy = offsetHolder.offsetInWindow.y - backdropState.rootOffsetInWindow.y
+              val popupOffset = popupOffsetState?.value ?: Offset.Zero
+              val dx = popupOffset.x + offsetHolder.offsetInWindow.x - backdropState.rootOffsetInWindow.x
+              val dy = popupOffset.y + offsetHolder.offsetInWindow.y - backdropState.rootOffsetInWindow.y
               translate(left = -dx, top = -dy) {
                 drawLayer(layer)
               }
@@ -270,7 +262,6 @@ fun LiquidGlassSurface(
       )
     }
 
-    // 2. Прозрачная тонировка и влажная кромка
     Box(
       modifier = Modifier
         .matchParentSize()
@@ -278,9 +269,78 @@ fun LiquidGlassSurface(
         .border(width = 0.75.dp, brush = meniscusBorderBrush, shape = shape)
     )
 
-    // 3. Чёткий интерфейс поверх жидкости
     CompositionLocalProvider(LocalContentColor provides contentColor) {
       content()
+    }
+  }
+}
+
+/**
+ * Прозрачное всплывающее меню с эффектом вязкой жидкости (замена стандартного DropdownMenu).
+ */
+@Composable
+fun LiquidGlassDropdownMenu(
+  expanded: Boolean,
+  onDismissRequest: () -> Unit,
+  modifier: Modifier = Modifier,
+  offset: DpOffset = DpOffset.Zero,
+  cornerRadius: Dp = 22.dp,
+  blurRadius: Dp = 5.5.dp,
+  content: @Composable ColumnScope.() -> Unit
+) {
+  if (!expanded) return
+
+  val density = LocalDensity.current
+  val popupWindowOffset = remember { mutableStateOf(Offset.Zero) }
+  val xOffsetPx = with(density) { offset.x.roundToPx() }
+  val yOffsetPx = with(density) { offset.y.roundToPx() }
+  val edgeMarginPx = with(density) { 8.dp.roundToPx() }
+
+  val positionProvider = remember(xOffsetPx, yOffsetPx, edgeMarginPx) {
+    object : PopupPositionProvider {
+      override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize
+      ): IntOffset {
+        val rawX = anchorBounds.left + xOffsetPx
+        val rawY = anchorBounds.top + yOffsetPx
+        val maxX = (windowSize.width - popupContentSize.width - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        val maxY = (windowSize.height - popupContentSize.height - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        val finalX = rawX.coerceIn(edgeMarginPx, maxX)
+        val finalY = rawY.coerceIn(edgeMarginPx, maxY)
+        val newOffset = Offset(finalX.toFloat(), finalY.toFloat())
+        if (popupWindowOffset.value != newOffset) {
+          popupWindowOffset.value = newOffset
+        }
+        return IntOffset(finalX, finalY)
+      }
+    }
+  }
+
+  Popup(
+    popupPositionProvider = positionProvider,
+    onDismissRequest = onDismissRequest,
+    properties = PopupProperties(focusable = true)
+  ) {
+    CompositionLocalProvider(LocalPopupWindowOffset provides popupWindowOffset) {
+      LiquidGlassSurface(
+        modifier = modifier
+          .widthIn(min = 210.dp, max = 280.dp)
+          .width(IntrinsicSize.Max),
+        shape = RoundedCornerShape(cornerRadius),
+        cornerRadius = cornerRadius,
+        blurRadius = blurRadius
+      ) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = 6.dp),
+          content = content
+        )
+      }
     }
   }
 }
