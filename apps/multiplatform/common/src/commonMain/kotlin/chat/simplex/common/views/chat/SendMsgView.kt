@@ -224,8 +224,11 @@ fun SendMsgView(
           if (!hideSendButton) {
             val menuItems = MenuItems()
             if (menuItems.isNotEmpty()) {
-              SendMsgButton(icon, sendButtonSize, sendButtonAlpha, sendButtonColor, !sendMsgButtonDisabled, sendToConnect, sendMessage) { showDropdown.value = true }
-              DefaultDropdownMenu(showDropdown) {
+             SendMsgButton(icon, sendButtonSize, sendButtonAlpha, sendButtonColor, !sendMsgButtonDisabled, sendToConnect, sendMessage) { showDropdown.value = true }
+              LiquidGlassDropdownMenu(
+                expanded = showDropdown.value,
+                onDismissRequest = { showDropdown.value = false }
+              ) {
                 menuItems.forEach { composable -> composable() }
               }
               CustomDisappearingMessageDialog(
@@ -255,7 +258,10 @@ private fun CustomDisappearingMessageDialog(
   sendMessage: (Int?) -> Unit,
   customDisappearingMessageTimePref: SharedPreference<Int>?
 ) {
-  DefaultDropdownMenu(showMenu) {
+  LiquidGlassDropdownMenu(
+    expanded = showMenu.value,
+    onDismissRequest = { showMenu.value = false }
+  ) {
     Text(
       generalGetString(MR.strings.send_disappearing_message),
       Modifier.padding(vertical = DEFAULT_PADDING_HALF, horizontal = DEFAULT_PADDING * 1.5f),
@@ -337,28 +343,23 @@ private fun RecordVoiceView(recState: MutableState<RecordingState>, stopRecOnNex
       }
     }
 
-    val interactionSource = interactionSourceWithTapDetection(
+   val interactionSource = interactionSourceWithTapDetection(
       onPress = {
         if (recState.value is RecordingState.NotStarted) {
-          RichHaptics.perform(HapticPattern.RECORD_START)
           startRecording()
         }
       },
       onClick = {
         if (stopRecOnNextClick.value) {
-          RichHaptics.perform(HapticPattern.RECORD_STOP)
           stopRecordingAndAddAudio()
         } else {
-          RichHaptics.perform(HapticPattern.CLICK)
           stopRecOnNextClick.value = true
         }
       },
       onCancel = {
-        RichHaptics.perform(HapticPattern.RECORD_STOP)
         stopRecordingAndAddAudio()
       },
       onRelease = {
-        RichHaptics.perform(HapticPattern.RECORD_STOP)
         stopRecordingAndAddAudio()
       }
     )
