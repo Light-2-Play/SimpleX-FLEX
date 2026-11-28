@@ -6,6 +6,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
+import chat.simplex.common.platform.LocalChatBackdrop
 
 sealed class AttachmentOption {
   object CameraPhoto: AttachmentOption()
@@ -16,10 +17,11 @@ sealed class AttachmentOption {
 
 @Composable
 fun ChooseAttachmentView(attachmentOption: MutableState<AttachmentOption?>, hide: () -> Unit) {
+  val inLiquidSheet = LocalChatBackdrop.current != null
   Box(
     modifier = Modifier
       .fillMaxWidth()
-      .navigationBarsPadding()
+      .then(if (inLiquidSheet) Modifier else Modifier.navigationBarsPadding())
       .imePadding()
       .wrapContentHeight()
       .onFocusChanged { focusState ->
@@ -29,7 +31,7 @@ fun ChooseAttachmentView(attachmentOption: MutableState<AttachmentOption?>, hide
     Row(
       Modifier
         .fillMaxWidth()
-        .padding(horizontal = 8.dp, vertical = 30.dp),
+        .padding(horizontal = 8.dp, vertical = if (inLiquidSheet) 20.dp else 30.dp),
       horizontalArrangement = Arrangement.SpaceEvenly
     ) {
       ChooseAttachmentButtons(attachmentOption, hide)
