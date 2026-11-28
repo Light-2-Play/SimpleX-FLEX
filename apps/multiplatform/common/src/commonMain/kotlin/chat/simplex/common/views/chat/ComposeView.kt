@@ -1916,84 +1916,96 @@ private fun OwnerChannelRelayBar(
   val allBroken = activeCount == 0 && (failedCount + removedCount) == total
   val members = chatModel.groupMembers.value.associateBy { it.groupMemberId }
   val sorted = relays.map { relay -> relay to members[relay.groupMemberId] }.sortedBy { relayDisplayName(it.first) }
-  Column(Modifier.background(MaterialTheme.colors.surface)) {
-    RelayBarHeader(relayListExpanded) {
-      if (!allBroken && activeCount + failedCount + removedCount < total) {
-        RelayProgressIndicator(active = activeCount, total = total)
-      }
-      if (total == 0) {
-        Text(generalGetString(MR.strings.relay_bar_no_relays), color = MaterialTheme.colors.secondary)
-        Icon(
-          painterResource(MR.images.ic_warning),
-          contentDescription = null,
-          tint = WarningOrange,
-          modifier = Modifier.size(18.dp)
-        )
-      } else if (allBroken) {
-        val statusText = if (removedCount == total) {
-          generalGetString(MR.strings.relay_bar_all_relays_removed)
-        } else if (failedCount == total) {
-          generalGetString(MR.strings.relay_bar_all_relays_failed)
-        } else {
-          generalGetString(MR.strings.relay_bar_no_active_relays)
+  LiquidGlassSurface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 8.dp, vertical = 3.dp),
+    shape = RoundedCornerShape(20.dp),
+    cornerRadius = 20.dp
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(bottom = if (relayListExpanded.value) 6.dp else 0.dp)
+    ) {
+      RelayBarHeader(relayListExpanded) {
+        if (!allBroken && activeCount + failedCount + removedCount < total) {
+          RelayProgressIndicator(active = activeCount, total = total)
         }
-        Text(statusText, color = MaterialTheme.colors.secondary)
-        Icon(
-          painterResource(MR.images.ic_warning),
-          contentDescription = null,
-          tint = WarningOrange,
-          modifier = Modifier.size(18.dp)
-        )
-      } else if (activeCount + failedCount + removedCount >= total) {
-        val statusText = if (failedCount > 0 && removedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_relays_not_active), failedCount + removedCount)
-        } else if (failedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_relays_failed), failedCount)
+        if (total == 0) {
+          Text(generalGetString(MR.strings.relay_bar_no_relays), color = MaterialTheme.colors.secondary)
+          Icon(
+            painterResource(MR.images.ic_warning),
+            contentDescription = null,
+            tint = WarningOrange,
+            modifier = Modifier.size(18.dp)
+          )
+        } else if (allBroken) {
+          val statusText = if (removedCount == total) {
+            generalGetString(MR.strings.relay_bar_all_relays_removed)
+          } else if (failedCount == total) {
+            generalGetString(MR.strings.relay_bar_all_relays_failed)
+          } else {
+            generalGetString(MR.strings.relay_bar_no_active_relays)
+          }
+          Text(statusText, color = MaterialTheme.colors.secondary)
+          Icon(
+            painterResource(MR.images.ic_warning),
+            contentDescription = null,
+            tint = WarningOrange,
+            modifier = Modifier.size(18.dp)
+          )
+        } else if (activeCount + failedCount + removedCount >= total) {
+          val statusText = if (failedCount > 0 && removedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_relays_not_active), failedCount + removedCount)
+          } else if (failedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_relays_failed), failedCount)
+          } else {
+            String.format(generalGetString(MR.strings.relay_bar_relays_removed), removedCount)
+          }
+          Text(statusText, color = MaterialTheme.colors.secondary)
         } else {
-          String.format(generalGetString(MR.strings.relay_bar_relays_removed), removedCount)
+          val statusText = if (failedCount > 0 && removedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_active_with_errors), activeCount, total, failedCount + removedCount)
+          } else if (failedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_active_with_failures), activeCount, total, failedCount)
+          } else if (removedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_active_with_removed), activeCount, total, removedCount)
+          } else {
+            String.format(generalGetString(MR.strings.relay_bar_active), activeCount, total)
+          }
+          Text(statusText, color = MaterialTheme.colors.secondary)
         }
-        Text(statusText, color = MaterialTheme.colors.secondary)
-      } else {
-        val statusText = if (failedCount > 0 && removedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_active_with_errors), activeCount, total, failedCount + removedCount)
-        } else if (failedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_active_with_failures), activeCount, total, failedCount)
-        } else if (removedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_active_with_removed), activeCount, total, removedCount)
-        } else {
-          String.format(generalGetString(MR.strings.relay_bar_active), activeCount, total)
-        }
-        Text(statusText, color = MaterialTheme.colors.secondary)
       }
-    }
-    if (relayListExpanded.value) {
-      if (allBroken) {
-        Text(
-          generalGetString(MR.strings.relay_bar_owner_no_delivery),
-          modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = DEFAULT_PADDING, bottom = 4.dp),
-          color = MaterialTheme.colors.secondary,
-          fontSize = 12.sp
-        )
-      }
-      sorted.forEach { (relay, m) ->
-        val failedErr = m?.activeConn?.connFailedErr
-        RelayBarDetailRow(
-          onClick = if (failedErr != null) {
-            {
-              AlertManager.shared.showAlertMsg(
-                title = generalGetString(MR.strings.relay_connection_failed),
-                text = failedErr
-              )
-            }
-          } else null
-        ) {
+      if (relayListExpanded.value) {
+        if (allBroken) {
           Text(
-            relayDisplayName(relay),
+            generalGetString(MR.strings.relay_bar_owner_no_delivery),
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = DEFAULT_PADDING, bottom = 4.dp),
             color = MaterialTheme.colors.secondary,
             fontSize = 12.sp
           )
-          Spacer(Modifier.weight(1f))
-          RelayStatusIndicator(relay.relayStatus, connFailed = failedErr != null, memberStatus = m?.memberStatus)
+        }
+        sorted.forEach { (relay, m) ->
+          val failedErr = m?.activeConn?.connFailedErr
+          RelayBarDetailRow(
+            onClick = if (failedErr != null) {
+              {
+                AlertManager.shared.showAlertMsg(
+                  title = generalGetString(MR.strings.relay_connection_failed),
+                  text = failedErr
+                )
+              }
+            } else null
+          ) {
+            Text(
+              relayDisplayName(relay),
+              color = MaterialTheme.colors.secondary,
+              fontSize = 12.sp
+            )
+            Spacer(Modifier.weight(1f))
+            RelayStatusIndicator(relay.relayStatus, connFailed = failedErr != null, memberStatus = m?.memberStatus)
+          }
         }
       }
     }
@@ -2013,110 +2025,122 @@ private fun SubscriberChannelRelayBar(
 ) {
   val errorCount = removedCount + failedCount
   val allBroken = connectedCount == 0 && errorCount == total
-  Column(Modifier.background(MaterialTheme.colors.surface)) {
-    RelayBarHeader(relayListExpanded) {
-      if (total == 0) {
-        Text(generalGetString(MR.strings.relay_bar_no_relays), color = MaterialTheme.colors.secondary)
-        Icon(
-          painterResource(MR.images.ic_warning),
-          contentDescription = null,
-          tint = WarningOrange,
-          modifier = Modifier.size(18.dp)
-        )
-      } else if (allBroken) {
-        val statusText = if (removedCount == total) {
-          generalGetString(MR.strings.relay_bar_all_relays_removed)
-        } else if (failedCount == total) {
-          generalGetString(MR.strings.relay_bar_all_relays_failed)
-        } else {
-          generalGetString(MR.strings.relay_bar_no_active_relays)
-        }
-        Text(statusText, color = MaterialTheme.colors.secondary)
-        Icon(
-          painterResource(MR.images.ic_warning),
-          contentDescription = null,
-          tint = WarningOrange,
-          modifier = Modifier.size(18.dp)
-        )
-      } else if (connectedCount + removedCount + failedCount >= total && errorCount > 0) {
-        val statusText = if (failedCount > 0 && removedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_relays_not_active), failedCount + removedCount)
-        } else if (failedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_relays_failed), failedCount)
-        } else {
-          String.format(generalGetString(MR.strings.relay_bar_relays_removed), removedCount)
-        }
-        Text(statusText, color = MaterialTheme.colors.secondary)
-      } else {
-        if (showProgress && connectedCount + errorCount < total) {
-          RelayProgressIndicator(active = connectedCount, total = total)
-        }
-        val statusText = if (failedCount > 0 && removedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_connected_with_errors), connectedCount, total, errorCount)
-        } else if (failedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_connected_with_failures), connectedCount, total, failedCount)
-        } else if (removedCount > 0) {
-          String.format(generalGetString(MR.strings.relay_bar_connected_with_removed), connectedCount, total, removedCount)
-        } else {
-          String.format(generalGetString(MR.strings.relay_bar_connected), connectedCount, total)
-        }
-        Text(statusText, color = MaterialTheme.colors.secondary)
-      }
-    }
-    if (relayListExpanded.value) {
-      if (allBroken) {
-        Text(
-          generalGetString(MR.strings.relay_bar_subscriber_waiting),
-          modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = DEFAULT_PADDING, bottom = 4.dp),
-          color = MaterialTheme.colors.secondary,
-          fontSize = 12.sp
-        )
-      }
-      if (relayMembers.isEmpty()) {
-        hostnames.forEach { relay ->
-          RelayBarDetailRow {
-            Text(
-              String.format(generalGetString(MR.strings.via_relay_hostname), hostFromRelayLink(relay)),
-              color = MaterialTheme.colors.secondary,
-              fontSize = 12.sp
-            )
-            Spacer(Modifier.weight(1f))
+  LiquidGlassSurface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 8.dp, vertical = 3.dp),
+    shape = RoundedCornerShape(20.dp),
+    cornerRadius = 20.dp
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(bottom = if (relayListExpanded.value) 6.dp else 0.dp)
+    ) {
+      RelayBarHeader(relayListExpanded) {
+        if (total == 0) {
+          Text(generalGetString(MR.strings.relay_bar_no_relays), color = MaterialTheme.colors.secondary)
+          Icon(
+            painterResource(MR.images.ic_warning),
+            contentDescription = null,
+            tint = WarningOrange,
+            modifier = Modifier.size(18.dp)
+          )
+        } else if (allBroken) {
+          val statusText = if (removedCount == total) {
+            generalGetString(MR.strings.relay_bar_all_relays_removed)
+          } else if (failedCount == total) {
+            generalGetString(MR.strings.relay_bar_all_relays_failed)
+          } else {
+            generalGetString(MR.strings.relay_bar_no_active_relays)
           }
+          Text(statusText, color = MaterialTheme.colors.secondary)
+          Icon(
+            painterResource(MR.images.ic_warning),
+            contentDescription = null,
+            tint = WarningOrange,
+            modifier = Modifier.size(18.dp)
+          )
+        } else if (connectedCount + removedCount + failedCount >= total && errorCount > 0) {
+          val statusText = if (failedCount > 0 && removedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_relays_not_active), failedCount + removedCount)
+          } else if (failedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_relays_failed), failedCount)
+          } else {
+            String.format(generalGetString(MR.strings.relay_bar_relays_removed), removedCount)
+          }
+          Text(statusText, color = MaterialTheme.colors.secondary)
+        } else {
+          if (showProgress && connectedCount + errorCount < total) {
+            RelayProgressIndicator(active = connectedCount, total = total)
+          }
+          val statusText = if (failedCount > 0 && removedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_connected_with_errors), connectedCount, total, errorCount)
+          } else if (failedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_connected_with_failures), connectedCount, total, failedCount)
+          } else if (removedCount > 0) {
+            String.format(generalGetString(MR.strings.relay_bar_connected_with_removed), connectedCount, total, removedCount)
+          } else {
+            String.format(generalGetString(MR.strings.relay_bar_connected), connectedCount, total)
+          }
+          Text(statusText, color = MaterialTheme.colors.secondary)
         }
-      } else {
-        relayMembers.forEach { m ->
-          val host = m.relayLink?.let { hostFromRelayLink(it) }
-          val failedErr = m.activeConn?.connFailedErr
-          RelayBarDetailRow(
-            onClick = if (failedErr != null) {
-              {
-                AlertManager.shared.showAlertMsg(
-                  title = generalGetString(MR.strings.relay_connection_failed),
-                  text = failedErr
+      }
+      if (relayListExpanded.value) {
+        if (allBroken) {
+          Text(
+            generalGetString(MR.strings.relay_bar_subscriber_waiting),
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = DEFAULT_PADDING, bottom = 4.dp),
+            color = MaterialTheme.colors.secondary,
+            fontSize = 12.sp
+          )
+        }
+        if (relayMembers.isEmpty()) {
+          hostnames.forEach { relay ->
+            RelayBarDetailRow {
+              Text(
+                String.format(generalGetString(MR.strings.via_relay_hostname), hostFromRelayLink(relay)),
+                color = MaterialTheme.colors.secondary,
+                fontSize = 12.sp
+              )
+              Spacer(Modifier.weight(1f))
+            }
+          }
+        } else {
+          relayMembers.forEach { m ->
+            val host = m.relayLink?.let { hostFromRelayLink(it) }
+            val failedErr = m.activeConn?.connFailedErr
+            RelayBarDetailRow(
+              onClick = if (failedErr != null) {
+                {
+                  AlertManager.shared.showAlertMsg(
+                    title = generalGetString(MR.strings.relay_connection_failed),
+                    text = failedErr
+                  )
+                }
+              } else null
+            ) {
+              Text(
+                String.format(generalGetString(MR.strings.via_relay_hostname), host ?: m.chatViewName),
+                color = MaterialTheme.colors.secondary,
+                fontSize = 12.sp
+              )
+              Spacer(Modifier.weight(1f))
+              val (statusText, statusColor) = relayConnStatus(m)
+              androidx.compose.foundation.Canvas(Modifier.size(8.dp)) {
+                drawCircle(color = statusColor)
+              }
+              Spacer(Modifier.width(4.dp))
+              Text(statusText, color = MaterialTheme.colors.secondary, fontSize = 12.sp)
+              if (failedErr != null) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                  painterResource(MR.images.ic_error),
+                  contentDescription = null,
+                  tint = MaterialTheme.colors.primary,
+                  modifier = Modifier.size(14.dp)
                 )
               }
-            } else null
-          ) {
-            Text(
-              String.format(generalGetString(MR.strings.via_relay_hostname), host ?: m.chatViewName),
-              color = MaterialTheme.colors.secondary,
-              fontSize = 12.sp
-            )
-            Spacer(Modifier.weight(1f))
-            val (statusText, statusColor) = relayConnStatus(m)
-            androidx.compose.foundation.Canvas(Modifier.size(8.dp)) {
-              drawCircle(color = statusColor)
-            }
-            Spacer(Modifier.width(4.dp))
-            Text(statusText, color = MaterialTheme.colors.secondary, fontSize = 12.sp)
-            if (failedErr != null) {
-              Spacer(Modifier.width(4.dp))
-              Icon(
-                painterResource(MR.images.ic_error),
-                contentDescription = null,
-                tint = MaterialTheme.colors.primary,
-                modifier = Modifier.size(14.dp)
-              )
             }
           }
         }
