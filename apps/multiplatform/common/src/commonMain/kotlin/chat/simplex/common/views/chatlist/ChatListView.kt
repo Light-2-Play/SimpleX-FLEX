@@ -335,29 +335,38 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
   }
   val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
   val listState = rememberLazyListState(lazyListState.first, lazyListState.second)
-  Box(Modifier.fillMaxSize()) {
-    if (oneHandUI.value) {
-      ChatListWithLoadingScreen(searchText, listState)
-      Column(Modifier.align(Alignment.BottomCenter)) {
-        ChatListToolbar(
-          userPickerState,
-          listState,
-          stopped,
-          setPerformLA,
-        )
+  val chatListBackdropState = rememberChatBackdropState()
+  CompositionLocalProvider(LocalChatBackdrop provides chatListBackdropState) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
+      Box(
+        Modifier
+          .fillMaxSize()
+          .background(MaterialTheme.colors.background)
+          .captureChatBackdrop(chatListBackdropState)
+      ) {
+        ChatListWithLoadingScreen(searchText, listState)
       }
-    } else {
-      ChatListWithLoadingScreen(searchText, listState)
-      Column {
-        ChatListToolbar(
-          userPickerState,
-          listState,
-          stopped,
-          setPerformLA,
-        )
-      }
-      if (searchText.value.text.isEmpty() && !chatModel.desktopNoUserNoRemote && chatModel.chatRunning.value == true) {
-        NewChatSheetFloatingButton(oneHandUI, stopped)
+      if (oneHandUI.value) {
+        Column(Modifier.align(Alignment.BottomCenter)) {
+          ChatListToolbar(
+            userPickerState,
+            listState,
+            stopped,
+            setPerformLA,
+          )
+        }
+      } else {
+        Column {
+          ChatListToolbar(
+            userPickerState,
+            listState,
+            stopped,
+            setPerformLA,
+          )
+        }
+        if (searchText.value.text.isEmpty() && !chatModel.desktopNoUserNoRemote && chatModel.chatRunning.value == true) {
+          NewChatSheetFloatingButton(oneHandUI, stopped)
+        }
       }
     }
   }
@@ -574,27 +583,36 @@ private fun AndroidOnboardingCards() {
 
 @Composable
 private fun BoxScope.NewChatSheetFloatingButton(oneHandUI: State<Boolean>, stopped: Boolean) {
-  FloatingActionButton(
-    onClick = {
-      if (!stopped) {
-        showNewChatSheet(oneHandUI)
-      }
-    },
-    Modifier
+  val fabSize = AppBarHeight * fontSizeSqrtMultiplier
+  val interactionSource = remember { MutableInteractionSource() }
+  val tint = (if (!stopped) MaterialTheme.colors.primary else MaterialTheme.colors.secondary).copy(alpha = 0.72f)
+  LiquidGlassSurface(
+    modifier = Modifier
       .navigationBarsPadding()
       .padding(end = DEFAULT_PADDING, bottom = DEFAULT_PADDING)
       .align(Alignment.BottomEnd)
-      .size(AppBarHeight * fontSizeSqrtMultiplier),
-    elevation = FloatingActionButtonDefaults.elevation(
-      defaultElevation = 0.dp,
-      pressedElevation = 0.dp,
-      hoveredElevation = 0.dp,
-      focusedElevation = 0.dp,
-    ),
-    backgroundColor = if (!stopped) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
-    contentColor = Color.White
+      .size(fabSize)
+      .expressivePress(interactionSource, targetScale = 0.92f)
+      .clickable(
+        interactionSource = interactionSource,
+        indication = LocalIndication.current,
+        enabled = !stopped
+      ) {
+        RichHaptics.perform(HapticPattern.CLICK)
+        showNewChatSheet(oneHandUI)
+      },
+    shape = CircleShape,
+    cornerRadius = fabSize / 2,
+    tintColor = tint,
+    contentColor = Color.White,
+    contentAlignment = Alignment.Center
   ) {
-    Icon(painterResource(MR.images.ic_edit_filled), stringResource(MR.strings.add_contact_or_create_group), Modifier.size(22.dp * fontSizeSqrtMultiplier))
+    Icon(
+      painterResource(MR.images.ic_edit_filled),
+      stringResource(MR.strings.add_contact_or_create_group),
+      Modifier.size(22.dp * fontSizeSqrtMultiplier),
+      tint = Color.White
+    )
   }
 }
 
@@ -727,11 +745,11 @@ private fun ChatListToolbar(
     verticalAlignment = Alignment.CenterVertically
   ) {
     // 1. Остров: Профиль / Меню настроек
-    Surface(
+    LiquidGlassSurface(
       modifier = Modifier.height(48.dp),
       shape = RoundedCornerShape(percent = 50),
-      color = islandContainerColor,
-      elevation = 0.dp
+      cornerRadius = 24.dp,
+      contentAlignment = Alignment.Center
     ) {
       Box(
         modifier = Modifier.padding(horizontal = 2.dp),
@@ -756,24 +774,24 @@ private fun ChatListToolbar(
     }
 
     // 2. Остров: Заголовок «Your chats» и индикатор серверов
-    Surface(
+    LiquidGlassSurface(
       modifier = Modifier
         .weight(1f)
         .height(48.dp),
       shape = RoundedCornerShape(24.dp),
-      color = islandContainerColor,
-      elevation = 0.dp
+      cornerRadius = 24.dp,
+      contentAlignment = Alignment.Center
     ) {
       Box(
         modifier = Modifier
           .fillMaxSize()
-         .then(
-         if (canScrollToZero.value) {
-           Modifier.expressiveClickable(haptic = HapticPattern.TICK, targetScale = 0.97f) {
-             scrollToBottom(scope, listState)
-           }
-         } else Modifier
-       ),
+          .then(
+            if (canScrollToZero.value) {
+              Modifier.expressiveClickable(haptic = HapticPattern.TICK, targetScale = 0.97f) {
+                scrollToBottom(scope, listState)
+              }
+            } else Modifier
+          ),
         contentAlignment = Alignment.Center
       ) {
         if (!shouldShowOnboarding()) {
@@ -811,80 +829,80 @@ private fun ChatListToolbar(
     }
 
     // 3. Остров: Иконка щита (ByeDPI/VLESS), кнопка Temporary Content и действия
-    Surface(
+    LiquidGlassSurface(
       modifier = Modifier.height(48.dp),
       shape = RoundedCornerShape(percent = 50),
-      color = islandContainerColor,
-      elevation = 0.dp
+      cornerRadius = 24.dp,
+      contentAlignment = Alignment.Center
     ) {
       Row(
         modifier = Modifier.padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
         val isVpnActive = ByeDpiBridge.isRunning.value
-     val vpnTint by animateColorAsState(
-       targetValue = if (isVpnActive) {
-         MaterialTheme.colors.primary
-       } else {
-         MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
-       },
-       animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f)
-     )
-     val vpnScale by animateFloatAsState(
-       targetValue = if (isVpnActive) 1.12f else 1f,
-       animationSpec = ExpressiveSprings.Bouncy
-     )
-     val vpnInteraction = remember { MutableInteractionSource() }
+        val vpnTint by animateColorAsState(
+          targetValue = if (isVpnActive) {
+            MaterialTheme.colors.primary
+          } else {
+            MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
+          },
+          animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f)
+        )
+        val vpnScale by animateFloatAsState(
+          targetValue = if (isVpnActive) 1.12f else 1f,
+          animationSpec = ExpressiveSprings.Bouncy
+        )
+        val vpnInteraction = remember { MutableInteractionSource() }
 
-     IconButton(
-       onClick = {
-         RichHaptics.perform(if (isVpnActive) HapticPattern.TICK else HapticPattern.CLICK)
-         ByeDpiBridge.showDialog?.invoke()
-       },
-       interactionSource = vpnInteraction,
-       modifier = Modifier.expressivePress(vpnInteraction, targetScale = 0.88f)
-     ) {
-       Icon(
-         imageVector = ShieldIcon,
-         contentDescription = "VLESS Proxy Settings",
-         tint = vpnTint,
-         modifier = Modifier.graphicsLayer {
-           scaleX = vpnScale
-           scaleY = vpnScale
-         }
-       )
-     }
+        IconButton(
+          onClick = {
+            RichHaptics.perform(if (isVpnActive) HapticPattern.TICK else HapticPattern.CLICK)
+            ByeDpiBridge.showDialog?.invoke()
+          },
+          interactionSource = vpnInteraction,
+          modifier = Modifier.expressivePress(vpnInteraction, targetScale = 0.88f)
+        ) {
+          Icon(
+            imageVector = ShieldIcon,
+            contentDescription = "VLESS Proxy Settings",
+            tint = vpnTint,
+            modifier = Modifier.graphicsLayer {
+              scaleX = vpnScale
+              scaleY = vpnScale
+            }
+          )
+        }
 
-     val allStories by TemporaryContentManager.items.collectAsState()
-     val hasActiveStories = allStories.isNotEmpty()
-     val storiesScale by animateFloatAsState(
-       targetValue = if (hasActiveStories) 1.08f else 1f,
-       animationSpec = ExpressiveSprings.Bouncy
-     )
-     val storiesInteraction = remember { MutableInteractionSource() }
+        val allStories by TemporaryContentManager.items.collectAsState()
+        val hasActiveStories = allStories.isNotEmpty()
+        val storiesScale by animateFloatAsState(
+          targetValue = if (hasActiveStories) 1.08f else 1f,
+          animationSpec = ExpressiveSprings.Bouncy
+        )
+        val storiesInteraction = remember { MutableInteractionSource() }
 
-     IconButton(
-       onClick = {
-         RichHaptics.perform(HapticPattern.CLICK)
-         ModalManager.start.showModal {
-           AllStoriesFeedView(close = { ModalManager.start.closeModal() })
-         }
-       },
-       interactionSource = storiesInteraction,
-       modifier = Modifier.expressivePress(storiesInteraction, targetScale = 0.88f)
-     ) {
-       Icon(
-         painter = painterResource(MR.images.ic_timer),
-         contentDescription = "Temporary Content",
-         tint = if (hasActiveStories) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha = 0.65f),
-         modifier = Modifier.graphicsLayer {
-           scaleX = storiesScale
-           scaleY = storiesScale
-         }
-       )
-     }
+        IconButton(
+          onClick = {
+            RichHaptics.perform(HapticPattern.CLICK)
+            ModalManager.start.showModal {
+              AllStoriesFeedView(close = { ModalManager.start.closeModal() })
+            }
+          },
+          interactionSource = storiesInteraction,
+          modifier = Modifier.expressivePress(storiesInteraction, targetScale = 0.88f)
+        ) {
+          Icon(
+            painter = painterResource(MR.images.ic_timer),
+            contentDescription = "Temporary Content",
+            tint = if (hasActiveStories) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha = 0.65f),
+            modifier = Modifier.graphicsLayer {
+              scaleX = storiesScale
+              scaleY = storiesScale
+            }
+          )
+        }
 
-     barButtons.forEach { it() }
+        barButtons.forEach { it() }
       }
     }
   }
@@ -1837,31 +1855,35 @@ private fun CollapsedTagsFilterView(searchText: MutableState<TextFieldValue>) {
       )
     }
 
-    val onCloseMenuAction = remember { mutableStateOf<(() -> Unit)>({}) }
+  val onCloseMenuAction = remember { mutableStateOf<(() -> Unit)>({}) }
+    LaunchedEffect(showMenu.value) {
+      if (!showMenu.value) {
+        onCloseMenuAction.value.invoke()
+        onCloseMenuAction.value = {}
+      }
+    }
 
-    MaterialTheme(
-      colors = MaterialTheme.colors.copy(surface = menuContainerColor),
-      shapes = MaterialTheme.shapes.copy(medium = RoundedCornerShape(20.dp))
+    LiquidGlassDropdownMenu(
+      expanded = showMenu.value,
+      onDismissRequest = { showMenu.value = false }
     ) {
-      DefaultDropdownMenu(showMenu = showMenu, onClosed = onCloseMenuAction) {
-        if (activeFilter.value != null || searchText.value.text.isNotBlank()) {
-          ItemAction(
-            stringResource(MR.strings.chat_list_all),
-            painterResource(MR.images.ic_menu),
-            onClick = {
-              onCloseMenuAction.value = {
-                searchText.value = TextFieldValue()
-                chatModel.activeChatTagFilter.value = null
-                onCloseMenuAction.value = {}
-              }
-              showMenu.value = false
+      if (activeFilter.value != null || searchText.value.text.isNotBlank()) {
+        ItemAction(
+          stringResource(MR.strings.chat_list_all),
+          painterResource(MR.images.ic_menu),
+          onClick = {
+            onCloseMenuAction.value = {
+              searchText.value = TextFieldValue()
+              chatModel.activeChatTagFilter.value = null
+              onCloseMenuAction.value = {}
             }
-          )
-        }
-        PresetTagKind.entries.forEach { tag ->
-          if ((presetTags[tag] ?: 0) > 0 && presetCanBeCollapsed(tag)) {
-            ItemPresetFilterAction(tag, tag == selectedPresetTag, showMenu, onCloseMenuAction)
+            showMenu.value = false
           }
+        )
+      }
+      PresetTagKind.entries.forEach { tag ->
+        if ((presetTags[tag] ?: 0) > 0 && presetCanBeCollapsed(tag)) {
+          ItemPresetFilterAction(tag, tag == selectedPresetTag, showMenu, onCloseMenuAction)
         }
       }
     }
