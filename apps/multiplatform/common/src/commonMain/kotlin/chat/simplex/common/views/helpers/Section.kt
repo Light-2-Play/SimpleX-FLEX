@@ -29,8 +29,9 @@ import chat.simplex.common.views.onboarding.SelectableCard
 import chat.simplex.common.views.usersettings.SettingsActionItemWithContent
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
+import chat.simplex.common.platform.LiquidSettingsCard
 
-val SectionCardShape = RoundedCornerShape(16.dp)
+val SectionCardShape = RoundedCornerShape(22.dp)
 val CARD_PADDING = 18.dp
 val ICON_TEXT_SPACING = 8.dp
 
@@ -48,34 +49,42 @@ private fun CardColumnLayout(
   val dividerColor = canvasColorForCurrentTheme()
   val dividerPx = with(LocalDensity.current) { 2.dp.toPx() }
   val childBottoms = remember { mutableListOf<Float>() }
-  Layout(
-    content = content,
+  val cornerRadius = if (cardShape == SectionCardShape) 22.dp else 16.dp
+
+  LiquidSettingsCard(
     modifier = Modifier
       .padding(horizontal = CARD_PADDING)
       .fillMaxWidth()
-      .clip(cardShape)
-      .background(sectionCardColor())
-      .expressiveContainerSize()
-      .padding(contentPadding)
-      .drawBehind {
-        for (i in 0 until childBottoms.size - 1) {
-          val y = childBottoms[i]
-          drawLine(dividerColor, Offset(0f, y), Offset(size.width, y), strokeWidth = dividerPx)
+      .expressiveContainerSize(),
+    cornerRadius = cornerRadius,
+    rimWidth = 9.dp,
+    backgroundColor = sectionCardColor()
+  ) {
+    Layout(
+      content = content,
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(contentPadding)
+        .drawBehind {
+          for (i in 0 until childBottoms.size - 1) {
+            val y = childBottoms[i]
+            drawLine(dividerColor, Offset(0f, y), Offset(size.width, y), strokeWidth = dividerPx)
+          }
         }
-      }
-  ) { measurables, constraints ->
-    val placeables = measurables.map { it.measure(constraints) }
-    childBottoms.clear()
-    var y = 0f
-    placeables.forEach { p ->
-      y += p.height
-      childBottoms.add(y)
-    }
-    layout(constraints.maxWidth, y.toInt()) {
-      var yPos = 0
+    ) { measurables, constraints ->
+      val placeables = measurables.map { it.measure(constraints) }
+      childBottoms.clear()
+      var y = 0f
       placeables.forEach { p ->
-        p.placeRelative(0, yPos)
-        yPos += p.height
+        y += p.height
+        childBottoms.add(y)
+      }
+      layout(constraints.maxWidth, y.toInt()) {
+        var yPos = 0
+        placeables.forEach { p ->
+          p.placeRelative(0, yPos)
+          yPos += p.height
+        }
       }
     }
   }
