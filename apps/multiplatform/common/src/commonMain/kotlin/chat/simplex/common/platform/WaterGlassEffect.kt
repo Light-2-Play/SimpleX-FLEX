@@ -1,5 +1,6 @@
 package chat.simplex.common.platform
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -8,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.LocalContentColor
@@ -20,6 +23,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
@@ -32,6 +37,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
@@ -55,6 +61,27 @@ expect class WaterGlassShaderHolder() {
     inertia: Float,
     velocity: Float,
     energy: Float,
+    isDark: Float
+  ): RenderEffect?
+}
+
+expect class SettingsRimShaderHolder() {
+  val supportsRimShader: Boolean
+  fun buildRimReflectionEffect(
+    totalWidthPx: Float,
+    totalHeightPx: Float,
+    cardWidthPx: Float,
+    cardHeightPx: Float,
+    bleedXPx: Float,
+    bleedYPx: Float,
+    cornerRadiusPx: Float,
+    rimWidthPx: Float,
+    flowPhase: Float,
+    inertia: Float,
+    energy: Float,
+    primaryR: Float,
+    primaryG: Float,
+    primaryB: Float,
     isDark: Float
   ): RenderEffect?
 }
@@ -91,7 +118,7 @@ class ChatBackdropState(val layer: GraphicsLayer) {
 val LocalChatBackdrop = staticCompositionLocalOf<ChatBackdropState?> { null }
 
 // =====================================================================
-// ОВЕРЛЕЙ-ХОСТ ДЛЯ ЖИДКИХ МЕНЮ ВНУТРИ ОДНОГО ОКНА (БЕЗ БАГОВ POPUP)
+// ОВЕРЛЕЙ-ХОСТ ДЛЯ ЖИДКИХ МЕНЮ ВНУТРИ ОДНОГО ОКНА
 // =====================================================================
 @Stable
 class LiquidMenuRequest(
@@ -322,10 +349,6 @@ fun LiquidGlassSurface(
   }
 }
 
-/**
- * Рендерит активное всплывающее меню в том же окне, что и чат:
- * реальный эффект вязкой жидкости + лёгкое затемнение для разборчивости текста.
- */
 @Composable
 fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
   val menu = hostState.activeMenu ?: return
@@ -359,7 +382,6 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
   val xOffsetPx = with(density) { menu.offset.x.roundToPx() }
   val yOffsetPx = with(density) { menu.offset.y.roundToPx() }
 
-  // Лёгкое затемнение экрана и более плотная тонировка самой жидкости для чёткости текста
   val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.22f else 0.36f) * animAlpha)
   val menuLiquidTint = if (isLight) {
     lerp(Color(0xFFE6EFF7), primary, 0.09f).copy(alpha = 0.56f)
@@ -429,11 +451,6 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
   }
 }
 
-/**
- * Всплывающее меню в стиле вязкой жидкости:
- * внутри чата/списка чатов рисуется через LiquidMenuOverlay (живой шейдер + затемнение),
- * вне них — через безопасный Popup-фоллбэк.
- */
 @Composable
 fun LiquidGlassDropdownMenu(
   expanded: Boolean,
@@ -490,7 +507,6 @@ fun LiquidGlassDropdownMenu(
     return
   }
 
-  // Fallback вне ChatView / ChatListView
   if (!expanded) return
 
   val density = LocalDensity.current
@@ -560,6 +576,390 @@ fun LiquidGlassDropdownMenu(
 }
 
 // =====================================================================
+// LIQUID SETTINGS: ДИНАМИЧЕСКОЕ ОТРАЖЕНИЕ ВЕРХНИХ И НИЖНИХ ПУНКТОВ НА ОБОДКАХ
+// =====================================================================
+@Immutable
+data class LiquidSettingsCardBounds(
+  val rectInWindow: Rect,
+  val cornerRadiusPx: Float,
+  val rimWidthPx: Float
+)
+
+@Stable
+class LiquidSettingsState(val backdrop: ChatBackdropState) {
+  val cards = mutableStateMapOf<Any, LiquidSettingsCardBounds>()
+
+  fun updateCard(id: Any, bounds: LiquidSettingsCardBounds) {
+    if (cards[id] != bounds) {
+      cards[id] = bounds
+    }
+  }
+
+  fun removeCard(id: Any) {
+    cards.remove(id)
+  }
+}
+
+val LocalLiquidSettings = staticCompositionLocalOf<LiquidSettingsState?> { null }
+
+@Composable
+fun rememberLiquidSettingsState(
+  backdrop: ChatBackdropState = rememberChatBackdropState()
+): LiquidSettingsState = remember(backdrop) { LiquidSettingsState(backdrop) }
+
+/**
+ * Обёртка для экрана настроек:
+ * 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
+ * 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
+ */
+@Composable
+fun LiquidSettingsHost(
+  modifier: Modifier = Modifier,
+  content: @Composable BoxScope.() -> Unit
+) {
+  val settingsState = rememberLiquidSettingsState()
+  val menuHostState = rememberLiquidMenuHostState()
+
+  CompositionLocalProvider(
+    LocalChatBackdrop provides settingsState.backdrop,
+    LocalLiquidSettings provides settingsState,
+    LocalLiquidMenuHost provides menuHostState
+  ) {
+    Box(modifier = modifier.fillMaxSize()) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .captureChatBackdrop(settingsState.backdrop),
+        content = content
+      )
+      LiquidSettingsRimOverlay(settingsState)
+      LiquidMenuOverlay(menuHostState)
+    }
+  }
+}
+
+/**
+ * Карточка раздела настроек с динамическими цветами Material Design
+ * и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
+ */
+@Composable
+fun LiquidSettingsCard(
+  modifier: Modifier = Modifier,
+  cornerRadius: Dp = 26.dp,
+  rimWidth: Dp = 8.dp,
+  backgroundColor: Color? = null,
+  content: @Composable ColumnScope.() -> Unit
+) {
+  val settingsState = LocalLiquidSettings.current
+  val cardId = remember { Any() }
+  val density = LocalDensity.current
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+
+  val cornerRadiusPx = with(density) { cornerRadius.toPx() }
+  val rimWidthPx = with(density) { rimWidth.toPx() }
+  val shape = RoundedCornerShape(cornerRadius)
+
+  val hasRimShader = remember { SettingsRimShaderHolder().supportsRimShader } && settingsState != null
+
+  // Сохраняем динамическую палитру Material Design (M3 Tonal Surface)
+  val cardSurface = backgroundColor ?: if (isLight) {
+    lerp(Color.White, primary, 0.045f).copy(alpha = 0.90f)
+  } else {
+    lerp(MaterialTheme.colors.surface, primary, 0.11f).copy(alpha = 0.88f)
+  }
+
+  val innerSheenBrush = remember(isLight, primary) {
+    Brush.verticalGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.36f),
+          Color.Transparent,
+          primary.copy(alpha = 0.05f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.07f),
+          Color.Transparent,
+          primary.copy(alpha = 0.09f)
+        )
+      }
+    )
+  }
+
+  val fallbackBorderBrush = remember(isLight, primary, hasRimShader) {
+    val alphaMult = if (hasRimShader) 0.45f else 1.0f
+    Brush.verticalGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.85f * alphaMult),
+          primary.copy(alpha = 0.16f * alphaMult),
+          primary.copy(alpha = 0.28f * alphaMult)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.24f * alphaMult),
+          primary.copy(alpha = 0.14f * alphaMult),
+          primary.copy(alpha = 0.26f * alphaMult)
+        )
+      }
+    )
+  }
+
+  if (settingsState != null) {
+    DisposableEffect(settingsState, cardId) {
+      onDispose { settingsState.removeCard(cardId) }
+    }
+  }
+
+  Column(
+    modifier = modifier
+      .clip(shape)
+      .onGloballyPositioned { coords ->
+        if (settingsState != null && coords.size.width > 0 && coords.size.height > 0) {
+          val pos = coords.positionInWindow()
+          val rect = Rect(pos, Size(coords.size.width.toFloat(), coords.size.height.toFloat()))
+          settingsState.updateCard(
+            cardId,
+            LiquidSettingsCardBounds(
+              rectInWindow = rect,
+              cornerRadiusPx = cornerRadiusPx,
+              rimWidthPx = rimWidthPx
+            )
+          )
+        }
+      }
+      .background(cardSurface)
+      .background(innerSheenBrush)
+      .border(width = 0.85.dp, brush = fallbackBorderBrush, shape = shape),
+    content = content
+  )
+}
+
+/**
+ * Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
+ * зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
+ */
+@Composable
+fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
+  val supportsRim = remember { SettingsRimShaderHolder().supportsRimShader }
+  if (!supportsRim) return
+
+  val density = LocalDensity.current
+  val isLight = MaterialTheme.colors.isLight
+  val isDarkFloat = if (isLight) 0f else 1f
+  val primary = MaterialTheme.colors.primary
+
+  val bleedXDp = 14.dp
+  val bleedYDp = 46.dp
+  val bleedXPx = with(density) { bleedXDp.toPx() }
+  val bleedYPx = with(density) { bleedYDp.toPx() }
+
+  var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
+  var overlaySize by remember { mutableStateOf(IntSize.Zero) }
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .clipToBounds()
+      .onGloballyPositioned { coords ->
+        val pos = coords.positionInWindow()
+        if (overlayOrigin != pos) overlayOrigin = pos
+        if (overlaySize != coords.size) overlaySize = coords.size
+      }
+  ) {
+    if (overlaySize.width <= 0 || overlaySize.height <= 0) return@Box
+
+    val backdrop = settingsState.backdrop
+    settingsState.cards.entries.forEach { (cardId, bounds) ->
+      val rect = bounds.rectInWindow
+      val relLeft = rect.left - overlayOrigin.x
+      val relTop = rect.top - overlayOrigin.y
+
+      // Пропускаем карточки, полностью ушедшие за пределы экрана
+      if (relTop + rect.height < -bleedYPx || relTop > overlaySize.height + bleedYPx) return@forEach
+
+      key(cardId) {
+        val rimShaderHolder = remember { SettingsRimShaderHolder() }
+        val boxLeft = relLeft - bleedXPx
+        val boxTop = relTop - bleedYPx
+        val totalW = rect.width + bleedXPx * 2f
+        val totalH = rect.height + bleedYPx * 2f
+
+        Box(
+          modifier = Modifier
+            .offset { IntOffset(boxLeft.roundToInt(), boxTop.roundToInt()) }
+            .size(
+              width = with(density) { totalW.toDp() },
+              height = with(density) { totalH.toDp() }
+            )
+            .graphicsLayer {
+              clip = false
+              renderEffect = if (size.width > 1f && size.height > 1f) {
+                rimShaderHolder.buildRimReflectionEffect(
+                  totalWidthPx = size.width,
+                  totalHeightPx = size.height,
+                  cardWidthPx = rect.width,
+                  cardHeightPx = rect.height,
+                  bleedXPx = bleedXPx,
+                  bleedYPx = bleedYPx,
+                  cornerRadiusPx = bounds.cornerRadiusPx,
+                  rimWidthPx = bounds.rimWidthPx,
+                  flowPhase = backdrop.flowPhase,
+                  inertia = backdrop.sloshOffsetY,
+                  energy = backdrop.fluidEnergy,
+                  primaryR = primary.red,
+                  primaryG = primary.green,
+                  primaryB = primary.blue,
+                  isDark = isDarkFloat
+                )
+              } else {
+                null
+              }
+            }
+            .drawBehind {
+              val layer = backdrop.layer
+              if (layer.size.width > 0 && layer.size.height > 0) {
+                val dx = (rect.left - bleedXPx) - backdrop.rootOffsetInWindow.x
+                val dy = (rect.top - bleedYPx) - backdrop.rootOffsetInWindow.y
+                translate(left = -dx, top = -dy) {
+                  drawLayer(layer)
+                }
+              }
+            }
+        )
+      }
+    }
+  }
+}
+
+// =====================================================================
+// LIQUID SWITCH: ТУМБЛЕР В СТИЛЕ ВЯЗКОЙ ЖИДКОСТИ + MATERIAL YOU
+// =====================================================================
+@Composable
+fun LiquidSwitch(
+  checked: Boolean,
+  onCheckedChange: ((Boolean) -> Unit)?,
+  modifier: Modifier = Modifier,
+  enabled: Boolean = true
+) {
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+  val onPrimary = MaterialTheme.colors.onPrimary
+  val onSurface = MaterialTheme.colors.onSurface
+
+  // Плавный пружинный сдвиг бегунка + эффект вязкого растяжения в полёте
+  val progress by animateFloatAsState(
+    targetValue = if (checked) 1f else 0f,
+    animationSpec = spring(dampingRatio = 0.62f, stiffness = 360f),
+    label = "LiquidSwitchProgress"
+  )
+  // Максимальное растяжение капли в середине траектории (progress ≈ 0.5)
+  val midFlightStretch = (1f - abs(progress * 2f - 1f)).coerceIn(0f, 1f)
+
+  val trackColor by animateColorAsState(
+    targetValue = when {
+      !enabled -> onSurface.copy(alpha = 0.14f)
+      checked -> primary.copy(alpha = if (isLight) 0.88f else 0.84f)
+      else -> lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.14f else 0.20f)
+        .copy(alpha = if (isLight) 0.78f else 0.72f)
+    },
+    animationSpec = tween(220),
+    label = "LiquidSwitchTrackColor"
+  )
+
+  val trackBorderColor by animateColorAsState(
+    targetValue = when {
+      !enabled -> onSurface.copy(alpha = 0.12f)
+      checked -> lerp(primary, Color.White, 0.35f).copy(alpha = 0.65f)
+      else -> primary.copy(alpha = if (isLight) 0.32f else 0.38f)
+    },
+    animationSpec = tween(220),
+    label = "LiquidSwitchBorderColor"
+  )
+
+  val thumbBaseColor by animateColorAsState(
+    targetValue = when {
+      !enabled -> onSurface.copy(alpha = 0.38f)
+      checked -> lerp(onPrimary, Color.White, 0.4f)
+      else -> lerp(onSurface, primary, 0.28f).copy(alpha = if (isLight) 0.72f else 0.82f)
+    },
+    animationSpec = tween(200),
+    label = "LiquidSwitchThumbColor"
+  )
+
+  val trackWidth = 54.dp
+  val trackHeight = 32.dp
+  val interactionSource = remember { MutableInteractionSource() }
+
+  val toggleModifier = if (onCheckedChange != null) {
+    Modifier.toggleable(
+      value = checked,
+      enabled = enabled,
+      role = Role.Switch,
+      interactionSource = interactionSource,
+      indication = null,
+      onValueChange = { next ->
+        RichHaptics.perform(if (next) HapticPattern.SELECTION_CHANGE else HapticPattern.TICK)
+        onCheckedChange(next)
+      }
+    )
+  } else {
+    Modifier
+  }
+
+  val trackSheen = remember(isLight, primary) {
+    Brush.verticalGradient(
+      colors = listOf(
+        Color.Black.copy(alpha = if (isLight) 0.08f else 0.22f),
+        Color.Transparent,
+        Color.White.copy(alpha = if (isLight) 0.30f else 0.12f)
+      )
+    )
+  }
+
+  Box(
+    modifier = modifier
+      .size(width = trackWidth, height = trackHeight)
+      .clip(RoundedCornerShape(percent = 50))
+      .then(toggleModifier)
+      .background(trackColor)
+      .background(trackSheen)
+      .border(width = 1.dp, color = trackBorderColor, shape = RoundedCornerShape(percent = 50)),
+    contentAlignment = Alignment.CenterStart
+  ) {
+    val thumbHeight = 20.dp + (4.dp * progress) - (1.5.dp * midFlightStretch)
+    val thumbWidth = thumbHeight + (7.dp * midFlightStretch)
+    val horizontalPad = 4.dp
+    val maxOffset = (trackWidth - horizontalPad * 2 - thumbWidth).coerceAtLeast(0.dp)
+    val thumbOffsetX = horizontalPad + maxOffset * progress
+
+    Box(
+      modifier = Modifier
+        .offset(x = thumbOffsetX)
+        .size(width = thumbWidth, height = thumbHeight)
+        .shadow(elevation = if (checked) 4.dp else 1.5.dp, shape = RoundedCornerShape(percent = 50), clip = false)
+        .clip(RoundedCornerShape(percent = 50))
+        .background(thumbBaseColor)
+        .background(
+          Brush.verticalGradient(
+            colors = listOf(
+              Color.White.copy(alpha = if (checked) 0.65f else 0.42f),
+              Color.Transparent,
+              primary.copy(alpha = if (checked) 0.16f else 0.12f)
+            )
+          )
+        )
+        .border(
+          width = 0.75.dp,
+          color = Color.White.copy(alpha = if (checked) 0.85f else 0.45f),
+          shape = RoundedCornerShape(percent = 50)
+        )
+    )
+  }
+}
+
+// =====================================================================
 // MATERIAL 3 EXPRESSIVE: ВОЛНИСТАЯ ПОЛОСКА ЗАПИСИ / ВОСПРОИЗВЕДЕНИЯ
 // =====================================================================
 @Composable
@@ -614,7 +1014,6 @@ fun ExpressiveWavyRecordingBar(
     val activeEndX = if (clampedProgress != null) width * clampedProgress else width
     val trackGapPx = strokePx * 1.8f
 
-    // 1. Неактивный трек справа (если передан progress)
     if (clampedProgress != null && activeEndX + trackGapPx < width - strokePx) {
       drawLine(
         color = trackColor,
@@ -625,7 +1024,6 @@ fun ExpressiveWavyRecordingBar(
       )
     }
 
-    // 2. Активная волна в стиле Material 3 Expressive
     if (activeEndX > strokePx) {
       wavePath.reset()
       val stepPx = 2.5f
@@ -634,7 +1032,6 @@ fun ExpressiveWavyRecordingBar(
       var first = true
 
       while (x <= endX) {
-        // Плавное сведение амплитуды у самых краёв, чтобы концы линии были аккуратными
         val edgeDist = minOf(x, endX - x)
         val edgeTaper = (edgeDist / (wavelengthPx * 0.35f)).coerceIn(0f, 1f)
         val y = centerY + sin((x / wavelengthPx) * twoPi - phase) * ampPx * edgeTaper
