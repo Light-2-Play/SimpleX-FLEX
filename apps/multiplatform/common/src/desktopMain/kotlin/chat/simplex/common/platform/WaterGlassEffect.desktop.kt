@@ -18,3 +18,25 @@ actual class WaterGlassShaderHolder {
     isDark: Float
   ): RenderEffect? = null
 }
+
+actual class SettingsRimShaderHolder {
+  actual val supportsRimShader: Boolean = false
+
+  actual fun buildRimReflectionEffect(
+    totalWidthPx: Float,
+    totalHeightPx: Float,
+    cardWidthPx: Float,
+    cardHeightPx: Float,
+    bleedXPx: Float,
+    bleedYPx: Float,
+    cornerRadiusPx: Float,
+    rimWidthPx: Float,
+    flowPhase: Float,
+    inertia: Float,
+    energy: Float,
+    primaryR: Float,
+    primaryG: Float,
+    primaryB: Float,
+    isDark: Float
+  ): RenderEffect? = null
+}
