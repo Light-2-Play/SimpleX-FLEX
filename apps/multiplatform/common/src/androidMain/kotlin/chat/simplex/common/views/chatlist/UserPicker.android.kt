@@ -68,6 +68,7 @@ actual fun UserPickerUsersSection(
     }
   }
 }
+
 @Composable
 fun UserPickerUserBox(
   userInfo: UserInfo,
@@ -75,26 +76,56 @@ fun UserPickerUserBox(
   modifier: Modifier = Modifier,
   onClick: (user: User) -> Unit,
 ) {
+  val user = userInfo.user
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+  val inLiquidBackdrop = LocalChatBackdrop.current != null
+
+  val fillColor = when {
+    user.activeUser && isLight -> lerp(Color.White, primary, 0.12f).copy(alpha = if (inLiquidBackdrop) 0.58f else 0.94f)
+    user.activeUser -> lerp(MaterialTheme.colors.surface, primary, 0.22f).copy(alpha = if (inLiquidBackdrop) 0.56f else 0.94f)
+    isLight -> lerp(Color.White, primary, 0.06f).copy(alpha = if (inLiquidBackdrop) 0.42f else 0.90f)
+    else -> lerp(MaterialTheme.colors.surface, primary, 0.12f).copy(alpha = if (inLiquidBackdrop) 0.38f else 0.90f)
+  }
+
+  val sheenBrush = remember(isLight, primary) {
+    Brush.verticalGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.42f),
+          Color.Transparent,
+          primary.copy(alpha = 0.06f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.10f),
+          Color.Transparent,
+          Color.Black.copy(alpha = 0.14f)
+        )
+      }
+    )
+  }
+
   Row(
     modifier = modifier
-      .userPickerBoxModifier()
-      .clickable (
-        onClick = { onClick(userInfo.user) },
+      .userPickerBoxModifier(active = user.activeUser)
+      .background(fillColor)
+      .background(sheenBrush)
+      .clickable(
+        onClick = { onClick(user) },
         enabled = !stopped
       )
-      .background(MaterialTheme.colors.background)
       .padding(USER_PICKER_ROW_PADDING),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(USER_PICKER_ROW_PADDING)
   ) {
     Box {
-      ProfileImage(size = USER_PICKER_IMAGE_SIZE, image = userInfo.user.profile.image, color = MaterialTheme.colors.secondaryVariant)
+      ProfileImage(size = USER_PICKER_IMAGE_SIZE, image = user.profile.image, color = MaterialTheme.colors.secondaryVariant)
 
-      if (userInfo.unreadCount > 0 && !userInfo.user.activeUser) {
-        userUnreadBadge(userInfo.unreadCount, userInfo.user.showNtfs, false)
+      if (userInfo.unreadCount > 0 && !user.activeUser) {
+        userUnreadBadge(userInfo.unreadCount, user.showNtfs, false)
       }
     }
-    val user = userInfo.user
     NameWithBadge(
       user.displayName,
       user.profile.localBadge,
@@ -106,7 +137,7 @@ fun UserPickerUserBox(
 }
 
 @Composable
-private fun Modifier.userPickerBoxModifier(): Modifier {
+private fun Modifier.userPickerBoxModifier(active: Boolean): Modifier {
   val percent = remember { appPreferences.profileImageCornerRadius.state }
   val r = kotlin.math.max(0f, percent.value)
 
@@ -116,10 +147,30 @@ private fun Modifier.userPickerBoxModifier(): Modifier {
     else -> r.toInt()
   }
 
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
   val shape = RoundedCornerShape(CornerSize(cornerSize))
-  return this.clip(shape).border(1.dp, MaterialTheme.colors.background.mixWith(MaterialTheme.colors.onBackground, 1 - userPickerAlpha() - 0.02f), shape)
-}
 
+  val rimBrush = remember(isLight, primary, active) {
+    Brush.linearGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = if (active) 0.90f else 0.72f),
+          primary.copy(alpha = if (active) 0.30f else 0.18f),
+          Color.White.copy(alpha = 0.45f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = if (active) 0.34f else 0.22f),
+          primary.copy(alpha = if (active) 0.32f else 0.18f),
+          Color.White.copy(alpha = 0.10f)
+        )
+      }
+    )
+  }
+
+  return this.clip(shape).border(0.85.dp, rimBrush, shape)
+}
 
 private fun calculateFraction(pos: Float) =
   (pos / 1f).coerceIn(0f, 1f)
@@ -148,7 +199,7 @@ actual fun PlatformUserPicker(modifier: Modifier, pickerState: MutableStateFlow<
         .drawBehind {
           val pos = calculatePosition(dismissState)
           val colors = CurrentColors.value.colors
-          val resultingColor = if (colors.isLight) colors.onSurface.copy(alpha = ScrimOpacity) else Color.Black.copy(0.64f)
+          val resultingColor = if (colors.isLight) colors.onSurface.copy(alpha = ScrimOpacity * 0.75f) else Color.Black.copy(0.46f)
           drawRect(
             if (pos != 0f) resultingColor else Color.Transparent,
             alpha = calculateFraction(pos = pos)
@@ -188,15 +239,12 @@ actual fun PlatformUserPicker(modifier: Modifier, pickerState: MutableStateFlow<
             swipeDistance = height.intValue.toFloat(),
           )
         else Modifier
-        Box(draggableModifier.then(modifier).navigationBarsPadding()) {
+        // Шторка тянется до самого нижнего края под навигационную панель без разрыва стекла
+        Box(draggableModifier.then(modifier)) {
           content()
         }
       }
     }
-    NavigationBarBackground(
-      modifier = Modifier.graphicsLayer { alpha = if (calculatePosition(dismissState) > 0.1f) 1f else 0f },
-      color = MaterialTheme.colors.background.mixWith(MaterialTheme.colors.onBackground, alpha = 1 - userPickerAlpha())
-    )
   }
 }
 
