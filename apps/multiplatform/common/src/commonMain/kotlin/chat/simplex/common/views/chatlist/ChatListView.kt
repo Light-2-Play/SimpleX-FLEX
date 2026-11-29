@@ -1298,152 +1298,185 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
   val topPaddingToContent = topPaddingToContent(false)
   val blankSpaceSize = if (oneHandUI.value) WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + AppBarHeight * fontSizeSqrtMultiplier else topPaddingToContent
 
-  val isLight = MaterialTheme.colors.isLight
+ val isLight = MaterialTheme.colors.isLight
   val chatCardColor = lerp(
     MaterialTheme.colors.surface,
     MaterialTheme.colors.primary,
     if (isLight) 0.06f else 0.09f
   )
+  val backdropState = LocalChatBackdrop.current
+  val settingsState = LocalLiquidSettings.current
+  val density = LocalDensity.current
+  var floatingHeaderHeight by remember { mutableStateOf(96.dp) }
+  val showFloatingHeader by remember {
+    derivedStateOf {
+      val atStart = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 40
+      atStart ||
+        searchText.value.text.isNotEmpty() ||
+        (appPlatform.isAndroid && keyboardState == KeyboardState.Opened) ||
+        scrollDirection == ScrollDirection.Up
+    }
+  }
 
-  LazyColumnWithScrollBar(
-    if (!oneHandUI.value) Modifier.imePadding() else Modifier,
-    listState,
-    reverseLayout = oneHandUI.value
+  // 1. Захватываемая лента чатов (ободки карточек рисуются поверх через LiquidSettingsRimOverlay)
+  Box(
+    Modifier
+      .fillMaxSize()
+      .background(MaterialTheme.colors.background)
+      .captureChatBackdrop(backdropState)
   ) {
-    item { Spacer(Modifier.height(blankSpaceSize)) }
-    stickyHeader {
-      Column(
-        Modifier
-          .zIndex(1f)
-          .offset {
-            val offsetMultiplier = if (oneHandUI.value) 1 else -1
-            val y = if (searchText.value.text.isNotEmpty() || (appPlatform.isAndroid && keyboardState == KeyboardState.Opened) || scrollDirection == ScrollDirection.Up) {
-              if (listState.firstVisibleItemIndex == 0) -offsetMultiplier * listState.firstVisibleItemScrollOffset
-              else -offsetMultiplier * blankSpaceSize.roundToPx()
-            } else {
-              when (listState.firstVisibleItemIndex) {
-                0 -> 0
-                1 -> offsetMultiplier * listState.firstVisibleItemScrollOffset
-                else -> offsetMultiplier * 1000
+    LazyColumnWithScrollBar(
+      if (!oneHandUI.value) Modifier.imePadding() else Modifier,
+      listState,
+      reverseLayout = oneHandUI.value
+    ) {
+      item { Spacer(Modifier.height(blankSpaceSize + floatingHeaderHeight)) }
+      if (!oneHandUICardShown.value) {
+        item {
+          ToggleChatListCard()
+        }
+      }
+      val alert = bannerBadgeAlert()
+      if (alert != null) {
+        item {
+          SideEffect { chatModel.chatListBanner = ChatListBanner.BadgeAlert }
+          Box(Modifier.zIndex(1f).padding(16.dp)) {
+            when (alert.kind) {
+              is BadgeAlertKind.SupportEnded ->
+                BadgeAlertBanner(stringResource(MR.strings.badges_support_ended), String.format(stringResource(MR.strings.badges_support_ended_on), alert.dateText))
+              is BadgeAlertKind.IssueFailed ->
+                BadgeAlertBanner(stringResource(MR.strings.badges_renewal_failed), renewalFailure(), warning = true)
+              is BadgeAlertKind.SubscriptionEnded ->
+                BadgeAlertBanner(stringResource(MR.strings.badges_subscription_ended_title), String.format(stringResource(MR.strings.badges_subscription_ended_on), alert.dateText))
+              is BadgeAlertKind.PaymentIssue ->
+                BadgeAlertBanner(stringResource(MR.strings.badges_payment_problem_title), stringResource(MR.strings.badges_payment_problem_subtitle), warning = true)
+              is BadgeAlertKind.SubscriptionCancelled ->
+                BadgeAlertBanner(stringResource(MR.strings.badges_subscription_cancelled_title), String.format(stringResource(MR.strings.badges_stays_until), alert.dateText))
+              is BadgeAlertKind.RenewalApproaching -> {
+                val price = renewalPrice()
+                if (price != null) {
+                  BadgeAlertBanner(stringResource(MR.strings.badges_renews_soon), String.format(stringResource(MR.strings.badges_renews_on_for), alert.dateText, price))
+                } else {
+                  BadgeAlertBanner(stringResource(MR.strings.badges_renews_soon), String.format(stringResource(MR.strings.badges_renews_on), alert.dateText))
+                }
               }
+              is BadgeAlertKind.PrepaidEnding, is BadgeAlertKind.Unknown -> {}
             }
-            IntOffset(0, y)
           }
-          .background(MaterialTheme.colors.background)
-      ) {
+        }
+      } else if (chatModel.bannerSlotFree(ChatListBanner.BadgePitch) && !supporterBannerShown.value && noShownBadge() && chatModel.chats.value.size > 3) {
+        item {
+          SideEffect { chatModel.chatListBanner = ChatListBanner.BadgePitch }
+          Box(Modifier.zIndex(1f).padding(16.dp)) {
+            SupportSimpleXBanner(
+              showDismiss = supporterBannerTapped.value,
+              onTap = {
+                appPrefs.supporterBannerTapped.set(true)
+                ModalManager.start.showCustomModal(id = ModalViewId.BADGES) { close -> BadgesView(ModalManager.start, close) }
+              },
+              onDismiss = ::showSupportSimpleXDismissAlert
+            )
+          }
+        }
+      } else if (chatModel.bannerSlotFree(ChatListBanner.GetStake) && crowdfunding && !getStakeBannerDismissed.value) {
+        item {
+          SideEffect { chatModel.chatListBanner = ChatListBanner.GetStake }
+          Box(Modifier.zIndex(1f).padding(16.dp)) {
+            GetStakeBanner(
+              showDismiss = getStakeBannerTapped.value && chatModel.chats.value.isNotEmpty(),
+              onTap = { openGetStake(ModalManager.start) },
+              onDismiss = { appPrefs.getStakeBannerDismissed.set(true) }
+            )
+          }
+        }
+      }
+      itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
+        val nextChatSelected = remember(chat.id, chats) { derivedStateOf {
+          chatModel.chatId.value != null && chats.getOrNull(index + 1)?.id == chatModel.chatId.value
+        } }
+        LiquidSettingsCard(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 3.dp),
+          cornerRadius = 24.dp,
+          rimWidth = 8.dp,
+          backgroundColor = chatCardColor
+        ) {
+          MaterialTheme(
+            colors = MaterialTheme.colors.copy(
+              background = chatCardColor,
+              surface = chatCardColor
+            )
+          ) {
+            ChatListNavLinkView(chat, nextChatSelected)
+          }
+        }
+      }
+      if (!addressCreationCardShown.value) {
+        item {
+          ChatListFeatureCards()
+        }
+      }
+      if (appPlatform.isAndroid) {
+        item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
+      }
+    }
+    if (chats.isEmpty() && chatModel.chats.value.isNotEmpty()) {
+      Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
+        NoChatsView(searchText = searchText)
+      }
+    }
+  }
+
+  // 2. Живые отражающие ободки на карточках чатов
+  if (settingsState != null) {
+    LiquidSettingsRimOverlay(settingsState)
+  }
+
+  // 3. Плавающий блок поиска и фильтрации чатов (преломляет чаты под собой)
+  val toolbarHeight = 60.dp
+  AnimatedVisibility(
+    visible = showFloatingHeader,
+    enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { if (oneHandUI.value) it / 2 else -it / 2 },
+    exit = fadeOut(tween(150)) + slideOutVertically(tween(200)) { if (oneHandUI.value) it / 2 else -it / 2 },
+    modifier = Modifier
+      .align(if (oneHandUI.value) Alignment.BottomCenter else Alignment.TopCenter)
+      .fillMaxWidth()
+      .then(
         if (oneHandUI.value) {
-          Column(Modifier.consumeWindowInsets(WindowInsets.navigationBars).consumeWindowInsets(PaddingValues(bottom = AppBarHeight))) {
-            TagsOrConnectByName(searchText, connectNameCandidate) { candidate ->
-              TagsView(searchText)
-              ConnectByNameRow(candidate, searchText, connectNameCandidate, close = null)
-            }
-            ChatListSearchBar(listState, searchText, searchShowingSimplexLink, searchChatFilteredBySimplexLink, connectNameCandidate)
-            Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.ime))
+          if (keyboardState == KeyboardState.Opened) {
+            Modifier.imePadding()
+          } else {
+            Modifier.navigationBarsPadding().padding(bottom = toolbarHeight)
           }
         } else {
-          ChatListSearchBar(listState, searchText, searchShowingSimplexLink, searchChatFilteredBySimplexLink, connectNameCandidate)
-          TagsOrConnectByName(searchText, connectNameCandidate) { candidate ->
-            ConnectByNameRow(candidate, searchText, connectNameCandidate, close = null)
-            TagsView(searchText)
-          }
+          Modifier.statusBarsPadding().padding(top = toolbarHeight)
+        }
+      )
+      .onSizeChanged { size ->
+        if (size.height > 0) {
+          val newH = with(density) { size.height.toDp() }
+          if (floatingHeaderHeight != newH) floatingHeaderHeight = newH
         }
       }
-    }
-    if (!oneHandUICardShown.value) {
-      item {
-        ToggleChatListCard()
-      }
-    }
-    // one slot: an alert about a badge the user paid for outranks the pitch to get one
-    val alert = bannerBadgeAlert()
-    if (alert != null) {
-      item {
-        SideEffect { chatModel.chatListBanner = ChatListBanner.BadgeAlert }
-        Box(Modifier.zIndex(1f).padding(16.dp)) {
-          when (alert.kind) {
-            is BadgeAlertKind.SupportEnded ->
-              BadgeAlertBanner(stringResource(MR.strings.badges_support_ended), String.format(stringResource(MR.strings.badges_support_ended_on), alert.dateText))
-            is BadgeAlertKind.IssueFailed ->
-              BadgeAlertBanner(stringResource(MR.strings.badges_renewal_failed), renewalFailure(), warning = true)
-            is BadgeAlertKind.SubscriptionEnded ->
-              BadgeAlertBanner(stringResource(MR.strings.badges_subscription_ended_title), String.format(stringResource(MR.strings.badges_subscription_ended_on), alert.dateText))
-            is BadgeAlertKind.PaymentIssue ->
-              BadgeAlertBanner(stringResource(MR.strings.badges_payment_problem_title), stringResource(MR.strings.badges_payment_problem_subtitle), warning = true)
-            is BadgeAlertKind.SubscriptionCancelled ->
-              BadgeAlertBanner(stringResource(MR.strings.badges_subscription_cancelled_title), String.format(stringResource(MR.strings.badges_stays_until), alert.dateText))
-            is BadgeAlertKind.RenewalApproaching -> {
-              val price = renewalPrice()
-              if (price != null) {
-                BadgeAlertBanner(stringResource(MR.strings.badges_renews_soon), String.format(stringResource(MR.strings.badges_renews_on_for), alert.dateText, price))
-              } else {
-                BadgeAlertBanner(stringResource(MR.strings.badges_renews_soon), String.format(stringResource(MR.strings.badges_renews_on), alert.dateText))
-              }
-            }
-            is BadgeAlertKind.PrepaidEnding, is BadgeAlertKind.Unknown -> {}
-          }
+  ) {
+    Column(Modifier.fillMaxWidth()) {
+      if (oneHandUI.value) {
+        TagsOrConnectByName(searchText, connectNameCandidate) { candidate ->
+          TagsView(searchText)
+          ConnectByNameRow(candidate, searchText, connectNameCandidate, close = null)
+        }
+        ChatListSearchBar(listState, searchText, searchShowingSimplexLink, searchChatFilteredBySimplexLink, connectNameCandidate)
+      } else {
+        ChatListSearchBar(listState, searchText, searchShowingSimplexLink, searchChatFilteredBySimplexLink, connectNameCandidate)
+        TagsOrConnectByName(searchText, connectNameCandidate) { candidate ->
+          ConnectByNameRow(candidate, searchText, connectNameCandidate, close = null)
+          TagsView(searchText)
         }
       }
-    } else if (chatModel.bannerSlotFree(ChatListBanner.BadgePitch) && !supporterBannerShown.value && noShownBadge() && chatModel.chats.value.size > 3) {
-      item {
-        SideEffect { chatModel.chatListBanner = ChatListBanner.BadgePitch }
-        Box(Modifier.zIndex(1f).padding(16.dp)) {
-          SupportSimpleXBanner(
-            showDismiss = supporterBannerTapped.value,
-            onTap = {
-              appPrefs.supporterBannerTapped.set(true)
-              ModalManager.start.showCustomModal(id = ModalViewId.BADGES) { close -> BadgesView(ModalManager.start, close) }
-            },
-            onDismiss = ::showSupportSimpleXDismissAlert
-          )
-        }
-      }
-    } else if (chatModel.bannerSlotFree(ChatListBanner.GetStake) && crowdfunding && !getStakeBannerDismissed.value) {
-      item {
-        SideEffect { chatModel.chatListBanner = ChatListBanner.GetStake }
-        Box(Modifier.zIndex(1f).padding(16.dp)) {
-          GetStakeBanner(
-            showDismiss = getStakeBannerTapped.value && chatModel.chats.value.isNotEmpty(),
-            onTap = { openGetStake(ModalManager.start) },
-            onDismiss = { appPrefs.getStakeBannerDismissed.set(true) }
-          )
-        }
-      }
-    }
-    itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
-      val nextChatSelected = remember(chat.id, chats) { derivedStateOf {
-        chatModel.chatId.value != null && chats.getOrNull(index + 1)?.id == chatModel.chatId.value
-      } }
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 10.dp, vertical = 3.dp)
-          .clip(RoundedCornerShape(24.dp))
-          .background(chatCardColor)
-      ) {
-        MaterialTheme(
-          colors = MaterialTheme.colors.copy(
-            background = chatCardColor,
-            surface = chatCardColor
-          )
-        ) {
-          ChatListNavLinkView(chat, nextChatSelected)
-        }
-      }
-    }
-    if (!addressCreationCardShown.value) {
-      item {
-        ChatListFeatureCards()
-      }
-    }
-    if (appPlatform.isAndroid) {
-      item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
     }
   }
-  if (chats.isEmpty() && chatModel.chats.value.isNotEmpty()) {
-    Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
-      NoChatsView(searchText = searchText)
-    }
-  }
+
   if (oneHandUI.value) {
     StatusBarBackground()
   } else {
@@ -1519,9 +1552,10 @@ private fun TagsOrConnectByName(
 @Composable
 internal fun ConnectByNameRow(name: String, searchText: MutableState<TextFieldValue>, connectNameCandidate: MutableState<String?>, close: (() -> Unit)?) {
   val view = LocalMultiplatformView()
-  Row(
-    Modifier
+  LiquidGlassSurface(
+    modifier = Modifier
       .fillMaxWidth()
+      .padding(horizontal = 10.dp, vertical = 3.dp)
       .clickable {
         hideKeyboard(view)
         withBGApi {
@@ -1535,13 +1569,21 @@ internal fun ConnectByNameRow(name: String, searchText: MutableState<TextFieldVa
             },
           )
         }
-      }
-      .padding(vertical = DEFAULT_PADDING_HALF),
-    verticalAlignment = Alignment.CenterVertically
+      },
+    shape = RoundedCornerShape(22.dp),
+    cornerRadius = 22.dp,
+    blurRadius = 5.dp
   ) {
-    val icon = if (name.startsWith("@")) MR.images.ic_at else MR.images.ic_tag
-    Icon(painterResource(icon), null, Modifier.padding(start = DEFAULT_PADDING, end = DEFAULT_PADDING_HALF).size(22.dp * fontSizeSqrtMultiplier), tint = MaterialTheme.colors.primary)
-    Text(String.format(generalGetString(MR.strings.connect_plan_connect_to_name), name), color = MaterialTheme.colors.primary)
+    Row(
+      Modifier
+        .fillMaxWidth()
+        .padding(vertical = DEFAULT_PADDING_HALF + 2.dp),
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      val icon = if (name.startsWith("@")) MR.images.ic_at else MR.images.ic_tag
+      Icon(painterResource(icon), null, Modifier.padding(start = DEFAULT_PADDING, end = DEFAULT_PADDING_HALF).size(22.dp * fontSizeSqrtMultiplier), tint = MaterialTheme.colors.primary)
+      Text(String.format(generalGetString(MR.strings.connect_plan_connect_to_name), name), color = MaterialTheme.colors.primary)
+    }
   }
 }
 
@@ -1615,6 +1657,7 @@ private fun TagsView(searchText: MutableState<TextFieldValue>) {
       }
     }
 
+    val isLight = MaterialTheme.colors.isLight
     userTags.value.forEach { tag ->
       val current = when (val af = activeFilter.value) {
         is ActiveFilter.UserTag -> af.tag == tag
@@ -1623,12 +1666,22 @@ private fun TagsView(searchText: MutableState<TextFieldValue>) {
       val interactionSource = remember { MutableInteractionSource() }
       val showMenu = rememberSaveable { mutableStateOf(false) }
       val saving = remember { mutableStateOf(false) }
+      val tagTint by animateColorAsState(
+        targetValue = if (current) {
+          lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.28f else 0.40f).copy(alpha = 0.56f)
+        } else {
+          if (isLight) lerp(Color(0xFFF3FAFF), MaterialTheme.colors.primary, 0.12f).copy(alpha = 0.22f)
+          else lerp(Color(0xFF0A141C), MaterialTheme.colors.primary, 0.16f).copy(alpha = 0.30f)
+        },
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 450f)
+      )
       Box {
-        Row(
-          rowSizeModifier
-            .clip(shape = CircleShape)
+        LiquidGlassSurface(
+          modifier = rowSizeModifier
+            .expressivePress(interactionSource = interactionSource, targetScale = 0.93f)
             .combinedClickable(
               onClick = {
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
                 if (chatModel.activeChatTagFilter.value == ActiveFilter.UserTag(tag)) {
                   chatModel.activeChatTagFilter.value = null
                 } else {
@@ -1643,52 +1696,60 @@ private fun TagsView(searchText: MutableState<TextFieldValue>) {
               indication = LocalIndication.current,
               enabled = !saving.value
             )
-            .onRightClick { showMenu.value = true }
-            .padding(4.dp),
-          horizontalArrangement = Arrangement.Center,
-          verticalAlignment = Alignment.CenterVertically
+            .onRightClick { showMenu.value = true },
+          shape = RoundedCornerShape(percent = 50),
+          cornerRadius = 18.dp,
+          blurRadius = 5.dp,
+          tintColor = tagTint,
+          contentAlignment = Alignment.Center
         ) {
-          if (tag.chatTagEmoji != null) {
-            ReactionIcon(tag.chatTagEmoji, fontSize = 14.sp)
-          } else {
-            Icon(
-              painterResource(if (current) MR.images.ic_label_filled else MR.images.ic_label),
-              null,
-              Modifier.size(18.sp.toDp()),
-              tint = if (current) MaterialTheme.colors.primary else MaterialTheme.colors.onBackground
-            )
-          }
-          Spacer(Modifier.width(4.dp))
-          Box {
-            val badgeText = if ((unreadTags[tag.chatTagId] ?: 0) > 0) " ●" else ""
-            val invisibleText = buildAnnotatedString {
-              append(tag.chatTagText)
-              withStyle(SpanStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold)) {
-                append(badgeText)
-              }
+          Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            if (tag.chatTagEmoji != null) {
+              ReactionIcon(tag.chatTagEmoji, fontSize = 14.sp)
+            } else {
+              Icon(
+                painterResource(if (current) MR.images.ic_label_filled else MR.images.ic_label),
+                null,
+                Modifier.size(18.sp.toDp()),
+                tint = if (current) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface
+              )
             }
-            Text(
-              text = invisibleText,
-              fontWeight = FontWeight.Medium,
-              fontSize = 15.sp,
-              color = Color.Transparent,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis
-            )
-            val visibleText = buildAnnotatedString {
-              append(tag.chatTagText)
-              withStyle(SpanStyle(fontSize = 12.5.sp, color = MaterialTheme.colors.primary)) {
-                append(badgeText)
+            Spacer(Modifier.width(4.dp))
+            Box {
+              val badgeText = if ((unreadTags[tag.chatTagId] ?: 0) > 0) " ●" else ""
+              val invisibleText = buildAnnotatedString {
+                append(tag.chatTagText)
+                withStyle(SpanStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold)) {
+                  append(badgeText)
+                }
               }
+              Text(
+                text = invisibleText,
+                fontWeight = FontWeight.Medium,
+                fontSize = 15.sp,
+                color = Color.Transparent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+              val visibleText = buildAnnotatedString {
+                append(tag.chatTagText)
+                withStyle(SpanStyle(fontSize = 12.5.sp, color = MaterialTheme.colors.primary)) {
+                  append(badgeText)
+                }
+              }
+              Text(
+                text = visibleText,
+                fontWeight = if (current) FontWeight.Medium else FontWeight.Normal,
+                fontSize = 15.sp,
+                color = if (current) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
             }
-            Text(
-              text = visibleText,
-              fontWeight = if (current) FontWeight.Medium else FontWeight.Normal,
-              fontSize = 15.sp,
-              color = if (current) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis
-            )
           }
         }
         TagsDropdownMenu(rhId, tag, showMenu, saving)
@@ -1696,21 +1757,42 @@ private fun TagsView(searchText: MutableState<TextFieldValue>) {
     }
     val plusClickModifier = Modifier
       .clickable {
+        RichHaptics.perform(HapticPattern.CLICK)
         ModalManager.start.showModalCloseable { close ->
           TagListEditor(rhId = rhId, close = close)
         }
       }
 
     if (userTags.value.isEmpty()) {
-      Row(rowSizeModifier.clip(shape = CircleShape).then(plusClickModifier).padding(start = 2.dp, top = 4.dp, end = 6.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(painterResource(MR.images.ic_add), stringResource(MR.strings.chat_list_add_list), Modifier.size(18.sp.toDp()), tint = MaterialTheme.colors.secondary)
-        Spacer(Modifier.width(2.dp))
-        Text(stringResource(MR.strings.chat_list_add_list), color = MaterialTheme.colors.secondary, fontSize = 15.sp)
+      LiquidGlassSurface(
+        modifier = rowSizeModifier.then(plusClickModifier),
+        shape = RoundedCornerShape(percent = 50),
+        cornerRadius = 18.dp,
+        blurRadius = 5.dp,
+        contentAlignment = Alignment.Center
+      ) {
+        Row(
+          modifier = Modifier.padding(start = 10.dp, top = 4.dp, end = 12.dp, bottom = 4.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Icon(painterResource(MR.images.ic_add), stringResource(MR.strings.chat_list_add_list), Modifier.size(18.sp.toDp()), tint = MaterialTheme.colors.primary)
+          Spacer(Modifier.width(3.dp))
+          Text(stringResource(MR.strings.chat_list_add_list), color = MaterialTheme.colors.onSurface.copy(alpha = 0.85f), fontSize = 14.5.sp)
+        }
       }
     } else {
-      Box(rowSizeModifier, contentAlignment = Alignment.Center) {
+      LiquidGlassSurface(
+        modifier = Modifier.size(TAG_MIN_HEIGHT * fontSizeSqrtMultiplier).then(plusClickModifier),
+        shape = CircleShape,
+        cornerRadius = 18.dp,
+        blurRadius = 5.dp,
+        contentAlignment = Alignment.Center
+      ) {
         Icon(
-          painterResource(MR.images.ic_add), stringResource(MR.strings.chat_list_add_list), Modifier.clip(shape = CircleShape).then(plusClickModifier).padding(2.dp), tint = MaterialTheme.colors.secondary
+          painterResource(MR.images.ic_add),
+          stringResource(MR.strings.chat_list_add_list),
+          Modifier.size(19.dp),
+          tint = MaterialTheme.colors.primary
         )
       }
     }
@@ -1730,11 +1812,12 @@ private fun ExpandedTagFilterView(tag: PresetTagKind) {
   val (icon, menuIcon, text) = presetTagLabel(tag, active)
   val isLight = MaterialTheme.colors.isLight
 
-  val chipBg by animateColorAsState(
+  val chipTint by animateColorAsState(
     targetValue = if (active) {
-      lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.18f else 0.25f)
+      lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.28f else 0.40f).copy(alpha = 0.56f)
     } else {
-      lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.06f else 0.10f)
+      if (isLight) lerp(Color(0xFFF3FAFF), MaterialTheme.colors.primary, 0.12f).copy(alpha = 0.22f)
+      else lerp(Color(0xFF0A141C), MaterialTheme.colors.primary, 0.16f).copy(alpha = 0.30f)
     },
     animationSpec = spring(dampingRatio = 0.85f, stiffness = 450f)
   )
@@ -1742,7 +1825,7 @@ private fun ExpandedTagFilterView(tag: PresetTagKind) {
     targetValue = if (active) {
       MaterialTheme.colors.primary
     } else {
-      lerp(MaterialTheme.colors.onSurface, MaterialTheme.colors.primary, 0.15f).copy(alpha = 0.8f)
+      lerp(MaterialTheme.colors.onSurface, MaterialTheme.colors.primary, 0.15f).copy(alpha = 0.88f)
     },
     animationSpec = spring(dampingRatio = 0.85f, stiffness = 450f)
   )
@@ -1753,7 +1836,7 @@ private fun ExpandedTagFilterView(tag: PresetTagKind) {
 
   val interactionSource = remember { MutableInteractionSource() }
 
-  Row(
+  LiquidGlassSurface(
     modifier = Modifier
       .sizeIn(minHeight = TAG_MIN_HEIGHT * fontSizeSqrtMultiplier)
       .expressivePress(
@@ -1761,8 +1844,6 @@ private fun ExpandedTagFilterView(tag: PresetTagKind) {
         targetScale = 0.93f,
         hapticOnPress = HapticPattern.TICK
       )
-      .clip(shape = RoundedCornerShape(percent = 50))
-      .background(chipBg)
       .expressiveContainerSize()
       .clickable(
         interactionSource = interactionSource,
@@ -1774,36 +1855,44 @@ private fun ExpandedTagFilterView(tag: PresetTagKind) {
         } else {
           chatModel.activeChatTagFilter.value = ActiveFilter.PresetTag(tag)
         }
-      }
-      .padding(horizontal = 12.dp, vertical = 4.dp),
-    verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.Center
+      },
+    shape = RoundedCornerShape(percent = 50),
+    cornerRadius = 18.dp,
+    blurRadius = 5.dp,
+    tintColor = chipTint,
+    contentAlignment = Alignment.Center
   ) {
-    Icon(
-      painterResource(menuIcon ?: icon),
-      stringResource(text),
-      Modifier
-        .size(18.sp.toDp())
-        .graphicsLayer {
-          scaleX = iconScale
-          scaleY = iconScale
-        },
-      tint = contentColor
-    )
-    Spacer(Modifier.width(4.dp))
-    Box {
-      Text(
+    Row(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.Center
+    ) {
+      Icon(
+        painterResource(menuIcon ?: icon),
         stringResource(text),
-        color = contentColor,
-        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-        fontSize = 15.sp
+        Modifier
+          .size(18.sp.toDp())
+          .graphicsLayer {
+            scaleX = iconScale
+            scaleY = iconScale
+          },
+        tint = contentColor
       )
-      Text(
-        stringResource(text),
-        color = Color.Transparent,
-        fontWeight = FontWeight.Medium,
-        fontSize = 15.sp
-      )
+      Spacer(Modifier.width(4.dp))
+      Box {
+        Text(
+          stringResource(text),
+          color = contentColor,
+          fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+          fontSize = 15.sp
+        )
+        Text(
+          stringResource(text),
+          color = Color.Transparent,
+          fontWeight = FontWeight.Medium,
+          fontSize = 15.sp
+        )
+      }
     }
   }
 }
@@ -1820,23 +1909,24 @@ private fun CollapsedTagsFilterView(searchText: MutableState<TextFieldValue>) {
   }
 
   val isLight = MaterialTheme.colors.isLight
-  val chipBg = if (selectedPresetTag != null) {
-    lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.18f else 0.25f)
+  val chipTint = if (selectedPresetTag != null) {
+    lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.28f else 0.40f).copy(alpha = 0.56f)
   } else {
-    lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.06f else 0.10f)
+    if (isLight) lerp(Color(0xFFF3FAFF), MaterialTheme.colors.primary, 0.12f).copy(alpha = 0.22f)
+    else lerp(Color(0xFF0A141C), MaterialTheme.colors.primary, 0.16f).copy(alpha = 0.30f)
   }
-  val menuContainerColor = lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.08f else 0.12f
-  )
 
-  Box(
-    Modifier
-      .clip(shape = RoundedCornerShape(percent = 50))
-      .background(chipBg)
+  LiquidGlassSurface(
+    modifier = Modifier
       .size(TAG_MIN_HEIGHT * fontSizeSqrtMultiplier)
-      .clickable { showMenu.value = true },
+      .clickable {
+        RichHaptics.perform(HapticPattern.CLICK)
+        showMenu.value = true
+      },
+    shape = CircleShape,
+    cornerRadius = 18.dp,
+    blurRadius = 5.dp,
+    tintColor = chipTint,
     contentAlignment = Alignment.Center
   ) {
     if (selectedPresetTag != null) {
@@ -1851,11 +1941,11 @@ private fun CollapsedTagsFilterView(searchText: MutableState<TextFieldValue>) {
       Icon(
         painterResource(MR.images.ic_menu),
         stringResource(MR.strings.chat_list_all),
-        tint = lerp(MaterialTheme.colors.onSurface, MaterialTheme.colors.primary, 0.15f).copy(alpha = 0.8f)
+        tint = lerp(MaterialTheme.colors.onSurface, MaterialTheme.colors.primary, 0.15f).copy(alpha = 0.85f)
       )
     }
 
-  val onCloseMenuAction = remember { mutableStateOf<(() -> Unit)>({}) }
+    val onCloseMenuAction = remember { mutableStateOf<(() -> Unit)>({}) }
     LaunchedEffect(showMenu.value) {
       if (!showMenu.value) {
         onCloseMenuAction.value.invoke()
@@ -1889,7 +1979,6 @@ private fun CollapsedTagsFilterView(searchText: MutableState<TextFieldValue>) {
     }
   }
 }
-
 @Composable
 fun ItemPresetFilterAction(
   presetTag: PresetTagKind,
