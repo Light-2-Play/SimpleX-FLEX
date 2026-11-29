@@ -333,7 +333,7 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
       VideoPlayerHolder.stopAll()
     }
   }
-  val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+ val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
   val listState = rememberLazyListState(lazyListState.first, lazyListState.second)
   val chatListBackdropState = rememberChatBackdropState()
   val liquidMenuHostState = rememberLiquidMenuHostState()
@@ -374,32 +374,31 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
       }
       LiquidMenuOverlay(liquidMenuHostState)
     }
-  }
 
-  if (searchText.value.text.isEmpty()) {
-    if (appPlatform.isDesktop && !oneHandUI.value) {
-      val call = remember { chatModel.activeCall }.value
-      if (call != null) {
-        ActiveCallInteractiveArea(call)
+    if (searchText.value.text.isEmpty()) {
+      if (appPlatform.isDesktop && !oneHandUI.value) {
+        val call = remember { chatModel.activeCall }.value
+        if (call != null) {
+          ActiveCallInteractiveArea(call)
+        }
+      }
+    }
+    if (appPlatform.isAndroid) {
+      val wasAllowedToSetupNotifications = rememberSaveable { mutableStateOf(false) }
+      val canEnableNotifications = remember { derivedStateOf { chatModel.chatRunning.value == true } }
+      if (wasAllowedToSetupNotifications.value || canEnableNotifications.value) {
+        SetNotificationsModeAdditions()
+        LaunchedEffect(Unit) { wasAllowedToSetupNotifications.value = true }
+      }
+      tryOrShowError("UserPicker", error = {}) {
+        UserPicker(
+          chatModel = chatModel,
+          userPickerState = userPickerState,
+          setPerformLA = AppLock::setPerformLA
+        )
       }
     }
   }
-  if (appPlatform.isAndroid) {
-    val wasAllowedToSetupNotifications = rememberSaveable { mutableStateOf(false) }
-    val canEnableNotifications = remember { derivedStateOf { chatModel.chatRunning.value == true } }
-    if (wasAllowedToSetupNotifications.value || canEnableNotifications.value) {
-      SetNotificationsModeAdditions()
-      LaunchedEffect(Unit) { wasAllowedToSetupNotifications.value = true }
-    }
-    tryOrShowError("UserPicker", error = {}) {
-      UserPicker(
-        chatModel = chatModel,
-        userPickerState = userPickerState,
-        setPerformLA = AppLock::setPerformLA
-      )
-    }
-  }
-}
 
 @Composable
 private fun ChatListCard(
