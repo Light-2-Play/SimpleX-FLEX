@@ -45,18 +45,43 @@ fun ModalView(
   val oneHandUI = remember { derivedStateOf { if (appPrefs.onboardingStage.state.value == OnboardingStage.OnboardingComplete) appPrefs.oneHandUI.state.value else false } }
   Surface(Modifier.fillMaxSize(), contentColor = LocalContentColor.current) {
     val bgOverride = if (cardScreen) canvasColorForCurrentTheme() else if (background != Color.Unspecified) background else null
-    CompositionLocalProvider(LocalCardScreen provides cardScreen) {
-      Box(Modifier.themedBackground(bgLayerSize = LocalAppBarHandler.current?.backgroundGraphicsLayerSize, bgLayer = LocalAppBarHandler.current?.backgroundGraphicsLayer, overrideColor = bgOverride)) {
-        Box(modifier = modifier) {
-          content()
+    val settingsState = if (cardScreen) rememberLiquidSettingsState() else null
+    val menuHostState = if (cardScreen) rememberLiquidMenuHostState() else null
+
+    CompositionLocalProvider(
+      LocalCardScreen provides cardScreen,
+      LocalChatBackdrop provides (settingsState?.backdrop ?: LocalChatBackdrop.current),
+      LocalLiquidSettings provides (settingsState ?: LocalLiquidSettings.current),
+      LocalLiquidMenuHost provides (menuHostState ?: LocalLiquidMenuHost.current)
+    ) {
+      Box(Modifier.fillMaxSize()) {
+        // 1. Фон и прокручиваемый контент экрана (захватывается в буфер для отражения на ободках)
+        Box(
+          Modifier
+            .fillMaxSize()
+            .then(if (settingsState != null) Modifier.captureChatBackdrop(settingsState.backdrop) else Modifier)
+            .themedBackground(
+              bgLayerSize = LocalAppBarHandler.current?.backgroundGraphicsLayerSize,
+              bgLayer = LocalAppBarHandler.current?.backgroundGraphicsLayer,
+              overrideColor = bgOverride
+            )
+        ) {
+          Box(modifier = modifier) {
+            content()
+          }
         }
+
+        // 2. Динамические отражающие ободки карточек настроек
+        if (settingsState != null) {
+          LiquidSettingsRimOverlay(settingsState)
+        }
+
+        // 3. Плавающая жидкая кнопка "Назад" и панель навигации
         if (showAppBar) {
           if (oneHandUI.value) {
             StatusBarBackground()
           }
 
-          // Для One-Hand UI: если нет поиска и кастомного бара, убираем размытую полосу на весь экран
-          // и оставляем только чистую плавающую круглую кнопку "Назад" в стиле Material 3
           if (oneHandUI.value && !showSearch && appBar == null) {
             Row(
               modifier = Modifier
@@ -68,14 +93,24 @@ fun ModalView(
               verticalAlignment = Alignment.CenterVertically
             ) {
               if (showClose) {
-                NavigationButtonBack(
-                  onButtonClicked = if (enableClose) {
-                    {
-                      RichHaptics.perform(HapticPattern.CLICK)
-                      close()
-                    }
-                  } else null
-                )
+                val backClick = if (enableClose) {
+                  {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    close()
+                  }
+                } else null
+                if (cardScreen) {
+                  LiquidGlassSurface(
+                    modifier = Modifier.size(48.dp),
+                    shape = CircleShape,
+                    cornerRadius = 24.dp,
+                    contentAlignment = Alignment.Center
+                  ) {
+                    NavigationButtonBack(onButtonClicked = backClick)
+                  }
+                } else {
+                  NavigationButtonBack(onButtonClicked = backClick)
+                }
               } else {
                 Spacer(Modifier.width(1.dp))
               }
@@ -104,6 +139,11 @@ fun ModalView(
               }
             }
           }
+        }
+
+        // 4. Оверлей жидких выпадающих меню внутри настроек
+        if (menuHostState != null) {
+          LiquidMenuOverlay(menuHostState)
         }
       }
     }
