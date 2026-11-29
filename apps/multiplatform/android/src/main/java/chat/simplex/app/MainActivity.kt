@@ -28,6 +28,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.fragment.app.FragmentActivity
 import chat.simplex.app.model.NtfManager
 import chat.simplex.app.model.NtfManager.getUserIdFromIntent
@@ -385,9 +390,22 @@ class MainActivity: FragmentActivity() {
             )
           }
         }
-      ) {
-        SingBoxComposeDialogs(this@MainActivity)
-        AppScreen()
+     ) {
+        val rootBackdropState = rememberChatBackdropState()
+        val isSingBoxOpen = showSingBoxDialogState.value
+        Box(Modifier.fillMaxSize()) {
+          // Захватываем экран в буфер только пока открыто окно VLESS (0 нагрузки в обычной работе)
+          Box(
+            Modifier
+              .fillMaxSize()
+              .captureChatBackdrop(if (isSingBoxOpen) rootBackdropState else null)
+          ) {
+            AppScreen()
+          }
+          CompositionLocalProvider(LocalChatBackdrop provides rootBackdropState) {
+            SingBoxComposeDialogs(this@MainActivity)
+          }
+        }
       }
     }
 
@@ -531,437 +549,528 @@ fun rememberDirectMonetColors(context: android.content.Context = androidx.compos
 }
 
 // =====================================================================
-// COMPOSE DIALOG COMPONENTS (MATERIAL 3 EXPRESSIVE + RICH HAPTICS)
+// COMPOSE DIALOG COMPONENTS (LIQUID GLASS + MONET + RICH HAPTICS)
 // =====================================================================
 @Composable
 fun SingBoxComposeDialogs(activity: MainActivity) {
   if (!showSingBoxDialogState.value) return
 
+  val currentTheme by CurrentColors.collectAsState()
+  val isLight = currentTheme.colors.isLight
   val monet = rememberDirectMonetColors(activity)
   var showCustomInputDialog by remember { mutableStateOf(false) }
 
- val isRunning = chat.simplex.common.views.chatlist.ByeDpiBridge.isRunning.value
+  BackHandler {
+    RichHaptics.perform(HapticPattern.TICK)
+    if (showCustomInputDialog) {
+      showCustomInputDialog = false
+    } else {
+      showSingBoxDialogState.value = false
+    }
+  }
+
+  var appeared by remember { mutableStateOf(false) }
+  LaunchedEffect(Unit) { appeared = true }
+  val animProgress by animateFloatAsState(
+    targetValue = if (appeared) 1f else 0f,
+    animationSpec = tween(durationMillis = 170, easing = FastOutSlowInEasing),
+    label = "SingBoxLiquidAnim"
+  )
+
+  val isRunning = chat.simplex.common.views.chatlist.ByeDpiBridge.isRunning.value
   val isConnecting = SingBoxService.isConnectingState.value
   val statusDetail = SingBoxService.statusDetailState.value
 
-  if (!showCustomInputDialog) {
-    Dialog(onDismissRequest = {
-      RichHaptics.perform(HapticPattern.TICK)
-      showSingBoxDialogState.value = false
-    }) {
-      Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = monet.surface,
-        elevation = 6.dp,
+  val cardShape = RoundedCornerShape(30.dp)
+  val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.28f else 0.46f) * animProgress)
+  val dialogLiquidTint = if (isLight) {
+    lerp(monet.surface, monet.primary, 0.08f).copy(alpha = 0.62f)
+  } else {
+    lerp(monet.surface, monet.primary, 0.14f).copy(alpha = 0.64f)
+  }
+  val innerPillBorder = remember(isLight, monet.primary) {
+    Brush.linearGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.78f),
+          monet.primary.copy(alpha = 0.24f),
+          Color.White.copy(alpha = 0.42f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.26f),
+          monet.primary.copy(alpha = 0.28f),
+          Color.White.copy(alpha = 0.08f)
+        )
+      }
+    )
+  }
+
+  MaterialTheme(colors = currentTheme.colors) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(scrimColor)
+        .clickable(
+          interactionSource = remember { MutableInteractionSource() },
+          indication = null
+        ) {
+          RichHaptics.perform(HapticPattern.TICK)
+          if (showCustomInputDialog) {
+            showCustomInputDialog = false
+          } else {
+            showSingBoxDialogState.value = false
+          }
+        },
+      contentAlignment = Alignment.Center
+    ) {
+      Box(
         modifier = Modifier
           .fillMaxWidth()
-          .border(1.dp, monet.outline, RoundedCornerShape(28.dp))
-          .expressiveContainerSize()
+          .statusBarsPadding()
+          .navigationBarsPadding()
+          .imePadding()
+          .padding(horizontal = 20.dp, vertical = 16.dp)
+          .graphicsLayer {
+            alpha = animProgress
+            val s = 0.94f + 0.06f * animProgress
+            scaleX = s
+            scaleY = s
+          }
+          .shadow(elevation = 16.dp, shape = cardShape, clip = false)
+          .clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = {}
+          )
       ) {
-        Column(modifier = Modifier.padding(24.dp)) {
-          val modeLabel = if (SingBoxService.isCustomMode(activity)) "Custom VLESS" else "Auto Selection"
-          val statusTitle = when {
-            isConnecting -> statusDetail.ifBlank { "Connecting..." }
-            isRunning -> statusDetail.ifBlank { "VLESS active ($modeLabel)" }
-            statusDetail.startsWith("Error") || statusDetail.startsWith("Failure") -> statusDetail
-            else -> "VLESS disabled"
-          }
-
-          val isErrorStatus = !isRunning && !isConnecting &&
-            (statusDetail.startsWith("Error") || statusDetail.startsWith("Failure"))
-
-          val statusPillBg by animateColorAsState(
-            targetValue = when {
-              isErrorStatus -> Color(0xFFB3261E).copy(alpha = 0.16f)
-              isRunning || isConnecting -> monet.primaryContainer
-              else -> monet.background
-            },
-            animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f)
-          )
-          val statusContentColor by animateColorAsState(
-            targetValue = when {
-              isErrorStatus -> Color(0xFFF2B8B5)
-              isRunning || isConnecting -> monet.primary
-              else -> monet.onSurfaceVariant
-            },
-            animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f)
-          )
-
-          val infiniteTransition = rememberInfiniteTransition()
-          val pulseScale by infiniteTransition.animateFloat(
-            initialValue = 0.85f,
-            targetValue = 1.25f,
-            animationSpec = infiniteRepeatable(
-              animation = tween(900),
-              repeatMode = RepeatMode.Reverse
-            )
-          )
-
-          Text(
-            text = "VLESS Proxy Settings",
-            color = monet.onSurface,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold
-          )
-          Spacer(modifier = Modifier.height(10.dp))
-
-          // Статусная капсула M3 Expressive
-          Row(
-            modifier = Modifier
-              .clip(CircleShape)
-              .background(statusPillBg)
-              .border(1.dp, statusContentColor.copy(alpha = 0.25f), CircleShape)
-              .expressiveContainerSize()
-              .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            Box(
-              modifier = Modifier
-                .size(8.dp)
-                .graphicsLayer {
-                  val s = if (isRunning || isConnecting) pulseScale else 1f
-                  scaleX = s
-                  scaleY = s
-                }
-                .background(statusContentColor, CircleShape)
-            )
-            Text(
-              text = statusTitle,
-              color = statusContentColor,
-              fontSize = 13.sp,
-              fontWeight = FontWeight.Medium,
-              maxLines = 2
-            )
-          }
-
-          Spacer(modifier = Modifier.height(16.dp))
-
-          val limits = listOf(25, 50, 100, 0, -1)
-          val options = listOf(
-            "25 Servers (Lite)",
-            "50 Servers (Mid)",
-            "100 Servers (High)",
-            "All available (Ultra)",
-            "Custom VLESS / Subscription"
-          )
-
-          var selectedIndex by remember {
-            val isCustom = SingBoxService.isCustomMode(activity)
-            val curLim = SingBoxService.getServerLimit(activity)
-            mutableStateOf(
-              if (isCustom) 4 else {
-                val idx = limits.indexOf(curLim)
-                if (idx == -1) 0 else idx
-              }
-            )
-          }
-
-          options.forEachIndexed { index, text ->
-            val isSelected = selectedIndex == index
-            val rowInteraction = remember { MutableInteractionSource() }
-
-            val rowBg by animateColorAsState(
-              targetValue = if (isSelected) monet.primaryContainer else Color.Transparent,
-              animationSpec = spring(dampingRatio = 0.85f, stiffness = 460f)
-            )
-            val dotScale by animateFloatAsState(
-              targetValue = if (isSelected) 1f else 0f,
-              animationSpec = ExpressiveSprings.Bouncy
-            )
-
-            Row(
+        LiquidGlassSurface(
+          modifier = Modifier
+            .fillMaxWidth()
+            .expressiveContainerSize(),
+          shape = cardShape,
+          cornerRadius = 30.dp,
+          blurRadius = 7.5.dp,
+          tintColor = dialogLiquidTint,
+          contentColor = monet.onSurface
+        ) {
+          if (!showCustomInputDialog) {
+            Column(
               modifier = Modifier
                 .fillMaxWidth()
-                .expressivePress(
-                  interactionSource = rowInteraction,
-                  targetScale = 0.965f
-                )
-                .clip(RoundedCornerShape(14.dp))
-                .background(rowBg)
-                .clickable(
-                  interactionSource = rowInteraction,
-                  indication = LocalIndication.current
-                ) {
-                  if (selectedIndex != index) {
-                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                    selectedIndex = index
-                  } else {
-                    RichHaptics.perform(HapticPattern.TICK)
-                  }
-                }
-                .padding(vertical = 12.dp, horizontal = 12.dp),
-              verticalAlignment = Alignment.CenterVertically
+                .verticalScroll(rememberScrollState())
+                .padding(24.dp)
             ) {
-              Box(
+              val modeLabel = if (SingBoxService.isCustomMode(activity)) "Custom VLESS" else "Auto Selection"
+              val statusTitle = when {
+                isConnecting -> statusDetail.ifBlank { "Connecting..." }
+                isRunning -> statusDetail.ifBlank { "VLESS active ($modeLabel)" }
+                statusDetail.startsWith("Error") || statusDetail.startsWith("Failure") -> statusDetail
+                else -> "VLESS disabled"
+              }
+
+              val isErrorStatus = !isRunning && !isConnecting &&
+                (statusDetail.startsWith("Error") || statusDetail.startsWith("Failure"))
+
+              val statusPillBg by animateColorAsState(
+                targetValue = when {
+                  isErrorStatus -> Color(0xFFB3261E).copy(alpha = 0.24f)
+                  isRunning || isConnecting -> monet.primaryContainer.copy(alpha = if (isLight) 0.72f else 0.58f)
+                  else -> monet.background.copy(alpha = if (isLight) 0.55f else 0.45f)
+                },
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f)
+              )
+              val statusContentColor by animateColorAsState(
+                targetValue = when {
+                  isErrorStatus -> if (isLight) Color(0xFFB3261E) else Color(0xFFF2B8B5)
+                  isRunning || isConnecting -> monet.primary
+                  else -> monet.onSurfaceVariant
+                },
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f)
+              )
+
+              val infiniteTransition = rememberInfiniteTransition()
+              val pulseScale by infiniteTransition.animateFloat(
+                initialValue = 0.85f,
+                targetValue = 1.25f,
+                animationSpec = infiniteRepeatable(
+                  animation = tween(900),
+                  repeatMode = RepeatMode.Reverse
+                )
+              )
+
+              Text(
+                text = "VLESS Proxy Settings",
+                color = monet.onSurface,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold
+              )
+              Spacer(modifier = Modifier.height(10.dp))
+
+              // Жидкая статусная капсула
+              Row(
                 modifier = Modifier
-                  .size(20.dp)
-                  .border(
-                    width = 2.dp,
-                    color = if (isSelected) monet.primary else monet.outline,
-                    shape = CircleShape
-                  ),
-                contentAlignment = Alignment.Center
+                  .clip(CircleShape)
+                  .background(statusPillBg)
+                  .border(0.85.dp, statusContentColor.copy(alpha = 0.30f), CircleShape)
+                  .expressiveContainerSize()
+                  .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
               ) {
-                if (dotScale > 0.01f) {
+                Box(
+                  modifier = Modifier
+                    .size(8.dp)
+                    .graphicsLayer {
+                      val s = if (isRunning || isConnecting) pulseScale else 1f
+                      scaleX = s
+                      scaleY = s
+                    }
+                    .background(statusContentColor, CircleShape)
+                )
+                Text(
+                  text = statusTitle,
+                  color = statusContentColor,
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Medium,
+                  maxLines = 2
+                )
+              }
+
+              Spacer(modifier = Modifier.height(16.dp))
+
+              val limits = listOf(25, 50, 100, 0, -1)
+              val options = listOf(
+                "25 Servers (Lite)",
+                "50 Servers (Mid)",
+                "100 Servers (High)",
+                "All available (Ultra)",
+                "Custom VLESS / Subscription"
+              )
+
+              var selectedIndex by remember {
+                val isCustom = SingBoxService.isCustomMode(activity)
+                val curLim = SingBoxService.getServerLimit(activity)
+                mutableStateOf(
+                  if (isCustom) 4 else {
+                    val idx = limits.indexOf(curLim)
+                    if (idx == -1) 0 else idx
+                  }
+                )
+              }
+
+              options.forEachIndexed { index, text ->
+                val isSelected = selectedIndex == index
+                val rowInteraction = remember { MutableInteractionSource() }
+                val rowShape = RoundedCornerShape(16.dp)
+
+                val rowBg by animateColorAsState(
+                  targetValue = if (isSelected) {
+                    monet.primaryContainer.copy(alpha = if (isLight) 0.70f else 0.56f)
+                  } else {
+                    if (isLight) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.05f)
+                  },
+                  animationSpec = spring(dampingRatio = 0.85f, stiffness = 460f)
+                )
+                val dotScale by animateFloatAsState(
+                  targetValue = if (isSelected) 1f else 0f,
+                  animationSpec = ExpressiveSprings.Bouncy
+                )
+
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .expressivePress(
+                      interactionSource = rowInteraction,
+                      targetScale = 0.965f
+                    )
+                    .clip(rowShape)
+                    .background(rowBg)
+                    .then(
+                      if (isSelected) {
+                        Modifier.border(0.85.dp, innerPillBorder, rowShape)
+                      } else {
+                        Modifier.border(0.5.dp, monet.outline.copy(alpha = 0.14f), rowShape)
+                      }
+                    )
+                    .clickable(
+                      interactionSource = rowInteraction,
+                      indication = LocalIndication.current
+                    ) {
+                      if (selectedIndex != index) {
+                        RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                        selectedIndex = index
+                      } else {
+                        RichHaptics.perform(HapticPattern.TICK)
+                      }
+                    }
+                    .padding(vertical = 12.dp, horizontal = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
                   Box(
                     modifier = Modifier
-                      .size(10.dp)
-                      .graphicsLayer {
-                        scaleX = dotScale
-                        scaleY = dotScale
-                      }
-                      .background(monet.primary, CircleShape)
+                      .size(20.dp)
+                      .border(
+                        width = 2.dp,
+                        color = if (isSelected) monet.primary else monet.outline.copy(alpha = 0.65f),
+                        shape = CircleShape
+                      ),
+                    contentAlignment = Alignment.Center
+                  ) {
+                    if (dotScale > 0.01f) {
+                      Box(
+                        modifier = Modifier
+                          .size(10.dp)
+                          .graphicsLayer {
+                            scaleX = dotScale
+                            scaleY = dotScale
+                          }
+                          .background(monet.primary, CircleShape)
+                      )
+                    }
+                  }
+                  Spacer(modifier = Modifier.width(14.dp))
+                  Text(
+                    text = text,
+                    color = if (isSelected) monet.onPrimaryContainer else monet.onSurface,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                    fontSize = 15.sp
+                  )
+                }
+                if (index < options.lastIndex) {
+                  Spacer(modifier = Modifier.height(5.dp))
+                }
+              }
+
+              Spacer(modifier = Modifier.height(22.dp))
+
+              val disableInteraction = remember { MutableInteractionSource() }
+              val cancelInteraction = remember { MutableInteractionSource() }
+              val applyInteraction = remember { MutableInteractionSource() }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                TextButton(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.TOGGLE_OFF)
+                    SingBoxService.stop()
+                    showSingBoxDialogState.value = false
+                  },
+                  interactionSource = disableInteraction,
+                  modifier = Modifier.expressivePress(disableInteraction, targetScale = 0.93f),
+                  shape = CircleShape,
+                  colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
+                ) {
+                  Text("Disable", fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                TextButton(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.TICK)
+                    showSingBoxDialogState.value = false
+                  },
+                  interactionSource = cancelInteraction,
+                  modifier = Modifier.expressivePress(cancelInteraction, targetScale = 0.93f),
+                  shape = CircleShape,
+                  colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
+                ) {
+                  Text("Cancel", fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                  onClick = {
+                    if (selectedIndex == 4) {
+                      RichHaptics.perform(HapticPattern.CLICK)
+                      showCustomInputDialog = true
+                    } else {
+                      RichHaptics.perform(HapticPattern.TOGGLE_ON)
+                      SingBoxService.setCustomMode(activity, false)
+                      SingBoxService.setServerLimit(activity, limits[selectedIndex])
+                      if (SingBoxService.isRunning) SingBoxService.restart(activity)
+                      else SingBoxService.start(activity)
+                      showSingBoxDialogState.value = false
+                    }
+                  },
+                  interactionSource = applyInteraction,
+                  modifier = Modifier
+                    .expressivePress(applyInteraction, targetScale = 0.93f)
+                    .expressiveContainerSize()
+                    .border(0.75.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                  shape = CircleShape,
+                  colors = ButtonDefaults.buttonColors(
+                    backgroundColor = monet.primary.copy(alpha = 0.92f),
+                    contentColor = monet.onPrimary
+                  ),
+                  elevation = ButtonDefaults.elevation(0.dp, 0.dp)
+                ) {
+                  Text(
+                    text = when {
+                      selectedIndex == 4 -> "Configure"
+                      isRunning -> "Apply"
+                      else -> "Turn On"
+                    },
+                    fontWeight = FontWeight.SemiBold
                   )
                 }
               }
-              Spacer(modifier = Modifier.width(14.dp))
-              Text(
-                text = text,
-                color = if (isSelected) monet.onPrimaryContainer else monet.onSurface,
-                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                fontSize = 15.sp
-              )
             }
-            if (index < options.lastIndex) {
-              Spacer(modifier = Modifier.height(2.dp))
-            }
-          }
+          } else {
+            val clipboardManager = LocalClipboardManager.current
 
-          Spacer(modifier = Modifier.height(24.dp))
-
-          val disableInteraction = remember { MutableInteractionSource() }
-          val cancelInteraction = remember { MutableInteractionSource() }
-          val applyInteraction = remember { MutableInteractionSource() }
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            TextButton(
-              onClick = {
-                RichHaptics.perform(HapticPattern.TOGGLE_OFF)
-                SingBoxService.stop()
-                showSingBoxDialogState.value = false
-              },
-              interactionSource = disableInteraction,
-              modifier = Modifier.expressivePress(disableInteraction, targetScale = 0.93f),
-              shape = CircleShape,
-              colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
-            ) {
-              Text("Disable", fontWeight = FontWeight.SemiBold)
-            }
-            Spacer(modifier = Modifier.width(4.dp))
-            TextButton(
-              onClick = {
-                RichHaptics.perform(HapticPattern.TICK)
-                showSingBoxDialogState.value = false
-              },
-              interactionSource = cancelInteraction,
-              modifier = Modifier.expressivePress(cancelInteraction, targetScale = 0.93f),
-              shape = CircleShape,
-              colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
-            ) {
-              Text("Cancel", fontWeight = FontWeight.SemiBold)
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(
-              onClick = {
-                if (selectedIndex == 4) {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  showCustomInputDialog = true
-                } else {
-                  RichHaptics.perform(HapticPattern.TOGGLE_ON)
-                  SingBoxService.setCustomMode(activity, false)
-                  SingBoxService.setServerLimit(activity, limits[selectedIndex])
-                  if (SingBoxService.isRunning) SingBoxService.restart(activity)
-                  else SingBoxService.start(activity)
-                  showSingBoxDialogState.value = false
-                }
-              },
-              interactionSource = applyInteraction,
+            Column(
               modifier = Modifier
-                .expressivePress(applyInteraction, targetScale = 0.93f)
-                .expressiveContainerSize(),
-              shape = CircleShape,
-              colors = ButtonDefaults.buttonColors(
-                backgroundColor = monet.primary,
-                contentColor = monet.onPrimary
-              ),
-              elevation = ButtonDefaults.elevation(0.dp, 0.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(24.dp)
             ) {
               Text(
-                text = when {
-                  selectedIndex == 4 -> "Configure"
-                  isRunning -> "Apply"
-                  else -> "Turn On"
-                },
-                fontWeight = FontWeight.SemiBold
+                text = "Custom VLESS or link",
+                color = monet.onSurface,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold
               )
-            }
-          }
-        }
-      }
-    }
-  } else {
-    val clipboardManager = LocalClipboardManager.current
+              Spacer(modifier = Modifier.height(12.dp))
 
-    Dialog(onDismissRequest = {
-      RichHaptics.perform(HapticPattern.TICK)
-      showCustomInputDialog = false
-    }) {
-      Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = monet.surface,
-        elevation = 6.dp,
-        modifier = Modifier
-          .fillMaxWidth()
-          .border(1.dp, monet.outline, RoundedCornerShape(28.dp))
-          .expressiveContainerSize()
-      ) {
-        Column(modifier = Modifier.padding(24.dp)) {
-          Text(
-            text = "Custom VLESS or link",
-            color = monet.onSurface,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold
-          )
-          Spacer(modifier = Modifier.height(12.dp))
+              var customKey by remember { mutableStateOf(SingBoxService.getCustomKey(activity)) }
 
-          var customKey by remember { mutableStateOf(SingBoxService.getCustomKey(activity)) }
-
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            val pasteInteraction = remember { MutableInteractionSource() }
-            Surface(
-              shape = CircleShape,
-              color = monet.primaryContainer,
-              modifier = Modifier
-                .expressivePress(pasteInteraction, targetScale = 0.93f)
-                .clip(CircleShape)
-                .clickable(
-                  interactionSource = pasteInteraction,
-                  indication = LocalIndication.current
-                ) {
-                  val clipText = clipboardManager.getText()?.text?.trim().orEmpty()
-                  if (clipText.isNotEmpty()) {
-                    RichHaptics.perform(HapticPattern.CLICK)
-                    customKey = clipText
-                  } else {
-                    RichHaptics.perform(HapticPattern.WARNING)
-                  }
-                }
-            ) {
-              Text(
-                text = "Paste",
-                color = monet.onPrimaryContainer,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-              )
-            }
-
-            if (customKey.isNotEmpty()) {
-              val clearInteraction = remember { MutableInteractionSource() }
-              Surface(
-                shape = CircleShape,
-                color = monet.background,
-                modifier = Modifier
-                  .expressivePress(clearInteraction, targetScale = 0.93f)
-                  .border(1.dp, monet.outline, CircleShape)
-                  .clip(CircleShape)
-                  .clickable(
-                    interactionSource = clearInteraction,
-                    indication = LocalIndication.current
-                  ) {
-                    RichHaptics.perform(HapticPattern.TICK)
-                    customKey = ""
-                  }
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
               ) {
-                Text(
-                  text = "Clear",
-                  color = monet.onSurfaceVariant,
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.Medium,
-                  modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                )
-              }
-            }
-          }
-
-          Spacer(modifier = Modifier.height(12.dp))
-
-          TextField(
-            value = customKey,
-            onValueChange = { customKey = it },
-            placeholder = { Text("vless://... or https://...", color = monet.onSurfaceVariant.copy(alpha = 0.6f)) },
-            colors = TextFieldDefaults.textFieldColors(
-              textColor = monet.onSurface,
-              placeholderColor = monet.onSurfaceVariant.copy(alpha = 0.6f),
-              backgroundColor = monet.background,
-              focusedIndicatorColor = Color.Transparent,
-              unfocusedIndicatorColor = Color.Transparent,
-              cursorColor = monet.primary
-            ),
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(120.dp)
-              .clip(RoundedCornerShape(16.dp))
-              .border(1.dp, monet.outline, RoundedCornerShape(16.dp)),
-            maxLines = 5
-          )
-
-          Spacer(modifier = Modifier.height(24.dp))
-
-          val backInteraction = remember { MutableInteractionSource() }
-          val connectInteraction = remember { MutableInteractionSource() }
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            TextButton(
-              onClick = {
-                RichHaptics.perform(HapticPattern.TICK)
-                showCustomInputDialog = false
-              },
-              interactionSource = backInteraction,
-              modifier = Modifier.expressivePress(backInteraction, targetScale = 0.93f),
-              shape = CircleShape,
-              colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
-            ) {
-              Text("Back", fontWeight = FontWeight.SemiBold)
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(
-              onClick = {
-                val key = customKey.trim()
-                if (key.isNotEmpty()) {
-                  RichHaptics.perform(HapticPattern.TOGGLE_ON)
-                  SingBoxService.setCustomMode(activity, true)
-                  SingBoxService.setCustomKey(activity, key)
-                  if (SingBoxService.isRunning) SingBoxService.restart(activity)
-                  else SingBoxService.start(activity)
-                  showCustomInputDialog = false
-                  showSingBoxDialogState.value = false
-                } else {
-                  RichHaptics.perform(HapticPattern.WARNING)
+                val pasteInteraction = remember { MutableInteractionSource() }
+                Box(
+                  modifier = Modifier
+                    .expressivePress(pasteInteraction, targetScale = 0.93f)
+                    .clip(CircleShape)
+                    .background(monet.primaryContainer.copy(alpha = if (isLight) 0.72f else 0.56f))
+                    .border(0.85.dp, innerPillBorder, CircleShape)
+                    .clickable(
+                      interactionSource = pasteInteraction,
+                      indication = LocalIndication.current
+                    ) {
+                      val clipText = clipboardManager.getText()?.text?.trim().orEmpty()
+                      if (clipText.isNotEmpty()) {
+                        RichHaptics.perform(HapticPattern.CLICK)
+                        customKey = clipText
+                      } else {
+                        RichHaptics.perform(HapticPattern.WARNING)
+                      }
+                    }
+                ) {
+                  Text(
+                    text = "Paste",
+                    color = monet.onPrimaryContainer,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                  )
                 }
-              },
-              interactionSource = connectInteraction,
-              modifier = Modifier.expressivePress(connectInteraction, targetScale = 0.93f),
-              shape = CircleShape,
-              colors = ButtonDefaults.buttonColors(
-                backgroundColor = monet.primary,
-                contentColor = monet.onPrimary
-              ),
-              elevation = ButtonDefaults.elevation(0.dp, 0.dp)
-            ) {
-              Text("Connect", fontWeight = FontWeight.SemiBold)
+
+                if (customKey.isNotEmpty()) {
+                  val clearInteraction = remember { MutableInteractionSource() }
+                  Box(
+                    modifier = Modifier
+                      .expressivePress(clearInteraction, targetScale = 0.93f)
+                      .clip(CircleShape)
+                      .background(monet.background.copy(alpha = if (isLight) 0.55f else 0.45f))
+                      .border(0.85.dp, monet.outline.copy(alpha = 0.4f), CircleShape)
+                      .clickable(
+                        interactionSource = clearInteraction,
+                        indication = LocalIndication.current
+                      ) {
+                        RichHaptics.perform(HapticPattern.TICK)
+                        customKey = ""
+                      }
+                  ) {
+                    Text(
+                      text = "Clear",
+                      color = monet.onSurfaceVariant,
+                      fontSize = 13.sp,
+                      fontWeight = FontWeight.Medium,
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                  }
+                }
+              }
+
+              Spacer(modifier = Modifier.height(12.dp))
+
+              val fieldShape = RoundedCornerShape(18.dp)
+              TextField(
+                value = customKey,
+                onValueChange = { customKey = it },
+                placeholder = { Text("vless://... or https://...", color = monet.onSurfaceVariant.copy(alpha = 0.65f)) },
+                colors = TextFieldDefaults.textFieldColors(
+                  textColor = monet.onSurface,
+                  placeholderColor = monet.onSurfaceVariant.copy(alpha = 0.65f),
+                  backgroundColor = monet.background.copy(alpha = if (isLight) 0.52f else 0.45f),
+                  focusedIndicatorColor = Color.Transparent,
+                  unfocusedIndicatorColor = Color.Transparent,
+                  cursorColor = monet.primary
+                ),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(120.dp)
+                  .clip(fieldShape)
+                  .border(0.85.dp, innerPillBorder, fieldShape),
+                maxLines = 5
+              )
+
+              Spacer(modifier = Modifier.height(22.dp))
+
+              val backInteraction = remember { MutableInteractionSource() }
+              val connectInteraction = remember { MutableInteractionSource() }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                TextButton(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.TICK)
+                    showCustomInputDialog = false
+                  },
+                  interactionSource = backInteraction,
+                  modifier = Modifier.expressivePress(backInteraction, targetScale = 0.93f),
+                  shape = CircleShape,
+                  colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
+                ) {
+                  Text("Back", fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                  onClick = {
+                    val key = customKey.trim()
+                    if (key.isNotEmpty()) {
+                      RichHaptics.perform(HapticPattern.TOGGLE_ON)
+                      SingBoxService.setCustomMode(activity, true)
+                      SingBoxService.setCustomKey(activity, key)
+                      if (SingBoxService.isRunning) SingBoxService.restart(activity)
+                      else SingBoxService.start(activity)
+                      showCustomInputDialog = false
+                      showSingBoxDialogState.value = false
+                    } else {
+                      RichHaptics.perform(HapticPattern.WARNING)
+                    }
+                  },
+                  interactionSource = connectInteraction,
+                  modifier = Modifier
+                    .expressivePress(connectInteraction, targetScale = 0.93f)
+                    .border(0.75.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                  shape = CircleShape,
+                  colors = ButtonDefaults.buttonColors(
+                    backgroundColor = monet.primary.copy(alpha = 0.92f),
+                    contentColor = monet.onPrimary
+                  ),
+                  elevation = ButtonDefaults.elevation(0.dp, 0.dp)
+                ) {
+                  Text("Connect", fontWeight = FontWeight.SemiBold)
+                }
+              }
             }
           }
         }
