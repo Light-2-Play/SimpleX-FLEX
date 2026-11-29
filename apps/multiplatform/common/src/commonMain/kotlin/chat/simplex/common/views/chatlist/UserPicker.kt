@@ -141,21 +141,18 @@ fun UserPicker(
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val iconColor = MaterialTheme.colors.secondaryVariant
   val isLight = MaterialTheme.colors.isLight
-  val sheetBgColor = androidx.compose.ui.graphics.lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.04f else 0.07f
-  )
+  val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
+  val sheetLiquidTint = if (isLight) {
+    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.08f).copy(alpha = 0.56f)
+  } else {
+    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.14f).copy(alpha = 0.58f)
+  }
 
   PlatformUserPicker(
     modifier = Modifier
       .height(IntrinsicSize.Min)
       .fillMaxWidth()
-      .then(if (newChat.isVisible()) Modifier.shadow(12.dp, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp), clip = true, ambientColor = sheetBgColor) else Modifier)
-      .clip(RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp))
-      .background(sheetBgColor)
-      .padding(top = if (appPlatform.isDesktop && oneHandUI.value) 7.dp else 0.dp)
-      .padding(bottom = USER_PICKER_SECTION_SPACING - DEFAULT_MIN_SECTION_ITEM_PADDING_VERTICAL),
+      .then(if (newChat.isVisible()) Modifier.shadow(14.dp, shape = sheetShape, clip = false) else Modifier),
     pickerState = userPickerState
   ) {
     val showCustomModal: (@Composable() (ModalData.(ChatModel, () -> Unit) -> Unit)) -> () -> Unit = { modalView ->
@@ -348,31 +345,44 @@ fun UserPicker(
       }
     }
 
-    if (appPlatform.isDesktop || windowOrientation() == WindowOrientation.PORTRAIT) {
-      Column {
-        FirstSection()
-        SecondSection()
-        GlobalSettingsSection(
-          userPickerState = userPickerState,
-          setPerformLA = setPerformLA,
-        )
-      }
-    } else {
-      Column {
-        FirstSection()
-        Row {
-          Box(Modifier.weight(1f)) {
-            Column {
-              SecondSection()
+   LiquidGlassSurface(
+      modifier = Modifier.fillMaxWidth(),
+      shape = sheetShape,
+      cornerRadius = 32.dp,
+      blurRadius = 7.dp,
+      tintColor = sheetLiquidTint
+    ) {
+      val contentModifier = Modifier
+        .fillMaxWidth()
+        .padding(top = if (appPlatform.isDesktop && oneHandUI.value) 7.dp else 0.dp)
+        .padding(bottom = USER_PICKER_SECTION_SPACING - DEFAULT_MIN_SECTION_ITEM_PADDING_VERTICAL)
+
+      if (appPlatform.isDesktop || windowOrientation() == WindowOrientation.PORTRAIT) {
+        Column(modifier = contentModifier) {
+          FirstSection()
+          SecondSection()
+          GlobalSettingsSection(
+            userPickerState = userPickerState,
+            setPerformLA = setPerformLA,
+          )
+        }
+      } else {
+        Column(modifier = contentModifier) {
+          FirstSection()
+          Row {
+            Box(Modifier.weight(1f)) {
+              Column {
+                SecondSection()
+              }
             }
-          }
-          VerticalDivider()
-          Box(Modifier.weight(1f)) {
-            Column {
-              GlobalSettingsSection(
-                userPickerState = userPickerState,
-                setPerformLA = setPerformLA,
-              )
+            VerticalDivider()
+            Box(Modifier.weight(1f)) {
+              Column {
+                GlobalSettingsSection(
+                  userPickerState = userPickerState,
+                  setPerformLA = setPerformLA,
+                )
+              }
             }
           }
         }
@@ -430,12 +440,11 @@ private fun GlobalSettingsSection(
     )
   }
 
-  Box(
+  UserPickerLiquidPill(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(horizontal = 14.dp, vertical = 3.dp)
-      .clip(RoundedCornerShape(20.dp))
-      .background(cardColor)
+      .padding(horizontal = 14.dp, vertical = 3.dp),
+    cornerRadius = 20.dp
   ) {
     SectionItemView(
       click = {
@@ -449,7 +458,7 @@ private fun GlobalSettingsSection(
       Icon(
         painterResource(MR.images.ic_settings),
         text,
-        tint = MaterialTheme.colors.primary.copy(alpha = 0.85f),
+        tint = MaterialTheme.colors.primary.copy(alpha = 0.9f),
         modifier = Modifier.size(22.dp)
       )
       TextIconSpaced()
@@ -474,19 +483,12 @@ fun UserProfilePickerItem(
   openSettings: () -> Unit = {},
   onClick: () -> Unit
 ) {
-  val isLight = MaterialTheme.colors.isLight
-  val itemBg = if (u.activeUser) {
-    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.16f else 0.22f)
-  } else {
-    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.06f else 0.09f)
-  }
-
-  Box(
+ UserPickerLiquidPill(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(horizontal = 10.dp, vertical = 3.dp)
-      .clip(RoundedCornerShape(24.dp))
-      .background(itemBg)
+      .padding(horizontal = 10.dp, vertical = 3.dp),
+    cornerRadius = 24.dp,
+    highlighted = u.activeUser
   ) {
     Row(
       Modifier
@@ -571,25 +573,17 @@ fun UserProfileRow(u: User, enabled: Boolean = remember { chatModel.chatRunning 
 
 @Composable
 fun UserPickerOptionRow(icon: Painter, text: String, click: (() -> Unit)? = null, disabled: Boolean = false) {
-  val isLight = MaterialTheme.colors.isLight
-  val cardColor = androidx.compose.ui.graphics.lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.06f else 0.09f
-  )
-
-  Box(
+  UserPickerLiquidPill(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(horizontal = 14.dp, vertical = 3.dp)
-      .clip(RoundedCornerShape(20.dp))
-      .background(cardColor)
+      .padding(horizontal = 14.dp, vertical = 3.dp),
+    cornerRadius = 20.dp
   ) {
     SectionItemView(click, disabled = disabled, extraPadding = appPlatform.isDesktop) {
       Icon(
         icon,
         text,
-        tint = if (disabled) MaterialTheme.colors.secondary else MaterialTheme.colors.primary.copy(alpha = 0.85f),
+        tint = if (disabled) MaterialTheme.colors.secondary else MaterialTheme.colors.primary.copy(alpha = 0.9f),
         modifier = Modifier.size(22.dp)
       )
       TextIconSpaced()
@@ -603,62 +597,80 @@ fun UserPickerOptionRow(icon: Painter, text: String, click: (() -> Unit)? = null
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DevicePickerRow(
-  localDeviceActive: Boolean,
-  remoteHosts: List<RemoteHostInfo>,
-  onLocalDeviceClick: () -> Unit,
-  onRemoteHostClick: (rh: RemoteHostInfo, connecting: MutableState<Boolean>) -> Unit,
-  onRemoteHostActionButtonClick: (rh: RemoteHostInfo) -> Unit,
+private fun UserPickerLiquidPill(
+  modifier: Modifier = Modifier,
+  cornerRadius: Dp = 22.dp,
+  highlighted: Boolean = false,
+  content: @Composable BoxScope.() -> Unit
 ) {
-  FlowRow(
-    Modifier
-      .fillMaxWidth()
-      .sizeIn(minHeight = DEFAULT_MIN_SECTION_ITEM_HEIGHT)
-      .padding(start = DEFAULT_PADDING, end = DEFAULT_PADDING, bottom = DEFAULT_PADDING, top = DEFAULT_PADDING + DEFAULT_MIN_SECTION_ITEM_PADDING_VERTICAL),
-    horizontalArrangement = Arrangement.spacedBy(12.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp)
-  ) {
-    val activeHost = remoteHosts.firstOrNull { h -> h.activeHost }
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+  val inLiquidBackdrop = LocalChatBackdrop.current != null
+  val shape = RoundedCornerShape(cornerRadius)
 
-    if (activeHost != null) {
-      val connecting = rememberSaveable { mutableStateOf(false) }
-
-      DevicePill(
-        active = true,
-        icon = painterResource(MR.images.ic_smartphone_300),
-        text = activeHost.hostDeviceName,
-        actionButtonVisible = activeHost.sessionState is RemoteHostSessionState.Connected,
-        onActionButtonClick = { onRemoteHostActionButtonClick(activeHost) }
-      ) {
-        onRemoteHostClick(activeHost, connecting)
-      }
-    }
-
-    DevicePill(
-      active = localDeviceActive,
-      icon = painterResource(MR.images.ic_desktop),
-      text = stringResource(MR.strings.this_device),
-      actionButtonVisible = false
-    ) {
-      onLocalDeviceClick()
-    }
-
-    remoteHosts.filter { h -> h.sessionState is RemoteHostSessionState.Connected && !h.activeHost }.forEach { h ->
-      val connecting = rememberSaveable { mutableStateOf(false) }
-
-      DevicePill(
-        active = h.activeHost,
-        icon = painterResource(MR.images.ic_smartphone_300),
-        text = h.hostDeviceName,
-        actionButtonVisible = h.sessionState is RemoteHostSessionState.Connected,
-        onActionButtonClick = { onRemoteHostActionButtonClick(h) }
-      ) {
-        onRemoteHostClick(h, connecting)
-      }
-    }
+  val fillColor = when {
+    highlighted -> androidx.compose.ui.graphics.lerp(
+      MaterialTheme.colors.surface,
+      primary,
+      if (isLight) 0.16f else 0.24f
+    ).copy(alpha = if (inLiquidBackdrop) 0.56f else 0.94f)
+    isLight -> androidx.compose.ui.graphics.lerp(
+      Color.White,
+      primary,
+      0.07f
+    ).copy(alpha = if (inLiquidBackdrop) 0.44f else 0.92f)
+    else -> androidx.compose.ui.graphics.lerp(
+      MaterialTheme.colors.surface,
+      primary,
+      0.12f
+    ).copy(alpha = if (inLiquidBackdrop) 0.40f else 0.92f)
   }
+
+  val sheenBrush = remember(isLight, primary) {
+    Brush.verticalGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.34f),
+          Color.Transparent,
+          primary.copy(alpha = 0.05f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.08f),
+          Color.Transparent,
+          Color.Black.copy(alpha = 0.12f)
+        )
+      }
+    )
+  }
+
+  val rimBrush = remember(isLight, primary, highlighted) {
+    Brush.linearGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = if (highlighted) 0.85f else 0.68f),
+          primary.copy(alpha = if (highlighted) 0.28f else 0.16f),
+          Color.White.copy(alpha = 0.38f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = if (highlighted) 0.32f else 0.20f),
+          primary.copy(alpha = if (highlighted) 0.30f else 0.18f),
+          Color.White.copy(alpha = 0.08f)
+        )
+      }
+    )
+  }
+
+  Box(
+    modifier = modifier
+      .clip(shape)
+      .background(fillColor)
+      .background(sheenBrush)
+      .border(width = 0.75.dp, brush = rimBrush, shape = shape),
+    content = content
+  )
 }
 
 @Composable
