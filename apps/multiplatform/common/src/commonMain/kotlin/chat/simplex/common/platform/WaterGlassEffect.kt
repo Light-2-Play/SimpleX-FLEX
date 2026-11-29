@@ -48,6 +48,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import androidx.compose.ui.draw.clipToBounds
 
 expect class WaterGlassShaderHolder() {
   val supportsRealBlur: Boolean
