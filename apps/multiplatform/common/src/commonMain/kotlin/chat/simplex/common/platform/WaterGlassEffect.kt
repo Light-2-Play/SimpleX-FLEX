@@ -794,7 +794,7 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
               height = with(density) { totalH.toDp() }
             )
             .graphicsLayer {
-              clip = false
+              clip = true
               renderEffect = if (size.width > 1f && size.height > 1f) {
                 rimShaderHolder.buildRimReflectionEffect(
                   totalWidthPx = size.width,
