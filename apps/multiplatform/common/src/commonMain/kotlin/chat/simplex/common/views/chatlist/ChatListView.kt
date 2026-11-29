@@ -61,7 +61,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -335,21 +335,16 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
   }
  val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
   val listState = rememberLazyListState(lazyListState.first, lazyListState.second)
-  val chatListBackdropState = rememberChatBackdropState()
+ val chatListBackdropState = rememberChatBackdropState()
+  val chatListSettingsState = rememberLiquidSettingsState(chatListBackdropState)
   val liquidMenuHostState = rememberLiquidMenuHostState()
   CompositionLocalProvider(
     LocalChatBackdrop provides chatListBackdropState,
+    LocalLiquidSettings provides chatListSettingsState,
     LocalLiquidMenuHost provides liquidMenuHostState
   ) {
     Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
-      Box(
-        Modifier
-          .fillMaxSize()
-          .background(MaterialTheme.colors.background)
-          .captureChatBackdrop(chatListBackdropState)
-      ) {
-        ChatListWithLoadingScreen(searchText, listState)
-      }
+      ChatListWithLoadingScreen(searchText, listState)
       if (oneHandUI.value) {
         Column(Modifier.align(Alignment.BottomCenter)) {
           ChatListToolbar(
@@ -558,10 +553,15 @@ private fun ConnectBannerCard() {
 
 @Composable
 private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFieldValue>, listState: LazyListState) {
+  val backdropState = LocalChatBackdrop.current
   if (chatModel.chatRunning.value == null) {
-    Text(stringResource(MR.strings.loading_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background).captureChatBackdrop(backdropState)) {
+      Text(stringResource(MR.strings.loading_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
+    }
   } else if (shouldShowOnboarding()) {
-    if (appPlatform.isAndroid) AndroidOnboardingCards()
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background).captureChatBackdrop(backdropState)) {
+      if (appPlatform.isAndroid) AndroidOnboardingCards()
+    }
   } else {
     if (!chatModel.desktopNoUserNoRemote) {
       ChatList(searchText = searchText, listState)
@@ -571,7 +571,6 @@ private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFiel
     }
   }
 }
-
 @Composable
 private fun AndroidOnboardingCards() {
   val oneHandUI = remember { appPrefs.oneHandUI.state }
@@ -1074,25 +1073,19 @@ private fun ChatListSearchBar(
   searchChatFilteredBySimplexLink: MutableState<Set<String>>,
   connectNameCandidate: MutableState<String?>
 ) {
-  val isLight = MaterialTheme.colors.isLight
-  val searchContainerColor = lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.07f else 0.11f
-  )
   val dynamicTextColor = lerp(
     MaterialTheme.colors.onSurface,
     MaterialTheme.colors.primary,
     0.15f
   )
 
-  Surface(
+  LiquidGlassSurface(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = 10.dp, vertical = 4.dp),
     shape = RoundedCornerShape(28.dp),
-    color = searchContainerColor,
-    elevation = 0.dp
+    cornerRadius = 28.dp,
+    blurRadius = 5.5.dp
   ) {
     MaterialTheme(
       colors = MaterialTheme.colors.copy(
