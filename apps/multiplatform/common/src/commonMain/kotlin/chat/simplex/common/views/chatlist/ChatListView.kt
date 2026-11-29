@@ -390,7 +390,7 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
         SetNotificationsModeAdditions()
         LaunchedEffect(Unit) { wasAllowedToSetupNotifications.value = true }
       }
-      tryOrShowError("UserPicker", error = {}) {
+     tryOrShowError("UserPicker", error = {}) {
         UserPicker(
           chatModel = chatModel,
           userPickerState = userPickerState,
@@ -399,6 +399,7 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
       }
     }
   }
+}
 
 @Composable
 private fun ChatListCard(
