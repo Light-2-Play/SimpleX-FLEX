@@ -102,10 +102,10 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
             cornerRadius = 24.dp,
             contentAlignment = Alignment.Center
           ) {
-            NavigationButtonBack {
+            NavigationButtonBack(onButtonClicked = {
               RichHaptics.perform(HapticPattern.CLICK)
               close()
-            }
+            })
           }
 
           LiquidGlassSurface(
@@ -143,10 +143,10 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
               cornerRadius = 24.dp,
               contentAlignment = Alignment.Center
             ) {
-              NavigationButtonBack {
+             NavigationButtonBack(onButtonClicked = {
                 RichHaptics.perform(HapticPattern.CLICK)
                 close()
-              }
+              })
             }
 
             // 2. Остров «New chat»
@@ -1037,10 +1037,10 @@ private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats
               cornerRadius = 24.dp,
               contentAlignment = Alignment.Center
             ) {
-              NavigationButtonBack {
+             NavigationButtonBack(onButtonClicked = {
                 RichHaptics.perform(HapticPattern.CLICK)
                 closeDeletedChats()
-              }
+              })
             }
             LiquidGlassSurface(
               modifier = Modifier
