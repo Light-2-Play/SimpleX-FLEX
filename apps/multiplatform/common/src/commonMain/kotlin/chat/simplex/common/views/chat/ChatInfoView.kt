@@ -10,6 +10,7 @@ import SectionTextFooter
 import SectionView
 import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -242,17 +243,36 @@ fun ChatInfoLayout(
     Box(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 8.dp, vertical = 4.dp)
+        .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-      IconButton(
-        onClick = close,
-        modifier = Modifier.align(Alignment.CenterStart)
+      val backInteraction = remember { MutableInteractionSource() }
+      LiquidSettingsCard(
+        modifier = Modifier
+          .align(Alignment.CenterStart)
+          .size(44.dp)
+          .expressivePress(backInteraction, targetScale = 0.92f),
+        cornerRadius = 22.dp,
+        rimWidth = 6.5.dp,
+        backgroundColor = sectionCardColor()
       ) {
-        Icon(
-          imageVector = Icons.Default.ArrowBack,
-          contentDescription = stringResource(MR.strings.back),
-          tint = MaterialTheme.colors.primary
-        )
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+              interactionSource = backInteraction,
+              indication = LocalIndication.current
+            ) {
+              RichHaptics.perform(HapticPattern.CLICK)
+              close()
+            },
+          contentAlignment = Alignment.Center
+        ) {
+          Icon(
+            imageVector = Icons.Default.ArrowBack,
+            contentDescription = stringResource(MR.strings.back),
+            tint = MaterialTheme.colors.primary
+          )
+        }
       }
     }
 
@@ -515,19 +535,17 @@ fun ContactStoriesSection(contactId: Long, contactDisplayName: String) {
     }
   }
 
-  val isLight = MaterialTheme.colors.isLight
+ val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
   val cardBg = if (isLight) lerp(Color.White, primary, 0.055f) else lerp(MaterialTheme.colors.surface, primary, 0.12f)
-  val borderColor = primary.copy(alpha = if (isLight) 0.16f else 0.24f)
 
-  Surface(
-    shape = RoundedCornerShape(26.dp),
-    color = cardBg,
-    elevation = 0.dp,
+  LiquidSettingsCard(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(horizontal = 16.dp, vertical = 8.dp)
-      .border(0.75.dp, borderColor, RoundedCornerShape(26.dp))
+      .padding(horizontal = 16.dp, vertical = 8.dp),
+    cornerRadius = 26.dp,
+    rimWidth = 8.5.dp,
+    backgroundColor = cardBg
   ) {
     Column(
       modifier = Modifier
@@ -1011,42 +1029,74 @@ fun InfoViewActionButton(
   disabledLook: Boolean,
   onClick: () -> Unit
 ) {
-  Box(modifier) {
-    Column(
-      Modifier
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+  val interactionSource = remember { MutableInteractionSource() }
+
+  val cardBg = when {
+    disabledLook -> sectionCardColor().copy(alpha = if (isLight) 0.65f else 0.55f)
+    isLight -> lerp(sectionCardColor(), primary, 0.10f)
+    else -> lerp(sectionCardColor(), primary, 0.16f)
+  }
+  val iconTint = if (disabledLook) MaterialTheme.colors.secondary.copy(alpha = 0.65f) else primary
+  val textTint = if (disabledLook) MaterialTheme.colors.secondary.copy(alpha = 0.65f) else MaterialTheme.colors.onSurface
+
+  Box(modifier.padding(horizontal = 4.dp, vertical = 4.dp)) {
+    LiquidSettingsCard(
+      modifier = Modifier
         .fillMaxWidth()
-        .padding(8.dp),
-      horizontalAlignment = Alignment.CenterHorizontally
+        .expressivePress(
+          interactionSource = interactionSource,
+          targetScale = if (!disabled) 0.93f else 1f
+        ),
+      cornerRadius = 22.dp,
+      rimWidth = 7.5.dp,
+      backgroundColor = cardBg
     ) {
-      IconButton(
-        onClick = onClick,
-        enabled = !disabled
+      Column(
+        Modifier
+          .fillMaxWidth()
+          .clickable(
+            interactionSource = interactionSource,
+            indication = LocalIndication.current,
+            enabled = !disabled
+          ) {
+            RichHaptics.perform(HapticPattern.CLICK)
+            onClick()
+          }
+          .padding(horizontal = 6.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
       ) {
         Box(
-          Modifier
-            .size(56.dp)
+          modifier = Modifier
+            .size(38.dp)
+            .clip(CircleShape)
             .background(
-              if (disabledLook) MaterialTheme.colors.secondaryVariant else MaterialTheme.colors.primary,
-              shape = CircleShape
+              if (disabledLook) MaterialTheme.colors.onSurface.copy(alpha = 0.06f)
+              else primary.copy(alpha = if (isLight) 0.14f else 0.22f)
             ),
           contentAlignment = Alignment.Center
         ) {
           Icon(
             icon,
-            contentDescription = null,
-            Modifier.size(22.dp * fontSizeSqrtMultiplier),
-            tint = if (disabledLook) MaterialTheme.colors.secondary else MaterialTheme.colors.onPrimary
+            contentDescription = title,
+            Modifier.size(20.dp * fontSizeSqrtMultiplier),
+            tint = iconTint
           )
         }
+        Spacer(Modifier.height(6.dp))
+        Text(
+          title.capitalize(Locale.current),
+          style = MaterialTheme.typography.subtitle2.copy(
+            fontWeight = FontWeight.Medium,
+            fontSize = 12.sp
+          ),
+          color = textTint,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
       }
-      Text(
-        title.capitalize(Locale.current),
-        Modifier.padding(top = DEFAULT_SPACE_AFTER_ICON),
-        style = MaterialTheme.typography.subtitle2.copy(fontWeight = FontWeight.Normal, fontSize = 12.sp),
-        color = MaterialTheme.colors.secondary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
     }
   }
 }
