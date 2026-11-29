@@ -105,8 +105,9 @@ fun SettingsLayout(
   val notificationsMode = remember { chatModel.controller.appPrefs.notificationsMode.state }
   val bottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 90.dp
 
-  ColumnWithScrollBar {
-    AppBarTitle(stringResource(MR.strings.your_settings))
+ EnsureLiquidSettingsHost {
+    ColumnWithScrollBar {
+      AppBarTitle(stringResource(MR.strings.your_settings))
 
     // Вход в FLEX Settings через нативный модальный стек
     FlexSettingsEntryTile(onClick = showSettingsModal { FlexSettingsView() })
@@ -159,7 +160,8 @@ fun SettingsLayout(
         )
       }
     }
-    Spacer(Modifier.height(bottomPadding))
+   Spacer(Modifier.height(bottomPadding))
+    }
   }
 }
 
@@ -174,8 +176,9 @@ fun HelpAndSupportView(
   val userDisplayName = chatModel.currentUser.value?.displayName ?: ""
   val bottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 90.dp
 
-  ColumnWithScrollBar {
-    AppBarTitle(stringResource(MR.strings.help_and_support))
+ EnsureLiquidSettingsHost {
+    ColumnWithScrollBar {
+      AppBarTitle(stringResource(MR.strings.help_and_support))
 
     SectionView(stringResource(MR.strings.settings_section_title_help)) {
       SettingsActionItem(painterResource(MR.images.ic_help), stringResource(MR.strings.how_to_use_simplex_chat), showModal { HelpView(userDisplayName) }, disabled = stopped)
@@ -203,6 +206,7 @@ fun HelpAndSupportView(
       StarOnGithubItem(uriHandler)
     }
     Spacer(Modifier.height(bottomPadding))
+    }
   }
 }
 
@@ -705,8 +709,9 @@ fun FlexSettingsView() {
         runCatching { chat.simplex.common.platform.RichHaptics.setEnabled(newVal) }
     }
 
-    ColumnWithScrollBar {
-        AppBarTitle("FLEX Settings")
+   EnsureLiquidSettingsHost {
+        ColumnWithScrollBar {
+            AppBarTitle("FLEX Settings")
 
         SectionView(title = "SECURITY") {
             SettingsActionItemWithContent(
@@ -746,6 +751,18 @@ fun FlexSettingsView() {
             }
         }
 
-        SectionBottomSpacer()
+       SectionBottomSpacer()
+        }
     }
+}
+
+@Composable
+private fun EnsureLiquidSettingsHost(content: @Composable () -> Unit) {
+  if (LocalLiquidSettings.current != null) {
+    content()
+  } else {
+    LiquidSettingsHost {
+      content()
+    }
+  }
 }
