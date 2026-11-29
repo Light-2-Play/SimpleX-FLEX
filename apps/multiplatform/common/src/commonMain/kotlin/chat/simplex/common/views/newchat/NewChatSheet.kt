@@ -4,8 +4,11 @@ import SectionDividerSpaced
 import SectionItemView
 import SectionView
 import TextIconSpaced
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
@@ -49,58 +53,21 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
   }
 
   val oneHandUI = remember { appPrefs.oneHandUI.state }
-  val isLight = MaterialTheme.colors.isLight
-  val islandColor = androidx.compose.ui.graphics.lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.07f else 0.11f
-  )
+  val backdropState = rememberChatBackdropState()
+  val settingsState = rememberLiquidSettingsState(backdropState)
+  val menuHostState = rememberLiquidMenuHostState()
 
-  Box(modifier = Modifier.fillMaxSize()) {
-    val closeAll = { ModalManager.start.closeModals() }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-      if (!oneHandUI.value) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Surface(
-            modifier = Modifier.size(48.dp),
-            shape = RoundedCornerShape(percent = 50),
-            color = islandColor,
-            elevation = 0.dp
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              NavigationButtonBack(onBackClicked = close)
-            }
-          }
-
-          Surface(
-            modifier = Modifier
-              .weight(1f)
-              .height(48.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = islandColor,
-            elevation = 0.dp
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              Text(
-                stringResource(MR.strings.new_chat),
-                color = MaterialTheme.colors.onSurface,
-                fontWeight = FontWeight.SemiBold,
-                style = MaterialTheme.typography.h6
-              )
-            }
-          }
-
-          Spacer(Modifier.size(48.dp))
-        }
-      }
+  CompositionLocalProvider(
+    LocalChatBackdrop provides backdropState,
+    LocalLiquidSettings provides settingsState,
+    LocalLiquidMenuHost provides menuHostState
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(MaterialTheme.colors.background)
+    ) {
+      val closeAll = { ModalManager.start.closeModals() }
 
       NewChatSheetLayout(
         addContact = {
@@ -118,40 +85,79 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
         rh = rh,
         close = close
       )
-    }
 
-    if (oneHandUI.value) {
-      Column(Modifier.align(Alignment.BottomCenter)) {
+      if (!oneHandUI.value) {
         Row(
           modifier = Modifier
+            .align(Alignment.TopCenter)
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-            .navigationBarsPadding(),
+            .statusBarsPadding()
+            .padding(horizontal = 10.dp, vertical = 6.dp),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalAlignment = Alignment.CenterVertically
         ) {
-          // 1. Остров «Назад»
-          Surface(
+          LiquidGlassSurface(
             modifier = Modifier.size(48.dp),
             shape = RoundedCornerShape(percent = 50),
-            color = islandColor,
-            elevation = 0.dp
+            cornerRadius = 24.dp,
+            contentAlignment = Alignment.Center
           ) {
-            Box(contentAlignment = Alignment.Center) {
-              NavigationButtonBack(onBackClicked = close)
+            NavigationButtonBack {
+              RichHaptics.perform(HapticPattern.CLICK)
+              close()
             }
           }
 
-          // 2. Остров «New chat»
-          Surface(
+          LiquidGlassSurface(
             modifier = Modifier
               .weight(1f)
               .height(48.dp),
             shape = RoundedCornerShape(24.dp),
-            color = islandColor,
-            elevation = 0.dp
+            cornerRadius = 24.dp,
+            contentAlignment = Alignment.Center
           ) {
-            Box(contentAlignment = Alignment.Center) {
+            Text(
+              stringResource(MR.strings.new_chat),
+              color = MaterialTheme.colors.onSurface,
+              fontWeight = FontWeight.SemiBold,
+              style = MaterialTheme.typography.h6
+            )
+          }
+
+          Spacer(Modifier.size(48.dp))
+        }
+      } else {
+        Column(Modifier.align(Alignment.BottomCenter)) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .navigationBarsPadding(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            // 1. Остров «Назад»
+            LiquidGlassSurface(
+              modifier = Modifier.size(48.dp),
+              shape = RoundedCornerShape(percent = 50),
+              cornerRadius = 24.dp,
+              contentAlignment = Alignment.Center
+            ) {
+              NavigationButtonBack {
+                RichHaptics.perform(HapticPattern.CLICK)
+                close()
+              }
+            }
+
+            // 2. Остров «New chat»
+            LiquidGlassSurface(
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp),
+              shape = RoundedCornerShape(24.dp),
+              cornerRadius = 24.dp,
+              contentAlignment = Alignment.Center
+            ) {
               Text(
                 stringResource(MR.strings.new_chat),
                 color = MaterialTheme.colors.onSurface,
@@ -159,11 +165,13 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
                 style = MaterialTheme.typography.h6
               )
             }
-          }
 
-          Spacer(Modifier.size(48.dp))
+            Spacer(Modifier.size(48.dp))
+          }
         }
       }
+
+      LiquidMenuOverlay(menuHostState)
     }
   }
 }
@@ -204,6 +212,9 @@ private fun ModalData.NewChatSheetLayout(
 ) {
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val listState = remember { appBarHandler.listState }
+  val backdropState = LocalChatBackdrop.current
+  val settingsState = LocalLiquidSettings.current
+  val density = LocalDensity.current
 
   LaunchedEffect(Unit) {
     val prevIndex = listState.firstVisibleItemIndex
@@ -276,6 +287,17 @@ private fun ModalData.NewChatSheetLayout(
     if (isLight) 0.06f else 0.09f
   )
 
+  var floatingSearchHeight by remember { mutableStateOf(64.dp) }
+  val showFloatingSearch by remember {
+    derivedStateOf {
+      val atStart = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 40
+      atStart ||
+        searchText.value.text.isNotEmpty() ||
+        (appPlatform.isAndroid && keyboardState == KeyboardState.Opened) ||
+        scrollDirection == ScrollDirection.Up
+    }
+  }
+
   val actionButtonsOriginal = listOf(
     Triple(
       painterResource(MR.images.ic_add_link),
@@ -305,7 +327,7 @@ private fun ModalData.NewChatSheetLayout(
       Spacer(Modifier.padding(bottom = 6.dp))
       Column(
         modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(5.dp)
       ) {
         actionButtons.forEach {
           NewChatButton(
@@ -318,15 +340,17 @@ private fun ModalData.NewChatSheetLayout(
 
       if (deletedChats.isNotEmpty()) {
         Spacer(Modifier.height(6.dp))
-        Box(
+        LiquidSettingsCard(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(cardColor)
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+          cornerRadius = 20.dp,
+          rimWidth = 8.dp,
+          backgroundColor = cardColor
         ) {
           SectionItemView(
             click = {
+              RichHaptics.perform(HapticPattern.CLICK)
               ModalManager.start.showCustomModal { closeDeletedChats ->
                 ModalView(
                   close = closeDeletedChats,
@@ -345,10 +369,10 @@ private fun ModalData.NewChatSheetLayout(
             Icon(
               painterResource(MR.images.ic_inventory_2),
               contentDescription = stringResource(MR.strings.deleted_chats),
-              tint = MaterialTheme.colors.secondary,
+              tint = MaterialTheme.colors.primary.copy(alpha = 0.85f),
             )
             TextIconSpaced(false)
-            Text(text = stringResource(MR.strings.deleted_chats), color = MaterialTheme.colors.onBackground)
+            Text(text = stringResource(MR.strings.deleted_chats), color = MaterialTheme.colors.onSurface, fontWeight = FontWeight.Medium)
           }
         }
       }
@@ -376,49 +400,7 @@ private fun ModalData.NewChatSheetLayout(
       state = listState,
       reverseLayout = oneHandUI.value
     ) {
-      item { Spacer(Modifier.height(blankSpaceSize)) }
-      stickyHeader {
-        val scrolledSomething by remember { derivedStateOf { listState.firstVisibleItemScrollOffset > 0 || listState.firstVisibleItemIndex > 0 } }
-        Column(
-          Modifier
-            .zIndex(1f)
-            .offset {
-              val y = if (searchText.value.text.isNotEmpty() || (appPlatform.isAndroid && keyboardState == KeyboardState.Opened)) {
-                if (listState.firstVisibleItemIndex == 0) -minOf(listState.firstVisibleItemScrollOffset, blankSpaceSize.roundToPx())
-                else -blankSpaceSize.roundToPx()
-              } else {
-                when (listState.firstVisibleItemIndex) {
-                  0 -> 0
-                  1 -> listState.firstVisibleItemScrollOffset
-                  else -> 1000
-                }
-              }
-              IntOffset(0, y)
-            }
-            .background(
-              if (scrolledSomething && (keyboardState == KeyboardState.Opened || searchText.value.text.isNotEmpty())) {
-                MaterialTheme.colors.background
-              } else {
-                Color.Unspecified
-              }
-            )
-        ) {
-          Column(Modifier.consumeWindowInsets(WindowInsets.navigationBars).consumeWindowInsets(PaddingValues(bottom = AppBarHeight * fontSizeSqrtMultiplier))) {
-            ContactsSearchBar(
-              listState = listState,
-              searchText = searchText,
-              searchShowingSimplexLink = searchShowingSimplexLink,
-              searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
-              connectNameCandidate = connectNameCandidate,
-              close = close,
-            )
-            connectNameCandidate.value?.let { candidate ->
-              ConnectByNameRow(candidate, searchText, connectNameCandidate, close = close)
-            }
-            Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.ime))
-          }
-        }
-      }
+      item { Spacer(Modifier.height(blankSpaceSize + floatingSearchHeight)) }
       item {
         DeletedChatsItem(actionButtonsOriginal.asReversed())
       }
@@ -437,18 +419,19 @@ private fun ModalData.NewChatSheetLayout(
       item {
         NoFilteredContactsItem()
       }
-      itemsIndexed(filteredContactChats) { index, chat ->
+      itemsIndexed(filteredContactChats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
         val nextChatSelected = remember(chat.id, filteredContactChats) {
           derivedStateOf {
             chatModel.chatId.value != null && filteredContactChats.getOrNull(index + 1)?.id == chatModel.chatId.value
           }
         }
-        Box(
+        LiquidSettingsCard(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(cardColor)
+            .padding(horizontal = 10.dp, vertical = 3.dp),
+          cornerRadius = 20.dp,
+          rimWidth = 8.dp,
+          backgroundColor = cardColor
         ) {
           MaterialTheme(
             colors = MaterialTheme.colors.copy(
@@ -477,52 +460,7 @@ private fun ModalData.NewChatSheetLayout(
       reverseLayout = false
     ) {
       item {
-        Box(Modifier.padding(top = blankSpaceSize)) {
-          AppBarTitle(
-            stringResource(MR.strings.new_chat),
-            hostDevice(rh?.remoteHostId),
-            bottomPadding = DEFAULT_PADDING
-          )
-        }
-      }
-      stickyHeader {
-        val scrolledSomething by remember { derivedStateOf { listState.firstVisibleItemScrollOffset > 0 || listState.firstVisibleItemIndex > 0 } }
-        Column(
-          Modifier
-            .zIndex(1f)
-            .offset {
-              val y = if (searchText.value.text.isNotEmpty() || (appPlatform.isAndroid && keyboardState == KeyboardState.Opened)) {
-                if (listState.firstVisibleItemIndex == 0) (listState.firstVisibleItemScrollOffset - (listState.layoutInfo.visibleItemsInfo[0].size - blankSpaceSize.roundToPx())).coerceAtLeast(0)
-                else blankSpaceSize.roundToPx()
-              } else {
-                when (listState.firstVisibleItemIndex) {
-                  0 -> 0
-                  1 -> -listState.firstVisibleItemScrollOffset
-                  else -> -1000
-                }
-              }
-              IntOffset(0, y)
-            }
-            .background(
-              if (scrolledSomething && (keyboardState == KeyboardState.Opened || searchText.value.text.isNotEmpty())) {
-                MaterialTheme.colors.background
-              } else {
-                Color.Unspecified
-              }
-            )
-        ) {
-          ContactsSearchBar(
-            listState = listState,
-            searchText = searchText,
-            searchShowingSimplexLink = searchShowingSimplexLink,
-            searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
-            connectNameCandidate = connectNameCandidate,
-            close = close,
-          )
-          connectNameCandidate.value?.let { candidate ->
-            ConnectByNameRow(candidate, searchText, connectNameCandidate, close = close)
-          }
-        }
+        Spacer(Modifier.height(blankSpaceSize + floatingSearchHeight))
       }
       item {
         DeletedChatsItem(actionButtonsOriginal)
@@ -542,18 +480,19 @@ private fun ModalData.NewChatSheetLayout(
       item {
         NoFilteredContactsItem()
       }
-      itemsIndexed(filteredContactChats) { index, chat ->
+      itemsIndexed(filteredContactChats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
         val nextChatSelected = remember(chat.id, filteredContactChats) {
           derivedStateOf {
             chatModel.chatId.value != null && filteredContactChats.getOrNull(index + 1)?.id == chatModel.chatId.value
           }
         }
-        Box(
+        LiquidSettingsCard(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(cardColor)
+            .padding(horizontal = 10.dp, vertical = 3.dp),
+          cornerRadius = 20.dp,
+          rimWidth = 8.dp,
+          backgroundColor = cardColor
         ) {
           MaterialTheme(
             colors = MaterialTheme.colors.copy(
@@ -573,12 +512,85 @@ private fun ModalData.NewChatSheetLayout(
     }
   }
 
-  Box {
+  val toolbarHeight = 60.dp
+  Box(Modifier.fillMaxSize()) {
+    // 1. Захватываемая лента кнопок и контактов
+    Box(
+      Modifier
+        .fillMaxSize()
+        .background(MaterialTheme.colors.background)
+        .captureChatBackdrop(backdropState)
+    ) {
+      if (oneHandUI.value) {
+        OneHandLazyColumn()
+      } else {
+        NonOneHandLazyColumn()
+      }
+    }
+
+    // 2. Динамические отражающие ободки на кнопках и контактах
+    if (settingsState != null) {
+      LiquidSettingsRimOverlay(settingsState)
+    }
+
+    // 3. Плавающая жидкая строка поиска поверх ленты
+    AnimatedVisibility(
+      visible = showFloatingSearch,
+      enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { if (oneHandUI.value) it / 2 else -it / 2 },
+      exit = fadeOut(tween(150)) + slideOutVertically(tween(200)) { if (oneHandUI.value) it / 2 else -it / 2 },
+      modifier = Modifier
+        .align(if (oneHandUI.value) Alignment.BottomCenter else Alignment.TopCenter)
+        .fillMaxWidth()
+        .then(
+          if (oneHandUI.value) {
+            if (keyboardState == KeyboardState.Opened) {
+              Modifier.imePadding()
+            } else {
+              Modifier.navigationBarsPadding().padding(bottom = toolbarHeight)
+            }
+          } else {
+            Modifier.statusBarsPadding().padding(top = toolbarHeight)
+          }
+        )
+        .onSizeChanged { size ->
+          if (size.height > 0) {
+            val newH = with(density) { size.height.toDp() }
+            if (floatingSearchHeight != newH) floatingSearchHeight = newH
+          }
+        }
+    ) {
+      Column(Modifier.fillMaxWidth()) {
+        if (oneHandUI.value) {
+          connectNameCandidate.value?.let { candidate ->
+            ConnectByNameRow(candidate, searchText, connectNameCandidate, close = close)
+          }
+          ContactsSearchBar(
+            listState = listState,
+            searchText = searchText,
+            searchShowingSimplexLink = searchShowingSimplexLink,
+            searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
+            connectNameCandidate = connectNameCandidate,
+            close = close,
+          )
+        } else {
+          ContactsSearchBar(
+            listState = listState,
+            searchText = searchText,
+            searchShowingSimplexLink = searchShowingSimplexLink,
+            searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
+            connectNameCandidate = connectNameCandidate,
+            close = close,
+          )
+          connectNameCandidate.value?.let { candidate ->
+            ConnectByNameRow(candidate, searchText, connectNameCandidate, close = close)
+          }
+        }
+      }
+    }
+
     if (oneHandUI.value) {
-      OneHandLazyColumn()
       StatusBarBackground()
     } else {
-      NonOneHandLazyColumn()
       NavigationBarBackground(oneHandUI.value, true)
     }
   }
@@ -599,16 +611,30 @@ private fun NewChatButton(
     MaterialTheme.colors.primary,
     if (isLight) 0.06f else 0.09f
   )
+  val interactionSource = remember { MutableInteractionSource() }
 
-  Box(
+  LiquidSettingsCard(
     modifier = Modifier
       .fillMaxWidth()
-      .clip(RoundedCornerShape(20.dp))
-      .background(btnBgColor)
-      .clickable(enabled = !disabled, onClick = click)
-      .padding(horizontal = 16.dp, vertical = 13.dp)
+      .expressivePress(interactionSource = interactionSource, targetScale = 0.975f),
+    cornerRadius = 20.dp,
+    rimWidth = 8.dp,
+    backgroundColor = btnBgColor
   ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .clickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+          enabled = !disabled
+        ) {
+          RichHaptics.perform(HapticPattern.CLICK)
+          click()
+        }
+        .padding(horizontal = 16.dp, vertical = 14.dp),
+      verticalAlignment = Alignment.CenterVertically
+    ) {
       Icon(
         icon,
         contentDescription = text,
@@ -635,28 +661,22 @@ private fun ContactsSearchBar(
   connectNameCandidate: MutableState<String?>,
   close: () -> Unit,
 ) {
-  val focusRequester = remember { FocusRequester() } // 1. ПЕРЕНЕСЕНО СЮДА
+  val focusRequester = remember { FocusRequester() }
   var focused by remember { mutableStateOf(false) }
 
-  val isLight = MaterialTheme.colors.isLight
-  val searchBgColor = androidx.compose.ui.graphics.lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.07f else 0.11f
-  )
   val dynamicTextColor = androidx.compose.ui.graphics.lerp(
     MaterialTheme.colors.onSurface,
     MaterialTheme.colors.primary,
     0.15f
   )
 
-  Surface(
+  LiquidGlassSurface(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = 10.dp, vertical = 4.dp),
     shape = RoundedCornerShape(28.dp),
-    color = searchBgColor,
-    elevation = 0.dp
+    cornerRadius = 28.dp,
+    blurRadius = 5.5.dp
   ) {
     MaterialTheme(
       colors = MaterialTheme.colors.copy(
@@ -669,7 +689,6 @@ private fun ContactsSearchBar(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
       ) {
-        // 2. ЗДЕСЬ СТРОКУ «val focusRequester = ...» УДАЛЯЕМ, ОСТАВЛЯЕМ ТОЛЬКО ИКОНКУ:
         Icon(
           painterResource(MR.images.ic_search),
           contentDescription = null,
@@ -761,7 +780,10 @@ private fun ContactsSearchBar(
 @Composable
 private fun ToggleFilterButton() {
   val pref = remember { appPrefs.showUnreadAndFavorites }
-  IconButton(onClick = { pref.set(!pref.get()) }) {
+  IconButton(onClick = {
+    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+    pref.set(!pref.get())
+  }) {
     val sp16 = with(LocalDensity.current) { 16.sp.toDp() }
     Icon(
       painterResource(MR.images.ic_filter_list),
@@ -853,159 +875,181 @@ private fun contactTypesSearchTargets(baseContactTypes: List<ContactType>, searc
 private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats: () -> Unit, close: () -> Unit) {
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val isLight = MaterialTheme.colors.isLight
-  val islandColor = androidx.compose.ui.graphics.lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.07f else 0.11f
-  )
   val cardColor = androidx.compose.ui.graphics.lerp(
     MaterialTheme.colors.surface,
     MaterialTheme.colors.primary,
     if (isLight) 0.06f else 0.09f
   )
+  val backdropState = rememberChatBackdropState()
+  val settingsState = rememberLiquidSettingsState(backdropState)
+  val menuHostState = rememberLiquidMenuHostState()
+  val density = LocalDensity.current
+  val keyboardState by getKeyboardState()
+  var floatingSearchHeight by remember { mutableStateOf(64.dp) }
 
-  Box {
-    val listState = remember { appBarHandler.listState }
-    val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
-    val searchShowingSimplexLink = remember { mutableStateOf(false) }
-    val searchChatFilteredBySimplexLink = remember { mutableStateOf<Set<String>>(emptySet()) }
-    val connectNameCandidate = remember { mutableStateOf<String?>(null) }
-    val showUnreadAndFavorites = remember { appPrefs.showUnreadAndFavorites.state }.value
-    val allChats by remember(chatModel.chats.value) {
-      derivedStateOf { filterContactTypes(chatModel.chats.value, listOf(ContactType.CHAT_DELETED)) }
-    }
-    val filteredContactChats = filteredContactChats(
-      showUnreadAndFavorites = showUnreadAndFavorites,
-      searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
-      searchShowingSimplexLink = searchShowingSimplexLink,
-      searchText = searchText.value.text,
-      contactChats = allChats
-    )
+  CompositionLocalProvider(
+    LocalChatBackdrop provides backdropState,
+    LocalLiquidSettings provides settingsState,
+    LocalLiquidMenuHost provides menuHostState
+  ) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
+      val listState = remember { appBarHandler.listState }
+      val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+      val searchShowingSimplexLink = remember { mutableStateOf(false) }
+      val searchChatFilteredBySimplexLink = remember { mutableStateOf<Set<String>>(emptySet()) }
+      val connectNameCandidate = remember { mutableStateOf<String?>(null) }
+      val showUnreadAndFavorites = remember { appPrefs.showUnreadAndFavorites.state }.value
+      val allChats by remember(chatModel.chats.value) {
+        derivedStateOf { filterContactTypes(chatModel.chats.value, listOf(ContactType.CHAT_DELETED)) }
+      }
+      val filteredContactChats = filteredContactChats(
+        showUnreadAndFavorites = showUnreadAndFavorites,
+        searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
+        searchShowingSimplexLink = searchShowingSimplexLink,
+        searchText = searchText.value.text,
+        contactChats = allChats
+      )
 
-    Box {
       val topPaddingToContent = topPaddingToContent(false)
-      LazyColumnWithScrollBar(
-        if (!oneHandUI.value) Modifier.imePadding() else Modifier,
-        contentPadding = PaddingValues(
-          top = if (!oneHandUI.value) topPaddingToContent else 0.dp,
-          bottom = if (oneHandUI.value) WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + AppBarHeight * fontSizeSqrtMultiplier else 0.dp
-        ),
-        reverseLayout = oneHandUI.value,
-      ) {
-        item {
-          if (!oneHandUI.value) {
-            Box(contentAlignment = Alignment.Center) {
-              val bottomPadding = DEFAULT_PADDING
-              AppBarTitle(
-                stringResource(MR.strings.deleted_chats),
-                hostDevice(rh?.remoteHostId),
-                bottomPadding = bottomPadding
-              )
-            }
-          }
-        }
-        item {
-          if (!oneHandUI.value) {
-            ContactsSearchBar(
-              listState = listState,
-              searchText = searchText,
-              searchShowingSimplexLink = searchShowingSimplexLink,
-              searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
-              connectNameCandidate = connectNameCandidate,
-              close = close,
-            )
-          } else {
-            Column(Modifier.consumeWindowInsets(WindowInsets.navigationBars).consumeWindowInsets(PaddingValues(bottom = AppBarHeight))) {
-              ContactsSearchBar(
-                listState = listState,
-                searchText = searchText,
-                searchShowingSimplexLink = searchShowingSimplexLink,
-                searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
-                connectNameCandidate = connectNameCandidate,
-                close = close,
-              )
-              Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.ime))
-            }
-          }
-        }
+      val toolbarHeight = 60.dp
 
-        item {
-          if (filteredContactChats.isEmpty() && allChats.isNotEmpty()) {
-            Column(Modifier.fillMaxSize().padding(DEFAULT_PADDING)) {
-              Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text(
-                  generalGetString(MR.strings.no_filtered_contacts),
-                  color = MaterialTheme.colors.secondary,
+      Box(
+        Modifier
+          .fillMaxSize()
+          .background(MaterialTheme.colors.background)
+          .captureChatBackdrop(backdropState)
+      ) {
+        LazyColumnWithScrollBar(
+          if (!oneHandUI.value) Modifier.imePadding() else Modifier,
+          state = listState,
+          contentPadding = PaddingValues(
+            top = if (!oneHandUI.value) topPaddingToContent + floatingSearchHeight else 0.dp,
+            bottom = if (oneHandUI.value) WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + AppBarHeight * fontSizeSqrtMultiplier + floatingSearchHeight else 0.dp
+          ),
+          reverseLayout = oneHandUI.value,
+        ) {
+          item {
+            if (!oneHandUI.value) {
+              Box(contentAlignment = Alignment.Center) {
+                AppBarTitle(
+                  stringResource(MR.strings.deleted_chats),
+                  hostDevice(rh?.remoteHostId),
+                  bottomPadding = DEFAULT_PADDING
                 )
               }
             }
           }
-        }
 
-        itemsIndexed(filteredContactChats) { index, chat ->
-          val nextChatSelected = remember(chat.id, filteredContactChats) {
-            derivedStateOf {
-              chatModel.chatId.value != null && filteredContactChats.getOrNull(index + 1)?.id == chatModel.chatId.value
-            }
-          }
-          Box(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 10.dp, vertical = 2.dp)
-              .clip(RoundedCornerShape(20.dp))
-              .background(cardColor)
-          ) {
-            MaterialTheme(
-              colors = MaterialTheme.colors.copy(
-                background = cardColor,
-                surface = cardColor
-              )
-            ) {
-              ContactListNavLinkView(chat, nextChatSelected, showDeletedChatIcon = false)
-            }
-          }
-        }
-        if (appPlatform.isAndroid) {
           item {
-            Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+            if (filteredContactChats.isEmpty() && allChats.isNotEmpty()) {
+              Column(Modifier.fillMaxSize().padding(DEFAULT_PADDING)) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                  Text(
+                    generalGetString(MR.strings.no_filtered_contacts),
+                    color = MaterialTheme.colors.secondary,
+                  )
+                }
+              }
+            }
+          }
+
+          itemsIndexed(filteredContactChats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
+            val nextChatSelected = remember(chat.id, filteredContactChats) {
+              derivedStateOf {
+                chatModel.chatId.value != null && filteredContactChats.getOrNull(index + 1)?.id == chatModel.chatId.value
+              }
+            }
+            LiquidSettingsCard(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 3.dp),
+              cornerRadius = 20.dp,
+              rimWidth = 8.dp,
+              backgroundColor = cardColor
+            ) {
+              MaterialTheme(
+                colors = MaterialTheme.colors.copy(
+                  background = cardColor,
+                  surface = cardColor
+                )
+              ) {
+                ContactListNavLinkView(chat, nextChatSelected, showDeletedChatIcon = false)
+              }
+            }
+          }
+          if (appPlatform.isAndroid) {
+            item {
+              Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+            }
           }
         }
       }
+
+      LiquidSettingsRimOverlay(settingsState)
+
+      // Плавающий поиск
+      Box(
+        modifier = Modifier
+          .align(if (oneHandUI.value) Alignment.BottomCenter else Alignment.TopCenter)
+          .fillMaxWidth()
+          .then(
+            if (oneHandUI.value) {
+              if (keyboardState == KeyboardState.Opened) {
+                Modifier.imePadding()
+              } else {
+                Modifier.navigationBarsPadding().padding(bottom = toolbarHeight)
+              }
+            } else {
+              Modifier.statusBarsPadding().padding(top = toolbarHeight)
+            }
+          )
+          .onSizeChanged { size ->
+            if (size.height > 0) {
+              val newH = with(density) { size.height.toDp() }
+              if (floatingSearchHeight != newH) floatingSearchHeight = newH
+            }
+          }
+      ) {
+        ContactsSearchBar(
+          listState = listState,
+          searchText = searchText,
+          searchShowingSimplexLink = searchShowingSimplexLink,
+          searchChatFilteredBySimplexLink = searchChatFilteredBySimplexLink,
+          connectNameCandidate = connectNameCandidate,
+          close = close,
+        )
+      }
+
       if (oneHandUI.value) {
         StatusBarBackground()
-      } else {
-        NavigationBarBackground(oneHandUI.value, true)
-      }
-    }
-    if (oneHandUI.value) {
-      Column(Modifier.align(Alignment.BottomCenter)) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-            .navigationBarsPadding(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Surface(
-            modifier = Modifier.size(48.dp),
-            shape = RoundedCornerShape(percent = 50),
-            color = islandColor,
-            elevation = 0.dp
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              NavigationButtonBack(onButtonClicked = closeDeletedChats)
-            }
-          }
-          Surface(
+        Column(Modifier.align(Alignment.BottomCenter)) {
+          Row(
             modifier = Modifier
-              .weight(1f)
-              .height(48.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = islandColor,
-            elevation = 0.dp
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .navigationBarsPadding(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
           ) {
-            Box(contentAlignment = Alignment.Center) {
+            LiquidGlassSurface(
+              modifier = Modifier.size(48.dp),
+              shape = RoundedCornerShape(percent = 50),
+              cornerRadius = 24.dp,
+              contentAlignment = Alignment.Center
+            ) {
+              NavigationButtonBack {
+                RichHaptics.perform(HapticPattern.CLICK)
+                closeDeletedChats()
+              }
+            }
+            LiquidGlassSurface(
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp),
+              shape = RoundedCornerShape(24.dp),
+              cornerRadius = 24.dp,
+              contentAlignment = Alignment.Center
+            ) {
               Text(
                 generalGetString(MR.strings.deleted_chats),
                 color = MaterialTheme.colors.onSurface,
@@ -1013,10 +1057,14 @@ private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats
                 style = MaterialTheme.typography.h6
               )
             }
+            Spacer(Modifier.size(48.dp))
           }
-          Spacer(Modifier.size(48.dp))
         }
+      } else {
+        NavigationBarBackground(oneHandUI.value, true)
       }
+
+      LiquidMenuOverlay(menuHostState)
     }
   }
 }
@@ -1029,10 +1077,23 @@ fun ActionButton(
   disabled: Boolean = false,
   click: () -> Unit = {}
 ) {
-  Surface(shape = RoundedCornerShape(18.dp), color = Color.Transparent, contentColor = LocalContentColor.current) {
+  val interactionSource = remember { MutableInteractionSource() }
+  Surface(
+    modifier = Modifier.expressivePress(interactionSource = interactionSource, targetScale = 0.94f),
+    shape = RoundedCornerShape(18.dp),
+    color = Color.Transparent,
+    contentColor = LocalContentColor.current
+  ) {
     Column(
       Modifier
-        .clickable(onClick = click)
+        .clickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+          enabled = !disabled
+        ) {
+          RichHaptics.perform(HapticPattern.CLICK)
+          click()
+        }
         .padding(8.dp),
       horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -1074,28 +1135,43 @@ fun ActionButton(
   disabled: Boolean = false,
   click: () -> Unit = {}
 ) {
-  Surface(modifier, shape = RoundedCornerShape(18.dp), contentColor = LocalContentColor.current) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val contentTint = if (disabled) MaterialTheme.colors.secondary else tint
+  val cardBg = if (LocalLiquidSettings.current != null) sectionCardColor() else null
+
+  LiquidSettingsCard(
+    modifier = modifier.expressivePress(interactionSource = interactionSource, targetScale = 0.94f),
+    cornerRadius = 20.dp,
+    rimWidth = 7.dp,
+    backgroundColor = cardBg
+  ) {
     Column(
       Modifier
         .fillMaxWidth()
-        .clickable(onClick = click)
-        .padding(8.dp),
+        .clickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+          enabled = !disabled
+        ) {
+          RichHaptics.perform(HapticPattern.CLICK)
+          click()
+        }
+        .padding(vertical = 10.dp, horizontal = 8.dp),
       horizontalAlignment = Alignment.CenterHorizontally
     ) {
-      val tint = if (disabled) MaterialTheme.colors.secondary else tint
       Icon(
         icon, text,
-        tint = tint,
+        tint = contentTint,
         modifier = Modifier
-          .size(40.dp)
-          .padding(bottom = 8.dp)
+          .size(38.dp)
+          .padding(bottom = 6.dp)
       )
       if (text != null) {
         Text(
           text,
           textAlign = TextAlign.Center,
-          fontWeight = FontWeight.Bold,
-          color = tint,
+          fontWeight = FontWeight.SemiBold,
+          color = contentTint,
           modifier = Modifier.padding(bottom = 4.dp)
         )
       }
