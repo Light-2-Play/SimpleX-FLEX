@@ -354,6 +354,7 @@ fun UserPicker(
     ) {
       val contentModifier = Modifier
         .fillMaxWidth()
+        .navigationBarsPadding()
         .padding(top = if (appPlatform.isDesktop && oneHandUI.value) 7.dp else 0.dp)
         .padding(bottom = USER_PICKER_SECTION_SPACING - DEFAULT_MIN_SECTION_ITEM_PADDING_VERTICAL)
 
