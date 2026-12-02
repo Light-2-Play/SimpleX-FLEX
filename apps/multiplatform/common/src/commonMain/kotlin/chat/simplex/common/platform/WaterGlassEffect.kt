@@ -324,22 +324,16 @@ fun LiquidGlassSurface(
               null
             }
           }
-          .drawBehind {
-            val baseFill = if (tintColor != null && tintColor.luminance() < 0.15f) {
-              Color(0xFF0A141C)
-            } else {
-              MaterialTheme.colors.background
-            }
-            drawRect(baseFill)
-            val layer = backdropState.layer
-            if (layer.size.width > 0 && layer.size.height > 0) {
-              val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
-              val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
-              translate(left = -dx, top = -dy) {
-                drawLayer(layer)
+         .drawBehind {
+              val layer = backdrop.layer
+              if (layer.size.width > 0 && layer.size.height > 0) {
+                val dx = (rect.left - bleedXPx) - backdrop.rootOffsetInWindow.x
+                val dy = (rect.top - bleedYPx) - backdrop.rootOffsetInWindow.y
+                translate(left = -dx, top = -dy) {
+                  drawLayer(layer)
+                }
               }
             }
-          }
       )
     }
 
