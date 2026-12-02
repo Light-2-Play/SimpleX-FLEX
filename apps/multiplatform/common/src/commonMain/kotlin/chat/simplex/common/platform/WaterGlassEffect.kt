@@ -48,14 +48,36 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import java.io.File
 
 object LiquidCapsuleConfig {
-  val ultraModeState = mutableStateOf(false)
+  private fun getFile(): File {
+    val dir = File(getAppFilePath("flex_settings_dir"))
+    if (!dir.exists()) dir.mkdirs()
+    return File(dir, "liquid_capsule_ultra.txt")
+  }
+
+  private fun readPersisted(): Boolean {
+    return try {
+      getFile().readText().trim() == "true"
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  val ultraModeState: MutableState<Boolean> by lazy {
+    mutableStateOf(readPersisted())
+  }
+
   var ultraMode: Boolean
     get() = ultraModeState.value
     set(value) {
       if (ultraModeState.value != value) {
         ultraModeState.value = value
+      }
+      try {
+        getFile().writeText(value.toString())
+      } catch (_: Throwable) {
       }
     }
 }
