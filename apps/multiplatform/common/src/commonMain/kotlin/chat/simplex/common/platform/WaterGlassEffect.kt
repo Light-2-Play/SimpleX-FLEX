@@ -325,6 +325,12 @@ fun LiquidGlassSurface(
             }
           }
           .drawBehind {
+            val baseFill = if (tintColor != null && tintColor.luminance() < 0.15f) {
+              Color(0xFF0A141C)
+            } else {
+              MaterialTheme.colors.background
+            }
+            drawRect(baseFill)
             val layer = backdropState.layer
             if (layer.size.width > 0 && layer.size.height > 0) {
               val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
@@ -356,6 +362,7 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
+  val backdropBaseFill = if (tintColor != null && tintColor.luminance() < 0.15f) Color(0xFF0A141C) else MaterialTheme.colors.background
 
   if (appPlatform.isAndroid) {
     BackHandler(onBack = { hostState.dismissCurrent() })
@@ -825,6 +832,7 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
                 val dy = (rect.top - bleedYPx) - backdrop.rootOffsetInWindow.y
                 translate(left = -dx, top = -dy) {
                   drawLayer(layer)
+                  drawRect(backdropBaseFill)
                 }
               }
             }
