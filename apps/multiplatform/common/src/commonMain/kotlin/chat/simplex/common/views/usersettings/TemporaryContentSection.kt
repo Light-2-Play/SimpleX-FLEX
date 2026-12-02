@@ -45,26 +45,23 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupPositionProvider
-import androidx.compose.ui.window.PopupProperties
 import chat.simplex.common.platform.*
 import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.roundToInt
 
 val LocalStoryVideoPlayer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
 val LocalStoryImageViewer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
@@ -244,15 +241,42 @@ fun TemporaryContentProfileSection() {
     }
   }
 
-  if (showAddDialog) {
-    AddTemporaryContentDialog(
-      anchorInWindow = addAnchorInWindow,
-      onDismiss = { showAddDialog = false },
-      onPublished = {
-        showAddDialog = false
-        nowMillis = System.currentTimeMillis()
+  // Показываем окно создания в том же окне через LiquidMenuHost (с живым размытием и искажением)
+  val menuHost = LocalLiquidMenuHost.current
+  if (menuHost != null) {
+    DisposableEffect(showAddDialog, addAnchorInWindow, menuHost) {
+      if (showAddDialog) {
+        menuHost.fullScreenOverlay = {
+          AddTemporaryContentOverlay(
+            anchorInWindow = addAnchorInWindow,
+            onDismiss = { showAddDialog = false },
+            onPublished = {
+              showAddDialog = false
+              nowMillis = System.currentTimeMillis()
+            }
+          )
+        }
+      } else {
+        menuHost.fullScreenOverlay = null
       }
-    )
+      onDispose {
+        menuHost.fullScreenOverlay = null
+      }
+    }
+  } else if (showAddDialog) {
+    Dialog(
+      onDismissRequest = { showAddDialog = false },
+      properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+      AddTemporaryContentOverlay(
+        anchorInWindow = addAnchorInWindow,
+        onDismiss = { showAddDialog = false },
+        onPublished = {
+          showAddDialog = false
+          nowMillis = System.currentTimeMillis()
+        }
+      )
+    }
   }
 
   val startIdx = viewingStartIndex
@@ -422,10 +446,10 @@ private fun TemporaryStoryTile(
 }
 
 // =====================================================================
-// 3. ОКНО ДОБАВЛЕНИЯ — ЖИДКОЕ СТЕКЛО + ВЫПЛЫВАНИЕ ИЗ КНОПКИ "+"
+// 3. ОКНО СОЗДАНИЯ TEMPORARY CONTENT — ПОЛНЫЙ LIQUID GLASS + ВЫПЛЫВАНИЕ ИЗ "+"
 // =====================================================================
 @Composable
-private fun AddTemporaryContentDialog(
+private fun AddTemporaryContentOverlay(
   anchorInWindow: Offset? = null,
   onDismiss: () -> Unit,
   onPublished: () -> Unit
@@ -450,41 +474,71 @@ private fun AddTemporaryContentDialog(
   val isLight = MaterialTheme.colors.isLight
   val dialogShape = RoundedCornerShape(32.dp)
 
-  // Полупрозрачное тонирование, сквозь которое работает размытие и искажения жидкости
+  // Прозрачное жидкое стекло с живым размытием и преломлением экрана позади
   val dialogTint = if (isLight) {
-    lerp(Color(0xFFF3FAFF), primary, 0.10f).copy(alpha = if (hasLiveBackdrop) 0.34f else 0.94f)
+    lerp(Color(0xFFF3FAFF), primary, 0.11f).copy(alpha = if (hasLiveBackdrop) 0.28f else 0.94f)
   } else {
-    lerp(Color(0xFF0A141C), primary, 0.15f).copy(alpha = if (hasLiveBackdrop) 0.40f else 0.95f)
+    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.34f else 0.95f)
+  }
+
+  val cardSheenBrush = remember(isLight, primary) {
+    Brush.verticalGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.36f),
+          Color.Transparent,
+          primary.copy(alpha = 0.06f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.10f),
+          Color.Transparent,
+          Color.Black.copy(alpha = 0.16f)
+        )
+      }
+    )
+  }
+
+  val glassTrackBg = if (isLight) {
+    lerp(Color.White, primary, 0.08f).copy(alpha = 0.34f)
+  } else {
+    lerp(Color(0xFF0E1821), primary, 0.14f).copy(alpha = 0.38f)
   }
 
   val pillBorderBrush = remember(isLight, primary) {
     Brush.linearGradient(
       colors = if (isLight) {
         listOf(
-          Color.White.copy(alpha = 0.85f),
+          Color.White.copy(alpha = 0.88f),
           primary.copy(alpha = 0.28f),
           Color.White.copy(alpha = 0.45f)
         )
       } else {
         listOf(
-          Color.White.copy(alpha = 0.30f),
-          primary.copy(alpha = 0.32f),
+          Color.White.copy(alpha = 0.32f),
+          primary.copy(alpha = 0.34f),
           Color.White.copy(alpha = 0.10f)
         )
       }
     )
   }
 
-  // Анимация выплывания из кнопки "+" (0f -> на кнопке "+", 1f -> раскрытое окно)
-  val revealAnim = remember { Animatable(0f) }
-  var cardCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+  val previewBitmap = remember(selectedFilePath) {
+    selectedFilePath?.let { loadStoryThumbnailSafe(it) }
+  }
 
-  LaunchedEffect(Unit) {
-    backdropState?.pushMotionDelta(-180f)
-    revealAnim.animateTo(
-      targetValue = 1f,
-      animationSpec = spring(dampingRatio = 0.76f, stiffness = 340f)
-    )
+  var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
+  var overlaySize by remember { mutableStateOf(IntSize.Zero) }
+  val revealAnim = remember { Animatable(0f) }
+
+  LaunchedEffect(overlaySize.width > 0) {
+    if (overlaySize.width > 0 && revealAnim.value == 0f && !isClosing) {
+      backdropState?.pushMotionDelta(-220f)
+      revealAnim.animateTo(
+        targetValue = 1f,
+        animationSpec = spring(dampingRatio = 0.74f, stiffness = 320f)
+      )
+    }
   }
 
   val requestDismiss: () -> Unit = {
@@ -492,7 +546,7 @@ private fun AddTemporaryContentDialog(
       isClosing = true
       RichHaptics.perform(HapticPattern.TICK)
       coroutineScope.launch {
-        backdropState?.pushMotionDelta(150f)
+        backdropState?.pushMotionDelta(180f)
         revealAnim.animateTo(
           targetValue = 0f,
           animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
@@ -506,7 +560,6 @@ private fun AddTemporaryContentDialog(
     BackHandler(onBack = requestDismiss)
   }
 
-  // Передаём прокрутку внутри карточки в шейдер жидкости для живого преломления
   val dialogScrollRipple = remember(backdropState) {
     object : NestedScrollConnection {
       override fun onPostScroll(
@@ -514,251 +567,278 @@ private fun AddTemporaryContentDialog(
         available: Offset,
         source: NestedScrollSource
       ): Offset {
-        backdropState?.pushMotionDelta((consumed.y + available.y * 0.3f) * 1.3f)
+        backdropState?.pushMotionDelta((consumed.y + available.y * 0.3f) * 1.5f)
         return Offset.Zero
       }
     }
   }
 
-  val fullScreenProvider = remember {
-    object : PopupPositionProvider {
-      override fun calculatePosition(
-        anchorBounds: IntRect,
-        windowSize: IntSize,
-        layoutDirection: LayoutDirection,
-        popupContentSize: IntSize
-      ): IntOffset = IntOffset.Zero
-    }
-  }
+  val progress = revealAnim.value
+  val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.22f else 0.42f) * progress)
 
-  Popup(
-    popupPositionProvider = fullScreenProvider,
-    onDismissRequest = requestDismiss,
-    properties = PopupProperties(
-      focusable = true,
-      clippingEnabled = false
-    )
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(scrimColor)
+      .onGloballyPositioned { coords ->
+        val pos = coords.positionInWindow()
+        if (overlayOrigin != pos) overlayOrigin = pos
+        if (overlaySize != coords.size) overlaySize = coords.size
+      }
+      .clickable(
+        interactionSource = remember { MutableInteractionSource() },
+        indication = null,
+        onClick = requestDismiss
+      )
+      .imePadding()
+      .statusBarsPadding()
+      .navigationBarsPadding(),
+    contentAlignment = Alignment.Center
   ) {
-    val progress = revealAnim.value
-    val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.24f else 0.42f) * progress)
+    val targetCenter = Offset(
+      overlayOrigin.x + overlaySize.width * 0.5f,
+      overlayOrigin.y + overlaySize.height * 0.5f
+    )
+    val deltaX = if (anchorInWindow != null && overlaySize.width > 0) {
+      anchorInWindow.x - targetCenter.x
+    } else {
+      0f
+    }
+    val deltaY = if (anchorInWindow != null && overlaySize.height > 0) {
+      anchorInWindow.y - targetCenter.y
+    } else {
+      72f
+    }
+
+    val currentScale = (0.14f + 0.86f * progress).coerceAtLeast(0.05f)
+    val currentAlpha = (progress * 2.5f).coerceIn(0f, 1f)
 
     Box(
       modifier = Modifier
-        .fillMaxSize()
-        .background(scrimColor)
+        .fillMaxWidth()
+        .padding(horizontal = 18.dp, vertical = 14.dp)
+        .offset {
+          IntOffset(
+            (deltaX * (1f - progress)).roundToInt(),
+            (deltaY * (1f - progress)).roundToInt()
+          )
+        }
+        .graphicsLayer {
+          scaleX = currentScale
+          scaleY = currentScale
+          alpha = currentAlpha
+        }
+        .shadow(elevation = 18.dp, shape = dialogShape, clip = false)
         .clickable(
           interactionSource = remember { MutableInteractionSource() },
           indication = null,
-          onClick = requestDismiss
+          onClick = {}
         )
-        .imePadding()
-        .statusBarsPadding()
-        .navigationBarsPadding(),
-      contentAlignment = Alignment.Center
     ) {
-      val deltaX = if (anchorInWindow != null && cardCenterInWindow != Offset.Zero) {
-        anchorInWindow.x - cardCenterInWindow.x
-      } else {
-        0f
-      }
-      val deltaY = if (anchorInWindow != null && cardCenterInWindow != Offset.Zero) {
-        anchorInWindow.y - cardCenterInWindow.y
-      } else {
-        48f
-      }
-
-      val currentScale = (0.16f + 0.84f * progress).coerceAtLeast(0.05f)
-      val currentAlpha = (progress * 2.4f).coerceIn(0f, 1f)
-
-      Box(
+      LiquidGlassSurface(
         modifier = Modifier
           .fillMaxWidth()
-          .padding(horizontal = 20.dp, vertical = 16.dp)
-          .onGloballyPositioned { coords ->
-            if (coords.size.width > 0 && coords.size.height > 0) {
-              cardCenterInWindow = coords.boundsInWindow().center
-            }
-          }
-          .graphicsLayer {
-            translationX = deltaX * (1f - progress)
-            translationY = deltaY * (1f - progress)
-            scaleX = currentScale
-            scaleY = currentScale
-            alpha = currentAlpha
-          }
-          .shadow(elevation = 18.dp, shape = dialogShape, clip = false)
-          .clickable(
-            interactionSource = remember { MutableInteractionSource() },
-            indication = null,
-            onClick = {} // Перехватываем тапы внутри карточки, чтобы не закрывать оверлей
-          )
+          .expressiveContainerSize(),
+        shape = dialogShape,
+        cornerRadius = 32.dp,
+        blurRadius = 11.dp,
+        tintColor = dialogTint,
+        useBackdrop = hasLiveBackdrop
       ) {
-        LiquidGlassSurface(
+        Column(
           modifier = Modifier
             .fillMaxWidth()
-            .expressiveContainerSize(),
-          shape = dialogShape,
-          cornerRadius = 32.dp,
-          blurRadius = 11.dp,
-          tintColor = dialogTint,
-          useBackdrop = hasLiveBackdrop
+            .background(cardSheenBrush)
+            .nestedScroll(dialogScrollRipple)
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
         ) {
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .nestedScroll(dialogScrollRipple)
-              .verticalScroll(rememberScrollState())
-              .padding(22.dp)
+          // Заголовок с жидкой иконкой и кнопкой закрытия
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
           ) {
             Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.Top,
-              horizontalArrangement = Arrangement.SpaceBetween
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically
             ) {
-              Column(modifier = Modifier.weight(1f)) {
-                Text(
-                  text = "New Temporary Content",
-                  fontSize = 20.sp,
-                  fontWeight = FontWeight.Bold,
-                  color = MaterialTheme.colors.onSurface
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                  text = "Select photo or video and privacy settings",
-                  fontSize = 13.sp,
-                  color = MaterialTheme.colors.onSurface.copy(alpha = 0.72f)
-                )
-              }
-
-              Spacer(Modifier.width(10.dp))
-
-              val closeBtnInteraction = remember { MutableInteractionSource() }
               Box(
                 modifier = Modifier
-                  .size(34.dp)
-                  .expressivePress(closeBtnInteraction, targetScale = 0.88f)
-                  .clip(CircleShape)
-                  .background(primary.copy(alpha = if (isLight) 0.12f else 0.20f))
-                  .border(0.75.dp, pillBorderBrush, CircleShape)
-                  .clickable(
-                    interactionSource = closeBtnInteraction,
-                    indication = LocalIndication.current,
-                    enabled = !isUploading,
-                    onClick = requestDismiss
-                  ),
+                  .size(40.dp)
+                  .clip(RoundedCornerShape(14.dp))
+                  .background(primary.copy(alpha = if (isLight) 0.16f else 0.24f))
+                  .border(0.8.dp, pillBorderBrush, RoundedCornerShape(14.dp)),
                 contentAlignment = Alignment.Center
               ) {
                 Icon(
-                  painter = rememberVectorPainter(Icons.Default.Close),
-                  contentDescription = "Close",
+                  painter = rememberVectorPainter(Icons.Default.Schedule),
+                  contentDescription = null,
                   tint = primary,
-                  modifier = Modifier.size(17.dp)
+                  modifier = Modifier.size(20.dp)
+                )
+              }
+              Spacer(Modifier.width(12.dp))
+              Column {
+                Text(
+                  text = "New Temporary Content",
+                  fontSize = 18.5.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colors.onSurface
+                )
+                Text(
+                  text = "Photo or video with auto-delete",
+                  fontSize = 12.5.sp,
+                  color = MaterialTheme.colors.onSurface.copy(alpha = 0.70f)
                 )
               }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.width(8.dp))
 
-            // Выбор типа медиа (Photo / Video)
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-              TemporaryMediaType.values().forEach { type ->
-                val isSelected = selectedMediaType == type
-                val interactionSource = remember { MutableInteractionSource() }
-                val chipBg by animateColorAsState(
-                  targetValue = if (isSelected) {
-                    primary.copy(alpha = 0.88f)
-                  } else {
-                    primary.copy(alpha = if (isLight) 0.12f else 0.18f)
-                  },
-                  animationSpec = spring(dampingRatio = 0.85f, stiffness = 450f)
-                )
-                val chipShape = RoundedCornerShape(18.dp)
-
-                Box(
-                  modifier = Modifier
-                    .weight(1f)
-                    .expressivePress(interactionSource, targetScale = 0.94f)
-                    .clip(chipShape)
-                    .background(chipBg)
-                    .border(
-                      width = if (isSelected) 0.85.dp else 0.65.dp,
-                      brush = if (isSelected) Brush.linearGradient(listOf(Color.White.copy(alpha = 0.55f), primary)) else pillBorderBrush,
-                      shape = chipShape
-                    )
-                    .clickable(
-                      interactionSource = interactionSource,
-                      indication = LocalIndication.current,
-                      enabled = !isUploading
-                    ) {
-                      RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                      backdropState?.pushMotionDelta(45f)
-                      selectedMediaType = type
-                      selectedFilePath = null
-                    }
-                ) {
-                  Row(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Icon(
-                      painter = rememberVectorPainter(
-                        if (type == TemporaryMediaType.PHOTO) Icons.Default.Image else Icons.Default.Videocam
-                      ),
-                      contentDescription = null,
-                      tint = if (isSelected) MaterialTheme.colors.onPrimary else primary,
-                      modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                      text = if (type == TemporaryMediaType.PHOTO) "Photo" else "Video",
-                      fontSize = 14.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      color = if (isSelected) MaterialTheme.colors.onPrimary else primary
-                    )
-                  }
-                }
-              }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // Кнопка выбора файла
-            val pickerInteraction = remember { MutableInteractionSource() }
-            val pickerShape = RoundedCornerShape(20.dp)
+            val closeBtnInteraction = remember { MutableInteractionSource() }
             Box(
               modifier = Modifier
-                .fillMaxWidth()
-                .expressivePress(pickerInteraction, targetScale = 0.96f)
-                .clip(pickerShape)
-                .background(
-                  if (selectedFilePath != null) primary.copy(alpha = if (isLight) 0.18f else 0.26f)
-                  else primary.copy(alpha = if (isLight) 0.10f else 0.15f)
-                )
-                .border(1.dp, pillBorderBrush, pickerShape)
+                .size(36.dp)
+                .expressivePress(closeBtnInteraction, targetScale = 0.88f)
+                .clip(CircleShape)
+                .background(glassTrackBg)
+                .border(0.8.dp, pillBorderBrush, CircleShape)
                 .clickable(
-                  interactionSource = pickerInteraction,
+                  interactionSource = closeBtnInteraction,
                   indication = LocalIndication.current,
-                  enabled = !isUploading
-                ) {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  TemporaryContentPickerBridge.pickMedia?.invoke(selectedMediaType) { path ->
-                    selectedFilePath = path
-                  }
-                }
+                  enabled = !isUploading,
+                  onClick = requestDismiss
+                ),
+              contentAlignment = Alignment.Center
             ) {
-              Row(
+              Icon(
+                painter = rememberVectorPainter(Icons.Default.Close),
+                contentDescription = "Close",
+                tint = MaterialTheme.colors.onSurface.copy(alpha = 0.85f),
+                modifier = Modifier.size(17.dp)
+              )
+            }
+          }
+
+          Spacer(Modifier.height(16.dp))
+
+          // Стеклянный сегментный переключатель Photo / Video
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(20.dp))
+              .background(glassTrackBg)
+              .border(0.8.dp, pillBorderBrush, RoundedCornerShape(20.dp))
+              .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            TemporaryMediaType.values().forEach { type ->
+              val isSelected = selectedMediaType == type
+              val interactionSource = remember { MutableInteractionSource() }
+              val chipBg by animateColorAsState(
+                targetValue = if (isSelected) primary.copy(alpha = 0.88f) else Color.Transparent,
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f)
+              )
+              val chipShape = RoundedCornerShape(16.dp)
+
+              Box(
                 modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(vertical = 16.dp, horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
+                  .weight(1f)
+                  .expressivePress(interactionSource, targetScale = 0.94f)
+                  .clip(chipShape)
+                  .background(chipBg)
+                  .then(
+                    if (isSelected) {
+                      Modifier.border(0.75.dp, Color.White.copy(alpha = 0.48f), chipShape)
+                    } else {
+                      Modifier
+                    }
+                  )
+                  .clickable(
+                    interactionSource = interactionSource,
+                    indication = LocalIndication.current,
+                    enabled = !isUploading
+                  ) {
+                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                    backdropState?.pushMotionDelta(65f)
+                    selectedMediaType = type
+                    selectedFilePath = null
+                  }
               ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                  horizontalArrangement = Arrangement.Center,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Icon(
+                    painter = rememberVectorPainter(
+                      if (type == TemporaryMediaType.PHOTO) Icons.Default.Image else Icons.Default.Videocam
+                    ),
+                    contentDescription = null,
+                    tint = if (isSelected) MaterialTheme.colors.onPrimary else primary,
+                    modifier = Modifier.size(18.dp)
+                  )
+                  Spacer(Modifier.width(7.dp))
+                  Text(
+                    text = if (type == TemporaryMediaType.PHOTO) "Photo" else "Video",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isSelected) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface
+                  )
+                }
+              }
+            }
+          }
+
+          Spacer(Modifier.height(12.dp))
+
+          // Стеклянная карточка выбора медиа (с превью-миниатюрой, если файл выбран)
+          val pickerInteraction = remember { MutableInteractionSource() }
+          val pickerShape = RoundedCornerShape(22.dp)
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .expressivePress(pickerInteraction, targetScale = 0.96f)
+              .clip(pickerShape)
+              .background(
+                if (selectedFilePath != null) primary.copy(alpha = if (isLight) 0.16f else 0.24f)
+                else glassTrackBg
+              )
+              .border(1.dp, pillBorderBrush, pickerShape)
+              .clickable(
+                interactionSource = pickerInteraction,
+                indication = LocalIndication.current,
+                enabled = !isUploading
+              ) {
+                RichHaptics.perform(HapticPattern.CLICK)
+                backdropState?.pushMotionDelta(-55f)
+                TemporaryContentPickerBridge.pickMedia?.invoke(selectedMediaType) { path ->
+                  selectedFilePath = path
+                }
+              }
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 14.dp, horizontal = 16.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.Center
+            ) {
+              if (previewBitmap != null) {
+                Image(
+                  bitmap = previewBitmap,
+                  contentDescription = null,
+                  contentScale = ContentScale.Crop,
+                  modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .border(1.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                )
+                Spacer(Modifier.width(12.dp))
+              } else {
                 Icon(
                   painter = rememberVectorPainter(
                     when {
@@ -772,190 +852,227 @@ private fun AddTemporaryContentDialog(
                   modifier = Modifier.size(22.dp)
                 )
                 Spacer(Modifier.width(10.dp))
-                Text(
-                  text = if (selectedFilePath != null) {
-                    val kb = try { File(selectedFilePath!!).length() / 1024 } catch (e: Exception) { 0 }
-                    "Media selected ($kb KB)"
-                  } else {
-                    "Tap to choose ${if (selectedMediaType == TemporaryMediaType.PHOTO) "Photo" else "Video"}"
-                  },
-                  fontSize = 14.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = primary
-                )
               }
+              Text(
+                text = if (selectedFilePath != null) {
+                  val kb = try { File(selectedFilePath!!).length() / 1024 } catch (e: Exception) { 0 }
+                  "Media selected ($kb KB)"
+                } else {
+                  "Tap to choose ${if (selectedMediaType == TemporaryMediaType.PHOTO) "Photo" else "Video"}"
+                },
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = primary
+              )
             }
+          }
 
-            Spacer(Modifier.height(16.dp))
+          Spacer(Modifier.height(16.dp))
 
-            // SHARE WITH
-            Text(
-              text = "SHARE WITH",
-              fontSize = 11.sp,
-              fontWeight = FontWeight.Bold,
-              letterSpacing = 1.sp,
-              color = primary
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-              TemporaryAudience.values().forEach { aud ->
-                LiquidChoiceChip(
-                  text = aud.label,
-                  selected = selectedAudience == aud,
-                  enabled = !isUploading,
-                  borderBrush = pillBorderBrush,
-                  modifier = Modifier.weight(1f),
-                  onClick = {
-                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                    backdropState?.pushMotionDelta(35f)
-                    selectedAudience = aud
-                  }
-                )
-              }
-            }
-
-            Spacer(Modifier.height(16.dp))
-
-            // REACTIONS
-            Text(
-              text = "REACTIONS",
-              fontSize = 11.sp,
-              fontWeight = FontWeight.Bold,
-              letterSpacing = 1.sp,
-              color = primary
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-              listOf(true to "Allows Reactions", false to "Restrict Reactions").forEach { (allowed, label) ->
-                LiquidChoiceChip(
-                  text = label,
-                  selected = allowReactions == allowed,
-                  enabled = !isUploading,
-                  borderBrush = pillBorderBrush,
-                  modifier = Modifier.weight(1f),
-                  onClick = {
-                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                    backdropState?.pushMotionDelta(35f)
-                    allowReactions = allowed
-                  }
-                )
-              }
-            }
-
-            Spacer(Modifier.height(16.dp))
-
-            // AUTO-DELETE AFTER
-            Text(
-              text = "AUTO-DELETE AFTER",
-              fontSize = 11.sp,
-              fontWeight = FontWeight.Bold,
-              letterSpacing = 1.sp,
-              color = primary
-            )
-            Spacer(Modifier.height(8.dp))
-
-            val durations = TemporaryDuration.values().toList()
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              durations.chunked(3).forEach { rowItems ->
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  rowItems.forEach { duration ->
-                    LiquidChoiceChip(
-                      text = duration.label,
-                      selected = selectedDuration == duration,
-                      enabled = !isUploading,
-                      borderBrush = pillBorderBrush,
-                      modifier = Modifier.weight(1f),
-                      onClick = {
-                        RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                        backdropState?.pushMotionDelta(35f)
-                        selectedDuration = duration
-                      }
-                    )
-                  }
-                  repeat(3 - rowItems.size) {
-                    Spacer(modifier = Modifier.weight(1f))
-                  }
+          // SHARE WITH
+          Text(
+            text = "SHARE WITH",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+            color = primary
+          )
+          Spacer(Modifier.height(8.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            TemporaryAudience.values().forEach { aud ->
+              LiquidChoiceChip(
+                text = aud.label,
+                selected = selectedAudience == aud,
+                enabled = !isUploading,
+                glassBg = glassTrackBg,
+                borderBrush = pillBorderBrush,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  backdropState?.pushMotionDelta(45f)
+                  selectedAudience = aud
                 }
-              }
+              )
             }
+          }
 
-            Spacer(Modifier.height(14.dp))
+          Spacer(Modifier.height(14.dp))
 
-            val captionShape = RoundedCornerShape(16.dp)
-            TextField(
-              value = caption,
-              onValueChange = { if (it.length <= 140) caption = it },
-              placeholder = { Text("Add a caption (optional)...", fontSize = 13.5.sp) },
-              singleLine = true,
-              enabled = !isUploading,
-              colors = TextFieldDefaults.textFieldColors(
-                textColor = MaterialTheme.colors.onSurface,
-                placeholderColor = MaterialTheme.colors.onSurface.copy(alpha = 0.62f),
-                backgroundColor = primary.copy(alpha = if (isLight) 0.10f else 0.16f),
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent,
-                disabledIndicatorColor = Color.Transparent,
-                cursorColor = primary
-              ),
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(captionShape)
-                .border(0.85.dp, pillBorderBrush, captionShape)
-            )
+          // REACTIONS
+          Text(
+            text = "REACTIONS",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+            color = primary
+          )
+          Spacer(Modifier.height(8.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            listOf(true to "Allows Reactions", false to "Restrict Reactions").forEach { (allowed, label) ->
+              LiquidChoiceChip(
+                text = label,
+                selected = allowReactions == allowed,
+                enabled = !isUploading,
+                glassBg = glassTrackBg,
+                borderBrush = pillBorderBrush,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  backdropState?.pushMotionDelta(45f)
+                  allowReactions = allowed
+                }
+              )
+            }
+          }
 
-            Spacer(Modifier.height(20.dp))
+          Spacer(Modifier.height(14.dp))
 
-            if (isUploading) {
-              Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-              ) {
-                ExpressiveWavyRecordingBar(
-                  isActive = true,
-                  progress = (uploadProgress.toFloat() / 100f).coerceIn(0.06f, 1f),
-                  color = primary,
-                  trackColor = primary.copy(alpha = 0.24f),
-                  wavelength = 22.dp,
-                  amplitude = 3.5.dp,
-                  strokeWidth = 3.4.dp
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                  text = "$uploadStatus ($uploadProgress%)",
-                  fontSize = 13.5.sp,
-                  fontWeight = FontWeight.Bold,
-                  color = primary
-                )
-              }
-            } else {
-              val cancelInteraction = remember { MutableInteractionSource() }
-              val publishInteraction = remember { MutableInteractionSource() }
+          // AUTO-DELETE AFTER
+          Text(
+            text = "AUTO-DELETE AFTER",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+            color = primary
+          )
+          Spacer(Modifier.height(8.dp))
+
+          val durations = TemporaryDuration.values().toList()
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            durations.chunked(3).forEach { rowItems ->
               Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
               ) {
-                TextButton(
-                  onClick = requestDismiss,
-                  interactionSource = cancelInteraction,
-                  modifier = Modifier.expressivePress(cancelInteraction, targetScale = 0.93f),
-                  shape = CircleShape
-                ) {
-                  Text("Cancel", color = primary, fontWeight = FontWeight.SemiBold)
+                rowItems.forEach { duration ->
+                  LiquidChoiceChip(
+                    text = duration.label,
+                    selected = selectedDuration == duration,
+                    enabled = !isUploading,
+                    glassBg = glassTrackBg,
+                    borderBrush = pillBorderBrush,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                      RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                      backdropState?.pushMotionDelta(45f)
+                      selectedDuration = duration
+                    }
+                  )
                 }
-                Spacer(Modifier.width(8.dp))
-                Button(
-                  onClick = {
-                    val rawPath = selectedFilePath ?: return@Button
+                repeat(3 - rowItems.size) {
+                  Spacer(modifier = Modifier.weight(1f))
+                }
+              }
+            }
+          }
+
+          Spacer(Modifier.height(14.dp))
+
+          // Стеклянное поле подписи
+          val captionShape = RoundedCornerShape(18.dp)
+          TextField(
+            value = caption,
+            onValueChange = { if (it.length <= 140) caption = it },
+            placeholder = { Text("Add a caption (optional)...", fontSize = 13.5.sp) },
+            singleLine = true,
+            enabled = !isUploading,
+            colors = TextFieldDefaults.textFieldColors(
+              textColor = MaterialTheme.colors.onSurface,
+              placeholderColor = MaterialTheme.colors.onSurface.copy(alpha = 0.60f),
+              backgroundColor = glassTrackBg,
+              focusedIndicatorColor = Color.Transparent,
+              unfocusedIndicatorColor = Color.Transparent,
+              disabledIndicatorColor = Color.Transparent,
+              cursorColor = primary
+            ),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(captionShape)
+              .border(0.85.dp, pillBorderBrush, captionShape)
+          )
+
+          Spacer(Modifier.height(18.dp))
+
+          if (isUploading) {
+            Column(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+              ExpressiveWavyRecordingBar(
+                isActive = true,
+                progress = (uploadProgress.toFloat() / 100f).coerceIn(0.06f, 1f),
+                color = primary,
+                trackColor = primary.copy(alpha = 0.24f),
+                wavelength = 22.dp,
+                amplitude = 3.5.dp,
+                strokeWidth = 3.4.dp
+              )
+              Spacer(Modifier.height(10.dp))
+              Text(
+                text = "$uploadStatus ($uploadProgress%)",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = primary
+              )
+            }
+          } else {
+            val cancelInteraction = remember { MutableInteractionSource() }
+            val publishInteraction = remember { MutableInteractionSource() }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Box(
+                modifier = Modifier
+                  .weight(1f)
+                  .expressivePress(cancelInteraction, targetScale = 0.94f)
+                  .clip(CircleShape)
+                  .background(glassTrackBg)
+                  .border(0.8.dp, pillBorderBrush, CircleShape)
+                  .clickable(
+                    interactionSource = cancelInteraction,
+                    indication = LocalIndication.current,
+                    onClick = requestDismiss
+                  )
+                  .padding(vertical = 12.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                Text(
+                  text = "Cancel",
+                  color = MaterialTheme.colors.onSurface,
+                  fontSize = 14.5.sp,
+                  fontWeight = FontWeight.SemiBold
+                )
+              }
+
+              val canPublish = selectedFilePath != null
+              Box(
+                modifier = Modifier
+                  .weight(1.25f)
+                  .expressivePress(publishInteraction, targetScale = 0.94f)
+                  .clip(CircleShape)
+                  .background(
+                    if (canPublish) primary.copy(alpha = 0.90f)
+                    else primary.copy(alpha = 0.28f)
+                  )
+                  .border(
+                    width = 0.85.dp,
+                    color = Color.White.copy(alpha = if (canPublish) 0.45f else 0.16f),
+                    shape = CircleShape
+                  )
+                  .clickable(
+                    interactionSource = publishInteraction,
+                    indication = LocalIndication.current,
+                    enabled = canPublish
+                  ) {
+                    val rawPath = selectedFilePath ?: return@clickable
                     RichHaptics.perform(HapticPattern.CLICK)
 
                     val newItem = TemporaryContentManager.addContentFromFilePath(
@@ -965,7 +1082,7 @@ private fun AddTemporaryContentDialog(
                       caption = caption.trim(),
                       audience = selectedAudience,
                       allowReactions = allowReactions
-                    ) ?: return@Button
+                    ) ?: return@clickable
 
                     isUploading = true
                     coroutineScope.launch {
@@ -980,7 +1097,7 @@ private fun AddTemporaryContentDialog(
 
                       if (success) {
                         RichHaptics.perform(HapticPattern.SUCCESS)
-                        backdropState?.pushMotionDelta(160f)
+                        backdropState?.pushMotionDelta(180f)
                         revealAnim.animateTo(
                           targetValue = 0f,
                           animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
@@ -993,21 +1110,16 @@ private fun AddTemporaryContentDialog(
                         isUploading = false
                       }
                     }
-                  },
-                  enabled = selectedFilePath != null,
-                  interactionSource = publishInteraction,
-                  modifier = Modifier
-                    .expressivePress(publishInteraction, targetScale = 0.93f)
-                    .border(0.75.dp, Color.White.copy(alpha = 0.40f), CircleShape),
-                  shape = CircleShape,
-                  colors = ButtonDefaults.buttonColors(
-                    backgroundColor = primary.copy(alpha = 0.90f),
-                    contentColor = MaterialTheme.colors.onPrimary
-                  ),
-                  elevation = ButtonDefaults.elevation(0.dp, 0.dp)
-                ) {
-                  Text("Publish", fontWeight = FontWeight.Bold)
-                }
+                  }
+                  .padding(vertical = 12.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                Text(
+                  text = "Publish",
+                  color = if (canPublish) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface.copy(alpha = 0.45f),
+                  fontSize = 14.5.sp,
+                  fontWeight = FontWeight.Bold
+                )
               }
             }
           }
@@ -1022,19 +1134,15 @@ private fun LiquidChoiceChip(
   text: String,
   selected: Boolean,
   enabled: Boolean,
+  glassBg: Color,
   borderBrush: Brush,
   modifier: Modifier = Modifier,
   onClick: () -> Unit
 ) {
   val primary = MaterialTheme.colors.primary
-  val isLight = MaterialTheme.colors.isLight
   val interactionSource = remember { MutableInteractionSource() }
   val bgColor by animateColorAsState(
-    targetValue = if (selected) {
-      primary.copy(alpha = 0.88f)
-    } else {
-      primary.copy(alpha = if (isLight) 0.12f else 0.18f)
-    },
+    targetValue = if (selected) primary.copy(alpha = 0.88f) else glassBg,
     animationSpec = spring(dampingRatio = 0.85f, stiffness = 450f)
   )
   val textColor by animateColorAsState(
@@ -1049,7 +1157,7 @@ private fun LiquidChoiceChip(
       .background(bgColor)
       .border(
         width = 0.75.dp,
-        brush = if (selected) Brush.linearGradient(listOf(Color.White.copy(alpha = 0.50f), primary)) else borderBrush,
+        brush = if (selected) Brush.linearGradient(listOf(Color.White.copy(alpha = 0.52f), primary)) else borderBrush,
         shape = CircleShape
       )
       .clickable(
@@ -1141,7 +1249,6 @@ fun TemporaryContentStoryViewer(
         val mediaFile = remember(currentItem.filePath) { File(currentItem.filePath) }
         val isFileReady = mediaFile.exists() && mediaFile.length() > 1000L
 
-        // 1. Медиа-контент (захватываем в буфер для преломления жидкостью)
         Box(Modifier.fillMaxSize().captureChatBackdrop(storyBackdropState)) {
           if (currentItem.mediaType == TemporaryMediaType.VIDEO) {
             val videoPlayer = LocalStoryVideoPlayer.current
@@ -1164,7 +1271,6 @@ fun TemporaryContentStoryViewer(
           }
         }
 
-        // Лёгкие градиенты сверху и снизу для контрастности стеклянных элементов на светлых фото
         Box(
           modifier = Modifier
             .fillMaxWidth()
@@ -1188,7 +1294,6 @@ fun TemporaryContentStoryViewer(
             )
         )
 
-        // 2. Верхняя панель со статусом и M3 Expressive индикаторами прогресса
         Column(
           modifier = Modifier
             .fillMaxWidth()
@@ -1228,7 +1333,6 @@ fun TemporaryContentStoryViewer(
 
           Spacer(Modifier.height(12.dp))
 
-          // Информация об авторе и кнопки
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1303,7 +1407,6 @@ fun TemporaryContentStoryViewer(
           }
         }
 
-        // 3. Нижний оверлей: подпись + Public Reactions
         Column(
           modifier = Modifier
             .fillMaxWidth()
@@ -1362,7 +1465,7 @@ fun TemporaryContentStoryViewer(
                 contentColor = Color.White,
                 modifier = Modifier
                   .pointerInput(Unit) {
-                    detectTapGestures { /* перехватываем клики внутри панели */ }
+                    detectTapGestures { }
                   }
               ) {
                 LazyRow(
@@ -1515,7 +1618,7 @@ fun TemporaryContentStoryViewer(
 }
 
 // =====================================================================
-// 5. ГЛАВНЫЙ ЭКРАН ВСЕХ ИСТОРИЙ — LIQUID SETTINGS CARDS + ОТРАЖАЮЩИЕ ОБОДКИ
+// 5. ГЛАВНЫЙ ЭКРАН ВСЕХ ИСТОРИЙ — LIQUID SETTINGS CARDS + ОВЕРЛЕЙ В ТОМ ЖЕ ОКНЕ
 // =====================================================================
 @Composable
 fun AllStoriesFeedView(close: () -> Unit) {
@@ -1570,321 +1673,333 @@ fun AllStoriesFeedView(close: () -> Unit) {
     }
   }
 
-  ModalView(close = close, cardScreen = true) {
-    ColumnWithScrollBar {
-      // Заголовок + стеклянная кнопка обновления
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 18.dp, vertical = 14.dp)
-      ) {
-        Text(
-          text = "Temporary Content",
-          style = MaterialTheme.typography.h1,
-          fontWeight = FontWeight.Bold,
-          color = MaterialTheme.colors.onSurface
-        )
+  val feedBackdropState = rememberChatBackdropState()
 
-        Spacer(Modifier.height(10.dp))
-
-        val reloadInteraction = remember { MutableInteractionSource() }
-        LiquidSettingsCard(
-          modifier = Modifier
-            .wrapContentWidth()
-            .expressivePress(reloadInteraction, targetScale = 0.93f),
-          cornerRadius = 20.dp,
-          rimWidth = 6.dp,
-          backgroundColor = lerp(cardBg, primary, if (isLight) 0.10f else 0.18f)
-        ) {
-          Row(
+  Box(Modifier.fillMaxSize()) {
+    // Захватываем весь экран ленты, чтобы окно создания мгновенно размывало и искажало его
+    Box(
+      Modifier
+        .fillMaxSize()
+        .captureChatBackdrop(feedBackdropState)
+        .background(MaterialTheme.colors.background)
+    ) {
+      ModalView(close = close, cardScreen = true) {
+        ColumnWithScrollBar {
+          Column(
             modifier = Modifier
-              .clickable(
-                interactionSource = reloadInteraction,
-                indication = LocalIndication.current,
-                enabled = !isReloading
-              ) {
-                isReloading = true
-                RichHaptics.perform(HapticPattern.CLICK)
-                scope.launch {
-                  TemporaryContentManager.reload()
-                  StorySyncManager.syncAllStoriesNow(chatModel)
-                  delay(600L)
-                  isReloading = false
-                  RichHaptics.perform(HapticPattern.SUCCESS)
-                }
-              }
-              .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+              .fillMaxWidth()
+              .padding(horizontal = 18.dp, vertical = 14.dp)
           ) {
-            if (isReloading) {
-              CircularProgressIndicator(
-                color = primary,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(16.dp)
-              )
-            } else {
-              Icon(
-                imageVector = Icons.Default.Refresh,
-                contentDescription = "Reload",
-                tint = primary,
-                modifier = Modifier.size(16.dp)
-              )
-            }
-            Spacer(Modifier.width(7.dp))
             Text(
-              text = if (isReloading) "Updating..." else "Reload",
-              fontSize = 13.5.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = primary
-            )
-          }
-        }
-      }
-
-      // Карточка "My Content" с отражающими ободками
-      val myInteraction = remember { MutableInteractionSource() }
-      val myThumb = remember(myStories.lastOrNull()?.filePath) {
-        myStories.lastOrNull()?.let { loadStoryThumbnailSafe(it.filePath) }
-      }
-      LiquidSettingsCard(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 16.dp, vertical = 6.dp)
-          .expressivePress(myInteraction, targetScale = 0.975f),
-        cornerRadius = 26.dp,
-        rimWidth = 8.5.dp,
-        backgroundColor = cardBg
-      ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clickable(
-              interactionSource = myInteraction,
-              indication = LocalIndication.current
-            ) {
-              RichHaptics.perform(HapticPattern.CLICK)
-              if (myStories.isNotEmpty()) {
-                viewingStories = myStories
-              } else {
-                openAddFromAnchor(rowIconCenter)
-              }
-            }
-            .padding(16.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Box(
-            modifier = Modifier
-              .size(58.dp)
-              .onGloballyPositioned { coords ->
-                rowIconCenter = coords.boundsInWindow().center
-              }
-              .clip(CircleShape)
-              .then(
-                if (myStories.isNotEmpty()) {
-                  Modifier.border(2.5.dp, activeRingBrush, CircleShape).padding(3.5.dp)
-                } else {
-                  Modifier.border(1.5.dp, primary.copy(alpha = 0.35f), CircleShape)
-                }
-              )
-              .clip(CircleShape)
-              .background(if (myStories.isNotEmpty()) Color(0xFF1E1E24) else primary.copy(alpha = 0.14f)),
-            contentAlignment = Alignment.Center
-          ) {
-            if (myThumb != null) {
-              Image(
-                bitmap = myThumb,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-              )
-            } else {
-              Icon(
-                painter = rememberVectorPainter(if (myStories.isNotEmpty()) Icons.Default.PlayArrow else Icons.Default.Add),
-                contentDescription = null,
-                tint = if (myStories.isNotEmpty()) Color.White else primary,
-                modifier = Modifier.size(24.dp)
-              )
-            }
-          }
-          Spacer(Modifier.width(16.dp))
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "My Content",
-              fontSize = 17.sp,
+              text = "Temporary Content",
+              style = MaterialTheme.typography.h1,
               fontWeight = FontWeight.Bold,
               color = MaterialTheme.colors.onSurface
             )
-            Spacer(Modifier.height(2.dp))
-            Text(
-              text = if (myStories.isNotEmpty()) "${myStories.size} active • Tap to view" else "Tap to add photo or video",
-              fontSize = 13.sp,
-              color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
-            )
-          }
-          if (myStories.isNotEmpty()) {
-            val plusInteraction = remember { MutableInteractionSource() }
-            Box(
+
+            Spacer(Modifier.height(10.dp))
+
+            val reloadInteraction = remember { MutableInteractionSource() }
+            LiquidSettingsCard(
               modifier = Modifier
-                .size(40.dp)
-                .onGloballyPositioned { coords ->
-                  plusBtnCenter = coords.boundsInWindow().center
-                }
-                .expressivePress(plusInteraction, targetScale = 0.88f)
-                .clip(CircleShape)
-                .background(primary.copy(alpha = if (isLight) 0.14f else 0.22f))
-                .border(0.75.dp, primary.copy(alpha = 0.30f), CircleShape)
-                .clickable(
-                  interactionSource = plusInteraction,
-                  indication = LocalIndication.current,
-                  onClick = { openAddFromAnchor(plusBtnCenter) }
-                ),
-              contentAlignment = Alignment.Center
+                .wrapContentWidth()
+                .expressivePress(reloadInteraction, targetScale = 0.93f),
+              cornerRadius = 20.dp,
+              rimWidth = 6.dp,
+              backgroundColor = lerp(cardBg, primary, if (isLight) 0.10f else 0.18f)
             ) {
-              Icon(rememberVectorPainter(Icons.Default.Add), null, tint = primary, modifier = Modifier.size(20.dp))
+              Row(
+                modifier = Modifier
+                  .clickable(
+                    interactionSource = reloadInteraction,
+                    indication = LocalIndication.current,
+                    enabled = !isReloading
+                  ) {
+                    isReloading = true
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    scope.launch {
+                      TemporaryContentManager.reload()
+                      StorySyncManager.syncAllStoriesNow(chatModel)
+                      delay(600L)
+                      isReloading = false
+                      RichHaptics.perform(HapticPattern.SUCCESS)
+                    }
+                  }
+                  .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                if (isReloading) {
+                  CircularProgressIndicator(
+                    color = primary,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp)
+                  )
+                } else {
+                  Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Reload",
+                    tint = primary,
+                    modifier = Modifier.size(16.dp)
+                  )
+                }
+                Spacer(Modifier.width(7.dp))
+                Text(
+                  text = if (isReloading) "Updating..." else "Reload",
+                  fontSize = 13.5.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  color = primary
+                )
+              }
             }
           }
-        }
-      }
 
-      Spacer(Modifier.height(14.dp))
-
-      Text(
-        text = "RECENT UPDATES",
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = 1.sp,
-        color = primary,
-        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-      )
-
-      if (contactStories.isEmpty()) {
-        LiquidSettingsCard(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-          cornerRadius = 24.dp,
-          rimWidth = 8.dp,
-          backgroundColor = cardBg
-        ) {
-          Box(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(24.dp),
-            contentAlignment = Alignment.Center
-          ) {
-            Text(
-              text = "No updates from contacts yet",
-              color = MaterialTheme.colors.secondary,
-              fontSize = 14.sp
-            )
+          val myInteraction = remember { MutableInteractionSource() }
+          val myThumb = remember(myStories.lastOrNull()?.filePath) {
+            myStories.lastOrNull()?.let { loadStoryThumbnailSafe(it.filePath) }
           }
-        }
-      } else {
-        contactStories.forEach { userStories ->
-          val authorName = userStories.first().authorDisplayName ?: "Contact"
-          val latestStory = userStories.last()
-          val thumbBitmap = remember(latestStory.filePath) {
-            loadStoryThumbnailSafe(latestStory.filePath)
-          }
-          val rowInteraction = remember { MutableInteractionSource() }
-
           LiquidSettingsCard(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(horizontal = 16.dp, vertical = 5.dp)
-              .expressivePress(rowInteraction, targetScale = 0.975f),
-            cornerRadius = 24.dp,
-            rimWidth = 8.dp,
+              .padding(horizontal = 16.dp, vertical = 6.dp)
+              .expressivePress(myInteraction, targetScale = 0.975f),
+            cornerRadius = 26.dp,
+            rimWidth = 8.5.dp,
             backgroundColor = cardBg
           ) {
             Row(
               modifier = Modifier
                 .fillMaxWidth()
                 .clickable(
-                  interactionSource = rowInteraction,
+                  interactionSource = myInteraction,
                   indication = LocalIndication.current
                 ) {
                   RichHaptics.perform(HapticPattern.CLICK)
-                  viewingStories = userStories
+                  if (myStories.isNotEmpty()) {
+                    viewingStories = myStories
+                  } else {
+                    openAddFromAnchor(rowIconCenter)
+                  }
                 }
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(16.dp),
               verticalAlignment = Alignment.CenterVertically
             ) {
               Box(
                 modifier = Modifier
-                  .size(56.dp)
+                  .size(58.dp)
+                  .onGloballyPositioned { coords ->
+                    rowIconCenter = coords.boundsInWindow().center
+                  }
                   .clip(CircleShape)
-                  .border(2.5.dp, activeRingBrush, CircleShape)
-                  .padding(3.5.dp)
+                  .then(
+                    if (myStories.isNotEmpty()) {
+                      Modifier.border(2.5.dp, activeRingBrush, CircleShape).padding(3.5.dp)
+                    } else {
+                      Modifier.border(1.5.dp, primary.copy(alpha = 0.35f), CircleShape)
+                    }
+                  )
                   .clip(CircleShape)
-                  .background(Color(0xFF1E1E24)),
+                  .background(if (myStories.isNotEmpty()) Color(0xFF1E1E24) else primary.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
               ) {
-                if (thumbBitmap != null) {
+                if (myThumb != null) {
                   Image(
-                    bitmap = thumbBitmap,
+                    bitmap = myThumb,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                   )
                 } else {
                   Icon(
-                    painter = rememberVectorPainter(Icons.Default.Person),
+                    painter = rememberVectorPainter(if (myStories.isNotEmpty()) Icons.Default.PlayArrow else Icons.Default.Add),
                     contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.75f),
-                    modifier = Modifier.size(28.dp)
+                    tint = if (myStories.isNotEmpty()) Color.White else primary,
+                    modifier = Modifier.size(24.dp)
                   )
                 }
               }
-              Spacer(Modifier.width(14.dp))
+              Spacer(Modifier.width(16.dp))
               Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  text = authorName,
-                  fontSize = 16.5.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = MaterialTheme.colors.onSurface,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
+                  text = "My Content",
+                  fontSize = 17.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colors.onSurface
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                  text = "${userStories.size} active • expires in ${userStories.first().remainingTimeText(nowMillis)}",
+                  text = if (myStories.isNotEmpty()) "${myStories.size} active • Tap to view" else "Tap to add photo or video",
                   fontSize = 13.sp,
                   color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
                 )
               }
-              Box(
-                modifier = Modifier
-                  .clip(CircleShape)
-                  .background(primary.copy(alpha = if (isLight) 0.12f else 0.20f))
-                  .padding(horizontal = 10.dp, vertical = 5.dp)
-              ) {
-                Text(
-                  text = userStories.first().remainingTimeText(nowMillis),
-                  fontSize = 11.5.sp,
-                  fontWeight = FontWeight.Bold,
-                  fontFamily = FontFamily.Monospace,
-                  color = primary
-                )
+              if (myStories.isNotEmpty()) {
+                val plusInteraction = remember { MutableInteractionSource() }
+                Box(
+                  modifier = Modifier
+                    .size(40.dp)
+                    .onGloballyPositioned { coords ->
+                      plusBtnCenter = coords.boundsInWindow().center
+                    }
+                    .expressivePress(plusInteraction, targetScale = 0.88f)
+                    .clip(CircleShape)
+                    .background(primary.copy(alpha = if (isLight) 0.14f else 0.22f))
+                    .border(0.75.dp, primary.copy(alpha = 0.30f), CircleShape)
+                    .clickable(
+                      interactionSource = plusInteraction,
+                      indication = LocalIndication.current,
+                      onClick = { openAddFromAnchor(plusBtnCenter) }
+                    ),
+                  contentAlignment = Alignment.Center
+                ) {
+                  Icon(rememberVectorPainter(Icons.Default.Add), null, tint = primary, modifier = Modifier.size(20.dp))
+                }
               }
             }
           }
+
+          Spacer(Modifier.height(14.dp))
+
+          Text(
+            text = "RECENT UPDATES",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+            color = primary,
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+          )
+
+          if (contactStories.isEmpty()) {
+            LiquidSettingsCard(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+              cornerRadius = 24.dp,
+              rimWidth = 8.dp,
+              backgroundColor = cardBg
+            ) {
+              Box(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(24.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                Text(
+                  text = "No updates from contacts yet",
+                  color = MaterialTheme.colors.secondary,
+                  fontSize = 14.sp
+                )
+              }
+            }
+          } else {
+            contactStories.forEach { userStories ->
+              val authorName = userStories.first().authorDisplayName ?: "Contact"
+              val latestStory = userStories.last()
+              val thumbBitmap = remember(latestStory.filePath) {
+                loadStoryThumbnailSafe(latestStory.filePath)
+              }
+              val rowInteraction = remember { MutableInteractionSource() }
+
+              LiquidSettingsCard(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 16.dp, vertical = 5.dp)
+                  .expressivePress(rowInteraction, targetScale = 0.975f),
+                cornerRadius = 24.dp,
+                rimWidth = 8.dp,
+                backgroundColor = cardBg
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                      interactionSource = rowInteraction,
+                      indication = LocalIndication.current
+                    ) {
+                      RichHaptics.perform(HapticPattern.CLICK)
+                      viewingStories = userStories
+                    }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Box(
+                    modifier = Modifier
+                      .size(56.dp)
+                      .clip(CircleShape)
+                      .border(2.5.dp, activeRingBrush, CircleShape)
+                      .padding(3.5.dp)
+                      .clip(CircleShape)
+                      .background(Color(0xFF1E1E24)),
+                    contentAlignment = Alignment.Center
+                  ) {
+                    if (thumbBitmap != null) {
+                      Image(
+                        bitmap = thumbBitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                      )
+                    } else {
+                      Icon(
+                        painter = rememberVectorPainter(Icons.Default.Person),
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.75f),
+                        modifier = Modifier.size(28.dp)
+                      )
+                    }
+                  }
+                  Spacer(Modifier.width(14.dp))
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = authorName,
+                      fontSize = 16.5.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      color = MaterialTheme.colors.onSurface,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                      text = "${userStories.size} active • expires in ${userStories.first().remainingTimeText(nowMillis)}",
+                      fontSize = 13.sp,
+                      color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
+                    )
+                  }
+                  Box(
+                    modifier = Modifier
+                      .clip(CircleShape)
+                      .background(primary.copy(alpha = if (isLight) 0.12f else 0.20f))
+                      .padding(horizontal = 10.dp, vertical = 5.dp)
+                  ) {
+                    Text(
+                      text = userStories.first().remainingTimeText(nowMillis),
+                      fontSize = 11.5.sp,
+                      fontWeight = FontWeight.Bold,
+                      fontFamily = FontFamily.Monospace,
+                      color = primary
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          Spacer(Modifier.navigationBarsPadding().height(90.dp))
         }
       }
-
-      Spacer(Modifier.navigationBarsPadding().height(90.dp))
     }
-  }
 
-  if (showAddDialog) {
-    AddTemporaryContentDialog(
-      anchorInWindow = addAnchorInWindow,
-      onDismiss = { showAddDialog = false },
-      onPublished = {
-        showAddDialog = false
-        nowMillis = System.currentTimeMillis()
+    if (showAddDialog) {
+      CompositionLocalProvider(LocalChatBackdrop provides feedBackdropState) {
+        AddTemporaryContentOverlay(
+          anchorInWindow = addAnchorInWindow,
+          onDismiss = { showAddDialog = false },
+          onPublished = {
+            showAddDialog = false
+            nowMillis = System.currentTimeMillis()
+          }
+        )
       }
-    )
+    }
   }
 
   viewingStories?.let { storiesToView ->
