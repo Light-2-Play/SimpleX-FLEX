@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -48,7 +49,6 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import androidx.compose.ui.draw.clipToBounds
 
 expect class WaterGlassShaderHolder() {
   val supportsRealBlur: Boolean
@@ -329,16 +329,17 @@ fun LiquidGlassSurface(
               null
             }
           }
-         .drawBehind {
-              val layer = backdrop.layer
-              if (layer.size.width > 0 && layer.size.height > 0) {
-                val dx = (rect.left - bleedXPx) - backdrop.rootOffsetInWindow.x
-                val dy = (rect.top - bleedYPx) - backdrop.rootOffsetInWindow.y
-                translate(left = -dx, top = -dy) {
-                  drawLayer(layer)
-                }
+          .drawBehind {
+            drawRect(backdropBaseFill)
+            val layer = backdropState.layer
+            if (layer.size.width > 0 && layer.size.height > 0) {
+              val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
+              val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
+              translate(left = -dx, top = -dy) {
+                drawLayer(layer)
               }
             }
+          }
       )
     }
 
@@ -361,7 +362,6 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
-  val backdropBaseFill = if (tintColor != null && tintColor.luminance() < 0.15f) Color(0xFF0A141C) else MaterialTheme.colors.background
 
   if (appPlatform.isAndroid) {
     BackHandler(onBack = { hostState.dismissCurrent() })
@@ -615,9 +615,9 @@ fun rememberLiquidSettingsState(
 ): LiquidSettingsState = remember(backdrop) { LiquidSettingsState(backdrop) }
 
 /**
- * Обёртка для экрана настроек:
- * 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
- * 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
+- Обёртка для экрана настроек:
+- 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
+- 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
  */
 @Composable
 fun LiquidSettingsHost(
@@ -646,8 +646,8 @@ fun LiquidSettingsHost(
 }
 
 /**
- * Карточка раздела настроек с динамическими цветами Material Design
- * и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
+- Карточка раздела настроек с динамическими цветами Material Design
+- и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
  */
 @Composable
 fun LiquidSettingsCard(
@@ -744,8 +744,8 @@ fun LiquidSettingsCard(
 }
 
 /**
- * Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
- * зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
+- Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
+- зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
  */
 @Composable
 fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
@@ -824,7 +824,7 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
                 null
               }
             }
-           .drawBehind {
+            .drawBehind {
               val layer = backdrop.layer
               if (layer.size.width > 0 && layer.size.height > 0) {
                 val dx = (rect.left - bleedXPx) - backdrop.rootOffsetInWindow.x
