@@ -337,13 +337,34 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
   val listState = rememberLazyListState(lazyListState.first, lazyListState.second)
  val chatListBackdropState = rememberChatBackdropState()
   val chatListSettingsState = rememberLiquidSettingsState(chatListBackdropState)
+  val userPickerBackdropState = rememberChatBackdropState()
   val liquidMenuHostState = rememberLiquidMenuHostState()
+
+  val pickerStateValue by userPickerState.collectAsState()
+  val pickerVisible = pickerStateValue.isVisible()
+  var captureUserPickerBackdrop by remember { mutableStateOf(pickerVisible) }
+  LaunchedEffect(pickerVisible) {
+    if (pickerVisible) {
+      captureUserPickerBackdrop = true
+    } else {
+      delay(400L)
+      captureUserPickerBackdrop = false
+    }
+  }
+
   CompositionLocalProvider(
     LocalChatBackdrop provides chatListBackdropState,
     LocalLiquidSettings provides chatListSettingsState,
     LocalLiquidMenuHost provides liquidMenuHostState
   ) {
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
+    // Захватываем ВЕСЬ главный экран (чаты + ободки + поиск + теги + тулбар + FAB)
+    // только пока открыта или закрывается шторка профиля
+    Box(
+      Modifier
+        .fillMaxSize()
+        .captureChatBackdrop(if (captureUserPickerBackdrop) userPickerBackdropState else null)
+        .background(MaterialTheme.colors.background)
+    ) {
       ChatListWithLoadingScreen(searchText, listState)
       if (oneHandUI.value) {
         Column(Modifier.align(Alignment.BottomCenter)) {
@@ -385,12 +406,14 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
         SetNotificationsModeAdditions()
         LaunchedEffect(Unit) { wasAllowedToSetupNotifications.value = true }
       }
-     tryOrShowError("UserPicker", error = {}) {
-        UserPicker(
-          chatModel = chatModel,
-          userPickerState = userPickerState,
-          setPerformLA = AppLock::setPerformLA
-        )
+      CompositionLocalProvider(LocalChatBackdrop provides userPickerBackdropState) {
+        tryOrShowError("UserPicker", error = {}) {
+          UserPicker(
+            chatModel = chatModel,
+            userPickerState = userPickerState,
+            setPerformLA = AppLock::setPerformLA
+          )
+        }
       }
     }
   }
@@ -555,11 +578,11 @@ private fun ConnectBannerCard() {
 private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFieldValue>, listState: LazyListState) {
   val backdropState = LocalChatBackdrop.current
   if (chatModel.chatRunning.value == null) {
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background).captureChatBackdrop(backdropState)) {
+   Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
       Text(stringResource(MR.strings.loading_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
     }
   } else if (shouldShowOnboarding()) {
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background).captureChatBackdrop(backdropState)) {
+   Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
       if (appPlatform.isAndroid) AndroidOnboardingCards()
     }
   } else {
@@ -1318,12 +1341,12 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
   }
 
-  // 1. Захватываемая лента чатов (ободки карточек рисуются поверх через LiquidSettingsRimOverlay)
+  // 1. Захватываемая лента чатов (.captureChatBackdrop строго ДО .background, чтобы зазоры не были прозрачными)
   Box(
     Modifier
       .fillMaxSize()
-      .background(MaterialTheme.colors.background)
       .captureChatBackdrop(backdropState)
+      .background(MaterialTheme.colors.background)
   ) {
     LazyColumnWithScrollBar(
       if (!oneHandUI.value) Modifier.imePadding() else Modifier,
