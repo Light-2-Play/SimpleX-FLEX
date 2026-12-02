@@ -298,13 +298,14 @@ actual class WaterGlassShaderHolder {
         float caustic = clamp(-laplacian * 2.4, 0.0, 1.0) * (0.35 + energy * 0.65);
         float depthShade = 0.94 + 0.08 * clamp(hC * 0.5, 0.0, 1.0);
 
-        float reflScale = mix(0.42, 0.28, isDark);
-        float specScale = mix(0.58, 0.44, isDark);
-        float causticScale = mix(0.15, 0.10, isDark);
+        // Свечение снижено на 25%
+        float reflScale = mix(0.315, 0.21, isDark);
+        float specScale = mix(0.435, 0.33, isDark);
+        float causticScale = mix(0.112, 0.075, isDark);
 
         half3 color = refracted * half(depthShade);
         color = mix(color, envColor, half(fresnel * reflScale));
-        color += half3(1.0, 0.99, 0.97) * half(specSharp * specScale + specBroad * 0.08);
+        color += half3(1.0, 0.99, 0.97) * half(specSharp * specScale + specBroad * 0.06);
         color += half3(0.82, 0.92, 1.0) * half(specRim * specScale * 0.45 + caustic * causticScale);
 
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
@@ -397,14 +398,12 @@ actual class WaterGlassShaderHolder {
         float3 V = float3(0.0, 0.0, 1.0);
         float3 I = float3(0.0, 0.0, -1.0);
 
-        // Оптическая линза по Снеллиусу (IOR = 1.54)
         float3 T = snellRefract(I, N, 1.0 / 1.54);
         float edgeMask = 1.0 - smoothstep(-44.0, -2.0, d);
         float edgeRim = 1.0 - edgeMask;
         float slabDepth = (34.0 + 28.0 * edgeRim + 16.0 * clamp(hC * 0.5, 0.0, 1.2) + energy * 24.0);
         float2 refractShift = (T.xy / max(-T.z, 0.24)) * slabDepth + tilt * (8.0 * edgeRim + 3.0);
 
-        // Хроматическая аберрация снижена на ~40% для более чистого оптического края
         float slope = length(N.xy);
         float2 dispDir = N.xy / max(slope, 0.001);
         float prismStrength = pow(clamp(slope, 0.0, 1.0), 0.76);
@@ -414,7 +413,6 @@ actual class WaterGlassShaderHolder {
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
         float2 baseCoord = fragCoord + refractShift;
 
-        // 7-полосная спектральная призма (баланс белого = 1.00 по каждому каналу)
         half3 s0 = content.eval(clamp(baseCoord + dispAxis * 1.00, float2(0.0), maxCoord)).rgb;
         half3 s1 = content.eval(clamp(baseCoord + dispAxis * 0.66, float2(0.0), maxCoord)).rgb;
         half3 s2 = content.eval(clamp(baseCoord + dispAxis * 0.33, float2(0.0), maxCoord)).rgb;
@@ -442,12 +440,10 @@ actual class WaterGlassShaderHolder {
         half luma = dot(refracted, half3(0.299, 0.587, 0.114));
         refracted = clamp(mix(half3(luma), refracted, half(1.15)), half3(0.0), half3(1.0));
 
-        // Оптический bloom от ярких элементов под стеклом
         half3 bloomAvg = (s0 + s2 + s4 + s6 + f1 + f2) * half(0.1666);
         half bloomLuma = dot(bloomAvg, half3(0.299, 0.587, 0.114));
         half bloomMask = smoothstep(half(0.54), half(0.95), bloomLuma);
 
-        // Отражение Френеля + студийный горизонт с реакцией на наклон телефона
         float3 R = reflect(I, N);
         float ndotv = clamp(N.z, 0.0, 1.0);
         float fresnel = 0.06 + 0.94 * pow(max(1.0 - ndotv, 0.0001), 2.8);
@@ -466,7 +462,6 @@ actual class WaterGlassShaderHolder {
         float3 halfVec2 = normalize(lightDir2 + V);
         float specBack = pow(max(0.0001, dot(N, halfVec2)), 20.0);
 
-        // Двойная каустическая сетка внутри жидкости
         float laplacian = hL + hR + hU + hD - 4.0 * hC;
         float cw1 = sin(fragCoord.x * 0.030 + flowPhase * 1.1 + N.x * 6.5 + tilt.x * 3.0);
         float cw2 = cos(fragCoord.y * 0.026 - flowPhase * 0.85 + N.y * 6.5 + tilt.y * 2.6);
@@ -477,18 +472,19 @@ actual class WaterGlassShaderHolder {
         float outerSpecularEdge = smoothstep(-4.5, -0.4, d) * (1.0 - smoothstep(-0.4, 0.6, d));
         half3 irid = thinFilmIridescence(ndotv, flowPhase * 0.8 + tilt.x * 2.4 + (p.x - p.y) * 0.004);
 
-        float reflScale = mix(0.56, 0.42, isDark);
-        float specScale = mix(0.95, 0.82, isDark);
-        float causticScale = mix(0.28, 0.22, isDark);
-        float iridScale = mix(0.18, 0.15, isDark);
+        // Свечение снижено на 25%
+        float reflScale = mix(0.42, 0.315, isDark);
+        float specScale = mix(0.71, 0.615, isDark);
+        float causticScale = mix(0.21, 0.165, isDark);
+        float iridScale = mix(0.135, 0.112, isDark);
 
         half3 color = refracted;
-        color += bloomAvg * half(bloomMask * mix(0.32, 0.24, isDark));
+        color += bloomAvg * half(bloomMask * mix(0.24, 0.18, isDark));
         color = mix(color, envColor, half(fresnel * reflScale));
         color += irid * half((fresnel * 0.7 + innerRimGlow * 0.9) * iridScale);
-        color += half3(1.0, 0.99, 0.97) * half(specPinpoint * specScale + specMid * 0.16);
+        color += half3(1.0, 0.99, 0.97) * half(specPinpoint * specScale + specMid * 0.12);
         color += half3(0.76, 0.92, 1.0) * half(specBack * specScale * 0.62 + caustic * causticScale);
-        color += mix(half3(1.0), irid, half(0.21)) * half(outerSpecularEdge * mix(0.58, 0.44, isDark));
+        color += mix(half3(1.0), irid, half(0.21)) * half(outerSpecularEdge * mix(0.435, 0.33, isDark));
 
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
@@ -665,15 +661,15 @@ actual class SettingsRimShaderHolder {
 
         half3 tintedRefl = mix(reflected, dynPrimary, half(0.16 + 0.08 * (1.0 - rimT)));
         half3 specColor = mix(half3(1.0, 0.99, 0.98), dynPrimary, half(0.22));
-        half specPower = half(mix(0.55, 0.42, isDark));
+        half specPower = half(mix(0.41, 0.315, isDark));
 
         half3 finalRgb = tintedRefl
           + specColor * half(specTop * specPower + specBottom * specPower * 0.55)
-          + mix(half3(1.0), dynPrimary, half(0.32)) * half(hairline * mix(0.30, 0.22, isDark));
+          + mix(half3(1.0), dynPrimary, half(0.32)) * half(hairline * mix(0.225, 0.165, isDark));
 
         float baseAlpha = mix(0.68, 0.76, isDark);
         float finalAlpha = clamp(
-          rimMask * (0.18 + fresnel * baseAlpha) + hairline * 0.28 + (specTop + specBottom * 0.5) * rimMask * 0.25,
+          rimMask * (0.18 + fresnel * baseAlpha) + hairline * 0.21 + (specTop + specBottom * 0.5) * rimMask * 0.19,
           0.0,
           0.92
         );
@@ -753,7 +749,6 @@ actual class SettingsRimShaderHolder {
         half3 fallbackCol = mix(half3(0.95, 0.94, 0.93), half3(0.09, 0.11, 0.14), half(isDark));
         fallbackCol = mix(fallbackCol, dynPrimary, half(0.22));
 
-        // 9-точечное отражение + сниженная на ~40% хроматическая аберрация на грани
         float spread = 4.0 + (1.0 - rimT) * 5.2 + energy * 3.0;
         float prismShift = 2.6 + rimT * 3.3 + energy * 2.0;
 
@@ -804,16 +799,16 @@ actual class SettingsRimShaderHolder {
 
         half3 tintedRefl = mix(reflected, dynPrimary, half(0.12 + 0.06 * (1.0 - rimT)));
         half3 specColor = mix(half3(1.0, 0.99, 0.98), dynPrimary, half(0.15));
-        half specPower = half(mix(0.95, 0.78, isDark));
+        half specPower = half(mix(0.71, 0.585, isDark));
 
         half3 finalRgb = tintedRefl
-          + rimIrid * half((hairline * 0.25 + rimMask * 0.08) * mix(0.85, 0.75, isDark))
-          + specColor * half(specSharp * specPower + specBroad * 0.18 + specBottom * specPower * 0.58)
-          + mix(half3(1.0), dynPrimary, half(0.24)) * half(hairline * mix(0.45, 0.34, isDark));
+          + rimIrid * half((hairline * 0.19 + rimMask * 0.06) * mix(0.85, 0.75, isDark))
+          + specColor * half(specSharp * specPower + specBroad * 0.135 + specBottom * specPower * 0.58)
+          + mix(half3(1.0), dynPrimary, half(0.24)) * half(hairline * mix(0.34, 0.255, isDark));
 
         float baseAlpha = mix(0.82, 0.88, isDark);
         float finalAlpha = clamp(
-          rimMask * (0.24 + fresnel * baseAlpha) + hairline * 0.40 + (specSharp + specBottom * 0.5) * rimMask * 0.36,
+          rimMask * (0.24 + fresnel * baseAlpha) + hairline * 0.30 + (specSharp + specBottom * 0.5) * rimMask * 0.27,
           0.0,
           0.96
         );
