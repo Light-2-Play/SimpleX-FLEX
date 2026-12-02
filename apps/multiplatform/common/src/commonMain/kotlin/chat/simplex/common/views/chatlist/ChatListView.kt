@@ -1353,11 +1353,15 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
       listState,
       reverseLayout = oneHandUI.value
     ) {
-      item { Spacer(Modifier.height(blankSpaceSize + floatingHeaderHeight)) }
-      if (!oneHandUICardShown.value) {
-        item {
-          ToggleChatListCard()
+     item {
+        val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+        val bottomClearance = if (oneHandUI.value) {
+          maxOf(blankSpaceSize + floatingHeaderHeight, imeBottomDp + floatingHeaderHeight + 8.dp)
+        } else {
+          blankSpaceSize + floatingHeaderHeight
         }
+        Spacer(Modifier.height(bottomClearance))
+      }
       }
       val alert = bannerBadgeAlert()
       if (alert != null) {
@@ -1458,6 +1462,10 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
 
   // 3. Плавающий блок поиска и фильтрации чатов (преломляет чаты под собой)
   val toolbarHeight = 60.dp
+  val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+  val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
+  val bottomOverlayOffset = maxOf(imeBottomDp + 6.dp, navBottomDp + toolbarHeight)
+
   AnimatedVisibility(
     visible = showFloatingHeader,
     enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { if (oneHandUI.value) it / 2 else -it / 2 },
@@ -1467,11 +1475,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
       .fillMaxWidth()
       .then(
         if (oneHandUI.value) {
-          if (keyboardState == KeyboardState.Opened) {
-            Modifier.imePadding()
-          } else {
-            Modifier.navigationBarsPadding().padding(bottom = toolbarHeight)
-          }
+          Modifier.padding(bottom = bottomOverlayOffset)
         } else {
           Modifier.statusBarsPadding().padding(top = toolbarHeight)
         }
