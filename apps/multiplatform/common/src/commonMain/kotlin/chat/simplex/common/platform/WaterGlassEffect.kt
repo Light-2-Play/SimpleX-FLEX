@@ -51,6 +51,8 @@ import kotlin.math.sin
 import java.io.File
 
 object LiquidCapsuleConfig {
+  var onUltraModeChanged: ((Boolean) -> Unit)? = null
+
   private fun getFile(): File {
     val dir = File(getAppFilePath("flex_settings_dir"))
     if (!dir.exists()) dir.mkdirs()
@@ -75,6 +77,7 @@ object LiquidCapsuleConfig {
       if (ultraModeState.value != value) {
         ultraModeState.value = value
       }
+      onUltraModeChanged?.invoke(value)
       try {
         getFile().writeText(value.toString())
       } catch (_: Throwable) {
