@@ -698,6 +698,9 @@ object FlexLocalPrefs {
 fun FlexSettingsView() {
     val usbPanicEnabled = rememberSaveable { mutableStateOf(chat.simplex.common.platform.UsbPanicDetector.isEnabled()) }
     val advancedHapticsEnabled = rememberSaveable { mutableStateOf(chat.simplex.common.platform.RichHaptics.isEnabled()) }
+    val supportsUltra = remember { WaterGlassShaderHolder().supportsFluidShader }
+    val ultraModeEnabled = LiquidCapsuleConfig.ultraModeState.value
+    val backdropState = LocalChatBackdrop.current
 
     fun toggleUsbPanic(newVal: Boolean) {
         usbPanicEnabled.value = newVal
@@ -709,49 +712,82 @@ fun FlexSettingsView() {
         runCatching { chat.simplex.common.platform.RichHaptics.setEnabled(newVal) }
     }
 
-   EnsureLiquidSettingsHost {
+    fun toggleLiquidCapsuleUltra(newVal: Boolean) {
+        if (!supportsUltra) return
+        LiquidCapsuleConfig.ultraMode = newVal
+        backdropState?.pushMotionDelta(if (newVal) -160f else 160f)
+    }
+
+    EnsureLiquidSettingsHost {
         ColumnWithScrollBar {
             AppBarTitle("FLEX Settings")
 
-        SectionView(title = "SECURITY") {
-            SettingsActionItemWithContent(
-                icon = painterResource(MR.images.ic_security),
-                text = "USB Panic",
-                click = {
-                    val next = !usbPanicEnabled.value
-                    toggleUsbPanic(next)
-                    runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
-                },
-                iconColor = MaterialTheme.colors.primary.copy(alpha = 0.85f)
-            ) {
-                DefaultSwitch(
-                    checked = usbPanicEnabled.value,
-                    onCheckedChange = { newVal -> toggleUsbPanic(newVal) }
-                )
+            SectionView(title = "SECURITY") {
+                SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_security),
+                    text = "USB Panic",
+                    click = {
+                        val next = !usbPanicEnabled.value
+                        toggleUsbPanic(next)
+                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                    },
+                    iconColor = MaterialTheme.colors.primary.copy(alpha = 0.85f)
+                ) {
+                    DefaultSwitch(
+                        checked = usbPanicEnabled.value,
+                        onCheckedChange = { newVal -> toggleUsbPanic(newVal) }
+                    )
+                }
             }
-        }
 
-        SectionDividerSpaced()
+            SectionDividerSpaced()
 
-        SectionView(title = "INTERFACE & FEEDBACK") {
-            SettingsActionItemWithContent(
-                icon = painterResource(MR.images.ic_notifications),
-                text = "Advanced Haptics",
-                click = {
-                    val next = !advancedHapticsEnabled.value
-                    toggleAdvancedHaptics(next)
-                    runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
-                },
-                iconColor = WarningOrange
-            ) {
-                DefaultSwitch(
-                    checked = advancedHapticsEnabled.value,
-                    onCheckedChange = { newVal -> toggleAdvancedHaptics(newVal) }
-                )
+            SectionView(title = "INTERFACE & FEEDBACK") {
+                SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_notifications),
+                    text = "Advanced Haptics",
+                    click = {
+                        val next = !advancedHapticsEnabled.value
+                        toggleAdvancedHaptics(next)
+                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                    },
+                    iconColor = WarningOrange
+                ) {
+                    DefaultSwitch(
+                        checked = advancedHapticsEnabled.value,
+                        onCheckedChange = { newVal -> toggleAdvancedHaptics(newVal) }
+                    )
+                }
+
+                SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_bolt),
+                    text = "Liquid Capsule Ultra",
+                    click = if (supportsUltra) {
+                        {
+                            val next = !ultraModeEnabled
+                            toggleLiquidCapsuleUltra(next)
+                            runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                        }
+                    } else null,
+                    iconColor = if (ultraModeEnabled && supportsUltra) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
+                    disabled = !supportsUltra
+                ) {
+                    LiquidSwitch(
+                        checked = ultraModeEnabled && supportsUltra,
+                        onCheckedChange = { newVal -> toggleLiquidCapsuleUltra(newVal) },
+                        enabled = supportsUltra
+                    )
+                }
             }
-        }
+            SectionTextFooter(
+                if (supportsUltra) {
+                    "High-fidelity optical shaders for Liquid Capsule: 3D Snell refraction, 7-band spectral prism dispersion, caustics, and tilt-reactive highlights. Disabled by default due to higher GPU and battery usage."
+                } else {
+                    "Liquid Capsule Ultra requires Android 13 or newer with AGSL RuntimeShader support."
+                }
+            )
 
-       SectionBottomSpacer()
+            SectionBottomSpacer()
         }
     }
 }
