@@ -90,7 +90,8 @@ expect class SettingsRimShaderHolder() {
 @Stable
 class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow by mutableStateOf(Offset.Zero)
-
+  var hasRecordedFrame by mutableStateOf(false)
+  
   private var pendingScrollDeltaY: Float = 0f
 
   var sloshOffsetY by mutableFloatStateOf(0f)
@@ -232,10 +233,13 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         state.rootOffsetInWindow = pos
       }
     }
-    .drawWithContent {
+   .drawWithContent {
       if (size.width > 0f && size.height > 0f) {
         state.layer.record {
           this@drawWithContent.drawContent()
+        }
+        if (!state.hasRecordedFrame) {
+          state.hasRecordedFrame = true
         }
         drawLayer(state.layer)
       } else {
@@ -333,10 +337,11 @@ fun LiquidGlassSurface(
               null
             }
           }
-          .drawBehind {
-            drawRect(backdropBaseFill)
+         .drawBehind {
+            val recorded = backdropState.hasRecordedFrame
             val layer = backdropState.layer
-            if (layer.size.width > 0 && layer.size.height > 0) {
+            if (recorded && layer.size.width > 0 && layer.size.height > 0) {
+              drawRect(backdropBaseFill)
               val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
               val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
               translate(left = -dx, top = -dy) {
@@ -362,6 +367,11 @@ fun LiquidGlassSurface(
 
 @Composable
 fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
+  val fullOverlay = hostState.fullScreenOverlay
+  if (fullOverlay != null) {
+    Box(Modifier.fillMaxSize(), content = fullOverlay)
+    return
+  }
   val menu = hostState.activeMenu ?: return
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
@@ -371,6 +381,7 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
     BackHandler(onBack = { hostState.dismissCurrent() })
   }
 
+  var fullScreenOverlay by mutableStateOf<(@Composable BoxScope.() -> Unit)?>(null)
   var overlayOriginInWindow by remember { mutableStateOf(Offset.Zero) }
   var overlaySize by remember { mutableStateOf(IntSize.Zero) }
   var menuSize by remember(menu.id) { mutableStateOf(IntSize.Zero) }
