@@ -1608,23 +1608,26 @@ fun BoxScope.ChatInfoToolbar(
           }
         }
 
-        // 2. Остров «Информация о чате»
+      // 2. Остров «Информация о чате»
         LiquidGlassSurface(
           modifier = Modifier
             .weight(1f)
-            .height(48.dp),
+            .height(48.dp)
+            .then(
+              if (chatInfo !is ChatInfo.Local) {
+                Modifier.clickable {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  info()
+                }
+              } else {
+                Modifier
+              }
+            ),
           shape = RoundedCornerShape(24.dp),
           cornerRadius = 24.dp,
           contentAlignment = Alignment.Center
         ) {
-          Box(
-            modifier = Modifier
-              .fillMaxSize()
-              .then(if (chatInfo !is ChatInfo.Local) Modifier.clickable(onClick = info) else Modifier),
-            contentAlignment = Alignment.Center
-          ) {
-            ChatInfoToolbarTitle(chatInfo)
-          }
+          ChatInfoToolbarTitle(chatInfo)
         }
 
         // 3. Острова кнопок («Поиск», «Звонок», «Меню»)
@@ -3671,7 +3674,7 @@ private fun selectUnselectChatItem(
   } else {
     val sel = (selectedChatItems.value ?: setOf()).toMutableSet()
     sel.removeAll(itemIds)
-    selectedChatItems.value = sel
+    selectedChatItems.value = if (sel.isEmpty()) null else sel
   }
 }
 
@@ -4520,6 +4523,19 @@ fun FlexSelectedItemsButtonsToolbar(
   moderateItems: () -> Unit,
   forwardItems: () -> Unit
 ) {
+  val selectedIds = selectedChatItems.value.orEmpty()
+  val hasSelection = selectedIds.isNotEmpty()
+  val canDeleteForAll = remember(selectedIds, chatsCtx.chatItems.value, chatInfo) {
+    if (!hasSelection) false
+    else {
+      val itemsById = chatsCtx.chatItems.value.associateBy { it.id }
+      selectedIds.all { id ->
+        val ci = itemsById[id]
+        ci != null && ci.canBeDeletedForAll(chatInfo)
+      }
+    }
+  }
+
   Row(
     modifier = Modifier
       .fillMaxWidth()
@@ -4527,33 +4543,35 @@ fun FlexSelectedItemsButtonsToolbar(
     horizontalArrangement = Arrangement.SpaceEvenly,
     verticalAlignment = Alignment.CenterVertically
   ) {
-    // 1. Архивация
-    LiquidGlassSurface(
-      modifier = Modifier.size(56.dp),
-      shape = RoundedCornerShape(percent = 50),
-      cornerRadius = 28.dp,
-      contentAlignment = Alignment.Center
-    ) {
-      IconButton(onClick = archiveItems) {
-        Icon(painterResource(MR.images.ic_settings_backup_restore), null, tint = MaterialTheme.colors.primary)
-      }
-    }
-
-    // 2. Пересылка
-    if (chatInfo.sendMsgEnabled) {
+    // 1. Архивация (только в жалобах группы)
+    if (chatsCtx.contentTag == MsgContentTag.Report) {
       LiquidGlassSurface(
         modifier = Modifier.size(56.dp),
         shape = RoundedCornerShape(percent = 50),
         cornerRadius = 28.dp,
         contentAlignment = Alignment.Center
       ) {
-        IconButton(onClick = forwardItems) {
+        IconButton(onClick = archiveItems, enabled = hasSelection) {
+          Icon(painterResource(MR.images.ic_settings_backup_restore), null, tint = MaterialTheme.colors.primary)
+        }
+      }
+    }
+
+    // 2. Пересылка
+    if (chatInfo.sendMsgEnabled && chatsCtx.contentTag != MsgContentTag.Report) {
+      LiquidGlassSurface(
+        modifier = Modifier.size(56.dp),
+        shape = RoundedCornerShape(percent = 50),
+        cornerRadius = 28.dp,
+        contentAlignment = Alignment.Center
+      ) {
+        IconButton(onClick = forwardItems, enabled = hasSelection) {
           Icon(painterResource(MR.images.ic_forward), null, tint = MaterialTheme.colors.primary)
         }
       }
     }
 
-    // 3. Модерация (если админ)
+    // 3. Модерация (если админ/модератор)
     if (chatInfo is ChatInfo.Group && chatInfo.groupInfo.membership.memberRole >= GroupMemberRole.Moderator) {
       LiquidGlassSurface(
         modifier = Modifier.size(56.dp),
@@ -4561,7 +4579,7 @@ fun FlexSelectedItemsButtonsToolbar(
         cornerRadius = 28.dp,
         contentAlignment = Alignment.Center
       ) {
-        IconButton(onClick = moderateItems) {
+        IconButton(onClick = moderateItems, enabled = hasSelection) {
           Icon(painterResource(MR.images.ic_shield), null, tint = WarningOrange)
         }
       }
@@ -4574,8 +4592,18 @@ fun FlexSelectedItemsButtonsToolbar(
       cornerRadius = 28.dp,
       contentAlignment = Alignment.Center
     ) {
-      IconButton(onClick = { deleteItems(false) }) {
-        Icon(painterResource(MR.images.ic_delete), null, tint = Color.Red)
+      IconButton(
+        onClick = {
+          RichHaptics.perform(HapticPattern.CLICK)
+          deleteItems(canDeleteForAll)
+        },
+        enabled = hasSelection
+      ) {
+        Icon(
+          painterResource(MR.images.ic_delete),
+          null,
+          tint = if (hasSelection) Color.Red else MaterialTheme.colors.secondary
+        )
       }
     }
   }
