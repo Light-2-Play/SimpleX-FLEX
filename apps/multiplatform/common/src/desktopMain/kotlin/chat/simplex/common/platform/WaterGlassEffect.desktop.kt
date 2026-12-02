@@ -15,7 +15,8 @@ actual class WaterGlassShaderHolder {
     inertia: Float,
     velocity: Float,
     energy: Float,
-    isDark: Float
+    isDark: Float,
+    ultraMode: Boolean
   ): RenderEffect? = null
 }
 
@@ -37,6 +38,7 @@ actual class SettingsRimShaderHolder {
     primaryR: Float,
     primaryG: Float,
     primaryB: Float,
-    isDark: Float
+    isDark: Float,
+    ultraMode: Boolean
   ): RenderEffect? = null
 }
