@@ -320,6 +320,11 @@ fun LiquidGlassSurface(
   } else {
     baseTint
   }
+  val backdropBaseFill = if (tintColor != null && tintColor.luminance() < 0.15f) {
+    Color(0xFF0A141C)
+  } else {
+    MaterialTheme.colors.background
+  }
 
   val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
     val alphaMult = if (hasFluidShader) 0.65f else 1.0f
