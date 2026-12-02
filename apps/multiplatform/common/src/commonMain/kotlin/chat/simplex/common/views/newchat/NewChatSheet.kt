@@ -515,12 +515,12 @@ private fun ModalData.NewChatSheetLayout(
   val toolbarHeight = 60.dp
   Box(Modifier.fillMaxSize()) {
     // 1. Захватываемая лента кнопок и контактов
-   Box(
+  Box(
       Modifier
         .fillMaxSize()
         .captureChatBackdrop(backdropState)
         .background(MaterialTheme.colors.background)
-    )
+    ) {
       if (oneHandUI.value) {
         OneHandLazyColumn()
       } else {
@@ -914,11 +914,11 @@ private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats
       val toolbarHeight = 60.dp
 
      Box(
-      Modifier
-        .fillMaxSize()
-        .captureChatBackdrop(backdropState)
-        .background(MaterialTheme.colors.background)
-    )
+        Modifier
+          .fillMaxSize()
+          .captureChatBackdrop(backdropState)
+          .background(MaterialTheme.colors.background)
+      ) {
         LazyColumnWithScrollBar(
           if (!oneHandUI.value) Modifier.imePadding() else Modifier,
           state = listState,
