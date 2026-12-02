@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Rational
+import android.view.HapticFeedbackConstants
 import android.view.Surface
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -96,6 +97,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -110,8 +112,6 @@ import chat.simplex.common.platform.LiquidGlassSurface
 import chat.simplex.common.platform.LocalChatBackdrop
 import chat.simplex.common.platform.captureChatBackdrop
 import chat.simplex.common.platform.rememberChatBackdropState
-import chat.simplex.common.views.helpers.HapticPattern
-import chat.simplex.common.views.helpers.RichHaptics
 import chat.simplex.common.views.helpers.expressiveContainerSize
 import chat.simplex.common.views.helpers.expressivePress
 import kotlinx.coroutines.delay
@@ -197,6 +197,35 @@ class CameraActivity : ComponentActivity() {
         val lifecycleOwner = LocalLifecycleOwner.current
         val coroutineScope = rememberCoroutineScope()
         val density = LocalDensity.current
+        val hostView = LocalView.current
+
+        fun hapticTick() {
+            hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+
+        fun hapticClick() {
+            hostView.performHapticFeedback(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    HapticFeedbackConstants.CONTEXT_CLICK
+                } else {
+                    HapticFeedbackConstants.KEYBOARD_TAP
+                }
+            )
+        }
+
+        fun hapticHeavy() {
+            hostView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+
+        fun hapticSuccess() {
+            hostView.performHapticFeedback(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    HapticFeedbackConstants.CONFIRM
+                } else {
+                    HapticFeedbackConstants.LONG_PRESS
+                }
+            )
+        }
 
         var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
         var flipSpinTarget by remember { mutableFloatStateOf(0f) }
@@ -275,7 +304,7 @@ class CameraActivity : ComponentActivity() {
                     val nextState = !isTorchOn
                     cam.cameraControl.enableTorch(nextState)
                     isTorchOn = nextState
-                    RichHaptics.perform(if (nextState) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+                    hapticClick()
                 }
             }
         }
@@ -305,7 +334,7 @@ class CameraActivity : ComponentActivity() {
                 when (event) {
                     is VideoRecordEvent.Start -> {
                         isRecordingVideo = true
-                        RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                        hapticHeavy()
                     }
                     is VideoRecordEvent.Status -> {
                         val durationSec = (event.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
@@ -322,7 +351,7 @@ class CameraActivity : ComponentActivity() {
                         lockDragOffsetY = 0f
                         recordingTimeSeconds = 0
                         if (!wasCancelled && !event.hasError()) {
-                            RichHaptics.perform(HapticPattern.SUCCESS)
+                            hapticSuccess()
                             val authority = "${context.packageName}.provider"
                             val videoUri = FileProvider.getUriForFile(context, authority, videoFile)
 
@@ -536,7 +565,7 @@ class CameraActivity : ComponentActivity() {
         val zoomAnim = remember { Animatable(1.0f) }
 
         val onSelectLens: (Float) -> Unit = { targetRatio ->
-            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+            hapticTick()
             val impulse = (targetRatio - currentZoomRatio).coerceIn(-2f, 2f) * 95f
             cameraBackdropState.pushMotionDelta(impulse)
             coroutineScope.launch {
@@ -634,7 +663,7 @@ class CameraActivity : ComponentActivity() {
                                     interactionSource = closeInteraction,
                                     indication = LocalIndication.current
                                 ) {
-                                    RichHaptics.perform(HapticPattern.TICK)
+                                    hapticTick()
                                     onClose()
                                 },
                             shape = CircleShape,
@@ -781,7 +810,7 @@ class CameraActivity : ComponentActivity() {
                                             indication = LocalIndication.current,
                                             enabled = !isRecordingVideo
                                         ) {
-                                            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                                            hapticTick()
                                             cameraBackdropState.pushMotionDelta(80f)
                                             selectedAspectRatio = if (selectedAspectRatio == "4:3") "1:1" else "4:3"
                                         },
@@ -947,7 +976,7 @@ class CameraActivity : ComponentActivity() {
                                     ) {
                                         val nextNight = !isNightSightActive
                                         isNightSightActive = nextNight
-                                        RichHaptics.perform(if (nextNight) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+                                        hapticClick()
                                         cameraBackdropState.pushMotionDelta(if (nextNight) -90f else 90f)
                                         cachedPreviewView?.let { bindCamera(it) }
                                     },
@@ -987,7 +1016,7 @@ class CameraActivity : ComponentActivity() {
                                 modifier = Modifier.size(52.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                AnimatedVisibility(
+                                androidx.compose.animation.AnimatedVisibility(
                                     visible = isRecordingLocked,
                                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
                                     exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
@@ -1001,7 +1030,7 @@ class CameraActivity : ComponentActivity() {
                                                 interactionSource = cancelInteraction,
                                                 indication = LocalIndication.current
                                             ) {
-                                                RichHaptics.perform(HapticPattern.TOGGLE_OFF)
+                                                hapticTick()
                                                 cancelVideoRecording()
                                             },
                                         shape = CircleShape,
@@ -1142,7 +1171,7 @@ class CameraActivity : ComponentActivity() {
                                                             }
                                                         }
                                                         if (released && (activeRecording != null || isRecordingVideo)) {
-                                                            RichHaptics.perform(HapticPattern.CLICK)
+                                                            hapticClick()
                                                             stopVideoRecording()
                                                         }
                                                         return@awaitEachGesture
@@ -1162,7 +1191,7 @@ class CameraActivity : ComponentActivity() {
                                                                     lockedInThisGesture = true
                                                                     isRecordingLocked = true
                                                                     lockDragOffsetY = 0f
-                                                                    RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                                                                    hapticHeavy()
                                                                 }
                                                             }
                                                         }
@@ -1185,7 +1214,7 @@ class CameraActivity : ComponentActivity() {
                                                                 lockedInThisGesture = true
                                                                 isRecordingLocked = true
                                                                 lockDragOffsetY = 0f
-                                                                RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                                                                hapticHeavy()
                                                             }
                                                         }
                                                     }
@@ -1196,10 +1225,10 @@ class CameraActivity : ComponentActivity() {
                                                     if (lockedInThisGesture || isRecordingLocked) {
                                                         // Запись заблокирована — продолжаем снимать без удержания пальца
                                                     } else if (activeRecording != null || isRecordingVideo) {
-                                                        RichHaptics.perform(HapticPattern.CLICK)
+                                                        hapticClick()
                                                         stopVideoRecording()
                                                     } else {
-                                                        RichHaptics.perform(HapticPattern.CLICK)
+                                                        hapticClick()
                                                         cameraBackdropState.pushMotionDelta(-110f)
                                                         currentImageCapture?.let { capture ->
                                                             if (isNightSightActive) {
@@ -1259,7 +1288,7 @@ class CameraActivity : ComponentActivity() {
                                 modifier = Modifier.size(52.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                AnimatedVisibility(
+                                androidx.compose.animation.AnimatedVisibility(
                                     visible = !isRecordingVideo,
                                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
                                     exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
@@ -1279,7 +1308,7 @@ class CameraActivity : ComponentActivity() {
                                                 interactionSource = flipInteraction,
                                                 indication = LocalIndication.current
                                             ) {
-                                                RichHaptics.perform(HapticPattern.CLICK)
+                                                hapticClick()
                                                 flipSpinTarget += 180f
                                                 cameraBackdropState.pushMotionDelta(120f)
                                                 if (isTorchOn) {
