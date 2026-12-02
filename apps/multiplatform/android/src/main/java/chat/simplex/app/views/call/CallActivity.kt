@@ -11,21 +11,30 @@ import android.util.Rational
 import android.view.*
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.trackPipAnimationHintView
 import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,13 +63,14 @@ import java.lang.ref.WeakReference
 import java.util.*
 import chat.simplex.common.platform.chatModel as m
 
-class CallActivity: ComponentActivity(), ServiceConnection {
+class CallActivity : ComponentActivity(), ServiceConnection {
 
   var boundService: CallService? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     applyAppLocale(appPrefs.appLanguage)
     super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
     callActivity = WeakReference(this)
     when (intent?.action) {
       AcceptCallAction -> {
@@ -98,11 +108,9 @@ class CallActivity: ComponentActivity(), ServiceConnection {
   private fun isOnLockScreenNow() = getKeyguardManager(this).isKeyguardLocked
 
   fun setPipParams(video: Boolean, sourceRectHint: Rect? = null, viewRatio: Rational? = null) {
-    // By manually specifying source rect we exclude empty background while toggling PiP
     val builder = PictureInPictureParams.Builder()
-      // that's limitation of Android. Otherwise, may crash on devices like Z Fold 3
-        .setAspectRatio(viewRatio?.coerceIn(Rational(100, 239)..Rational(239, 100)))
-        .setSourceRectHint(sourceRectHint)
+      .setAspectRatio(viewRatio?.coerceIn(Rational(100, 239)..Rational(239, 100)))
+      .setSourceRectHint(sourceRectHint)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       builder.setAutoEnterEnabled(video)
     }
@@ -147,7 +155,6 @@ class CallActivity: ComponentActivity(), ServiceConnection {
 
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
-    // On Android 12+ PiP is enabled automatically when a user hides the app
     if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R && callHasVideo() && platform.androidPictureInPictureAllowed()) {
       enterPictureInPictureMode()
     }
@@ -180,11 +187,6 @@ class CallActivity: ComponentActivity(), ServiceConnection {
   }
 
   fun startServiceAndBind() {
-    /**
-     * On Android 12 there is a bug that prevents starting activity after pressing back button
-     * (the error says that it denies to start activity in background).
-     * Workaround is to bind to a service
-     * */
     bindService(CallService.startService(), this, 0)
   }
 
@@ -222,13 +224,11 @@ fun CallActivityView() {
               activity.moveTaskToBack(true)
               activity.startActivity(Intent(activity, MainActivity::class.java))
             } else if (!activity.isInPictureInPictureMode && activity.lifecycle.currentState == Lifecycle.State.RESUMED) {
-              // User pressed back button, show MainActivity
               activity.startActivity(Intent(activity, MainActivity::class.java))
               activity.enterPictureInPictureMode()
             }
           }
           callHasVideo() && !platform.androidPictureInPictureAllowed() -> {
-            // PiP disabled by user
             platform.androidStartCallActivity(false)
           }
           activity.isInPictureInPictureMode -> {
@@ -254,8 +254,6 @@ fun CallActivityView() {
             listOf(Manifest.permission.RECORD_AUDIO)
           }
         )
-        // callState == connected is needed in a situation when a peer enabled camera in audio call while a user didn't grant camera permission yet,
-        // so no need to hide active call view in this case
         if (permissionsState.allPermissionsGranted || call.callState == CallState.Connected) {
           ActiveCallView()
           LaunchedEffect(Unit) {
@@ -295,8 +293,7 @@ fun CallActivityView() {
       if (invitation != null) {
         if (call == null) {
           Surface(
-            Modifier
-              .fillMaxSize(),
+            Modifier.fillMaxSize(),
             color = MaterialTheme.colors.background,
             contentColor = LocalContentColor.current
           ) {
@@ -320,9 +317,8 @@ fun CallActivityView() {
 }
 
 /**
-* Related to lockscreen
-* */
-
+ * Related to lockscreen — Liquid Glass + Material 3 Expressive
+ */
 @Composable
 fun IncomingCallLockScreenAlert(invitation: RcvCallInvitation, chatModel: ChatModel) {
   val cm = chatModel.callManager
@@ -330,7 +326,6 @@ fun IncomingCallLockScreenAlert(invitation: RcvCallInvitation, chatModel: ChatMo
   val context = LocalContext.current
   DisposableEffect(Unit) {
     onDispose {
-      // Cancel notification whatever happens next since otherwise sound from notification and from inside the app can co-exist
       ntfManager.cancelCallNotification()
     }
   }
@@ -371,35 +366,153 @@ fun IncomingCallLockScreenAlertLayout(
   acceptCall: () -> Unit,
   openApp: () -> Unit
 ) {
-  Column(
-    Modifier
-      .padding(30.dp)
-      .fillMaxSize(),
-    horizontalAlignment = Alignment.CenterHorizontally
-  ) {
-    IncomingCallInfo(invitation, chatModel)
-    Spacer(Modifier.fillMaxHeight().weight(1f))
-    if (callOnLockScreen == CallOnLockScreen.ACCEPT) {
-      if (chatModel.controller.appPrefs.notificationPreviewMode.get() == NotificationPreviewMode.HIDDEN.name) {
-        ProfileImage(size = 160.dp, modifier = Modifier.centeredIn(192.dp))
-      } else {
-        ProfileImage(size = 160.dp, image = invitation.contact.profile.image, icon = invitation.contact.chatIconName, modifier = Modifier.centeredIn(192.dp))
-        Text(invitation.contact.chatViewName, style = MaterialTheme.typography.h2)
+  val backdropState = rememberChatBackdropState()
+  val primary = MaterialTheme.colors.primary
+  val isLight = MaterialTheme.colors.isLight
+
+  CompositionLocalProvider(LocalChatBackdrop provides backdropState) {
+    Box(Modifier.fillMaxSize()) {
+      // Захватываемый фон с мягким градиентным свечением Monet
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .captureChatBackdrop(backdropState)
+          .background(MaterialTheme.colors.background)
+          .background(
+            Brush.radialGradient(
+              colors = listOf(
+                primary.copy(alpha = if (isLight) 0.16f else 0.24f),
+                SimplexGreen.copy(alpha = if (isLight) 0.08f else 0.12f),
+                Color.Transparent
+              ),
+              center = Offset(540f, 520f),
+              radius = 950f
+            )
+          )
+      )
+
+      Column(
+        Modifier
+          .fillMaxSize()
+          .statusBarsPadding()
+          .navigationBarsPadding()
+          .padding(horizontal = 24.dp, vertical = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+      ) {
+        IncomingCallInfo(invitation, chatModel)
+        Spacer(Modifier.fillMaxHeight().weight(1f))
+
+        if (callOnLockScreen == CallOnLockScreen.ACCEPT) {
+          val avatarRingBrush = remember(primary) {
+            Brush.linearGradient(listOf(primary, SimplexGreen.copy(alpha = 0.85f), primary))
+          }
+
+          Box(
+            modifier = Modifier
+              .size(176.dp)
+              .clip(CircleShape)
+              .border(2.5.dp, avatarRingBrush, CircleShape)
+              .padding(6.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            if (chatModel.controller.appPrefs.notificationPreviewMode.get() == NotificationPreviewMode.HIDDEN.name) {
+              ProfileImage(size = 160.dp)
+            } else {
+              ProfileImage(
+                size = 160.dp,
+                image = invitation.contact.profile.image,
+                icon = invitation.contact.chatIconName
+              )
+            }
+          }
+
+          if (chatModel.controller.appPrefs.notificationPreviewMode.get() != NotificationPreviewMode.HIDDEN.name) {
+            Spacer(Modifier.height(14.dp))
+            Text(
+              invitation.contact.chatViewName,
+              style = MaterialTheme.typography.h2,
+              fontWeight = FontWeight.Bold
+            )
+          }
+
+          Spacer(Modifier.height(16.dp))
+          ExpressiveWavyRecordingBar(
+            modifier = Modifier.width(150.dp),
+            isActive = true,
+            color = SimplexGreen,
+            wavelength = 20.dp,
+            amplitude = 3.dp,
+            strokeWidth = 2.8.dp
+          )
+
+          Spacer(Modifier.fillMaxHeight().weight(1f))
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            LockScreenCallButton(
+              text = stringResource(MR.strings.reject),
+              icon = painterResource(R.drawable.ic_call_end_filled),
+              color = Color(0xFFFF4D4F),
+              isPrimaryAction = true,
+              action = rejectCall
+            )
+            LockScreenCallButton(
+              text = stringResource(MR.strings.ignore),
+              icon = painterResource(R.drawable.ic_close),
+              color = primary,
+              action = ignoreCall
+            )
+            LockScreenCallButton(
+              text = stringResource(MR.strings.accept),
+              icon = painterResource(R.drawable.ic_check_filled),
+              color = SimplexGreen,
+              isPrimaryAction = true,
+              action = acceptCall
+            )
+          }
+        } else if (callOnLockScreen == CallOnLockScreen.SHOW) {
+          SimpleXLogo()
+          Text(stringResource(MR.strings.open_simplex_chat_to_accept_call), textAlign = TextAlign.Center, lineHeight = 22.sp)
+          Spacer(Modifier.height(8.dp))
+          Text(stringResource(MR.strings.allow_accepting_calls_from_lock_screen), textAlign = TextAlign.Center, style = MaterialTheme.typography.body2, lineHeight = 22.sp)
+          Spacer(Modifier.fillMaxHeight().weight(1f))
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(0.72f),
+            shape = CircleShape,
+            cornerRadius = 28.dp,
+            blurRadius = 8.dp,
+            tintColor = primary.copy(alpha = 0.88f),
+            contentColor = MaterialTheme.colors.onPrimary,
+            contentAlignment = Alignment.Center
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = openApp)
+                .padding(vertical = 14.dp, horizontal = 24.dp),
+              horizontalArrangement = Arrangement.Center,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Icon(
+                painter = painterResource(R.drawable.ic_check_filled),
+                contentDescription = null,
+                tint = MaterialTheme.colors.onPrimary,
+                modifier = Modifier.size(20.dp)
+              )
+              Spacer(Modifier.width(8.dp))
+              Text(
+                text = stringResource(MR.strings.open_verb),
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = MaterialTheme.colors.onPrimary
+              )
+            }
+          }
+        }
       }
-      Spacer(Modifier.fillMaxHeight().weight(1f))
-      Row {
-        LockScreenCallButton(stringResource(MR.strings.reject), painterResource(R.drawable.ic_call_end_filled), Color.Red, rejectCall)
-        Spacer(Modifier.size(48.dp))
-        LockScreenCallButton(stringResource(MR.strings.ignore), painterResource(R.drawable.ic_close), MaterialTheme.colors.primary, ignoreCall)
-        Spacer(Modifier.size(48.dp))
-        LockScreenCallButton(stringResource(MR.strings.accept), painterResource(R.drawable.ic_check_filled), SimplexGreen, acceptCall)
-      }
-    } else if (callOnLockScreen == CallOnLockScreen.SHOW) {
-      SimpleXLogo()
-      Text(stringResource(MR.strings.open_simplex_chat_to_accept_call), textAlign = TextAlign.Center, lineHeight = 22.sp)
-      Text(stringResource(MR.strings.allow_accepting_calls_from_lock_screen), textAlign = TextAlign.Center, style = MaterialTheme.typography.body2, lineHeight = 22.sp)
-      Spacer(Modifier.fillMaxHeight().weight(1f))
-      SimpleButton(text = stringResource(MR.strings.open_verb), icon = painterResource(R.drawable.ic_check_filled), click = openApp)
     }
   }
 }
@@ -416,37 +529,78 @@ private fun SimpleXLogo() {
 }
 
 @Composable
-private fun LockScreenCallButton(text: String, icon: Painter, color: Color, action: () -> Unit) {
-  Surface(
-    shape = RoundedCornerShape(10.dp),
-    color = Color.Transparent,
-    contentColor = LocalContentColor.current
+private fun LockScreenCallButton(
+  text: String,
+  icon: Painter,
+  color: Color,
+  isPrimaryAction: Boolean = false,
+  action: () -> Unit
+) {
+  val view = LocalView.current
+  val interactionSource = remember { MutableInteractionSource() }
+  val isLight = MaterialTheme.colors.isLight
+  val glassTint = if (isPrimaryAction) {
+    color.copy(alpha = if (isLight) 0.24f else 0.30f)
+  } else {
+    color.copy(alpha = if (isLight) 0.14f else 0.20f)
+  }
+
+  Column(
+    modifier = Modifier.defaultMinSize(minWidth = 76.dp),
+    horizontalAlignment = Alignment.CenterHorizontally
   ) {
-    Column(
-      Modifier
-        .defaultMinSize(minWidth = 50.dp)
-        .padding(4.dp),
-      horizontalAlignment = Alignment.CenterHorizontally
+    LiquidGlassSurface(
+      modifier = Modifier
+        .size(68.dp)
+        .expressivePress(interactionSource = interactionSource, targetScale = 0.88f)
+        .border(
+          width = 1.dp,
+          color = color.copy(alpha = if (isPrimaryAction) 0.55f else 0.35f),
+          shape = CircleShape
+        )
+        .clickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current
+        ) {
+          view.performHapticFeedback(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+              HapticFeedbackConstants.CONTEXT_CLICK
+            } else {
+              HapticFeedbackConstants.KEYBOARD_TAP
+            }
+          )
+          action()
+        },
+      shape = CircleShape,
+      cornerRadius = 34.dp,
+      blurRadius = 7.dp,
+      tintColor = glassTint,
+      contentColor = color,
+      contentAlignment = Alignment.Center
     ) {
-      IconButton(action) {
-        Icon(icon, text, tint = color, modifier = Modifier.scale(1.75f))
-      }
-      Spacer(Modifier.height(DEFAULT_PADDING))
-      Text(text, style = MaterialTheme.typography.body2, color = MaterialTheme.colors.secondary)
+      Icon(
+        painter = icon,
+        contentDescription = text,
+        tint = color,
+        modifier = Modifier.size(30.dp)
+      )
     }
+    Spacer(Modifier.height(10.dp))
+    Text(
+      text = text,
+      style = MaterialTheme.typography.body2,
+      fontWeight = FontWeight.Medium,
+      color = MaterialTheme.colors.onSurface.copy(alpha = 0.82f)
+    )
   }
 }
 
-@Preview/*(
-  uiMode = Configuration.UI_MODE_NIGHT_YES,
-  showBackground = true
-)*/
+@Preview
 @Composable
 fun PreviewIncomingCallLockScreenAlert() {
   SimpleXTheme(true) {
     Surface(
-      Modifier
-        .fillMaxSize(),
+      Modifier.fillMaxSize(),
       color = MaterialTheme.colors.background,
       contentColor = LocalContentColor.current
     ) {
