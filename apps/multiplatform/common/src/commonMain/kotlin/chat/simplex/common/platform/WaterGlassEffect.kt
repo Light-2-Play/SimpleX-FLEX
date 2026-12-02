@@ -310,15 +310,15 @@ fun LiquidGlassSurface(
   val hasLiveBackdrop = backdropState != null && shaderHolder.supportsRealBlur
   val hasFluidShader = backdropState != null && shaderHolder.supportsFluidShader
 
-  val resolvedTint = tintColor ?: if (isLight) {
+ val baseTint = tintColor ?: if (isLight) {
     lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.16f else 0.92f)
   } else {
     lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.24f else 0.94f)
   }
-  val backdropBaseFill = if (tintColor != null && tintColor.luminance() < 0.15f) {
-    Color(0xFF0A141C)
+  val resolvedTint = if (ultraMode && hasFluidShader && baseTint.alpha < 0.72f) {
+    baseTint.copy(alpha = (baseTint.alpha * 0.60f).coerceAtLeast(0.08f))
   } else {
-    MaterialTheme.colors.background
+    baseTint
   }
 
   val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
