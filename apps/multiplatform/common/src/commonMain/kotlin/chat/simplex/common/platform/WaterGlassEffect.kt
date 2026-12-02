@@ -109,6 +109,10 @@ class ChatBackdropState(val layer: GraphicsLayer) {
     }
   }
 
+fun pushMotionDelta(deltaY: Float) {
+    pendingScrollDeltaY += deltaY
+  }
+  
   internal fun consumeScrollDelta(): Float {
     val delta = pendingScrollDeltaY
     pendingScrollDeltaY = 0f
