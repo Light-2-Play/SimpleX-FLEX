@@ -400,7 +400,10 @@ private fun ModalData.NewChatSheetLayout(
       state = listState,
       reverseLayout = oneHandUI.value
     ) {
-      item { Spacer(Modifier.height(blankSpaceSize + floatingSearchHeight)) }
+     item {
+        val imeDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+        Spacer(Modifier.height(maxOf(blankSpaceSize + floatingSearchHeight, imeDp + floatingSearchHeight + 8.dp)))
+      }
       item {
         DeletedChatsItem(actionButtonsOriginal.asReversed())
       }
@@ -512,10 +515,14 @@ private fun ModalData.NewChatSheetLayout(
     }
   }
 
-  val toolbarHeight = 60.dp
+ val toolbarHeight = 60.dp
+  val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+  val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
+  val bottomOverlayOffset = maxOf(imeBottomDp + 6.dp, navBottomDp + toolbarHeight)
+
   Box(Modifier.fillMaxSize()) {
     // 1. Захватываемая лента кнопок и контактов
-  Box(
+    Box(
       Modifier
         .fillMaxSize()
         .captureChatBackdrop(backdropState)
@@ -543,11 +550,7 @@ private fun ModalData.NewChatSheetLayout(
         .fillMaxWidth()
         .then(
           if (oneHandUI.value) {
-            if (keyboardState == KeyboardState.Opened) {
-              Modifier.imePadding()
-            } else {
-              Modifier.navigationBarsPadding().padding(bottom = toolbarHeight)
-            }
+            Modifier.padding(bottom = bottomOverlayOffset)
           } else {
             Modifier.statusBarsPadding().padding(top = toolbarHeight)
           }
@@ -988,17 +991,18 @@ private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats
       LiquidSettingsRimOverlay(settingsState)
 
       // Плавающий поиск
+   val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+      val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
+      val bottomOverlayOffset = maxOf(imeBottomDp + 6.dp, navBottomDp + toolbarHeight)
+
+      // Плавающий поиск
       Box(
         modifier = Modifier
           .align(if (oneHandUI.value) Alignment.BottomCenter else Alignment.TopCenter)
           .fillMaxWidth()
           .then(
             if (oneHandUI.value) {
-              if (keyboardState == KeyboardState.Opened) {
-                Modifier.imePadding()
-              } else {
-                Modifier.navigationBarsPadding().padding(bottom = toolbarHeight)
-              }
+              Modifier.padding(bottom = bottomOverlayOffset)
             } else {
               Modifier.statusBarsPadding().padding(top = toolbarHeight)
             }
