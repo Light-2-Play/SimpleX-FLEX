@@ -15,6 +15,12 @@ import android.os.PowerManager.WakeLock
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.*
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.*
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -26,11 +32,19 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
@@ -63,14 +77,13 @@ private var staticWebView: WebView? = null
 
 // WebView methods must be called on Main thread
 fun activeCallDestroyWebView() = withApi {
-  // Stop it when call ended
   platform.androidCallServiceSafeStop()
   staticWebView?.destroy()
   staticWebView = null
   Log.d(TAG, "CallView: webview was destroyed")
 }
 
-class ActiveCallState: Closeable {
+class ActiveCallState : Closeable {
   val proximityLock: WakeLock? = screenOffWakeLock()
   var wasConnected = false
   val callAudioDeviceManager = CallAudioDeviceManagerInterface.new()
@@ -106,7 +119,6 @@ class ActiveCallState: Closeable {
   }
 }
 
-
 // Spec: spec/services/calls.md#ActiveCallView
 @SuppressLint("SourceLockedOrientationActivity")
 @Composable
@@ -114,12 +126,14 @@ actual fun ActiveCallView() {
   val call = remember { chatModel.activeCall }.value
   val callState = call?.androidCallState as ActiveCallState?
   val scope = rememberCoroutineScope()
+
   LaunchedEffect(call) {
     if (call?.callState == CallState.Connected && callState != null && !callState.wasConnected) {
       CallSoundsPlayer.vibrate(2)
       callState.wasConnected = true
     }
   }
+
   LaunchedEffect(callState, chatModel.activeCallViewIsCollapsed.value) {
     callState ?: return@LaunchedEffect
     if (chatModel.activeCallViewIsCollapsed.value) {
@@ -129,146 +143,194 @@ actual fun ActiveCallView() {
       if (callState.proximityLock?.isHeld == false) callState.proximityLock.acquire()
     }
   }
-  Box(Modifier.fillMaxSize()) {
-    WebRTCView(chatModel.callCommand) { apiMsg ->
-      Log.d(TAG, "received from WebRTCView: ${apiMsg.resp.javaClass.simpleName}")
-      val call = chatModel.activeCall.value
-      if (call != null) {
-        val callState = call.androidCallState as ActiveCallState
-        Log.d(TAG, "has active call $call")
-        val callRh = call.remoteHostId
-        when (val r = apiMsg.resp) {
-          is WCallResponse.Capabilities -> withBGApi {
-            val callType = CallType(call.initialCallType, r.capabilities)
-            chatModel.controller.apiSendCallInvitation(callRh, call.contact, callType)
-            updateActiveCall(call) { it.copy(callState = CallState.InvitationSent, localCapabilities = r.capabilities) }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-              // Starting is delayed to make Android <= 11 working good with Bluetooth
-              callState.callAudioDeviceManager.start()
-            } else {
-              callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
-            }
-            CallSoundsPlayer.startConnectingCallSound(scope)
-            activeCallWaitDeliveryReceipt(scope)
-          }
-          is WCallResponse.Offer -> withBGApi {
-            chatModel.controller.apiSendCallOffer(callRh, call.contact, r.offer, r.iceCandidates, call.initialCallType, r.capabilities)
-            updateActiveCall(call) { it.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities) }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-              // Starting is delayed to make Android <= 11 working good with Bluetooth
-              callState.callAudioDeviceManager.start()
-            } else {
-              callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
-            }
-          }
-          is WCallResponse.Answer -> withBGApi {
-            chatModel.controller.apiSendCallAnswer(callRh, call.contact, r.answer, r.iceCandidates)
-            updateActiveCall(call) { it.copy(callState = CallState.Negotiated) }
-            CallSoundsPlayer.stop()
-          }
-          is WCallResponse.Ice -> withBGApi {
-            chatModel.controller.apiSendCallExtraInfo(callRh, call.contact, r.session, r.iceCandidates)
-          }
-          is WCallResponse.Connection ->
-            // the call is restored and NOT sent to the core
-            // Makes sure the core DOES NOT record the duration wrong if a reconnect happens
-            if (r.state.connectionState == "reconnecting") {
-              if (call.callState != CallState.Reconnecting) {
+
+  val callBackdropState = rememberChatBackdropState()
+  val callMenuHostState = rememberLiquidMenuHostState()
+  val primary = MaterialTheme.colors.primary
+  val hasVideo = call?.hasVideo == true
+
+  CompositionLocalProvider(
+    LocalChatBackdrop provides callBackdropState,
+    LocalLiquidMenuHost provides callMenuHostState
+  ) {
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+      // 1. Захватываемый слой: WebRTC видео или тёмный фон с радиальным свечением Monet для аудиозвонка
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .captureChatBackdrop(callBackdropState)
+          .background(Color(0xFF060A0F))
+      ) {
+        WebRTCView(chatModel.callCommand) { apiMsg ->
+          Log.d(TAG, "received from WebRTCView: ${apiMsg.resp.javaClass.simpleName}")
+          val active = chatModel.activeCall.value
+          if (active != null) {
+            val activeState = active.androidCallState as ActiveCallState
+            Log.d(TAG, "has active call $active")
+            val callRh = active.remoteHostId
+            when (val r = apiMsg.resp) {
+              is WCallResponse.Capabilities -> withBGApi {
+                val callType = CallType(active.initialCallType, r.capabilities)
+                chatModel.controller.apiSendCallInvitation(callRh, active.contact, callType)
+                updateActiveCall(active) { it.copy(callState = CallState.InvitationSent, localCapabilities = r.capabilities) }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                  activeState.callAudioDeviceManager.start()
+                } else {
+                  activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
+                }
                 CallSoundsPlayer.startConnectingCallSound(scope)
+                activeCallWaitDeliveryReceipt(scope)
               }
-              updateActiveCall(call) { it.copy(callState = CallState.Reconnecting) }
-            } else try {
-              val callStatus = json.decodeFromString<WebRTCCallStatus>("\"${r.state.connectionState}\"")
-              if (callStatus == WebRTCCallStatus.Connected) {
-                if (call.callState == CallState.Reconnecting) {
-                  CallSoundsPlayer.stop()
+              is WCallResponse.Offer -> withBGApi {
+                chatModel.controller.apiSendCallOffer(callRh, active.contact, r.offer, r.iceCandidates, active.initialCallType, r.capabilities)
+                updateActiveCall(active) { it.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities) }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                  activeState.callAudioDeviceManager.start()
+                } else {
+                  activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
                 }
-                // connectedAt is only set ONCE, this way call duration is NOT reset when the call is restored from reconnecting
-                updateActiveCall(call) { it.copy(callState = CallState.Connected, connectedAt = it.connectedAt ?: Clock.System.now()) }
               }
-              withBGApi { chatModel.controller.apiCallStatus(callRh, call.contact, callStatus) }
-            } catch (e: Throwable) {
-              Log.d(TAG,"call status ${r.state.connectionState} not used")
-            }
-          is WCallResponse.Connected -> {
-            updateActiveCall(call) { it.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo) }
-          }
-          is WCallResponse.PeerMedia -> {
-            updateActiveCall(call) {
-              val sources = it.peerMediaSources
-              when (r.source) {
-                CallMediaSource.Mic -> it.copy(peerMediaSources = sources.copy(mic = r.enabled))
-                CallMediaSource.Camera -> it.copy(peerMediaSources = sources.copy(camera = r.enabled))
-                CallMediaSource.ScreenAudio -> it.copy(peerMediaSources = sources.copy(screenAudio = r.enabled))
-                CallMediaSource.ScreenVideo -> it.copy(peerMediaSources = sources.copy(screenVideo = r.enabled))
+              is WCallResponse.Answer -> withBGApi {
+                chatModel.controller.apiSendCallAnswer(callRh, active.contact, r.answer, r.iceCandidates)
+                updateActiveCall(active) { it.copy(callState = CallState.Negotiated) }
+                CallSoundsPlayer.stop()
               }
-            }
-          }
-          is WCallResponse.End -> {
-            withBGApi { chatModel.callManager.endCall(call) }
-          }
-          is WCallResponse.Ended -> {
-            updateActiveCall(call) { it.copy(callState = CallState.Ended) }
-            withBGApi { chatModel.callManager.endCall(call) }
-          }
-          is WCallResponse.Ok -> when (val cmd = apiMsg.command) {
-            is WCallCommand.Answer ->
-              updateActiveCall(call) { it.copy(callState = CallState.Negotiated) }
-            is WCallCommand.Media -> {
-              updateActiveCall(call) {
-                val sources = it.localMediaSources
-                when (cmd.source) {
-                  CallMediaSource.Mic -> {
-                    val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    am.isMicrophoneMute = !cmd.enable
-                    it.copy(localMediaSources = sources.copy(mic = cmd.enable))
+              is WCallResponse.Ice -> withBGApi {
+                chatModel.controller.apiSendCallExtraInfo(callRh, active.contact, r.session, r.iceCandidates)
+              }
+              is WCallResponse.Connection ->
+                if (r.state.connectionState == "reconnecting") {
+                  if (active.callState != CallState.Reconnecting) {
+                    CallSoundsPlayer.startConnectingCallSound(scope)
                   }
-                  CallMediaSource.Camera -> it.copy(localMediaSources = sources.copy(camera = cmd.enable))
-                  CallMediaSource.ScreenAudio -> it.copy(localMediaSources = sources.copy(screenAudio = cmd.enable))
-                  CallMediaSource.ScreenVideo -> it.copy(localMediaSources = sources.copy(screenVideo = cmd.enable))
+                  updateActiveCall(active) { it.copy(callState = CallState.Reconnecting) }
+                } else try {
+                  val callStatus = json.decodeFromString<WebRTCCallStatus>("\"${r.state.connectionState}\"")
+                  if (callStatus == WebRTCCallStatus.Connected) {
+                    if (active.callState == CallState.Reconnecting) {
+                      CallSoundsPlayer.stop()
+                    }
+                    updateActiveCall(active) { it.copy(callState = CallState.Connected, connectedAt = it.connectedAt ?: Clock.System.now()) }
+                  }
+                  withBGApi { chatModel.controller.apiCallStatus(callRh, active.contact, callStatus) }
+                } catch (e: Throwable) {
+                  Log.d(TAG, "call status ${r.state.connectionState} not used")
+                }
+              is WCallResponse.Connected -> {
+                updateActiveCall(active) { it.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo) }
+              }
+              is WCallResponse.PeerMedia -> {
+                updateActiveCall(active) {
+                  val sources = it.peerMediaSources
+                  when (r.source) {
+                    CallMediaSource.Mic -> it.copy(peerMediaSources = sources.copy(mic = r.enabled))
+                    CallMediaSource.Camera -> it.copy(peerMediaSources = sources.copy(camera = r.enabled))
+                    CallMediaSource.ScreenAudio -> it.copy(peerMediaSources = sources.copy(screenAudio = r.enabled))
+                    CallMediaSource.ScreenVideo -> it.copy(peerMediaSources = sources.copy(screenVideo = r.enabled))
+                  }
                 }
               }
-            }
-            is WCallCommand.Camera -> {
-              updateActiveCall(call) { it.copy(localCamera = cmd.camera) }
-              if (!call.localMediaSources.mic) {
-                chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = false))
+              is WCallResponse.End -> {
+                withBGApi { chatModel.callManager.endCall(active) }
+              }
+              is WCallResponse.Ended -> {
+                updateActiveCall(active) { it.copy(callState = CallState.Ended) }
+                withBGApi { chatModel.callManager.endCall(active) }
+              }
+              is WCallResponse.Ok -> when (val cmd = apiMsg.command) {
+                is WCallCommand.Answer ->
+                  updateActiveCall(active) { it.copy(callState = CallState.Negotiated) }
+                is WCallCommand.Media -> {
+                  updateActiveCall(active) {
+                    val sources = it.localMediaSources
+                    when (cmd.source) {
+                      CallMediaSource.Mic -> {
+                        val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        am.isMicrophoneMute = !cmd.enable
+                        it.copy(localMediaSources = sources.copy(mic = cmd.enable))
+                      }
+                      CallMediaSource.Camera -> it.copy(localMediaSources = sources.copy(camera = cmd.enable))
+                      CallMediaSource.ScreenAudio -> it.copy(localMediaSources = sources.copy(screenAudio = cmd.enable))
+                      CallMediaSource.ScreenVideo -> it.copy(localMediaSources = sources.copy(screenVideo = cmd.enable))
+                    }
+                  }
+                }
+                is WCallCommand.Camera -> {
+                  updateActiveCall(active) { it.copy(localCamera = cmd.camera) }
+                  if (!active.localMediaSources.mic) {
+                    chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = false))
+                  }
+                }
+                is WCallCommand.End -> {
+                  withBGApi { chatModel.callManager.endCall(active) }
+                }
+                else -> {}
+              }
+              is WCallResponse.Error -> {
+                Log.e(TAG, "ActiveCallView: command error ${r.message}")
               }
             }
-            is WCallCommand.End -> {
-              withBGApi { chatModel.callManager.endCall(call) }
-            }
-            else -> {}
-          }
-          is WCallResponse.Error -> {
-            Log.e(TAG, "ActiveCallView: command error ${r.message}")
           }
         }
+
+        // В аудиозвонке добавляем мягкую подсветку Monet поверх чёрного WebView,
+        // чтобы стеклянный док и бейджи преломляли живой градиент
+        if (!hasVideo) {
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .background(
+                Brush.verticalGradient(
+                  colors = listOf(
+                    lerp(Color(0xFF070C12), primary, 0.22f),
+                    Color(0xFF060A0F),
+                    lerp(Color(0xFF070C12), SimplexGreen, 0.16f)
+                  )
+                )
+              )
+              .background(
+                Brush.radialGradient(
+                  colors = listOf(
+                    primary.copy(alpha = 0.28f),
+                    SimplexGreen.copy(alpha = 0.12f),
+                    Color.Transparent
+                  ),
+                  center = Offset(540f, 520f),
+                  radius = 900f
+                )
+              )
+          )
+        }
       }
-    }
-    val showOverlay = when {
-      call == null -> false
-      !platform.androidPictureInPictureAllowed() -> true
-      !chatModel.activeCallViewIsCollapsed.value -> true
-      else -> false
-    }
-    if (call != null && showOverlay && callState != null) {
-      ActiveCallOverlay(call, chatModel, callState.callAudioDeviceManager)
+
+      // 2. Стеклянный интерфейс поверх звонка
+      val showOverlay = when {
+        call == null -> false
+        !platform.androidPictureInPictureAllowed() -> true
+        !chatModel.activeCallViewIsCollapsed.value -> true
+        else -> false
+      }
+      if (call != null && showOverlay && callState != null) {
+        ActiveCallOverlay(call, chatModel, callState.callAudioDeviceManager)
+      }
+
+      // 3. Оверлей для выпадающего меню выбора аудиоустройства в том же окне
+      LiquidMenuOverlay(callMenuHostState)
     }
   }
+
   KeyChangeEffect(callState, call?.localMediaSources?.hasVideo) {
     if (call != null && call.hasVideo && callState != null && callState.callAudioDeviceManager.currentDevice.value?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
-      // enabling speaker on user action (peer action ignored) and not disabling it again
       callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
     }
   }
+
   val context = LocalContext.current
   DisposableEffect(Unit) {
     val activity = context as? Activity ?: return@DisposableEffect onDispose {}
     val prevVolumeControlStream = activity.volumeControlStream
     activity.volumeControlStream = AudioManager.STREAM_VOICE_CALL
     chatModel.activeCallViewIsVisible.value = true
-    // After the first call, End command gets added to the list which prevents making another calls
     chatModel.callCommand.removeAll { it is WCallCommand.End }
     keepScreenOn(true)
     onDispose {
@@ -326,7 +388,6 @@ fun ActiveCallOverlayDisabled(call: Call) {
 private fun dropAudioManagerOverrides() {
   val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
   am.mode = AudioManager.MODE_NORMAL
-  // Clear selected communication device to default value after we changed it in call
   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
     am.clearCommunicationDevice()
   } else {
@@ -348,76 +409,449 @@ private fun ActiveCallOverlayLayout(
   toggleSound: () -> Unit,
   flipCamera: () -> Unit
 ) {
-  Column {
-    CallAppBar(
-      title = {
-        if (call.hasVideo) {
-          Text(call.contact.chatViewName, Modifier.offset(x = (-4).dp).padding(end = DEFAULT_PADDING), color = Color(0xFFFFFFD8), style = MaterialTheme.typography.h2, overflow = TextOverflow.Ellipsis, maxLines = 1)
-        }
-      },
-      onBack = { chatModel.activeCallViewIsCollapsed.value = true }
-    )
-    Column(Modifier.padding(horizontal = DEFAULT_PADDING)) {
-      @Composable
-      fun SelectSoundDevice(size: Dp) {
-        if (devices.size == 2 &&
-          devices.all { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ||
-          currentDevice.value == null ||
-          devices.none { it.id == currentDevice.value?.id }
+  val backdropState = LocalChatBackdrop.current
+  val primary = MaterialTheme.colors.primary
+  var flipSpinTarget by remember { mutableFloatStateOf(0f) }
+
+  val callGlassTint = remember(primary) {
+    lerp(Color(0xFF0A141C), primary, 0.14f).copy(alpha = 0.42f)
+  }
+  val dockGlassTint = remember(primary) {
+    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = 0.46f)
+  }
+  val activeBtnTint = remember(primary) {
+    primary.copy(alpha = 0.86f)
+  }
+  val hangUpTint = remember {
+    Color(0xFFFF3B30).copy(alpha = 0.90f)
+  }
+
+  val isConnected = call.callState == CallState.Connected
+  val connInfo = call.connectionInfo
+  val connInfoText = if (connInfo == null) "" else " (${connInfo.text})"
+  val encryptionFullText = call.encryptionStatus + connInfoText
+
+  Column(
+    modifier = Modifier
+      .fillMaxSize()
+      .statusBarsPadding()
+      .navigationBarsPadding()
+  ) {
+    // =====================================================================
+    // 1. ВЕРХНЯЯ ПЛАВАЮЩАЯ ПАНЕЛЬ (LIQUID GLASS)
+    // =====================================================================
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+      val backInteraction = remember { MutableInteractionSource() }
+      LiquidGlassSurface(
+        modifier = Modifier
+          .size(46.dp)
+          .expressivePress(backInteraction, targetScale = 0.90f),
+        shape = CircleShape,
+        cornerRadius = 23.dp,
+        blurRadius = 6.5.dp,
+        tintColor = callGlassTint,
+        contentColor = Color.White,
+        contentAlignment = Alignment.Center
+      ) {
+        NavigationButtonBack(onButtonClicked = {
+          RichHaptics.perform(HapticPattern.TICK)
+          chatModel.activeCallViewIsCollapsed.value = true
+        })
+      }
+
+      if (call.hasVideo) {
+        // В видеозвонке — стеклянная капсула с именем собеседника, таймером и статусом шифрования
+        LiquidGlassSurface(
+          modifier = Modifier.weight(1f),
+          shape = RoundedCornerShape(24.dp),
+          cornerRadius = 24.dp,
+          blurRadius = 7.dp,
+          tintColor = callGlassTint,
+          contentColor = Color.White
         ) {
-          val isSpeaker = currentDevice.value?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-          ToggleSoundButton(enabled, isSpeaker, !call.peerMediaSources.mic, toggleSound, size = size)
-        } else {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 16.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = call.contact.chatViewName,
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+              Spacer(Modifier.height(1.dp))
+              Text(
+                text = "${call.callState.text} • $encryptionFullText",
+                color = Color.White.copy(alpha = 0.78f),
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+              modifier = Modifier
+                .size(9.dp)
+                .clip(CircleShape)
+                .background(if (isConnected) SimplexGreen else primary)
+            )
+          }
+        }
+      } else {
+        Spacer(Modifier.weight(1f))
+        // В аудиозвонке — аккуратный стеклянный бейдж шифрования справа
+        LiquidGlassSurface(
+          shape = RoundedCornerShape(percent = 50),
+          cornerRadius = 20.dp,
+          blurRadius = 6.5.dp,
+          tintColor = callGlassTint,
+          contentColor = Color.White
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+          ) {
+            Box(
+              modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(if (isConnected) SimplexGreen else primary)
+            )
+            Text(
+              text = encryptionFullText,
+              color = Color.White.copy(alpha = 0.88f),
+              fontSize = 12.sp,
+              fontWeight = FontWeight.Medium,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+        }
+      }
+    }
+
+    // =====================================================================
+    // 2. ЦЕНТРАЛЬНАЯ ОБЛАСТЬ (АВАТАРКА + ВОЛНА В АУДИОЗВОНКЕ)
+    // =====================================================================
+    if (!call.hasVideo) {
+      Spacer(Modifier.weight(1f))
+
+      val pulseTransition = rememberInfiniteTransition(label = "CallHaloPulse")
+      val haloScale by pulseTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = if (isConnected) 1.03f else 1.11f,
+        animationSpec = infiniteRepeatable(
+          animation = tween(durationMillis = if (isConnected) 1900 else 1100, easing = FastOutSlowInEasing),
+          repeatMode = RepeatMode.Reverse
+        ),
+        label = "HaloScale"
+      )
+      val haloAlpha by pulseTransition.animateFloat(
+        initialValue = if (isConnected) 0.26f else 0.44f,
+        targetValue = if (isConnected) 0.10f else 0.12f,
+        animationSpec = infiniteRepeatable(
+          animation = tween(durationMillis = if (isConnected) 1900 else 1100, easing = FastOutSlowInEasing),
+          repeatMode = RepeatMode.Reverse
+        ),
+        label = "HaloAlpha"
+      )
+
+      val avatarRingBrush = remember(primary, isConnected) {
+        Brush.linearGradient(
+          colors = if (isConnected) {
+            listOf(SimplexGreen, primary, SimplexGreen.copy(alpha = 0.8f))
+          } else {
+            listOf(primary, Color.White.copy(alpha = 0.65f), primary.copy(alpha = 0.55f))
+          }
+        )
+      }
+
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+      ) {
+        Box(
+          modifier = Modifier.size(198.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          // Внешний пульсирующий ореол
+          Box(
+            modifier = Modifier
+              .size(188.dp)
+              .graphicsLayer {
+                scaleX = haloScale
+                scaleY = haloScale
+              }
+              .clip(CircleShape)
+              .background((if (isConnected) SimplexGreen else primary).copy(alpha = haloAlpha))
+          )
+
+          // Стеклянная рамка вокруг аватарки
+          Box(
+            modifier = Modifier
+              .size(174.dp)
+              .clip(CircleShape)
+              .border(2.5.dp, avatarRingBrush, CircleShape)
+              .padding(5.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            ProfileImage(
+              size = 160.dp,
+              image = call.contact.profile.image,
+              icon = call.contact.chatIconName
+            )
+          }
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        Text(
+          text = call.contact.chatViewName,
+          color = Color.White,
+          fontSize = 26.sp,
+          fontWeight = FontWeight.Bold,
+          textAlign = TextAlign.Center,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        // Стеклянная капсула статуса / таймера + волнистый индикатор Material 3 Expressive
+        LiquidGlassSurface(
+          shape = RoundedCornerShape(22.dp),
+          cornerRadius = 22.dp,
+          blurRadius = 7.5.dp,
+          tintColor = callGlassTint,
+          contentColor = Color.White
+        ) {
+          Column(
+            modifier = Modifier
+              .widthIn(min = 164.dp)
+              .padding(horizontal = 18.dp, vertical = 9.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+          ) {
+            Text(
+              text = call.callState.text,
+              color = Color.White,
+              fontSize = 14.sp,
+              fontWeight = FontWeight.SemiBold,
+              fontFamily = if (isConnected) FontFamily.Monospace else FontFamily.Default
+            )
+            ExpressiveWavyRecordingBar(
+              modifier = Modifier.width(124.dp),
+              isActive = true,
+              color = if (isConnected) SimplexGreen else primary,
+              trackColor = Color.White.copy(alpha = 0.22f),
+              wavelength = 18.dp,
+              amplitude = if (isConnected) 2.2.dp else 3.2.dp,
+              strokeWidth = 2.6.dp
+            )
+          }
+        }
+      }
+    }
+
+    Spacer(Modifier.weight(1f))
+
+    // =====================================================================
+    // 3. ПРЕДУПРЕЖДЕНИЕ О ФОНОВЫХ ЗВОНКАХ (LIQUID GLASS PILL)
+    // =====================================================================
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp),
+      contentAlignment = Alignment.BottomCenter
+    ) {
+      DisabledBackgroundCallsButton()
+    }
+
+    // =====================================================================
+    // 4. ПЛАВАЮЩИЙ СТЕКЛЯННЫЙ ДОК УПРАВЛЕНИЯ ЗВОНКОМ
+    // =====================================================================
+    @Composable
+    fun SelectSoundDevice(size: Dp) {
+      val hasMultipleDevices = !(devices.size == 2 &&
+        devices.all { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ||
+        currentDevice.value == null ||
+        devices.none { it.id == currentDevice.value?.id })
+
+      if (!hasMultipleDevices) {
+        val isSpeaker = currentDevice.value?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        ToggleSoundButton(
+          enabled = enabled,
+          speaker = isSpeaker,
+          muted = !call.peerMediaSources.mic,
+          activeTint = activeBtnTint,
+          onPrimaryColor = MaterialTheme.colors.onPrimary,
+          toggleSound = {
+            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+            backdropState?.pushMotionDelta(65f)
+            toggleSound()
+          },
+          size = size
+        )
+      } else {
+        val deviceInteraction = remember { MutableInteractionSource() }
+        Box(
+          modifier = Modifier
+            .size(size)
+            .expressivePress(deviceInteraction, targetScale = 0.90f)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.14f))
+            .border(0.75.dp, Color.White.copy(alpha = 0.26f), CircleShape),
+          contentAlignment = Alignment.Center
+        ) {
           ExposedDropDownSettingWithIcon(
-            devices.map { Triple(it, if (call.peerMediaSources.mic) it.icon else MR.images.ic_volume_off, if (it.name != null) generalGetString(it.name!!) else it.productName.toString()) },
+            devices.map {
+              Triple(
+                it,
+                if (call.peerMediaSources.mic) it.icon else MR.images.ic_volume_off,
+                if (it.name != null) generalGetString(it.name!!) else it.productName.toString()
+              )
+            },
             currentDevice,
             fontSize = 18.sp,
             boxSize = size,
             listIconSize = 30.dp,
-            iconColor = Color(0xFFFFFFD8),
-            background = controlButtonsBackground(),
+            iconColor = Color.White,
+            background = Color.Transparent,
             minWidth = 300.dp,
             onSelected = {
               if (it != null) {
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                backdropState?.pushMotionDelta(65f)
                 selectDevice(it)
               }
             }
           )
         }
       }
+    }
 
-      when (call.hasVideo) {
-        true -> VideoCallInfoView(call)
-        false -> {
-          Spacer(Modifier.fillMaxHeight().weight(1f))
-          Column(
-            Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+    BoxWithConstraints(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 14.dp),
+      contentAlignment = Alignment.Center
+    ) {
+      val dockMaxWidth = min(430.dp, maxWidth)
+      val innerHorizontalPad = 14.dp
+      val availableForButtons = (dockMaxWidth - innerHorizontalPad * 2).coerceAtLeast(180.dp)
+      val slotCount = if (call.localMediaSources.camera) 5 else 4
+      val gap = 10.dp
+      val btnSize = ((availableForButtons - gap * (slotCount - 1)) / slotCount).coerceIn(44.dp, 60.dp)
+
+      Box(
+        modifier = Modifier
+          .widthIn(max = dockMaxWidth)
+          .shadow(elevation = 16.dp, shape = RoundedCornerShape(36.dp), clip = false)
+      ) {
+        LiquidGlassSurface(
+          modifier = Modifier.expressiveContainerSize(),
+          shape = RoundedCornerShape(36.dp),
+          cornerRadius = 36.dp,
+          blurRadius = 9.dp,
+          tintColor = dockGlassTint,
+          contentColor = Color.White
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = innerHorizontalPad, vertical = 11.dp),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalAlignment = Alignment.CenterVertically
           ) {
-            ProfileImage(size = 160.dp, image = call.contact.profile.image, icon = call.contact.chatIconName, modifier = Modifier.centeredIn(192.dp))
-            AudioCallInfoView(call)
-          }
-        }
-      }
-      Box(Modifier.fillMaxWidth().fillMaxHeight().weight(1f), contentAlignment = Alignment.BottomCenter) {
-        DisabledBackgroundCallsButton()
-      }
+            // 1. Микрофон
+            ToggleMicButton(
+              call = call,
+              enabled = enabled,
+              toggleAudio = {
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                backdropState?.pushMotionDelta(-65f)
+                toggleAudio()
+              },
+              size = btnSize
+            )
 
-      BoxWithConstraints(Modifier.navigationBarsPadding().padding(start = 6.dp, end = 6.dp, bottom = DEFAULT_PADDING).align(Alignment.CenterHorizontally)) {
-        val size = ((maxWidth - DEFAULT_PADDING_HALF * 4) / 5).coerceIn(0.dp, 60.dp)
-        // limiting max width for tablets/wide screens, will be displayed in the center
-        val padding = ((min(420.dp, maxWidth) - size * 5) / 4).coerceAtLeast(0.dp)
-        Row(horizontalArrangement = Arrangement.spacedBy(padding), verticalAlignment = Alignment.CenterVertically) {
-          ToggleMicButton(call, enabled, toggleAudio, size = size)
-          SelectSoundDevice(size = size)
-          ControlButton(painterResource(MR.images.ic_call_end_filled), MR.strings.icon_descr_hang_up, enabled = enabled, dismiss, background = Color.Red, size = size, iconPaddingPercent = 0.166f)
-          if (call.localMediaSources.camera) {
-            ControlButton(painterResource(MR.images.ic_flip_camera_android_filled), MR.strings.icon_descr_flip_camera, enabled, flipCamera, size = size)
-            ControlButton(painterResource(MR.images.ic_videocam_filled), MR.strings.icon_descr_video_off, enabled, toggleVideo, size = size)
-          } else {
-            Spacer(Modifier.size(size))
-            ControlButton(painterResource(MR.images.ic_videocam_off), MR.strings.icon_descr_video_on, enabled, toggleVideo, size = size)
+            // 2. Динамик / аудиоустройство
+            SelectSoundDevice(size = btnSize)
+
+            // 3. Переворот камеры (плавно появляется, когда камера включена)
+            androidx.compose.animation.AnimatedVisibility(
+              visible = call.localMediaSources.camera,
+              enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.75f),
+              exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.75f)
+            ) {
+              val flipRotation by animateFloatAsState(
+                targetValue = flipSpinTarget,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 320f),
+                label = "CallFlipCameraSpin"
+              )
+              CallDockButton(
+                icon = painterResource(MR.images.ic_flip_camera_android_filled),
+                iconText = MR.strings.icon_descr_flip_camera,
+                enabled = enabled,
+                fillColor = Color.White.copy(alpha = 0.14f),
+                iconTint = Color.White,
+                size = btnSize,
+                iconModifier = Modifier.graphicsLayer { rotationZ = flipRotation },
+                action = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  flipSpinTarget += 180f
+                  backdropState?.pushMotionDelta(110f)
+                  flipCamera()
+                }
+              )
+            }
+
+            // 4. Включить / выключить видеокамеру
+            val cameraOn = call.localMediaSources.camera
+            CallDockButton(
+              icon = painterResource(if (cameraOn) MR.images.ic_videocam_filled else MR.images.ic_videocam_off),
+              iconText = if (cameraOn) MR.strings.icon_descr_video_off else MR.strings.icon_descr_video_on,
+              enabled = enabled,
+              fillColor = if (cameraOn) activeBtnTint else Color.White.copy(alpha = 0.14f),
+              iconTint = if (cameraOn) MaterialTheme.colors.onPrimary else Color.White,
+              highlightedBorder = cameraOn,
+              size = btnSize,
+              action = {
+                RichHaptics.perform(if (cameraOn) HapticPattern.TOGGLE_OFF else HapticPattern.TOGGLE_ON)
+                backdropState?.pushMotionDelta(if (cameraOn) 85f else -85f)
+                toggleVideo()
+              }
+            )
+
+            // 5. Завершить звонок
+            CallDockButton(
+              icon = painterResource(MR.images.ic_call_end_filled),
+              iconText = MR.strings.icon_descr_hang_up,
+              enabled = enabled,
+              fillColor = hangUpTint,
+              iconTint = Color.White,
+              highlightedBorder = true,
+              size = btnSize,
+              iconPaddingPercent = 0.22f,
+              action = {
+                RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                backdropState?.pushMotionDelta(140f)
+                dismiss()
+              }
+            )
           }
         }
       }
@@ -426,52 +860,113 @@ private fun ActiveCallOverlayLayout(
 }
 
 @Composable
-private fun ControlButton(icon: Painter, iconText: StringResource, enabled: Boolean = true, action: () -> Unit, background: Color = controlButtonsBackground(), size: Dp, iconPaddingPercent: Float = 0.2f) {
-  ControlButtonWrap(enabled, action, background, size) {
-    Icon(icon, stringResource(iconText), tint = if (enabled) Color(0xFFFFFFD8) else MaterialTheme.colors.secondary, modifier = Modifier.padding(size * iconPaddingPercent).fillMaxSize())
-  }
-}
+private fun CallDockButton(
+  icon: Painter,
+  iconText: StringResource,
+  enabled: Boolean = true,
+  fillColor: Color,
+  iconTint: Color,
+  highlightedBorder: Boolean = false,
+  size: Dp,
+  iconPaddingPercent: Float = 0.24f,
+  iconModifier: Modifier = Modifier,
+  action: () -> Unit
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val animatedFill by animateColorAsState(
+    targetValue = if (enabled) fillColor else Color.White.copy(alpha = 0.08f),
+    animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+    label = "CallBtnFill"
+  )
+  val animatedTint by animateColorAsState(
+    targetValue = if (enabled) iconTint else Color.White.copy(alpha = 0.35f),
+    animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+    label = "CallBtnTint"
+  )
 
-@Composable
-private fun ControlButtonWrap(enabled: Boolean = true, action: () -> Unit, background: Color = controlButtonsBackground(), size: Dp, content: @Composable () -> Unit) {
-  val ripple = remember { ripple(bounded = false, radius = size / 2, color = background.lighter(0.1f)) }
   Box(
-    Modifier
-      .background(background, CircleShape)
+    modifier = Modifier
       .size(size)
+      .expressivePress(interactionSource = interactionSource, targetScale = 0.88f)
+      .clip(CircleShape)
+      .background(animatedFill)
+      .border(
+        width = if (highlightedBorder) 0.9.dp else 0.75.dp,
+        color = Color.White.copy(alpha = if (highlightedBorder) 0.48f else 0.24f),
+        shape = CircleShape
+      )
       .clickable(
         onClick = action,
         role = Role.Button,
-        interactionSource = remember { MutableInteractionSource() },
-        indication = ripple,
+        interactionSource = interactionSource,
+        indication = LocalIndication.current,
         enabled = enabled
       ),
     contentAlignment = Alignment.Center
   ) {
-    content()
+    Icon(
+      painter = icon,
+      contentDescription = stringResource(iconText),
+      tint = animatedTint,
+      modifier = Modifier
+        .padding(size * iconPaddingPercent)
+        .fillMaxSize()
+        .then(iconModifier)
+    )
   }
 }
 
 @Composable
 private fun ToggleMicButton(call: Call, enabled: Boolean = true, toggleAudio: () -> Unit, size: Dp) {
-  if (call.localMediaSources.mic) {
-    ControlButton(painterResource(MR.images.ic_mic), MR.strings.icon_descr_audio_off, enabled, toggleAudio, size = size)
-  } else {
-    ControlButton(painterResource(MR.images.ic_mic_off), MR.strings.icon_descr_audio_on, enabled, toggleAudio, size = size)
-  }
+  val micOn = call.localMediaSources.mic
+  CallDockButton(
+    icon = painterResource(if (micOn) MR.images.ic_mic else MR.images.ic_mic_off),
+    iconText = if (micOn) MR.strings.icon_descr_audio_off else MR.strings.icon_descr_audio_on,
+    enabled = enabled,
+    fillColor = if (micOn) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.90f),
+    iconTint = if (micOn) Color.White else Color(0xFF0E141A),
+    highlightedBorder = !micOn,
+    size = size,
+    action = toggleAudio
+  )
 }
 
 @Composable
-private fun ToggleSoundButton(enabled: Boolean, speaker: Boolean, muted: Boolean, toggleSound: () -> Unit, size: Dp) {
-  when {
-    muted -> ControlButton(painterResource(MR.images.ic_volume_off), MR.strings.icon_descr_sound_muted, enabled, toggleSound, size = size)
-    speaker -> ControlButton(painterResource(MR.images.ic_volume_up), MR.strings.icon_descr_speaker_off, enabled, toggleSound, size = size)
-    else -> ControlButton(painterResource(MR.images.ic_volume_down), MR.strings.icon_descr_speaker_on, enabled, toggleSound, size = size)
+private fun ToggleSoundButton(
+  enabled: Boolean,
+  speaker: Boolean,
+  muted: Boolean,
+  activeTint: Color,
+  onPrimaryColor: Color,
+  toggleSound: () -> Unit,
+  size: Dp
+) {
+  val icon = when {
+    muted -> MR.images.ic_volume_off
+    speaker -> MR.images.ic_volume_up
+    else -> MR.images.ic_volume_down
   }
+  val text = when {
+    muted -> MR.strings.icon_descr_sound_muted
+    speaker -> MR.strings.icon_descr_speaker_off
+    else -> MR.strings.icon_descr_speaker_on
+  }
+  val isHighlighted = speaker && !muted
+  CallDockButton(
+    icon = painterResource(icon),
+    iconText = text,
+    enabled = enabled,
+    fillColor = if (isHighlighted) activeTint else Color.White.copy(alpha = 0.14f),
+    iconTint = if (isHighlighted) onPrimaryColor else Color.White,
+    highlightedBorder = isHighlighted,
+    size = size,
+    action = toggleSound
+  )
 }
 
 @Composable
-fun controlButtonsBackground(): Color = if (chatModel.activeCall.value?.peerMediaSources?.hasVideo == true) Color.Black.copy(0.2f) else Color.White.copy(0.2f)
+fun controlButtonsBackground(): Color =
+  if (chatModel.activeCall.value?.peerMediaSources?.hasVideo == true) Color.Black.copy(0.25f) else Color.White.copy(0.16f)
 
 @Composable
 fun AudioCallInfoView(call: Call) {
@@ -480,7 +975,7 @@ fun AudioCallInfoView(call: Call) {
     InfoText(call.callState.text)
 
     val connInfo = call.connectionInfo
-    val connInfoText = if (connInfo == null) ""  else " (${connInfo.text})"
+    val connInfoText = if (connInfo == null) "" else " (${connInfo.text})"
     InfoText(call.encryptionStatus + connInfoText)
   }
 }
@@ -491,89 +986,63 @@ fun VideoCallInfoView(call: Call) {
     InfoText(call.callState.text)
 
     val connInfo = call.connectionInfo
-    val connInfoText = if (connInfo == null) ""  else " (${connInfo.text})"
+    val connInfoText = if (connInfo == null) "" else " (${connInfo.text})"
     InfoText(call.encryptionStatus + connInfoText)
   }
 }
 
 @Composable
 fun InfoText(text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.body2) =
-  Text(text, modifier, color = Color(0xFFFFFFD8), style = style)
+  Text(text, modifier, color = Color.White, style = style)
 
 @Composable
 private fun DisabledBackgroundCallsButton() {
   var show by remember { mutableStateOf(!platform.androidIsBackgroundCallAllowed()) }
   if (show) {
-    Row(
-      Modifier
-        .padding(bottom = 24.dp)
-        .clickable {
+    val pillInteraction = remember { MutableInteractionSource() }
+    LiquidGlassSurface(
+      modifier = Modifier
+        .padding(bottom = 8.dp)
+        .expressivePress(pillInteraction, targetScale = 0.96f)
+        .clickable(
+          interactionSource = pillInteraction,
+          indication = LocalIndication.current
+        ) {
+          RichHaptics.perform(HapticPattern.CLICK)
           withLongRunningApi {
             show = !platform.androidAskToAllowBackgroundCalls()
           }
-        }
-        .background(WarningOrange.copy(0.3f), RoundedCornerShape(50))
-        .padding(start = 14.dp, top = 4.dp, end = 8.dp, bottom = 4.dp),
-      verticalAlignment = Alignment.CenterVertically
+        },
+      shape = RoundedCornerShape(percent = 50),
+      cornerRadius = 22.dp,
+      blurRadius = 7.dp,
+      tintColor = WarningOrange.copy(alpha = 0.28f),
+      contentColor = WarningOrange
     ) {
-      Text(stringResource(MR.strings.system_restricted_background_in_call_title), color = WarningOrange)
-      Spacer(Modifier.width(8.dp))
-      IconButton(onClick = { show = false }, Modifier.size(22.dp)) {
-        Icon(painterResource(MR.images.ic_close), null, tint = WarningOrange)
+      Row(
+        modifier = Modifier.padding(start = 14.dp, top = 6.dp, end = 8.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text(
+          text = stringResource(MR.strings.system_restricted_background_in_call_title),
+          color = WarningOrange,
+          fontSize = 13.sp,
+          fontWeight = FontWeight.Medium
+        )
+        Spacer(Modifier.width(8.dp))
+        IconButton(
+          onClick = {
+            RichHaptics.perform(HapticPattern.TICK)
+            show = false
+          },
+          modifier = Modifier.size(22.dp)
+        ) {
+          Icon(painterResource(MR.images.ic_close), null, tint = WarningOrange)
+        }
       }
     }
   }
 }
-
-//@Composable
-//fun CallViewDebug(close: () -> Unit) {
-//  val callCommand = remember { mutableStateOf<WCallCommand?>(null)}
-//  val commandText = remember { mutableStateOf("{\"command\": {\"type\": \"start\", \"media\": \"video\", \"aesKey\": \"FwW+t6UbnwHoapYOfN4mUBUuqR7UtvYWxW16iBqM29U=\"}}") }
-//  val clipboard = ContextCompat.getSystemService(LocalContext.current, ClipboardManager::class.java)
-//
-//  BackHandler(onBack = close)
-//  Column(
-//    horizontalAlignment = Alignment.CenterHorizontally,
-//    verticalArrangement = Arrangement.spacedBy(12.dp),
-//    modifier = Modifier
-//      .themedBackground()
-//      .fillMaxSize()
-//  ) {
-//    WebRTCView(callCommand) { apiMsg ->
-//      // for debugging
-//      // commandText.value = apiMsg
-//      commandText.value = json.encodeToString(apiMsg)
-//    }
-//
-//    TextEditor(Modifier.height(180.dp), text = commandText)
-//
-//    Row(
-//      Modifier
-//        .fillMaxWidth()
-//        .padding(bottom = 6.dp),
-//      horizontalArrangement = Arrangement.SpaceBetween
-//    ) {
-//      Button(onClick = {
-//        val clip: ClipData = ClipData.newPlainText("js command", commandText.value)
-//        clipboard?.setPrimaryClip(clip)
-//      }) { Text("Copy") }
-//      Button(onClick = {
-//        try {
-//          val apiCall: WVAPICall = json.decodeFromString(commandText.value)
-//          commandText.value = ""
-//          println("sending: ${commandText.value}")
-//          callCommand.value = apiCall.command
-//        } catch(e: Error) {
-//          println("error parsing command: ${commandText.value}")
-//          println(e)
-//        }
-//      }) { Text("Send") }
-//      Button(onClick = {
-//        commandText.value = ""
-//      }) { Text("Clear") }
-//    }
-//  }
-//}
 
 @Composable
 fun CallPermissionsView(pipActive: Boolean, hasVideo: Boolean, cancel: () -> Unit) {
@@ -601,7 +1070,7 @@ fun CallPermissionsView(pipActive: Boolean, hasVideo: Boolean, cancel: () -> Uni
           painterResource(MR.images.ic_call_500),
           stringResource(MR.strings.permissions_record_audio),
           Modifier.size(22.dp),
-          tint = Color(0xFFFFFFD8)
+          tint = Color.White
         )
       }
       if (hasVideo && cameraPermission.status is PermissionStatus.Denied) {
@@ -609,44 +1078,118 @@ fun CallPermissionsView(pipActive: Boolean, hasVideo: Boolean, cancel: () -> Uni
           painterResource(MR.images.ic_videocam),
           stringResource(MR.strings.permissions_camera),
           Modifier.size(22.dp),
-          tint = Color(0xFFFFFFD8)
+          tint = Color.White
         )
       }
     }
   } else {
-    ModalView(background = Color.Black, showAppBar = false, close = {}) {
-      Column {
-        Spacer(Modifier.height(AppBarHeight * fontSizeSqrtMultiplier))
-        AppBarTitle(stringResource(MR.strings.permissions_required))
-        Spacer(Modifier.weight(1f))
-        val onClick = {
-          if (permissionsState.shouldShowRationale) {
-            context.showAllowPermissionInSettingsAlert()
-          } else {
-            permissionsState.launchMultiplePermissionRequestWithFallback(buttonEnabled, context::showAllowPermissionInSettingsAlert)
-          }
-        }
-        Text(stringResource(MR.strings.permissions_grant), Modifier.fillMaxWidth().padding(horizontal = DEFAULT_PADDING), textAlign = TextAlign.Center, color = Color(0xFFFFFFD8))
-        SectionSpacer()
-        SectionView {
-          Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            val text = if (hasVideo && audioPermission.status is PermissionStatus.Denied && cameraPermission.status is PermissionStatus.Denied) {
-              stringResource(MR.strings.permissions_camera_and_record_audio)
-            } else if (audioPermission.status is PermissionStatus.Denied) {
-              stringResource(MR.strings.permissions_record_audio)
-            } else if (hasVideo && cameraPermission.status is PermissionStatus.Denied) {
-              stringResource(MR.strings.permissions_camera)
-            } else null
-            if (text != null) {
-              GrantPermissionButton(text, buttonEnabled.value, onClick)
+    val permBackdrop = rememberChatBackdropState()
+    val primary = MaterialTheme.colors.primary
+
+    CompositionLocalProvider(LocalChatBackdrop provides permBackdrop) {
+      Box(Modifier.fillMaxSize()) {
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
+            .captureChatBackdrop(permBackdrop)
+            .background(Color(0xFF060A0F))
+            .background(
+              Brush.radialGradient(
+                colors = listOf(primary.copy(alpha = 0.24f), Color.Transparent),
+                center = Offset(540f, 520f),
+                radius = 900f
+              )
+            )
+        )
+
+        Column(
+          modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 20.dp),
+          horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+          Spacer(Modifier.height(12.dp))
+          Text(
+            text = stringResource(MR.strings.permissions_required),
+            style = MaterialTheme.typography.h1,
+            fontWeight = FontWeight.Bold,
+            color = Color.White
+          )
+          Spacer(Modifier.weight(1f))
+
+          val onClick = {
+            RichHaptics.perform(HapticPattern.CLICK)
+            if (permissionsState.shouldShowRationale) {
+              context.showAllowPermissionInSettingsAlert()
+            } else {
+              permissionsState.launchMultiplePermissionRequestWithFallback(buttonEnabled, context::showAllowPermissionInSettingsAlert)
             }
           }
-        }
 
-        Spacer(Modifier.weight(1f))
-        Box(Modifier.fillMaxWidth().padding(bottom = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
-          SimpleButtonFrame(cancel, Modifier.height(60.dp)) {
-            Text(stringResource(MR.strings.call_service_notification_end_call), fontSize = 20.sp, color = Color(0xFFFFFFD8))
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+            cornerRadius = 28.dp,
+            blurRadius = 8.dp,
+            tintColor = lerp(Color(0xFF0A141C), primary, 0.14f).copy(alpha = 0.44f),
+            contentColor = Color.White
+          ) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(22.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+              Text(
+                text = stringResource(MR.strings.permissions_grant),
+                textAlign = TextAlign.Center,
+                color = Color.White.copy(alpha = 0.88f),
+                fontSize = 15.sp
+              )
+              val text = if (hasVideo && audioPermission.status is PermissionStatus.Denied && cameraPermission.status is PermissionStatus.Denied) {
+                stringResource(MR.strings.permissions_camera_and_record_audio)
+              } else if (audioPermission.status is PermissionStatus.Denied) {
+                stringResource(MR.strings.permissions_record_audio)
+              } else if (hasVideo && cameraPermission.status is PermissionStatus.Denied) {
+                stringResource(MR.strings.permissions_camera)
+              } else null
+              if (text != null) {
+                GrantPermissionButton(text, buttonEnabled.value, onClick)
+              }
+            }
+          }
+
+          Spacer(Modifier.weight(1f))
+
+          val endInteraction = remember { MutableInteractionSource() }
+          LiquidGlassSurface(
+            modifier = Modifier
+              .fillMaxWidth(0.75f)
+              .height(54.dp)
+              .expressivePress(endInteraction, targetScale = 0.94f)
+              .clickable(
+                interactionSource = endInteraction,
+                indication = LocalIndication.current
+              ) {
+                RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                cancel()
+              },
+            shape = CircleShape,
+            cornerRadius = 27.dp,
+            blurRadius = 7.dp,
+            tintColor = Color(0xFFFF3B30).copy(alpha = 0.86f),
+            contentColor = Color.White,
+            contentAlignment = Alignment.Center
+          ) {
+            Text(
+              text = stringResource(MR.strings.call_service_notification_end_call),
+              fontSize = 16.sp,
+              fontWeight = FontWeight.Bold,
+              color = Color.White
+            )
           }
         }
       }
@@ -656,21 +1199,32 @@ fun CallPermissionsView(pipActive: Boolean, hasVideo: Boolean, cancel: () -> Uni
 
 @Composable
 private fun GrantPermissionButton(text: String, enabled: Boolean, onClick: () -> Unit) {
-  Row(
-    Modifier
-      .clickable(enabled = enabled, onClick = onClick)
-      .heightIn(min = 30.dp)
-      .background(WarningOrange.copy(0.3f), RoundedCornerShape(50)),
-    verticalAlignment = Alignment.CenterVertically
+  val interactionSource = remember { MutableInteractionSource() }
+  LiquidGlassSurface(
+    modifier = Modifier
+      .expressivePress(interactionSource, targetScale = 0.94f)
+      .clickable(
+        interactionSource = interactionSource,
+        indication = LocalIndication.current,
+        enabled = enabled,
+        onClick = onClick
+      ),
+    shape = RoundedCornerShape(percent = 50),
+    cornerRadius = 24.dp,
+    blurRadius = 6.dp,
+    tintColor = WarningOrange.copy(alpha = 0.28f),
+    contentColor = WarningOrange
   ) {
-    Text(text, Modifier.padding(horizontal = DEFAULT_PADDING, vertical = DEFAULT_PADDING_HALF), fontSize = 20.sp, color = WarningOrange)
+    Text(
+      text = text,
+      modifier = Modifier.padding(horizontal = 20.dp, vertical = 11.dp),
+      fontSize = 16.sp,
+      fontWeight = FontWeight.SemiBold,
+      color = WarningOrange
+    )
   }
 }
 
-/**
- * The idea of this function is to ask system to show permission dialog and to see if it's really doing it.
- * Otherwise, show alert with a button that opens settings for manual permission granting
- * */
 private fun MultiplePermissionsState.launchMultiplePermissionRequestWithFallback(buttonEnabled: MutableState<Boolean>, fallback: () -> Unit) {
   buttonEnabled.value = false
   val lifecycleOwner = ProcessLifecycleOwner.get().lifecycle
@@ -689,7 +1243,6 @@ private fun MultiplePermissionsState.launchMultiplePermissionRequestWithFallback
     }
     buttonEnabled.value = true
   }.invokeOnCompletion {
-    // Main thread only
     withApi {
       lifecycleOwner.removeObserver(observer)
     }
@@ -706,9 +1259,6 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
   }
   DisposableEffect(Unit) {
     onDispose {
-      //      val wv = webView.value
-      //      if (wv != null) processCommand(wv, WCallCommand.End)
-      //      webView.value?.destroy()
       webView.value = null
     }
   }
@@ -716,7 +1266,6 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
   if (wv != null) {
     LaunchedEffect(Unit) {
       while (isActive) {
-        // waiting for the first command would miss a command equal to the previous one
         snapshotFlow { callCommand.isNotEmpty() }.first { it }
         while (callCommand.isNotEmpty()) {
           val cmd = callCommand.removeFirstOrNull()
@@ -742,7 +1291,7 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
               ViewGroup.LayoutParams.MATCH_PARENT,
               ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            this.webChromeClient = object: WebChromeClient() {
+            this.webChromeClient = object : WebChromeClient() {
               override fun onPermissionRequest(request: PermissionRequest) {
                 if (request.origin.toString().startsWith("file:/")) {
                   request.grant(request.resources)
@@ -779,19 +1328,15 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
           return@AndroidView View(androidAppContext)
         }
       }
-    ) { /* WebView */ }
+    ) {}
   }
 }
 
-// for debugging
-// class WebRTCInterface(private val onResponse: (String) -> Unit) {
 class WebRTCInterface(private val onResponse: (WVAPIMessage) -> Unit) {
   @JavascriptInterface
   fun postMessage(message: String) {
     Log.d(TAG, "WebRTCInterface.postMessage")
     try {
-      // for debugging
-      // onResponse(message)
       onResponse(json.decodeFromString(message))
     } catch (e: Exception) {
       Log.e(TAG, "failed parsing WebView message")
@@ -808,11 +1353,6 @@ private fun updateActiveCall(initial: Call, transform: (Call) -> Call) {
   }
 }
 
-/*
-* Creating WebView automatically drops user's custom app locale to default system locale.
-* Preventing it by re-applying custom locale
-* https://issuetracker.google.com/issues/109833940
-* */
 private fun reapplyLocale() {
   mainActivity.get()?.applyAppLocale(appPrefs.appLanguage)
   callActivity.get()?.applyAppLocale(appPrefs.appLanguage)
@@ -832,8 +1372,6 @@ private class LocalContentWebViewClient(val webView: MutableState<WebView?>, pri
     webView.value = view
     staticWebView = view
     Log.d(TAG, "WebRTCView: webview ready")
-    // for debugging
-    // view.evaluateJavascript("sendMessageToNative = ({resp}) => WebRTCInterface.postMessage(JSON.stringify({command: resp}))", null)
   }
 }
 
