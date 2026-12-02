@@ -1779,100 +1779,35 @@ fun ComposeView(
       }
     }
 
+    val backdropState = LocalChatBackdrop.current
+    val hasLiveBackdrop = remember { WaterGlassShaderHolder().supportsRealBlur } && backdropState != null
+    val isLight = MaterialTheme.colors.isLight
+    val primary = MaterialTheme.colors.primary
+    val composeBarTint = remember(isLight, primary, hasLiveBackdrop) {
+      if (isLight) {
+        androidx.compose.ui.graphics.lerp(
+          androidx.compose.ui.graphics.lerp(Color(0xFFF3FAFF), primary, 0.12f),
+          Color.Black,
+          0.11f
+        ).copy(alpha = if (hasLiveBackdrop) 0.27f else 0.93f)
+      } else {
+        androidx.compose.ui.graphics.lerp(
+          androidx.compose.ui.graphics.lerp(Color(0xFF0A141C), primary, 0.16f),
+          Color.Black,
+          0.11f
+        ).copy(alpha = if (hasLiveBackdrop) 0.35f else 0.95f)
+      }
+    }
+
     LiquidGlassSurface(
       modifier = Modifier
         .fillMaxWidth()
         .padding(horizontal = 8.dp, vertical = 3.dp),
       shape = RoundedCornerShape(28.dp),
       cornerRadius = 28.dp,
+      tintColor = composeBarTint,
       contentColor = MaterialTheme.colors.onSurface
     ) {
-      if (chat.chatInfo is ChatInfo.Group && chat.chatInfo.groupInfo.nextConnectPrepared) {
-        if (chat.chatInfo.groupInfo.businessChat == null) {
-          val isChannel = chat.chatInfo.groupInfo.useRelays
-          ConnectButtonView(
-            text = stringResource(if (isChannel) MR.strings.compose_view_join_channel else MR.strings.compose_view_join_group),
-            icon = if (isChannel) MR.images.ic_bigtop_updates else MR.images.ic_group_filled,
-            connect = { withApi { connectPreparedGroup() } }
-          )
-        } else {
-          SendContactRequestView(
-            disableSendButton = disableSendButton,
-            icon = MR.images.ic_work_filled,
-            sendRequest = { withApi { connectPreparedGroup() } }
-          )
-        }
-      } else if (nextSendGrpInv.value) {
-        Column {
-          ContextSendMessageToConnect(generalGetString(MR.strings.compose_send_direct_message_to_connect))
-          Divider()
-          Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
-            ComposeActionButtons()
-            SendMsgView_(
-              disableSendButton = disableSendButton,
-              sendToConnect = { withApi { sendMemberContactInvitation() } }
-            )
-          }
-        }
-      } else if (
-        chat.chatInfo is ChatInfo.Direct
-        && chat.chatInfo.contact.nextConnectPrepared
-        && chat.chatInfo.contact.preparedContact != null
-      ) {
-        when (chat.chatInfo.contact.preparedContact.uiConnLinkType) {
-          ConnectionMode.Inv ->
-            ConnectButtonView(
-              text = stringResource(MR.strings.compose_view_connect),
-              icon = MR.images.ic_person_add_filled,
-              connect = { withApi { sendConnectPreparedContact() } }
-            )
-          ConnectionMode.Con ->
-            if (chat.chatInfo.contact.isBot) {
-              ConnectButtonView(
-                text = stringResource(MR.strings.compose_view_connect),
-                icon = MR.images.ic_bolt_filled,
-                connect = { withApi { sendConnectPreparedContact() } }
-              )
-            } else {
-              SendContactRequestView(
-                disableSendButton = disableSendButton,
-                icon = MR.images.ic_person_add_filled,
-                sendRequest = { showSendConnectPreparedContactAlert() }
-              )
-            }
-        }
-      } else if (
-        chat.chatInfo is ChatInfo.Direct
-        && chat.chatInfo.contact.nextAcceptContactRequest
-        && chat.chatInfo.contact.contactRequestId != null
-      ) {
-        ComposeContextContactRequestActionsView(
-          rhId = rhId,
-          contactRequestId = chat.chatInfo.contact.contactRequestId
-        )
-      } else if (
-        chat.chatInfo is ChatInfo.Direct
-        && chat.chatInfo.contact.nextAcceptContactRequest
-        && chat.chatInfo.contact.groupDirectInv != null
-      ) {
-        ComposeContextMemberContactActionsView(
-          rhId = rhId,
-          contact = chat.chatInfo.contact,
-          groupDirectInv = chat.chatInfo.contact.groupDirectInv
-        )
-      } else {
-        Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
-          ComposeActionButtons()
-          val broadcastPlaceholder = (chat.chatInfo as? ChatInfo.Group)?.groupInfo?.let { gi ->
-            if (gi.useRelays && gi.membership.memberRole >= GroupMemberRole.Owner && chat.chatInfo.groupChatScope() == null) generalGetString(MR.strings.compose_view_broadcast)
-            else null
-          }
-          SendMsgView_(disableSendButton = disableSendButton, placeholder = broadcastPlaceholder)
-        }
-      }
-    }
-  }
-}
 
 private fun showLinkPreviewsConfirmAlert(socksEnabled: Boolean, onChoice: (Boolean?) -> Unit) {
   AlertManager.shared.showAlertDialogButtonsColumn(
