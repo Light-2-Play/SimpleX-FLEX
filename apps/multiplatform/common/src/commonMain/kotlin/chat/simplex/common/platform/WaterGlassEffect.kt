@@ -329,8 +329,8 @@ fun LiquidGlassSurface(
     MaterialTheme.colors.background
   }
 
-  val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
-    val alphaMult = if (hasFluidShader) 0.65f else 1.0f
+ val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
+    val alphaMult = if (hasFluidShader) 0.49f else 0.75f
     Brush.linearGradient(
       colors = if (isLight) {
         listOf(
