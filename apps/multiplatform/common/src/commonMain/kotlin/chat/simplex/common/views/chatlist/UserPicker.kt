@@ -143,11 +143,11 @@ fun UserPicker(
   val isLight = MaterialTheme.colors.isLight
   val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
   val sheetLiquidTint = if (isLight) {
-    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.08f).copy(alpha = 0.56f)
+    androidx.compose.ui.graphics.lerp(Color(0xFFF3FAFF), MaterialTheme.colors.primary, 0.10f).copy(alpha = 0.24f)
   } else {
-    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.14f).copy(alpha = 0.58f)
+    androidx.compose.ui.graphics.lerp(Color(0xFF0A141C), MaterialTheme.colors.primary, 0.14f).copy(alpha = 0.30f)
   }
-
+  
   PlatformUserPicker(
     modifier = Modifier
       .height(IntrinsicSize.Min)
@@ -349,8 +349,9 @@ fun UserPicker(
       modifier = Modifier.fillMaxWidth(),
       shape = sheetShape,
       cornerRadius = 32.dp,
-      blurRadius = 7.dp,
-      tintColor = sheetLiquidTint
+      blurRadius = 11.dp,
+      tintColor = sheetLiquidTint,
+      useBackdrop = true
     ) {
       val contentModifier = Modifier
         .fillMaxWidth()
