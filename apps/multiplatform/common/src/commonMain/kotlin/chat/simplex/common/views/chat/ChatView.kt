@@ -1238,6 +1238,9 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
           }
         }
+       if (appPlatform.isAndroid) {
+          ModalManager.end.showInView()
+        }
         LiquidMenuOverlay(liquidMenuHostState)
       }
       }
@@ -1608,7 +1611,7 @@ fun BoxScope.ChatInfoToolbar(
           }
         }
 
-      // 2. Остров «Информация о чате»
+   // 2. Остров «Информация о чате»
         LiquidGlassSurface(
           modifier = Modifier
             .weight(1f)
@@ -4531,7 +4534,7 @@ fun FlexSelectedItemsButtonsToolbar(
       val itemsById = chatsCtx.chatItems.value.associateBy { it.id }
       selectedIds.all { id ->
         val ci = itemsById[id]
-        ci != null && ci.canBeDeletedForAll(chatInfo)
+        ci != null && ci.meta.deletable && !ci.localNote && !ci.isReport
       }
     }
   }
@@ -4543,7 +4546,7 @@ fun FlexSelectedItemsButtonsToolbar(
     horizontalArrangement = Arrangement.SpaceEvenly,
     verticalAlignment = Alignment.CenterVertically
   ) {
-    // 1. Архивация (только в жалобах группы)
+    // 1. Архивация (в жалобах группы)
     if (chatsCtx.contentTag == MsgContentTag.Report) {
       LiquidGlassSurface(
         modifier = Modifier.size(56.dp),
@@ -4571,7 +4574,7 @@ fun FlexSelectedItemsButtonsToolbar(
       }
     }
 
-    // 3. Модерация (если админ/модератор)
+    // 3. Модерация (если админ)
     if (chatInfo is ChatInfo.Group && chatInfo.groupInfo.membership.memberRole >= GroupMemberRole.Moderator) {
       LiquidGlassSurface(
         modifier = Modifier.size(56.dp),
