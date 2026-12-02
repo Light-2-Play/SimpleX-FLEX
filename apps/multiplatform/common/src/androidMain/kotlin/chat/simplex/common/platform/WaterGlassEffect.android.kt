@@ -173,7 +173,7 @@ actual class WaterGlassShaderHolder {
         color += half3(1.0, 0.99, 0.97) * half(specSharp * specScale + specBroad * 0.08);
         color += half3(0.82, 0.92, 1.0) * half(specRim * specScale * 0.45 + caustic * causticScale);
 
-        return half4(clamp(color, half3(0.0), half3(1.0)), aCh);
+        return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
     """
   }
