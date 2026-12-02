@@ -335,11 +335,6 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
   }
  val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
   val listState = rememberLazyListState(lazyListState.first, lazyListState.second)
- val chatListBackdropState = rememberChatBackdropState()
-  val chatListSettingsState = rememberLiquidSettingsState(chatListBackdropState)
-  val userPickerBackdropState = rememberChatBackdropState()
-  val liquidMenuHostState = rememberLiquidMenuHostState()
-
 val chatListBackdropState = rememberChatBackdropState()
   val chatListSettingsState = rememberLiquidSettingsState(chatListBackdropState)
   val userPickerBackdropState = rememberChatBackdropState()
@@ -354,20 +349,6 @@ val chatListBackdropState = rememberChatBackdropState()
       Modifier
         .fillMaxSize()
         .captureChatBackdrop(userPickerBackdropState)
-        .background(MaterialTheme.colors.background)
-    ) {
-
-  CompositionLocalProvider(
-    LocalChatBackdrop provides chatListBackdropState,
-    LocalLiquidSettings provides chatListSettingsState,
-    LocalLiquidMenuHost provides liquidMenuHostState
-  ) {
-    // Захватываем ВЕСЬ главный экран (чаты + ободки + поиск + теги + тулбар + FAB)
-    // только пока открыта или закрывается шторка профиля
-    Box(
-      Modifier
-        .fillMaxSize()
-        .captureChatBackdrop(if (captureUserPickerBackdrop) userPickerBackdropState else null)
         .background(MaterialTheme.colors.background)
     ) {
       ChatListWithLoadingScreen(searchText, listState)
