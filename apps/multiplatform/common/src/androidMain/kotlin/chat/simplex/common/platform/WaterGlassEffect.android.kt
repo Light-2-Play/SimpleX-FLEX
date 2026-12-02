@@ -56,6 +56,65 @@ private object LiquidTiltTracker : SensorEventListener {
   override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 }
 
+/**
+ * Управляет жизненным циклом тяжёлых шейдеров Liquid Capsule Ultra:
+ * при отключении функции шейдеры не загружаются и полностью выгружаются из памяти.
+ */
+private object LiquidUltraShaderCache {
+  @Volatile private var fluidShader: RuntimeShader? = null
+  @Volatile private var rimShader: RuntimeShader? = null
+
+  init {
+    LiquidCapsuleConfig.onUltraModeChanged = { enabled ->
+      if (!enabled) {
+        release()
+      }
+    }
+  }
+
+  fun release() {
+    fluidShader = null
+    rimShader = null
+    LiquidTiltTracker.setEnabled(false)
+  }
+
+  fun getFluidShader(ultraMode: Boolean, agslSource: String): RuntimeShader? {
+    if (!ultraMode || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+      if (fluidShader != null || rimShader != null) {
+        release()
+      }
+      return null
+    }
+    LiquidTiltTracker.setEnabled(true)
+    fluidShader?.let { return it }
+    return synchronized(this) {
+      fluidShader ?: try {
+        RuntimeShader(agslSource).also { fluidShader = it }
+      } catch (_: Throwable) {
+        null
+      }
+    }
+  }
+
+  fun getRimShader(ultraMode: Boolean, agslSource: String): RuntimeShader? {
+    if (!ultraMode || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+      if (fluidShader != null || rimShader != null) {
+        release()
+      }
+      return null
+    }
+    LiquidTiltTracker.setEnabled(true)
+    rimShader?.let { return it }
+    return synchronized(this) {
+      rimShader ?: try {
+        RuntimeShader(agslSource).also { rimShader = it }
+      } catch (_: Throwable) {
+        null
+      }
+    }
+  }
+}
+
 actual class WaterGlassShaderHolder {
   private var cachedBlurRadiusPx: Float = -1f
   private var cachedBlurEffect: AndroidRenderEffect? = null
@@ -68,23 +127,6 @@ actual class WaterGlassShaderHolder {
     }
   } else {
     null
-  }
-
-  // Тяжёлый шейдер Liquid Capsule Ultra компилируется лениво — только если режим включён в FLEX Settings
-  private var ultraFluidShader: RuntimeShader? = null
-  private var ultraShaderAttempted: Boolean = false
-
-  private fun getOrCreateUltraShader(): RuntimeShader? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-    if (!ultraShaderAttempted) {
-      ultraShaderAttempted = true
-      ultraFluidShader = try {
-        RuntimeShader(LIQUID_CAPSULE_ULTRA_AGSL)
-      } catch (_: Throwable) {
-        null
-      }
-    }
-    return ultraFluidShader
   }
 
   actual val supportsRealBlur: Boolean
@@ -108,9 +150,10 @@ actual class WaterGlassShaderHolder {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
     if (widthPx <= 1f || heightPx <= 1f) return null
 
-    LiquidTiltTracker.setEnabled(ultraMode)
+    if (!ultraMode) {
+      LiquidUltraShaderCache.release()
+    }
 
-    // В Ultra-режиме базовый блюр чуть мягче, чтобы преломление линзы и 7-полосная призма по краям оставались чёткими и выразительными
     val effectiveRadius = (if (ultraMode) blurRadiusPx * 0.58f else blurRadiusPx).coerceAtLeast(1.5f)
     val blurEffect = if (cachedBlurEffect != null && cachedBlurRadiusPx == effectiveRadius) {
       cachedBlurEffect!!
@@ -123,7 +166,7 @@ actual class WaterGlassShaderHolder {
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       if (ultraMode) {
-        val ultra = getOrCreateUltraShader()
+        val ultra = LiquidUltraShaderCache.getFluidShader(true, LIQUID_CAPSULE_ULTRA_AGSL)
         if (ultra != null) {
           return try {
             ultra.setFloatUniform("resolution", widthPx, heightPx)
@@ -269,8 +312,8 @@ actual class WaterGlassShaderHolder {
     """
 
     // =====================================================================
-    // LIQUID CAPSULE ULTRA — ВЫРАЗИТЕЛЬНАЯ 3D-ЛИНЗА СНЕЛЛИУСА + 7-ПОЛОСНАЯ
-    //                        ПРИЗМА + КАУСТИКИ + ИРИЗАЦИЯ + ГИРОСКОП
+    // LIQUID CAPSULE ULTRA — 3D-ЛИНЗА СНЕЛЛИУСА + СБАЛАНСИРОВАННАЯ
+    //                        7-ПОЛОСНАЯ ПРИЗМА + КАУСТИКИ + ГИРОСКОП
     // =====================================================================
     private const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
@@ -288,7 +331,6 @@ actual class WaterGlassShaderHolder {
         return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
       }
 
-      // Глубокий выпуклый 3D-мениск + 3-октавная живая волна
       float ultraHeight(float2 pos, float2 halfSize, float r) {
         float2 p = pos - halfSize;
         float d = sdRoundedBox(p, halfSize, r);
@@ -303,18 +345,15 @@ actual class WaterGlassShaderHolder {
         uv.x += tilt.x * 1.15;
         uv.y = uv.y / (1.0 + energy * 0.28) - flowPhase * 0.52 + tilt.y * 0.95;
 
-        // Октава 1 — основная текучая линза
         float wx1 = sin(uv.y * 1.55 + flowPhase * 0.45) + cos(uv.x * 1.25 - flowPhase * 0.32);
         float wy1 = cos(uv.x * 1.45 - flowPhase * 0.38) + sin(uv.y * 1.18 + flowPhase * 0.28);
         float2 w1 = uv + float2(wx1, wy1) * (0.55 + energy * 0.42);
         float oct1 = sin(w1.x * 1.38 + w1.y * 0.82 + flowPhase * 0.34) * 0.56
                    + cos(w1.x * 0.90 - w1.y * 1.54 - flowPhase * 0.28) * 0.44;
 
-        // Октава 2 — капиллярная рябь
         float2 w2 = w1 * 2.25 + float2(flowPhase * 0.55, -flowPhase * 0.46);
         float oct2 = (sin(w2.x * 1.20 - w2.y * 0.95) + cos(w2.x * 0.80 + w2.y * 1.40)) * 0.30;
 
-        // Октава 3 — мелкая рябь при скролле
         float2 w3 = pos * 0.055 + float2(flowPhase * 0.85, -flowPhase * 0.72);
         float oct3 = sin(w3.x + cos(w3.y * 1.15)) * (0.07 + energy * 0.16);
 
@@ -358,18 +397,18 @@ actual class WaterGlassShaderHolder {
         float3 V = float3(0.0, 0.0, 1.0);
         float3 I = float3(0.0, 0.0, -1.0);
 
-        // Мощная оптическая линза по Снеллиусу (IOR = 1.54)
+        // Оптическая линза по Снеллиусу (IOR = 1.54)
         float3 T = snellRefract(I, N, 1.0 / 1.54);
         float edgeMask = 1.0 - smoothstep(-44.0, -2.0, d);
-        float edgeRim = 1.0 - edgeMask; // 1.0 у кромки, 0.0 в центре
+        float edgeRim = 1.0 - edgeMask;
         float slabDepth = (34.0 + 28.0 * edgeRim + 16.0 * clamp(hC * 0.5, 0.0, 1.2) + energy * 24.0);
         float2 refractShift = (T.xy / max(-T.z, 0.24)) * slabDepth + tilt * (8.0 * edgeRim + 3.0);
 
-        // Нормализованное направление дисперсии (без подавления через slope^2)
+        // Хроматическая аберрация снижена на ~40% для более чистого оптического края
         float slope = length(N.xy);
         float2 dispDir = N.xy / max(slope, 0.001);
-        float prismStrength = pow(clamp(slope, 0.0, 1.0), 0.72);
-        float dispPx = prismStrength * (11.5 + energy * 10.5) * (0.45 + 1.45 * edgeRim);
+        float prismStrength = pow(clamp(slope, 0.0, 1.0), 0.76);
+        float dispPx = prismStrength * (6.8 + energy * 6.2) * (0.42 + 1.38 * edgeRim);
         float2 dispAxis = dispDir * dispPx;
 
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
@@ -393,7 +432,6 @@ actual class WaterGlassShaderHolder {
           s5 * half3(0.00, 0.06, 0.38) +
           s6 * half3(0.00, 0.00, 0.28);
 
-        // В центре мягкое матовое стекло, а по кромке — хрустальная резкая призма
         float2 tang = float2(-dispDir.y, dispDir.x);
         float centerFrost = (5.5 + energy * 2.5) * edgeMask;
         half3 f1 = content.eval(clamp(baseCoord + tang * centerFrost, float2(0.0), maxCoord)).rgb;
@@ -401,16 +439,15 @@ actual class WaterGlassShaderHolder {
         half3 frostedCenter = (spectral * half(0.50) + (f1 + f2) * half(0.25));
         half3 refracted = mix(spectral, frostedCenter, half(edgeMask * 0.55));
 
-        // Лёгкий подъём цветности, чтобы призматические радуги на гранях читались ярко
         half luma = dot(refracted, half3(0.299, 0.587, 0.114));
-        refracted = clamp(mix(half3(luma), refracted, half(1.26)), half3(0.0), half3(1.0));
+        refracted = clamp(mix(half3(luma), refracted, half(1.15)), half3(0.0), half3(1.0));
 
         // Оптический bloom от ярких элементов под стеклом
         half3 bloomAvg = (s0 + s2 + s4 + s6 + f1 + f2) * half(0.1666);
         half bloomLuma = dot(bloomAvg, half3(0.299, 0.587, 0.114));
         half bloomMask = smoothstep(half(0.54), half(0.95), bloomLuma);
 
-        // Отражение Френеля + студийный горизонт с сильной реакцией на наклон телефона
+        // Отражение Френеля + студийный горизонт с реакцией на наклон телефона
         float3 R = reflect(I, N);
         float ndotv = clamp(N.z, 0.0, 1.0);
         float fresnel = 0.06 + 0.94 * pow(max(1.0 - ndotv, 0.0001), 2.8);
@@ -420,7 +457,6 @@ actual class WaterGlassShaderHolder {
         half3 skyCol = mix(half3(0.32, 0.52, 0.76), half3(1.0, 0.99, 0.97), half(envPitch));
         half3 envColor = skyCol + half3(0.96, 0.99, 1.0) * half(envHorizon * 0.42);
 
-        // Два выразительных источника света, бегущих по стеклу при наклоне и скролле
         float3 lightDir1 = normalize(float3(-0.36 + tilt.x * 0.85, -0.68 + inertia * 0.28 + tilt.y * 0.72, 0.78));
         float3 halfVec1 = normalize(lightDir1 + V);
         float specPinpoint = pow(max(0.0001, dot(N, halfVec1)), 54.0);
@@ -437,7 +473,6 @@ actual class WaterGlassShaderHolder {
         float causticNet = pow(max(0.0001, 0.5 + 0.5 * cw1 * cw2), 3.2);
         float caustic = clamp(-laplacian * 4.2 + causticNet * 0.48, 0.0, 1.0) * (0.55 + energy * 0.85);
 
-        // Яркий двойной мениск по краю + радужная тонкоплёночная иризация
         float innerRimGlow = smoothstep(-14.0, -1.8, d) * (1.0 - smoothstep(-1.8, 0.6, d));
         float outerSpecularEdge = smoothstep(-4.5, -0.4, d) * (1.0 - smoothstep(-0.4, 0.6, d));
         half3 irid = thinFilmIridescence(ndotv, flowPhase * 0.8 + tilt.x * 2.4 + (p.x - p.y) * 0.004);
@@ -445,7 +480,7 @@ actual class WaterGlassShaderHolder {
         float reflScale = mix(0.56, 0.42, isDark);
         float specScale = mix(0.95, 0.82, isDark);
         float causticScale = mix(0.28, 0.22, isDark);
-        float iridScale = mix(0.30, 0.26, isDark);
+        float iridScale = mix(0.18, 0.15, isDark);
 
         half3 color = refracted;
         color += bloomAvg * half(bloomMask * mix(0.32, 0.24, isDark));
@@ -453,7 +488,7 @@ actual class WaterGlassShaderHolder {
         color += irid * half((fresnel * 0.7 + innerRimGlow * 0.9) * iridScale);
         color += half3(1.0, 0.99, 0.97) * half(specPinpoint * specScale + specMid * 0.16);
         color += half3(0.76, 0.92, 1.0) * half(specBack * specScale * 0.62 + caustic * causticScale);
-        color += mix(half3(1.0), irid, half(0.35)) * half(outerSpecularEdge * mix(0.58, 0.44, isDark));
+        color += mix(half3(1.0), irid, half(0.21)) * half(outerSpecularEdge * mix(0.58, 0.44, isDark));
 
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
@@ -470,22 +505,6 @@ actual class SettingsRimShaderHolder {
     }
   } else {
     null
-  }
-
-  private var ultraRimShader: RuntimeShader? = null
-  private var ultraRimAttempted: Boolean = false
-
-  private fun getOrCreateUltraRimShader(): RuntimeShader? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-    if (!ultraRimAttempted) {
-      ultraRimAttempted = true
-      ultraRimShader = try {
-        RuntimeShader(LIQUID_CAPSULE_ULTRA_RIM_AGSL)
-      } catch (_: Throwable) {
-        null
-      }
-    }
-    return ultraRimShader
   }
 
   actual val supportsRimShader: Boolean
@@ -512,10 +531,10 @@ actual class SettingsRimShaderHolder {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
     if (totalWidthPx <= 1f || totalHeightPx <= 1f || cardWidthPx <= 1f || cardHeightPx <= 1f) return null
 
-    LiquidTiltTracker.setEnabled(ultraMode)
-
-    if (ultraMode) {
-      val ultra = getOrCreateUltraRimShader()
+    if (!ultraMode) {
+      LiquidUltraShaderCache.release()
+    } else {
+      val ultra = LiquidUltraShaderCache.getRimShader(true, LIQUID_CAPSULE_ULTRA_RIM_AGSL)
       if (ultra != null) {
         return try {
           ultra.setFloatUniform("resolution", totalWidthPx, totalHeightPx)
@@ -665,7 +684,7 @@ actual class SettingsRimShaderHolder {
     """
 
     // =====================================================================
-    // LIQUID CAPSULE ULTRA RIM — ШИРОКАЯ ХРУСТАЛЬНАЯ ФАСКА + ПРИЗМА + TILT
+    // LIQUID CAPSULE ULTRA RIM — ШИРОКАЯ ФАСКА + СМЯГЧЁННАЯ ПРИЗМА + TILT
     // =====================================================================
     private const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
@@ -734,9 +753,9 @@ actual class SettingsRimShaderHolder {
         half3 fallbackCol = mix(half3(0.95, 0.94, 0.93), half3(0.09, 0.11, 0.14), half(isDark));
         fallbackCol = mix(fallbackCol, dynPrimary, half(0.22));
 
-        // 9-точечное отражение + заметное хроматическое расщепление на грани
+        // 9-точечное отражение + сниженная на ~40% хроматическая аберрация на грани
         float spread = 4.0 + (1.0 - rimT) * 5.2 + energy * 3.0;
-        float prismShift = 4.5 + rimT * 5.5 + energy * 3.5;
+        float prismShift = 2.6 + rimT * 3.3 + energy * 2.0;
 
         half3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
         half3 cT1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
@@ -755,7 +774,7 @@ actual class SettingsRimShaderHolder {
           (cT3 + cT4) * half(0.08) +
           (cN1 + cN2) * half(0.14);
 
-        half prismMix = half(0.32 + rimT * 0.58);
+        half prismMix = half(0.19 + rimT * 0.35);
         reflected = half3(
           mix(reflected.r, rEdge, prismMix),
           reflected.g,
@@ -763,7 +782,7 @@ actual class SettingsRimShaderHolder {
         );
 
         half luma = dot(reflected, half3(0.299, 0.587, 0.114));
-        reflected = clamp(mix(half3(luma), reflected, half(1.55)), half3(0.0), half3(1.0));
+        reflected = clamp(mix(half3(luma), reflected, half(1.36)), half3(0.0), half3(1.0));
 
         float3 surfN = normalize(float3(
           edgeN.x * (0.60 + rimT * 0.62) + w1 * 0.16,
@@ -788,7 +807,7 @@ actual class SettingsRimShaderHolder {
         half specPower = half(mix(0.95, 0.78, isDark));
 
         half3 finalRgb = tintedRefl
-          + rimIrid * half((hairline * 0.42 + rimMask * 0.14) * mix(0.85, 0.75, isDark))
+          + rimIrid * half((hairline * 0.25 + rimMask * 0.08) * mix(0.85, 0.75, isDark))
           + specColor * half(specSharp * specPower + specBroad * 0.18 + specBottom * specPower * 0.58)
           + mix(half3(1.0), dynPrimary, half(0.24)) * half(hairline * mix(0.45, 0.34, isDark));
 
