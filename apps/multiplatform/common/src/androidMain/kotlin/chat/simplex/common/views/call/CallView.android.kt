@@ -124,7 +124,7 @@ class ActiveCallState : Closeable {
 @Composable
 actual fun ActiveCallView() {
   val call = remember { chatModel.activeCall }.value
-  val callState = call?.androidCallState as ActiveCallState?
+  val callState = call?.androidCallState as? ActiveCallState
   val scope = rememberCoroutineScope()
 
   LaunchedEffect(call) {
@@ -154,156 +154,149 @@ actual fun ActiveCallView() {
     LocalLiquidMenuHost provides callMenuHostState
   ) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-      // 1. Захватываемый слой: WebRTC видео или тёмный фон с радиальным свечением Monet для аудиозвонка
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .captureChatBackdrop(callBackdropState)
-          .background(Color(0xFF060A0F))
-      ) {
-        WebRTCView(chatModel.callCommand) { apiMsg ->
-          Log.d(TAG, "received from WebRTCView: ${apiMsg.resp.javaClass.simpleName}")
-          val active = chatModel.activeCall.value
-          if (active != null) {
-            val activeState = active.androidCallState as ActiveCallState
-            Log.d(TAG, "has active call $active")
-            val callRh = active.remoteHostId
-            when (val r = apiMsg.resp) {
-              is WCallResponse.Capabilities -> withBGApi {
-                val callType = CallType(active.initialCallType, r.capabilities)
-                chatModel.controller.apiSendCallInvitation(callRh, active.contact, callType)
-                updateActiveCall(active) { it.copy(callState = CallState.InvitationSent, localCapabilities = r.capabilities) }
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                  activeState.callAudioDeviceManager.start()
-                } else {
-                  activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
-                }
-                CallSoundsPlayer.startConnectingCallSound(scope)
-                activeCallWaitDeliveryReceipt(scope)
+      // 1. WebRTCView рендерится напрямую без записи в GraphicsLayer (иначе WebView падает на Android)
+      WebRTCView(chatModel.callCommand) { apiMsg ->
+        Log.d(TAG, "received from WebRTCView: ${apiMsg.resp.javaClass.simpleName}")
+        val active = chatModel.activeCall.value
+        val activeState = active?.androidCallState as? ActiveCallState
+        if (active != null && activeState != null) {
+          Log.d(TAG, "has active call $active")
+          val callRh = active.remoteHostId
+          when (val r = apiMsg.resp) {
+            is WCallResponse.Capabilities -> withBGApi {
+              val callType = CallType(active.initialCallType, r.capabilities)
+              chatModel.controller.apiSendCallInvitation(callRh, active.contact, callType)
+              updateActiveCall(active) { it.copy(callState = CallState.InvitationSent, localCapabilities = r.capabilities) }
+              if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                activeState.callAudioDeviceManager.start()
+              } else {
+                activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
               }
-              is WCallResponse.Offer -> withBGApi {
-                chatModel.controller.apiSendCallOffer(callRh, active.contact, r.offer, r.iceCandidates, active.initialCallType, r.capabilities)
-                updateActiveCall(active) { it.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities) }
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                  activeState.callAudioDeviceManager.start()
-                } else {
-                  activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
+              CallSoundsPlayer.startConnectingCallSound(scope)
+              activeCallWaitDeliveryReceipt(scope)
+            }
+            is WCallResponse.Offer -> withBGApi {
+              chatModel.controller.apiSendCallOffer(callRh, active.contact, r.offer, r.iceCandidates, active.initialCallType, r.capabilities)
+              updateActiveCall(active) { it.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities) }
+              if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                activeState.callAudioDeviceManager.start()
+              } else {
+                activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
+              }
+            }
+            is WCallResponse.Answer -> withBGApi {
+              chatModel.controller.apiSendCallAnswer(callRh, active.contact, r.answer, r.iceCandidates)
+              updateActiveCall(active) { it.copy(callState = CallState.Negotiated) }
+              CallSoundsPlayer.stop()
+            }
+            is WCallResponse.Ice -> withBGApi {
+              chatModel.controller.apiSendCallExtraInfo(callRh, active.contact, r.session, r.iceCandidates)
+            }
+            is WCallResponse.Connection ->
+              if (r.state.connectionState == "reconnecting") {
+                if (active.callState != CallState.Reconnecting) {
+                  CallSoundsPlayer.startConnectingCallSound(scope)
+                }
+                updateActiveCall(active) { it.copy(callState = CallState.Reconnecting) }
+              } else try {
+                val callStatus = json.decodeFromString<WebRTCCallStatus>("\"${r.state.connectionState}\"")
+                if (callStatus == WebRTCCallStatus.Connected) {
+                  if (active.callState == CallState.Reconnecting) {
+                    CallSoundsPlayer.stop()
+                  }
+                  updateActiveCall(active) { it.copy(callState = CallState.Connected, connectedAt = it.connectedAt ?: Clock.System.now()) }
+                }
+                withBGApi { chatModel.controller.apiCallStatus(callRh, active.contact, callStatus) }
+              } catch (e: Throwable) {
+                Log.d(TAG, "call status ${r.state.connectionState} not used")
+              }
+            is WCallResponse.Connected -> {
+              updateActiveCall(active) { it.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo) }
+            }
+            is WCallResponse.PeerMedia -> {
+              updateActiveCall(active) {
+                val sources = it.peerMediaSources
+                when (r.source) {
+                  CallMediaSource.Mic -> it.copy(peerMediaSources = sources.copy(mic = r.enabled))
+                  CallMediaSource.Camera -> it.copy(peerMediaSources = sources.copy(camera = r.enabled))
+                  CallMediaSource.ScreenAudio -> it.copy(peerMediaSources = sources.copy(screenAudio = r.enabled))
+                  CallMediaSource.ScreenVideo -> it.copy(peerMediaSources = sources.copy(screenVideo = r.enabled))
                 }
               }
-              is WCallResponse.Answer -> withBGApi {
-                chatModel.controller.apiSendCallAnswer(callRh, active.contact, r.answer, r.iceCandidates)
+            }
+            is WCallResponse.End -> {
+              withBGApi { chatModel.callManager.endCall(active) }
+            }
+            is WCallResponse.Ended -> {
+              updateActiveCall(active) { it.copy(callState = CallState.Ended) }
+              withBGApi { chatModel.callManager.endCall(active) }
+            }
+            is WCallResponse.Ok -> when (val cmd = apiMsg.command) {
+              is WCallCommand.Answer ->
                 updateActiveCall(active) { it.copy(callState = CallState.Negotiated) }
-                CallSoundsPlayer.stop()
-              }
-              is WCallResponse.Ice -> withBGApi {
-                chatModel.controller.apiSendCallExtraInfo(callRh, active.contact, r.session, r.iceCandidates)
-              }
-              is WCallResponse.Connection ->
-                if (r.state.connectionState == "reconnecting") {
-                  if (active.callState != CallState.Reconnecting) {
-                    CallSoundsPlayer.startConnectingCallSound(scope)
-                  }
-                  updateActiveCall(active) { it.copy(callState = CallState.Reconnecting) }
-                } else try {
-                  val callStatus = json.decodeFromString<WebRTCCallStatus>("\"${r.state.connectionState}\"")
-                  if (callStatus == WebRTCCallStatus.Connected) {
-                    if (active.callState == CallState.Reconnecting) {
-                      CallSoundsPlayer.stop()
-                    }
-                    updateActiveCall(active) { it.copy(callState = CallState.Connected, connectedAt = it.connectedAt ?: Clock.System.now()) }
-                  }
-                  withBGApi { chatModel.controller.apiCallStatus(callRh, active.contact, callStatus) }
-                } catch (e: Throwable) {
-                  Log.d(TAG, "call status ${r.state.connectionState} not used")
-                }
-              is WCallResponse.Connected -> {
-                updateActiveCall(active) { it.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo) }
-              }
-              is WCallResponse.PeerMedia -> {
+              is WCallCommand.Media -> {
                 updateActiveCall(active) {
-                  val sources = it.peerMediaSources
-                  when (r.source) {
-                    CallMediaSource.Mic -> it.copy(peerMediaSources = sources.copy(mic = r.enabled))
-                    CallMediaSource.Camera -> it.copy(peerMediaSources = sources.copy(camera = r.enabled))
-                    CallMediaSource.ScreenAudio -> it.copy(peerMediaSources = sources.copy(screenAudio = r.enabled))
-                    CallMediaSource.ScreenVideo -> it.copy(peerMediaSources = sources.copy(screenVideo = r.enabled))
-                  }
-                }
-              }
-              is WCallResponse.End -> {
-                withBGApi { chatModel.callManager.endCall(active) }
-              }
-              is WCallResponse.Ended -> {
-                updateActiveCall(active) { it.copy(callState = CallState.Ended) }
-                withBGApi { chatModel.callManager.endCall(active) }
-              }
-              is WCallResponse.Ok -> when (val cmd = apiMsg.command) {
-                is WCallCommand.Answer ->
-                  updateActiveCall(active) { it.copy(callState = CallState.Negotiated) }
-                is WCallCommand.Media -> {
-                  updateActiveCall(active) {
-                    val sources = it.localMediaSources
-                    when (cmd.source) {
-                      CallMediaSource.Mic -> {
-                        val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        am.isMicrophoneMute = !cmd.enable
-                        it.copy(localMediaSources = sources.copy(mic = cmd.enable))
-                      }
-                      CallMediaSource.Camera -> it.copy(localMediaSources = sources.copy(camera = cmd.enable))
-                      CallMediaSource.ScreenAudio -> it.copy(localMediaSources = sources.copy(screenAudio = cmd.enable))
-                      CallMediaSource.ScreenVideo -> it.copy(localMediaSources = sources.copy(screenVideo = cmd.enable))
+                  val sources = it.localMediaSources
+                  when (cmd.source) {
+                    CallMediaSource.Mic -> {
+                      val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am.isMicrophoneMute = !cmd.enable
+                      it.copy(localMediaSources = sources.copy(mic = cmd.enable))
                     }
+                    CallMediaSource.Camera -> it.copy(localMediaSources = sources.copy(camera = cmd.enable))
+                    CallMediaSource.ScreenAudio -> it.copy(localMediaSources = sources.copy(screenAudio = cmd.enable))
+                    CallMediaSource.ScreenVideo -> it.copy(localMediaSources = sources.copy(screenVideo = cmd.enable))
                   }
                 }
-                is WCallCommand.Camera -> {
-                  updateActiveCall(active) { it.copy(localCamera = cmd.camera) }
-                  if (!active.localMediaSources.mic) {
-                    chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = false))
-                  }
-                }
-                is WCallCommand.End -> {
-                  withBGApi { chatModel.callManager.endCall(active) }
-                }
-                else -> {}
               }
-              is WCallResponse.Error -> {
-                Log.e(TAG, "ActiveCallView: command error ${r.message}")
+              is WCallCommand.Camera -> {
+                updateActiveCall(active) { it.copy(localCamera = cmd.camera) }
+                if (!active.localMediaSources.mic) {
+                  chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = false))
+                }
               }
+              is WCallCommand.End -> {
+                withBGApi { chatModel.callManager.endCall(active) }
+              }
+              else -> {}
+            }
+            is WCallResponse.Error -> {
+              Log.e(TAG, "ActiveCallView: command error ${r.message}")
             }
           }
         }
-
-        // В аудиозвонке добавляем мягкую подсветку Monet поверх чёрного WebView,
-        // чтобы стеклянный док и бейджи преломляли живой градиент
-        if (!hasVideo) {
-          Box(
-            modifier = Modifier
-              .fillMaxSize()
-              .background(
-                Brush.verticalGradient(
-                  colors = listOf(
-                    lerp(Color(0xFF070C12), primary, 0.22f),
-                    Color(0xFF060A0F),
-                    lerp(Color(0xFF070C12), SimplexGreen, 0.16f)
-                  )
-                )
-              )
-              .background(
-                Brush.radialGradient(
-                  colors = listOf(
-                    primary.copy(alpha = 0.28f),
-                    SimplexGreen.copy(alpha = 0.12f),
-                    Color.Transparent
-                  ),
-                  center = Offset(540f, 520f),
-                  radius = 900f
-                )
-              )
-          )
-        }
       }
 
-      // 2. Стеклянный интерфейс поверх звонка
+      // 2. В аудиозвонке захватываем в буфер преломления чистый Compose-градиент Monet
+      if (!hasVideo) {
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
+            .captureChatBackdrop(callBackdropState)
+            .background(
+              Brush.verticalGradient(
+                colors = listOf(
+                  lerp(Color(0xFF070C12), primary, 0.22f),
+                  Color(0xFF060A0F),
+                  lerp(Color(0xFF070C12), SimplexGreen, 0.16f)
+                )
+              )
+            )
+            .background(
+              Brush.radialGradient(
+                colors = listOf(
+                  primary.copy(alpha = 0.28f),
+                  SimplexGreen.copy(alpha = 0.12f),
+                  Color.Transparent
+                ),
+                center = Offset(540f, 520f),
+                radius = 900f
+              )
+            )
+        )
+      }
+
+      // 3. Стеклянный интерфейс поверх звонка
       val showOverlay = when {
         call == null -> false
         !platform.androidPictureInPictureAllowed() -> true
@@ -314,7 +307,7 @@ actual fun ActiveCallView() {
         ActiveCallOverlay(call, chatModel, callState.callAudioDeviceManager)
       }
 
-      // 3. Оверлей для выпадающего меню выбора аудиоустройства в том же окне
+      // 4. Оверлей для выпадающего меню выбора аудиоустройства в том же окне
       LiquidMenuOverlay(callMenuHostState)
     }
   }
@@ -413,11 +406,12 @@ private fun ActiveCallOverlayLayout(
   val primary = MaterialTheme.colors.primary
   var flipSpinTarget by remember { mutableFloatStateOf(0f) }
 
-  val callGlassTint = remember(primary) {
-    lerp(Color(0xFF0A141C), primary, 0.14f).copy(alpha = 0.42f)
+  val useLiveBackdrop = !call.hasVideo
+  val callGlassTint = remember(primary, useLiveBackdrop) {
+    lerp(Color(0xFF0A141C), primary, 0.14f).copy(alpha = if (useLiveBackdrop) 0.42f else 0.64f)
   }
-  val dockGlassTint = remember(primary) {
-    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = 0.46f)
+  val dockGlassTint = remember(primary, useLiveBackdrop) {
+    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (useLiveBackdrop) 0.46f else 0.68f)
   }
   val activeBtnTint = remember(primary) {
     primary.copy(alpha = 0.86f)
@@ -438,7 +432,7 @@ private fun ActiveCallOverlayLayout(
       .navigationBarsPadding()
   ) {
     // =====================================================================
-    // 1. ВЕРХНЯЯ ПЛАВАЮЩАЯ ПАНЕЛЬ (LIQUID GLASS)
+    // 1. ВЕРХНЯЯ ПЛАВАЮЩАЯ ПАНЕЛЬ (LIQUID CAPSULE)
     // =====================================================================
     Row(
       modifier = Modifier
@@ -457,7 +451,8 @@ private fun ActiveCallOverlayLayout(
         blurRadius = 6.5.dp,
         tintColor = callGlassTint,
         contentColor = Color.White,
-        contentAlignment = Alignment.Center
+        contentAlignment = Alignment.Center,
+        useBackdrop = useLiveBackdrop
       ) {
         NavigationButtonBack(onButtonClicked = {
           RichHaptics.perform(HapticPattern.TICK)
@@ -466,14 +461,14 @@ private fun ActiveCallOverlayLayout(
       }
 
       if (call.hasVideo) {
-        // В видеозвонке — стеклянная капсула с именем собеседника, таймером и статусом шифрования
         LiquidGlassSurface(
           modifier = Modifier.weight(1f),
           shape = RoundedCornerShape(24.dp),
           cornerRadius = 24.dp,
           blurRadius = 7.dp,
           tintColor = callGlassTint,
-          contentColor = Color.White
+          contentColor = Color.White,
+          useBackdrop = useLiveBackdrop
         ) {
           Row(
             modifier = Modifier
@@ -511,13 +506,13 @@ private fun ActiveCallOverlayLayout(
         }
       } else {
         Spacer(Modifier.weight(1f))
-        // В аудиозвонке — аккуратный стеклянный бейдж шифрования справа
         LiquidGlassSurface(
           shape = RoundedCornerShape(percent = 50),
           cornerRadius = 20.dp,
           blurRadius = 6.5.dp,
           tintColor = callGlassTint,
-          contentColor = Color.White
+          contentColor = Color.White,
+          useBackdrop = useLiveBackdrop
         ) {
           Row(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
@@ -589,7 +584,6 @@ private fun ActiveCallOverlayLayout(
           modifier = Modifier.size(198.dp),
           contentAlignment = Alignment.Center
         ) {
-          // Внешний пульсирующий ореол
           Box(
             modifier = Modifier
               .size(188.dp)
@@ -601,7 +595,6 @@ private fun ActiveCallOverlayLayout(
               .background((if (isConnected) SimplexGreen else primary).copy(alpha = haloAlpha))
           )
 
-          // Стеклянная рамка вокруг аватарки
           Box(
             modifier = Modifier
               .size(174.dp)
@@ -632,13 +625,13 @@ private fun ActiveCallOverlayLayout(
 
         Spacer(Modifier.height(12.dp))
 
-        // Стеклянная капсула статуса / таймера + волнистый индикатор Material 3 Expressive
         LiquidGlassSurface(
           shape = RoundedCornerShape(22.dp),
           cornerRadius = 22.dp,
           blurRadius = 7.5.dp,
           tintColor = callGlassTint,
-          contentColor = Color.White
+          contentColor = Color.White,
+          useBackdrop = useLiveBackdrop
         ) {
           Column(
             modifier = Modifier
@@ -671,7 +664,7 @@ private fun ActiveCallOverlayLayout(
     Spacer(Modifier.weight(1f))
 
     // =====================================================================
-    // 3. ПРЕДУПРЕЖДЕНИЕ О ФОНОВЫХ ЗВОНКАХ (LIQUID GLASS PILL)
+    // 3. ПРЕДУПРЕЖДЕНИЕ О ФОНОВЫХ ЗВОНКАХ
     // =====================================================================
     Box(
       modifier = Modifier
@@ -679,7 +672,7 @@ private fun ActiveCallOverlayLayout(
         .padding(horizontal = 16.dp),
       contentAlignment = Alignment.BottomCenter
     ) {
-      DisabledBackgroundCallsButton()
+      DisabledBackgroundCallsButton(useBackdrop = useLiveBackdrop)
     }
 
     // =====================================================================
@@ -769,7 +762,8 @@ private fun ActiveCallOverlayLayout(
           cornerRadius = 36.dp,
           blurRadius = 9.dp,
           tintColor = dockGlassTint,
-          contentColor = Color.White
+          contentColor = Color.White,
+          useBackdrop = useLiveBackdrop
         ) {
           Row(
             modifier = Modifier.padding(horizontal = innerHorizontalPad, vertical = 11.dp),
@@ -791,7 +785,7 @@ private fun ActiveCallOverlayLayout(
             // 2. Динамик / аудиоустройство
             SelectSoundDevice(size = btnSize)
 
-            // 3. Переворот камеры (плавно появляется, когда камера включена)
+            // 3. Переворот камеры
             androidx.compose.animation.AnimatedVisibility(
               visible = call.localMediaSources.camera,
               enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.75f),
@@ -996,7 +990,7 @@ fun InfoText(text: String, modifier: Modifier = Modifier, style: TextStyle = Mat
   Text(text, modifier, color = Color.White, style = style)
 
 @Composable
-private fun DisabledBackgroundCallsButton() {
+private fun DisabledBackgroundCallsButton(useBackdrop: Boolean = true) {
   var show by remember { mutableStateOf(!platform.androidIsBackgroundCallAllowed()) }
   if (show) {
     val pillInteraction = remember { MutableInteractionSource() }
@@ -1017,7 +1011,8 @@ private fun DisabledBackgroundCallsButton() {
       cornerRadius = 22.dp,
       blurRadius = 7.dp,
       tintColor = WarningOrange.copy(alpha = 0.28f),
-      contentColor = WarningOrange
+      contentColor = WarningOrange,
+      useBackdrop = useBackdrop
     ) {
       Row(
         modifier = Modifier.padding(start = 14.dp, top = 6.dp, end = 8.dp, bottom = 6.dp),
@@ -1277,9 +1272,12 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
       }
     }
   }
-  val assetLoader = WebViewAssetLoader.Builder()
-    .addPathHandler("/assets/www/", WebViewAssetLoader.AssetsPathHandler(LocalContext.current))
-    .build()
+  val context = LocalContext.current
+  val assetLoader = remember(context) {
+    WebViewAssetLoader.Builder()
+      .addPathHandler("/assets/www/", WebViewAssetLoader.AssetsPathHandler(context))
+      .build()
+  }
 
   Box(Modifier.fillMaxSize()) {
     AndroidView(
