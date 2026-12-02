@@ -47,10 +47,10 @@ private object LiquidTiltTracker : SensorEventListener {
 
   override fun onSensorChanged(event: SensorEvent) {
     if (!active || event.values.size < 2) return
-    val targetX = (event.values[0] / 9.81f).coerceIn(-1f, 1f)
-    val targetY = ((event.values[1] - 4.5f) / 9.81f).coerceIn(-1f, 1f)
-    tiltX += (targetX - tiltX) * 0.14f
-    tiltY += (targetY - tiltY) * 0.14f
+    val targetX = (event.values[0] / 5.4f).coerceIn(-1.25f, 1.25f)
+    val targetY = ((event.values[1] - 4.8f) / 5.4f).coerceIn(-1.25f, 1.25f)
+    tiltX += (targetX - tiltX) * 0.22f
+    tiltY += (targetY - tiltY) * 0.22f
   }
 
   override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -110,7 +110,8 @@ actual class WaterGlassShaderHolder {
 
     LiquidTiltTracker.setEnabled(ultraMode)
 
-    val effectiveRadius = (if (ultraMode) blurRadiusPx * 1.32f else blurRadiusPx).coerceAtLeast(1f)
+    // В Ultra-режиме базовый блюр чуть мягче, чтобы преломление линзы и 7-полосная призма по краям оставались чёткими и выразительными
+    val effectiveRadius = (if (ultraMode) blurRadiusPx * 0.58f else blurRadiusPx).coerceAtLeast(1.5f)
     val blurEffect = if (cachedBlurEffect != null && cachedBlurRadiusPx == effectiveRadius) {
       cachedBlurEffect!!
     } else {
@@ -268,8 +269,8 @@ actual class WaterGlassShaderHolder {
     """
 
     // =====================================================================
-    // LIQUID CAPSULE ULTRA — 3D SNELL REFRACTION + 7-BAND SPECTRAL PRISM +
-    //                        OPTICAL BLOOM + CAUSTICS + IRIDESCENCE + TILT
+    // LIQUID CAPSULE ULTRA — ВЫРАЗИТЕЛЬНАЯ 3D-ЛИНЗА СНЕЛЛИУСА + 7-ПОЛОСНАЯ
+    //                        ПРИЗМА + КАУСТИКИ + ИРИЗАЦИЯ + ГИРОСКОП
     // =====================================================================
     private const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
@@ -287,47 +288,45 @@ actual class WaterGlassShaderHolder {
         return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
       }
 
-      // 3-октавная вязкая поверхность с физическим выпуклым мениском
+      // Глубокий выпуклый 3D-мениск + 3-октавная живая волна
       float ultraHeight(float2 pos, float2 halfSize, float r) {
         float2 p = pos - halfSize;
         float d = sdRoundedBox(p, halfSize, r);
 
-        float bevel = min(30.0, min(halfSize.x, halfSize.y) * 0.85);
+        float bevel = min(46.0, min(halfSize.x, halfSize.y) * 0.92);
         float t = clamp(-d / max(bevel, 1.0), 0.0, 1.0);
-        // Эллиптический профиль настоящей толстой стеклянной линзы
-        float dome = sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
-        float innerBevel = smoothstep(0.0, 1.0, t);
-        float profile = mix(dome, innerBevel, 0.22);
+        float u = 1.0 - t;
+        float dome = sqrt(max(1.0 - u * u, 0.0));
+        float profile = mix(dome, smoothstep(0.0, 1.0, t), 0.14);
 
-        float2 uv = pos * 0.015;
-        uv.x += tilt.x * 0.65;
-        uv.y = uv.y / (1.0 + energy * 0.30) - flowPhase * 0.46 + tilt.y * 0.55;
+        float2 uv = pos * 0.018;
+        uv.x += tilt.x * 1.15;
+        uv.y = uv.y / (1.0 + energy * 0.28) - flowPhase * 0.52 + tilt.y * 0.95;
 
-        // Октава 1 — крупная вязкая волна
-        float wx1 = sin(uv.y * 1.40 + flowPhase * 0.38) + cos(uv.x * 1.15 - flowPhase * 0.27);
-        float wy1 = cos(uv.x * 1.32 - flowPhase * 0.31) + sin(uv.y * 1.08 + flowPhase * 0.22);
-        float2 w1 = uv + float2(wx1, wy1) * (0.45 + energy * 0.34);
-        float oct1 = sin(w1.x * 1.30 + w1.y * 0.72 + flowPhase * 0.26) * 0.55
-                   + cos(w1.x * 0.82 - w1.y * 1.48 - flowPhase * 0.22) * 0.45;
+        // Октава 1 — основная текучая линза
+        float wx1 = sin(uv.y * 1.55 + flowPhase * 0.45) + cos(uv.x * 1.25 - flowPhase * 0.32);
+        float wy1 = cos(uv.x * 1.45 - flowPhase * 0.38) + sin(uv.y * 1.18 + flowPhase * 0.28);
+        float2 w1 = uv + float2(wx1, wy1) * (0.55 + energy * 0.42);
+        float oct1 = sin(w1.x * 1.38 + w1.y * 0.82 + flowPhase * 0.34) * 0.56
+                   + cos(w1.x * 0.90 - w1.y * 1.54 - flowPhase * 0.28) * 0.44;
 
         // Октава 2 — капиллярная рябь
-        float2 w2 = w1 * 2.15 + float2(flowPhase * 0.42, -flowPhase * 0.36);
-        float oct2 = (sin(w2.x * 1.15 - w2.y * 0.90) + cos(w2.x * 0.75 + w2.y * 1.35)) * 0.24;
+        float2 w2 = w1 * 2.25 + float2(flowPhase * 0.55, -flowPhase * 0.46);
+        float oct2 = (sin(w2.x * 1.20 - w2.y * 0.95) + cos(w2.x * 0.80 + w2.y * 1.40)) * 0.30;
 
-        // Октава 3 — микро-преломление на краях при движении
-        float2 w3 = pos * 0.052 + float2(flowPhase * 0.75, -flowPhase * 0.60);
-        float oct3 = sin(w3.x + cos(w3.y * 1.1)) * (0.045 + energy * 0.11);
+        // Октава 3 — мелкая рябь при скролле
+        float2 w3 = pos * 0.055 + float2(flowPhase * 0.85, -flowPhase * 0.72);
+        float oct3 = sin(w3.x + cos(w3.y * 1.15)) * (0.07 + energy * 0.16);
 
         float normX = p.x / max(halfSize.x, 1.0);
         float normY = p.y / max(halfSize.y, 1.0);
-        float sloshTilt = (inertia * 0.95 + velocity * 0.16) * normY + tilt.x * 0.24 * normX + tilt.y * 0.24 * normY;
-        float sloshWave = sin(normY * 2.6 - inertia * 1.9) * energy * 0.42;
+        float sloshTilt = (inertia * 1.15 + velocity * 0.20) * normY + tilt.x * 0.45 * normX + tilt.y * 0.45 * normY;
+        float sloshWave = sin(normY * 2.9 - inertia * 2.2) * energy * 0.55;
 
-        float liquidSwell = (oct1 * 0.62 + oct2 * 0.30 + oct3) * (0.36 + energy * 0.96);
-        return profile * (1.42 + sloshTilt * 0.42) + liquidSwell * (0.28 + 0.72 * profile) + sloshWave * profile;
+        float liquidSwell = (oct1 * 0.65 + oct2 * 0.32 + oct3) * (0.52 + energy * 1.15);
+        return profile * (1.85 + sloshTilt * 0.52) + liquidSwell * (0.38 + 0.62 * profile) + sloshWave * profile;
       }
 
-      // Точный расчёт преломлённого луча по закону Снеллиуса (из воздуха IOR 1.0 в стекло IOR 1.48)
       float3 snellRefract(float3 I, float3 N, float eta) {
         float cosI = -dot(N, I);
         float sinT2 = eta * eta * max(1.0 - cosI * cosI, 0.0);
@@ -335,9 +334,8 @@ actual class WaterGlassShaderHolder {
         return normalize(eta * I + (eta * cosI - cosT) * N);
       }
 
-      // Тонкоплёночная интерференция на скользящих углах
       half3 thinFilmIridescence(float cosTheta, float phase) {
-        float opd = 2.6 * cosTheta + phase * 0.28;
+        float opd = 3.2 * cosTheta + phase * 0.42;
         float3 irid = 0.5 + 0.5 * cos(6.28318 * (opd + float3(0.0, 0.33, 0.67)));
         return half3(irid);
       }
@@ -348,7 +346,7 @@ actual class WaterGlassShaderHolder {
         float2 p = fragCoord - halfSize;
         float d = sdRoundedBox(p, halfSize, r);
 
-        float stepPx = 1.65;
+        float stepPx = 1.75;
         float hC = ultraHeight(fragCoord, halfSize, r);
         float hL = ultraHeight(fragCoord - float2(stepPx, 0.0), halfSize, r);
         float hR = ultraHeight(fragCoord + float2(stepPx, 0.0), halfSize, r);
@@ -356,23 +354,28 @@ actual class WaterGlassShaderHolder {
         float hD = ultraHeight(fragCoord + float2(0.0, stepPx), halfSize, r);
 
         float2 grad = float2(hR - hL, hD - hU) / (2.0 * stepPx);
-        float3 N = normalize(float3(-grad.x * 23.0, -grad.y * 23.0, 1.0));
+        float3 N = normalize(float3(-grad.x * 32.0, -grad.y * 32.0, 1.0));
         float3 V = float3(0.0, 0.0, 1.0);
         float3 I = float3(0.0, 0.0, -1.0);
 
-        // Закон Снеллиуса + проецирование через толщину стеклянной капсулы
-        float3 T = snellRefract(I, N, 1.0 / 1.48);
-        float slabDepth = (18.0 + 14.0 * clamp(hC * 0.65, 0.0, 1.3) + energy * 13.0);
-        float2 refractShift = (T.xy / max(-T.z, 0.28)) * slabDepth;
+        // Мощная оптическая линза по Снеллиусу (IOR = 1.54)
+        float3 T = snellRefract(I, N, 1.0 / 1.54);
+        float edgeMask = 1.0 - smoothstep(-44.0, -2.0, d);
+        float edgeRim = 1.0 - edgeMask; // 1.0 у кромки, 0.0 в центре
+        float slabDepth = (34.0 + 28.0 * edgeRim + 16.0 * clamp(hC * 0.5, 0.0, 1.2) + energy * 24.0);
+        float2 refractShift = (T.xy / max(-T.z, 0.24)) * slabDepth + tilt * (8.0 * edgeRim + 3.0);
 
+        // Нормализованное направление дисперсии (без подавления через slope^2)
         float slope = length(N.xy);
-        float edgeBevelFactor = 1.0 - smoothstep(-28.0, -2.0, d);
-        float edgePrismBoost = 1.0 + (1.0 - edgeBevelFactor) * 1.45;
-        float2 dispAxis = N.xy * (slope * (2.6 + energy * 2.2) * edgePrismBoost);
+        float2 dispDir = N.xy / max(slope, 0.001);
+        float prismStrength = pow(clamp(slope, 0.0, 1.0), 0.72);
+        float dispPx = prismStrength * (11.5 + energy * 10.5) * (0.45 + 1.45 * edgeRim);
+        float2 dispAxis = dispDir * dispPx;
+
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
         float2 baseCoord = fragCoord + refractShift;
 
-        // 7-полосная спектральная дисперсия (сумма весов по R, G, B = строго 1.00)
+        // 7-полосная спектральная призма (баланс белого = 1.00 по каждому каналу)
         half3 s0 = content.eval(clamp(baseCoord + dispAxis * 1.00, float2(0.0), maxCoord)).rgb;
         half3 s1 = content.eval(clamp(baseCoord + dispAxis * 0.66, float2(0.0), maxCoord)).rgb;
         half3 s2 = content.eval(clamp(baseCoord + dispAxis * 0.33, float2(0.0), maxCoord)).rgb;
@@ -382,70 +385,75 @@ actual class WaterGlassShaderHolder {
         half3 s6 = content.eval(clamp(baseCoord - dispAxis * 1.00, float2(0.0), maxCoord)).rgb;
 
         half3 spectral =
-          s0 * half3(0.36, 0.00, 0.00) +
+          s0 * half3(0.38, 0.00, 0.00) +
           s1 * half3(0.32, 0.14, 0.00) +
-          s2 * half3(0.22, 0.26, 0.00) +
+          s2 * half3(0.20, 0.26, 0.00) +
           s3 * half3(0.10, 0.34, 0.08) +
           s4 * half3(0.00, 0.20, 0.26) +
           s5 * half3(0.00, 0.06, 0.38) +
           s6 * half3(0.00, 0.00, 0.28);
 
-        // Поперечный оптический bloom от ярких элементов под стеклом
-        float2 tang = float2(-N.y, N.x);
-        float bloomSpread = 4.2 + (1.0 - edgeBevelFactor) * 4.0;
-        half3 b1 = content.eval(clamp(baseCoord + tang * bloomSpread, float2(0.0), maxCoord)).rgb;
-        half3 b2 = content.eval(clamp(baseCoord - tang * bloomSpread, float2(0.0), maxCoord)).rgb;
-        half3 bloomAvg = (s1 + s3 + s5 + b1 + b2) * half(0.20);
+        // В центре мягкое матовое стекло, а по кромке — хрустальная резкая призма
+        float2 tang = float2(-dispDir.y, dispDir.x);
+        float centerFrost = (5.5 + energy * 2.5) * edgeMask;
+        half3 f1 = content.eval(clamp(baseCoord + tang * centerFrost, float2(0.0), maxCoord)).rgb;
+        half3 f2 = content.eval(clamp(baseCoord - tang * centerFrost, float2(0.0), maxCoord)).rgb;
+        half3 frostedCenter = (spectral * half(0.50) + (f1 + f2) * half(0.25));
+        half3 refracted = mix(spectral, frostedCenter, half(edgeMask * 0.55));
+
+        // Лёгкий подъём цветности, чтобы призматические радуги на гранях читались ярко
+        half luma = dot(refracted, half3(0.299, 0.587, 0.114));
+        refracted = clamp(mix(half3(luma), refracted, half(1.26)), half3(0.0), half3(1.0));
+
+        // Оптический bloom от ярких элементов под стеклом
+        half3 bloomAvg = (s0 + s2 + s4 + s6 + f1 + f2) * half(0.1666);
         half bloomLuma = dot(bloomAvg, half3(0.299, 0.587, 0.114));
-        half bloomMask = smoothstep(half(0.62), half(0.98), bloomLuma);
+        half bloomMask = smoothstep(half(0.54), half(0.95), bloomLuma);
 
-        // Поглощение света в толстом крае стекла (Beer-Lambert)
-        float edgeThickness = 1.0 - edgeBevelFactor;
-        half3 glassTint = mix(half3(0.94, 0.98, 1.0), half3(0.86, 0.94, 1.0), half(isDark));
-        half3 absorbed = mix(spectral, spectral * glassTint, half(edgeThickness * 0.26));
-
-        // Отражение Френеля + студийная карта окружения с реакцией на наклон телефона
+        // Отражение Френеля + студийный горизонт с сильной реакцией на наклон телефона
         float3 R = reflect(I, N);
         float ndotv = clamp(N.z, 0.0, 1.0);
-        float fresnel = 0.045 + 0.955 * pow(max(1.0 - ndotv, 0.0001), 3.6);
+        float fresnel = 0.06 + 0.94 * pow(max(1.0 - ndotv, 0.0001), 2.8);
 
-        float envPitch = clamp(-R.y * 0.52 + 0.5 + tilt.y * 0.28, 0.0, 1.0);
-        float envHorizon = exp(-abs(R.y + tilt.y * 0.35) * 6.5);
-        half3 skyCol = mix(half3(0.38, 0.54, 0.72), half3(1.0, 0.99, 0.97), half(envPitch));
-        half3 envColor = skyCol + half3(0.95, 0.98, 1.0) * half(envHorizon * 0.28);
+        float envPitch = clamp(-R.y * 0.55 + 0.5 + tilt.y * 0.48, 0.0, 1.0);
+        float envHorizon = exp(-abs(R.y + tilt.y * 0.55) * 5.0);
+        half3 skyCol = mix(half3(0.32, 0.52, 0.76), half3(1.0, 0.99, 0.97), half(envPitch));
+        half3 envColor = skyCol + half3(0.96, 0.99, 1.0) * half(envHorizon * 0.42);
 
-        // Два направленных источника света + наклон телефона и инерция
-        float3 lightDir1 = normalize(float3(-0.38 + tilt.x * 0.52, -0.70 + inertia * 0.24 + tilt.y * 0.45, 0.84));
+        // Два выразительных источника света, бегущих по стеклу при наклоне и скролле
+        float3 lightDir1 = normalize(float3(-0.36 + tilt.x * 0.85, -0.68 + inertia * 0.28 + tilt.y * 0.72, 0.78));
         float3 halfVec1 = normalize(lightDir1 + V);
-        float specPinpoint = pow(max(0.0001, dot(N, halfVec1)), 76.0);
-        float specMid = pow(max(0.0001, dot(N, halfVec1)), 14.0);
+        float specPinpoint = pow(max(0.0001, dot(N, halfVec1)), 54.0);
+        float specMid = pow(max(0.0001, dot(N, halfVec1)), 11.0);
 
-        float3 lightDir2 = normalize(float3(0.46 - tilt.x * 0.42, 0.72 - inertia * 0.20 - tilt.y * 0.38, 0.68));
+        float3 lightDir2 = normalize(float3(0.48 - tilt.x * 0.72, 0.70 - inertia * 0.24 - tilt.y * 0.62, 0.64));
         float3 halfVec2 = normalize(lightDir2 + V);
-        float specBack = pow(max(0.0001, dot(N, halfVec2)), 26.0);
+        float specBack = pow(max(0.0001, dot(N, halfVec2)), 20.0);
 
-        // Внутренняя каустическая сетка (кривизна поверхности + интерференция волн)
+        // Двойная каустическая сетка внутри жидкости
         float laplacian = hL + hR + hU + hD - 4.0 * hC;
-        float causticWave = pow(max(0.0001, 0.5 + 0.5 * sin(fragCoord.x * 0.032 + flowPhase * 0.9 + N.x * 5.0) * cos(fragCoord.y * 0.028 - flowPhase * 0.75 + N.y * 5.0)), 3.0);
-        float caustic = clamp(-laplacian * 3.1 + causticWave * 0.28, 0.0, 1.0) * (0.40 + energy * 0.72);
+        float cw1 = sin(fragCoord.x * 0.030 + flowPhase * 1.1 + N.x * 6.5 + tilt.x * 3.0);
+        float cw2 = cos(fragCoord.y * 0.026 - flowPhase * 0.85 + N.y * 6.5 + tilt.y * 2.6);
+        float causticNet = pow(max(0.0001, 0.5 + 0.5 * cw1 * cw2), 3.2);
+        float caustic = clamp(-laplacian * 4.2 + causticNet * 0.48, 0.0, 1.0) * (0.55 + energy * 0.85);
 
-        // Двойное внутреннее отражение по кромке мениска + тонкоплёночный перелив
-        float innerRimGlow = smoothstep(-10.0, -1.2, d) * (1.0 - smoothstep(-1.2, 0.5, d));
-        half3 irid = thinFilmIridescence(ndotv, flowPhase * 0.6 + tilt.x * 1.4);
+        // Яркий двойной мениск по краю + радужная тонкоплёночная иризация
+        float innerRimGlow = smoothstep(-14.0, -1.8, d) * (1.0 - smoothstep(-1.8, 0.6, d));
+        float outerSpecularEdge = smoothstep(-4.5, -0.4, d) * (1.0 - smoothstep(-0.4, 0.6, d));
+        half3 irid = thinFilmIridescence(ndotv, flowPhase * 0.8 + tilt.x * 2.4 + (p.x - p.y) * 0.004);
 
-        float reflScale = mix(0.50, 0.34, isDark);
-        float specScale = mix(0.76, 0.58, isDark);
-        float causticScale = mix(0.20, 0.14, isDark);
-        float iridScale = mix(0.11, 0.09, isDark);
-        float depthShade = 0.95 + 0.07 * clamp(hC * 0.45, 0.0, 1.0);
+        float reflScale = mix(0.56, 0.42, isDark);
+        float specScale = mix(0.95, 0.82, isDark);
+        float causticScale = mix(0.28, 0.22, isDark);
+        float iridScale = mix(0.30, 0.26, isDark);
 
-        half3 color = absorbed * half(depthShade);
-        color += bloomAvg * half(bloomMask * mix(0.22, 0.16, isDark));
+        half3 color = refracted;
+        color += bloomAvg * half(bloomMask * mix(0.32, 0.24, isDark));
         color = mix(color, envColor, half(fresnel * reflScale));
-        color += irid * half(fresnel * iridScale * (0.35 + edgeThickness * 0.65));
-        color += half3(1.0, 0.99, 0.97) * half(specPinpoint * specScale + specMid * 0.11);
-        color += half3(0.80, 0.93, 1.0) * half(specBack * specScale * 0.52 + caustic * causticScale);
-        color += half3(0.95, 0.98, 1.0) * half(innerRimGlow * mix(0.26, 0.18, isDark));
+        color += irid * half((fresnel * 0.7 + innerRimGlow * 0.9) * iridScale);
+        color += half3(1.0, 0.99, 0.97) * half(specPinpoint * specScale + specMid * 0.16);
+        color += half3(0.76, 0.92, 1.0) * half(specBack * specScale * 0.62 + caustic * causticScale);
+        color += mix(half3(1.0), irid, half(0.35)) * half(outerSpecularEdge * mix(0.58, 0.44, isDark));
 
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
@@ -503,6 +511,8 @@ actual class SettingsRimShaderHolder {
   ): RenderEffect? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
     if (totalWidthPx <= 1f || totalHeightPx <= 1f || cardWidthPx <= 1f || cardHeightPx <= 1f) return null
+
+    LiquidTiltTracker.setEnabled(ultraMode)
 
     if (ultraMode) {
       val ultra = getOrCreateUltraRimShader()
@@ -655,7 +665,7 @@ actual class SettingsRimShaderHolder {
     """
 
     // =====================================================================
-    // LIQUID CAPSULE ULTRA RIM — 9-TAP ANISOTROPIC + CHROMATIC PRISM + TILT
+    // LIQUID CAPSULE ULTRA RIM — ШИРОКАЯ ХРУСТАЛЬНАЯ ФАСКА + ПРИЗМА + TILT
     // =====================================================================
     private const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
@@ -689,10 +699,10 @@ actual class SettingsRimShaderHolder {
         float r = min(cornerRadius, min(halfCard.x, halfCard.y));
 
         float d = sdRoundedBox(p, halfCard, r);
-        float ultraRimWidth = rimWidth * 1.18;
+        float ultraRimWidth = rimWidth * 1.65;
 
         float outerMask = 1.0 - smoothstep(-0.75, 0.75, d);
-        float innerMask = smoothstep(-ultraRimWidth, -ultraRimWidth * 0.06, d);
+        float innerMask = smoothstep(-ultraRimWidth, -ultraRimWidth * 0.05, d);
         float rimMask = outerMask * innerMask;
 
         if (rimMask <= 0.002) {
@@ -707,27 +717,26 @@ actual class SettingsRimShaderHolder {
 
         float rimT = clamp(1.0 + d / max(ultraRimWidth, 1.0), 0.0, 1.0);
 
-        // Многослойная жидкая рябь + наклон телефона
-        float w1 = sin(fragCoord.x * 0.044 + flowPhase * 0.95 + tilt.x * 1.6) * cos(fragCoord.y * 0.036 - flowPhase * 0.70 + tilt.y * 1.4);
-        float w2 = cos(fragCoord.x * 0.028 - fragCoord.y * 0.034 + flowPhase * 0.62);
-        float w3 = sin(fragCoord.x * 0.085 + fragCoord.y * 0.065 - flowPhase * 1.25) * 0.35;
+        float w1 = sin(fragCoord.x * 0.046 + flowPhase * 1.05 + tilt.x * 2.4) * cos(fragCoord.y * 0.038 - flowPhase * 0.78 + tilt.y * 2.1);
+        float w2 = cos(fragCoord.x * 0.030 - fragCoord.y * 0.036 + flowPhase * 0.70);
+        float w3 = sin(fragCoord.x * 0.085 + fragCoord.y * 0.068 - flowPhase * 1.35) * 0.45;
         float2 viscousWarp = float2(
-          (w1 + w3 * 0.5) * (2.8 + energy * 5.2) + tilt.x * 7.5,
-          (w2 + w3 * 0.5) * (2.2 + energy * 4.4) - inertia * 12.5 + tilt.y * 6.5
+          (w1 + w3 * 0.5) * (4.0 + energy * 7.0) + tilt.x * 13.0,
+          (w2 + w3 * 0.5) * (3.2 + energy * 6.0) - inertia * 16.0 + tilt.y * 11.0
         );
 
-        float verticalEmphasis = 0.45 + 0.55 * abs(edgeN.y);
-        float reach = (16.0 + rimT * 30.0) * verticalEmphasis;
+        float verticalEmphasis = 0.48 + 0.52 * abs(edgeN.y);
+        float reach = (18.0 + rimT * 36.0) * verticalEmphasis;
         float2 sampleCenter = fragCoord + edgeN * (-d + reach) + viscousWarp;
 
         float2 maxCoord = max(resolution - float2(2.0), float2(1.0));
         half3 dynPrimary = half3(primaryRgb);
         half3 fallbackCol = mix(half3(0.95, 0.94, 0.93), half3(0.09, 0.11, 0.14), half(isDark));
-        fallbackCol = mix(fallbackCol, dynPrimary, half(0.20));
+        fallbackCol = mix(fallbackCol, dynPrimary, half(0.22));
 
-        // 9-точечное анизотропное отражение вдоль касательной грани + хроматическая призма
-        float spread = 3.6 + (1.0 - rimT) * 5.0 + energy * 2.6;
-        float prismShift = (1.6 + rimT * 2.4 + energy * 1.4);
+        // 9-точечное отражение + заметное хроматическое расщепление на грани
+        float spread = 4.0 + (1.0 - rimT) * 5.2 + energy * 3.0;
+        float prismShift = 4.5 + rimT * 5.5 + energy * 3.5;
 
         half3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
         half3 cT1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
@@ -737,7 +746,6 @@ actual class SettingsRimShaderHolder {
         half3 cN1 = sampleSafe(sampleCenter + edgeN * (spread * 0.75), maxCoord, fallbackCol);
         half3 cN2 = sampleSafe(sampleCenter - edgeN * (spread * 0.60), maxCoord, fallbackCol);
 
-        // Призматическая дисперсия R / B по нормали ободка
         half rEdge = sampleSafe(sampleCenter + edgeN * prismShift, maxCoord, fallbackCol).r;
         half bEdge = sampleSafe(sampleCenter - edgeN * prismShift, maxCoord, fallbackCol).b;
 
@@ -747,8 +755,7 @@ actual class SettingsRimShaderHolder {
           (cT3 + cT4) * half(0.08) +
           (cN1 + cN2) * half(0.14);
 
-        // Вмешиваем хроматическую призму у самой кромки
-        half prismMix = half(rimT * 0.42);
+        half prismMix = half(0.32 + rimT * 0.58);
         reflected = half3(
           mix(reflected.r, rEdge, prismMix),
           reflected.g,
@@ -756,42 +763,40 @@ actual class SettingsRimShaderHolder {
         );
 
         half luma = dot(reflected, half3(0.299, 0.587, 0.114));
-        reflected = clamp(mix(half3(luma), reflected, half(1.42)), half3(0.0), half3(1.0));
+        reflected = clamp(mix(half3(luma), reflected, half(1.55)), half3(0.0), half3(1.0));
 
-        // 3D-нормаль фаски с двумя бликами, скользящими при наклоне телефона
         float3 surfN = normalize(float3(
-          edgeN.x * (0.54 + rimT * 0.56) + w1 * 0.14,
-          edgeN.y * (0.54 + rimT * 0.56) + w2 * 0.14,
-          1.0 - rimT * 0.56
+          edgeN.x * (0.60 + rimT * 0.62) + w1 * 0.16,
+          edgeN.y * (0.60 + rimT * 0.62) + w2 * 0.16,
+          1.0 - rimT * 0.62
         ));
         float3 V = float3(0.0, 0.0, 1.0);
-        float3 L1 = normalize(float3(-0.34 + tilt.x * 0.55, -0.74 + inertia * 0.26 + tilt.y * 0.45, 0.85));
-        float3 L2 = normalize(float3(0.38 - tilt.x * 0.45, 0.76 - inertia * 0.22 - tilt.y * 0.40, 0.72));
-        float specSharp = pow(max(0.0001, dot(surfN, normalize(L1 + V))), 44.0);
-        float specBroad = pow(max(0.0001, dot(surfN, normalize(L1 + V))), 12.0);
-        float specBottom = pow(max(0.0001, dot(surfN, normalize(L2 + V))), 24.0);
+        float3 L1 = normalize(float3(-0.34 + tilt.x * 0.85, -0.74 + inertia * 0.30 + tilt.y * 0.72, 0.80));
+        float3 L2 = normalize(float3(0.38 - tilt.x * 0.72, 0.76 - inertia * 0.25 - tilt.y * 0.62, 0.68));
+        float specSharp = pow(max(0.0001, dot(surfN, normalize(L1 + V))), 34.0);
+        float specBroad = pow(max(0.0001, dot(surfN, normalize(L1 + V))), 9.0);
+        float specBottom = pow(max(0.0001, dot(surfN, normalize(L2 + V))), 18.0);
 
-        // Тонкоплёночный перелив на самом ребре
-        float iridPhase = (p.x * 0.015 + p.y * 0.015) + flowPhase * 0.5 + tilt.x * 2.0;
+        float iridPhase = (p.x * 0.012 + p.y * 0.012) + flowPhase * 0.65 + tilt.x * 2.8;
         half3 rimIrid = half3(0.5 + 0.5 * cos(6.28318 * (iridPhase + float3(0.0, 0.33, 0.67))));
 
-        float fresnel = pow(max(rimT, 0.0001), 1.35);
-        float hairline = smoothstep(-2.2, -0.25, d) * outerMask;
+        float fresnel = pow(max(rimT, 0.0001), 1.25);
+        float hairline = smoothstep(-3.0, -0.3, d) * outerMask;
 
-        half3 tintedRefl = mix(reflected, dynPrimary, half(0.14 + 0.08 * (1.0 - rimT)));
-        half3 specColor = mix(half3(1.0, 0.99, 0.98), dynPrimary, half(0.18));
-        half specPower = half(mix(0.72, 0.56, isDark));
+        half3 tintedRefl = mix(reflected, dynPrimary, half(0.12 + 0.06 * (1.0 - rimT)));
+        half3 specColor = mix(half3(1.0, 0.99, 0.98), dynPrimary, half(0.15));
+        half specPower = half(mix(0.95, 0.78, isDark));
 
         half3 finalRgb = tintedRefl
-          + rimIrid * half(hairline * mix(0.18, 0.14, isDark))
-          + specColor * half(specSharp * specPower + specBroad * 0.14 + specBottom * specPower * 0.52)
-          + mix(half3(1.0), dynPrimary, half(0.28)) * half(hairline * mix(0.36, 0.26, isDark));
+          + rimIrid * half((hairline * 0.42 + rimMask * 0.14) * mix(0.85, 0.75, isDark))
+          + specColor * half(specSharp * specPower + specBroad * 0.18 + specBottom * specPower * 0.58)
+          + mix(half3(1.0), dynPrimary, half(0.24)) * half(hairline * mix(0.45, 0.34, isDark));
 
-        float baseAlpha = mix(0.74, 0.82, isDark);
+        float baseAlpha = mix(0.82, 0.88, isDark);
         float finalAlpha = clamp(
-          rimMask * (0.20 + fresnel * baseAlpha) + hairline * 0.34 + (specSharp + specBottom * 0.5) * rimMask * 0.30,
+          rimMask * (0.24 + fresnel * baseAlpha) + hairline * 0.40 + (specSharp + specBottom * 0.5) * rimMask * 0.36,
           0.0,
-          0.95
+          0.96
         );
 
         finalRgb = clamp(finalRgb, half3(0.0), half3(1.0));
