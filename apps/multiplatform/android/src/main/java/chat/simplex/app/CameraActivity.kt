@@ -4,28 +4,27 @@ package chat.simplex.app
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
-import android.util.Range
 import android.util.Rational
 import android.view.Surface
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import android.hardware.camera2.CameraCharacteristics
-import androidx.camera.camera2.interop.Camera2CameraInfo
-import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
@@ -45,40 +44,60 @@ import androidx.camera.video.Recording
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.material.MaterialTheme
+import androidx.compose.material.darkColors
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -86,19 +105,26 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import chat.simplex.common.platform.ExpressiveWavyRecordingBar
+import chat.simplex.common.platform.LiquidGlassSurface
+import chat.simplex.common.platform.LocalChatBackdrop
+import chat.simplex.common.platform.captureChatBackdrop
+import chat.simplex.common.platform.rememberChatBackdropState
+import chat.simplex.common.views.helpers.HapticPattern
+import chat.simplex.common.views.helpers.RichHaptics
+import chat.simplex.common.views.helpers.expressiveContainerSize
+import chat.simplex.common.views.helpers.expressivePress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileInputStream
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
-class CameraActivity : ComponentActivity() { // или AppCompatActivity
+class CameraActivity : ComponentActivity() {
 
-    // Объявляем на уровне класса:
     private var activeRecording: Recording? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
-    
     private var outputUri: Uri? = null
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -115,7 +141,11 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Получаем целевой URI от SimpleX Chat
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+
         outputUri = intent.getParcelableExtra(MediaStore.EXTRA_OUTPUT)
             ?: intent.data
 
@@ -133,16 +163,15 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
     }
 
     override fun onDestroy() {
-    super.onDestroy()
-    activeRecording?.stop()
-    cameraExecutor.shutdown()
-}
+        super.onDestroy()
+        activeRecording?.stop()
+        cameraExecutor.shutdown()
+    }
 
-   private fun startCameraUI() {
+    private fun startCameraUI() {
         setContent {
             CameraScreen(
                 onImageCaptured = {
-                    // Результат с файлом уже выставлен в takePhoto, просто закрываем экран
                     finish()
                 },
                 onError = {
@@ -160,15 +189,17 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
     @Composable
     private fun CameraScreen(
         onImageCaptured: () -> Unit,
-        onError: (Exception) -> Unit, // <--- ИСПРАВЛЕННАЯ СТРОЧКА
+        onError: (Exception) -> Unit,
         onClose: () -> Unit
     ) {
         var cachedPreviewView by remember { mutableStateOf<PreviewView?>(null) }
         val context = LocalContext.current
         val lifecycleOwner = LocalLifecycleOwner.current
         val coroutineScope = rememberCoroutineScope()
+        val density = LocalDensity.current
 
         var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
+        var flipSpinTarget by remember { mutableFloatStateOf(0f) }
         var isNightSightActive by remember { mutableStateOf(false) }
         var selectedAspectRatio by remember { mutableStateOf("4:3") } // "4:3" или "1:1"
 
@@ -177,23 +208,21 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
         var currentVideoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
         var isRecordingVideo by remember { mutableStateOf(false) }
 
-       var minZoomRatio by remember { mutableStateOf(1.0f) }
-        var maxZoomRatio by remember { mutableStateOf(1.0f) }
-        var currentZoomRatio by remember { mutableStateOf(1.0f) }
+        var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
+        var maxZoomRatio by remember { mutableFloatStateOf(1.0f) }
+        var currentZoomRatio by remember { mutableFloatStateOf(1.0f) }
 
-        // ВОТ СЮДА ВСТАВЛЯЕМ ЭТИ ДВЕ СТРОЧКИ:
-        var nightSightProgress by remember { mutableStateOf(0) }
+        var nightSightProgress by remember { mutableIntStateOf(0) }
         var isProcessingNightSight by remember { mutableStateOf(false) }
 
-        // Токены темы Monet
+        // Динамические токены Monet
         val monetAccent = remember(context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 Color(ContextCompat.getColor(context, android.R.color.system_accent1_200))
             } else {
-                Color.White
+                Color(0xFFD0BCFF)
             }
         }
-
         val monetAccentSoft = remember(context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 Color(ContextCompat.getColor(context, android.R.color.system_accent1_100))
@@ -201,23 +230,39 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
                 Color.White
             }
         }
-
-        val monetButtonBg = remember(context) {
+        val monetOnAccent = remember(context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                Color(ContextCompat.getColor(context, android.R.color.system_neutral1_900)).copy(alpha = 0.65f)
+                Color(ContextCompat.getColor(context, android.R.color.system_accent1_900))
             } else {
-                Color.Black.copy(alpha = 0.65f)
+                Color(0xFF1A1424)
             }
         }
 
-        // --- Переменные для видео и таймера ---
-     // --- Переменные для видео, таймера и блокировки свайпом вверх ---
-        var recordingTimeSeconds by remember { mutableStateOf(0) }
+        // Тёмная стеклянная палитра для LiquidGlassSurface поверх видоискателя
+        val cameraGlassTint = remember(monetAccent) {
+            lerp(Color(0xFF0A1219), monetAccent, 0.14f).copy(alpha = 0.42f)
+        }
+        val activeGlassTint = remember(monetAccent) {
+            monetAccent.copy(alpha = 0.84f)
+        }
+        val dangerGlassTint = remember {
+            Color(0xFF3E0F14).copy(alpha = 0.58f)
+        }
+        val viewfinderBorderBrush = remember(monetAccent) {
+            Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = 0.24f),
+                    monetAccent.copy(alpha = 0.22f),
+                    Color.White.copy(alpha = 0.08f)
+                )
+            )
+        }
+
+        var recordingTimeSeconds by remember { mutableIntStateOf(0) }
         var isRecordingLocked by remember { mutableStateOf(false) }
-        var lockDragOffsetY by remember { mutableStateOf(0f) }
+        var lockDragOffsetY by remember { mutableFloatStateOf(0f) }
         var isCancellingRecording by remember { mutableStateOf(false) }
-        val haptic = LocalHapticFeedback.current
-        val density = LocalDensity.current
+        var isShutterPressed by remember { mutableStateOf(false) }
 
         var isTorchOn by remember { mutableStateOf(false) }
         val hasFlashUnit = remember(currentCamera) {
@@ -230,24 +275,22 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
                     val nextState = !isTorchOn
                     cam.cameraControl.enableTorch(nextState)
                     isTorchOn = nextState
+                    RichHaptics.perform(if (nextState) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
                 }
             }
         }
 
-        // Остановка с сохранением и отправкой
         fun stopVideoRecording() {
             activeRecording?.stop()
             activeRecording = null
         }
 
-        // Отмена заблокированной записи с удалением временного файла
         fun cancelVideoRecording() {
             isCancellingRecording = true
             activeRecording?.stop()
             activeRecording = null
         }
 
-        // Старт записи видео
         fun startVideoRecording(videoCapture: VideoCapture<Recorder>) {
             isCancellingRecording = false
             val videoFile = File(context.cacheDir, "VID_${System.currentTimeMillis()}.mp4")
@@ -262,6 +305,7 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
                 when (event) {
                     is VideoRecordEvent.Start -> {
                         isRecordingVideo = true
+                        RichHaptics.perform(HapticPattern.HEAVY_CLICK)
                     }
                     is VideoRecordEvent.Status -> {
                         val durationSec = (event.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
@@ -278,6 +322,7 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
                         lockDragOffsetY = 0f
                         recordingTimeSeconds = 0
                         if (!wasCancelled && !event.hasError()) {
+                            RichHaptics.perform(HapticPattern.SUCCESS)
                             val authority = "${context.packageName}.provider"
                             val videoUri = FileProvider.getUriForFile(context, authority, videoFile)
 
@@ -296,196 +341,178 @@ class CameraActivity : ComponentActivity() { // или AppCompatActivity
             }
         }
 
-        @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
-fun bindCamera(previewView: PreviewView) {
-    val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        @OptIn(ExperimentalCamera2Interop::class)
+        fun bindCamera(previewView: PreviewView) {
+            val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
 
-    cameraProviderFuture.addListener({
-        val cameraProvider = cameraProviderFuture.get()
+            cameraProviderFuture.addListener({
+                val cameraProvider = cameraProviderFuture.get()
 
-        // 1. Инициализируем ExtensionsManager для аппаратного OEM-режима
-        val extensionsManagerFuture = androidx.camera.extensions.ExtensionsManager.getInstanceAsync(context, cameraProvider)
-        extensionsManagerFuture.addListener({
-            val extensionsManager = extensionsManagerFuture.get()
+                val extensionsManagerFuture = ExtensionsManager.getInstanceAsync(context, cameraProvider)
+                extensionsManagerFuture.addListener({
+                    val extensionsManager = extensionsManagerFuture.get()
 
-            val baseSelector = CameraSelector.Builder()
-                .requireLensFacing(lensFacing)
-                .build()
-
-            // 2. Проверяем поддержку вендорского ночного режима
-            val isNightSupported = extensionsManager.isExtensionAvailable(baseSelector, androidx.camera.extensions.ExtensionMode.NIGHT)
-            val isVendorNightActive = isNightSightActive && isNightSupported
-
-            val finalCameraSelector = if (isVendorNightActive) {
-                extensionsManager.getExtensionEnabledCameraSelector(baseSelector, androidx.camera.extensions.ExtensionMode.NIGHT)
-            } else {
-                baseSelector
-            }
-
-            // Хелпер для подписки на зум и настройки экспозиции
-            fun configureActiveCamera(camera: androidx.camera.core.Camera) {
-                currentCamera = camera
-
-                camera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
-                    minZoomRatio = state.minZoomRatio
-                    maxZoomRatio = state.maxZoomRatio
-                }
-
-                val exposureState = camera.cameraInfo.exposureState
-                if (exposureState.isExposureCompensationSupported && !isNightSightActive) {
-                    camera.cameraControl.setExposureCompensationIndex(0)
-                }
-            }
-
-            try {
-                cameraProvider.unbindAll()
-
-                if (isVendorNightActive) {
-                    // =================================================================
-                    // ВЕНДОРСКИЙ NIGHT SIGHT ДЛЯ PIXEL / GOOGLE TENSOR:
-                    // 1. Без Camera2Interop (иначе HAL выбивает ошибку сессии).
-                    // 2. Без VideoCapture (Camera Extensions не поддерживают видеопоток).
-                    // 3. Без стороннего кастомного ViewPort.
-                    // =================================================================
-                    val nightPreview = Preview.Builder().build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
-                    }
-
-                    val nightCapture = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    val baseSelector = CameraSelector.Builder()
+                        .requireLensFacing(lensFacing)
                         .build()
 
-                    currentImageCapture = nightCapture
-                    currentVideoCapture = null // Отключаем видео в ночном режиме
+                    val isNightSupported = extensionsManager.isExtensionAvailable(baseSelector, ExtensionMode.NIGHT)
+                    val isVendorNightActive = isNightSightActive && isNightSupported
 
-                    val camera = cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        finalCameraSelector,
-                        nightPreview,
-                        nightCapture
-                    )
-                    configureActiveCamera(camera)
-                    android.util.Log.d("CameraActivity", "Vendor Night Sight successfully bound!")
-
-                } else {
-                    // =================================================================
-                    // ДНЕВНОЙ РЕЖИМ (ФОТО + ВИДЕО + OIS / EIS + VIEWPORT)
-                    // =================================================================
-                    val cameraInfo = cameraProvider.getCameraInfo(baseSelector)
-                    val camera2Info = Camera2CameraInfo.from(cameraInfo)
-
-                    val availableStabilizationModes = camera2Info.getCameraCharacteristic(
-                        CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
-                    ) ?: intArrayOf()
-
-                    val availableOisModes = camera2Info.getCameraCharacteristic(
-                        CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
-                    ) ?: intArrayOf()
-
-                    val supportsOis = availableOisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-
-                    // Превью с OIS и EIS
-                    val previewBuilder = Preview.Builder()
-                    val camera2Preview = Camera2Interop.Extender(previewBuilder)
-
-                    if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
-                        camera2Preview.setCaptureRequestOption(
-                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                        )
-                    }
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        availableStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
-                    ) {
-                        camera2Preview.setCaptureRequestOption(
-                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-                        )
-                    } else if (availableStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
-                        camera2Preview.setCaptureRequestOption(
-                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                        )
-                    }
-
-                    val preview = previewBuilder.build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
-                    }
-
-                    // Фотозахват
-                    val captureBuilder = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-
-                    val camera2Capture = Camera2Interop.Extender(captureBuilder)
-
-                    if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
-                        camera2Capture.setCaptureRequestOption(
-                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                        )
-                    }
-
-                    val imageCapture = captureBuilder.build()
-                    currentImageCapture = imageCapture
-
-                    // Видеозахват
-                    val qualitySelector = QualitySelector.from(
-                        Quality.HD,
-                        FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
-                    )
-                    val recorder = Recorder.Builder()
-                        .setQualitySelector(qualitySelector)
-                        .setExecutor(cameraExecutor)
-                        .build()
-
-                    val videoCapture = VideoCapture.withOutput(recorder)
-                    currentVideoCapture = videoCapture
-
-                    // ViewPort (4:3 или 1:1)
-                    val targetRational = if (selectedAspectRatio == "1:1") {
-                        android.util.Rational(1, 1)
+                    val finalCameraSelector = if (isVendorNightActive) {
+                        extensionsManager.getExtensionEnabledCameraSelector(baseSelector, ExtensionMode.NIGHT)
                     } else {
-                        android.util.Rational(3, 4)
+                        baseSelector
                     }
 
-                    val rotation = previewView.display?.rotation
-                        ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
-                        ?: android.view.Surface.ROTATION_0
+                    fun configureActiveCamera(camera: Camera) {
+                        currentCamera = camera
 
-                    val viewPort = androidx.camera.core.ViewPort.Builder(targetRational, rotation)
-                        .setScaleType(androidx.camera.core.ViewPort.FILL_CENTER)
-                        .build()
+                        camera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
+                            minZoomRatio = state.minZoomRatio
+                            maxZoomRatio = state.maxZoomRatio
+                            currentZoomRatio = state.zoomRatio
+                        }
 
-                    val useCaseGroup = androidx.camera.core.UseCaseGroup.Builder()
-                        .setViewPort(viewPort)
-                        .addUseCase(preview)
-                        .addUseCase(imageCapture)
-                        .addUseCase(videoCapture)
-                        .build()
+                        val exposureState = camera.cameraInfo.exposureState
+                        if (exposureState.isExposureCompensationSupported && !isNightSightActive) {
+                            camera.cameraControl.setExposureCompensationIndex(0)
+                        }
+                    }
 
-                    val camera = cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        baseSelector,
-                        useCaseGroup
-                    )
-                    configureActiveCamera(camera)
-                }
+                    try {
+                        cameraProvider.unbindAll()
 
-            } catch (e: Exception) {
-                android.util.Log.e("CameraActivity", "Fatal camera binding error", e)
-            }
-        }, ContextCompat.getMainExecutor(context))
-    }, ContextCompat.getMainExecutor(context))
-}
-// 2. И только ПОД НЕЙ вызывается LaunchedEffect:
+                        if (isVendorNightActive) {
+                            val nightPreview = Preview.Builder().build().also {
+                                it.setSurfaceProvider(previewView.surfaceProvider)
+                            }
+
+                            val nightCapture = ImageCapture.Builder()
+                                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                                .build()
+
+                            currentImageCapture = nightCapture
+                            currentVideoCapture = null
+
+                            val camera = cameraProvider.bindToLifecycle(
+                                lifecycleOwner,
+                                finalCameraSelector,
+                                nightPreview,
+                                nightCapture
+                            )
+                            configureActiveCamera(camera)
+                            Log.d("CameraActivity", "Vendor Night Sight successfully bound!")
+                        } else {
+                            val cameraInfo = cameraProvider.getCameraInfo(baseSelector)
+                            val camera2Info = Camera2CameraInfo.from(cameraInfo)
+
+                            val availableStabilizationModes = camera2Info.getCameraCharacteristic(
+                                CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
+                            ) ?: intArrayOf()
+
+                            val availableOisModes = camera2Info.getCameraCharacteristic(
+                                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
+                            ) ?: intArrayOf()
+
+                            val supportsOis = availableOisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+
+                            val previewBuilder = Preview.Builder()
+                            val camera2Preview = Camera2Interop.Extender(previewBuilder)
+
+                            if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                camera2Preview.setCaptureRequestOption(
+                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                                )
+                            }
+
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                availableStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
+                            ) {
+                                camera2Preview.setCaptureRequestOption(
+                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                                )
+                            } else if (availableStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
+                                camera2Preview.setCaptureRequestOption(
+                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                                )
+                            }
+
+                            val preview = previewBuilder.build().also {
+                                it.setSurfaceProvider(previewView.surfaceProvider)
+                            }
+
+                            val captureBuilder = ImageCapture.Builder()
+                                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+
+                            val camera2Capture = Camera2Interop.Extender(captureBuilder)
+
+                            if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                camera2Capture.setCaptureRequestOption(
+                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                                )
+                            }
+
+                            val imageCapture = captureBuilder.build()
+                            currentImageCapture = imageCapture
+
+                            val qualitySelector = QualitySelector.from(
+                                Quality.HD,
+                                FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+                            )
+                            val recorder = Recorder.Builder()
+                                .setQualitySelector(qualitySelector)
+                                .setExecutor(cameraExecutor)
+                                .build()
+
+                            val videoCapture = VideoCapture.withOutput(recorder)
+                            currentVideoCapture = videoCapture
+
+                            val targetRational = if (selectedAspectRatio == "1:1") {
+                                Rational(1, 1)
+                            } else {
+                                Rational(3, 4)
+                            }
+
+                            val rotation = previewView.display?.rotation
+                                ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
+                                ?: Surface.ROTATION_0
+
+                            val viewPort = ViewPort.Builder(targetRational, rotation)
+                                .setScaleType(ViewPort.FILL_CENTER)
+                                .build()
+
+                            val useCaseGroup = UseCaseGroup.Builder()
+                                .setViewPort(viewPort)
+                                .addUseCase(preview)
+                                .addUseCase(imageCapture)
+                                .addUseCase(videoCapture)
+                                .build()
+
+                            val camera = cameraProvider.bindToLifecycle(
+                                lifecycleOwner,
+                                baseSelector,
+                                useCaseGroup
+                            )
+                            configureActiveCamera(camera)
+                        }
+                    } catch (e: Exception) {
+                        Log.e("CameraActivity", "Fatal camera binding error", e)
+                    }
+                }, ContextCompat.getMainExecutor(context))
+            }, ContextCompat.getMainExecutor(context))
+        }
+
         LaunchedEffect(lensFacing, isNightSightActive, selectedAspectRatio, cachedPreviewView) {
             cachedPreviewView?.let { pv ->
                 bindCamera(pv)
             }
         }
-        
-        // Пресеты линз
+
         val lensPresets = remember(minZoomRatio, maxZoomRatio, lensFacing) {
             if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
                 listOf(1.0f to "1×")
@@ -505,11 +532,15 @@ fun bindCamera(previewView: PreviewView) {
             }
         }
 
-        // Аниматор зума
+        val cameraBackdropState = rememberChatBackdropState()
         val zoomAnim = remember { Animatable(1.0f) }
+
         val onSelectLens: (Float) -> Unit = { targetRatio ->
-            currentZoomRatio = targetRatio
+            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+            val impulse = (targetRatio - currentZoomRatio).coerceIn(-2f, 2f) * 95f
+            cameraBackdropState.pushMotionDelta(impulse)
             coroutineScope.launch {
+                zoomAnim.snapTo(currentZoomRatio)
                 zoomAnim.animateTo(
                     targetValue = targetRatio,
                     animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
@@ -519,503 +550,855 @@ fun bindCamera(previewView: PreviewView) {
             }
         }
 
-        // КОРНЕВОЙ КОНТЕЙНЕР ЭКРАНА (Используем Box для правильного наложения)
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        ) { // 1. Открываем Root Box
+        val cameraThemeColors = remember(monetAccent, monetOnAccent) {
+            darkColors(
+                primary = monetAccent,
+                primaryVariant = monetAccent,
+                onPrimary = monetOnAccent,
+                background = Color.Black,
+                surface = Color(0xFF0E141A),
+                onBackground = Color.White,
+                onSurface = Color.White
+            )
+        }
 
-            // 1. Видоискатель (строго по центру)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(if (selectedAspectRatio == "1:1") 1f else 3f / 4f)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color.DarkGray)
-                    .align(Alignment.Center)
-                    .pointerInput(currentCamera, minZoomRatio, maxZoomRatio) {
-                        detectTransformGestures { _, _, zoom, _ ->
-                            currentCamera?.let { cam ->
-                                val current = cam.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f
-                                val target = (current * zoom).coerceIn(minZoomRatio, maxZoomRatio)
-                                cam.cameraControl.setZoomRatio(target)
-                            }
-                        }
-                    }
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        PreviewView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                            cachedPreviewView = this
-                        }
-                    }
-                )
-            }
-
-            // Индикатор ночной съемки
-            if (isProcessingNightSight) {
+        MaterialTheme(colors = cameraThemeColors) {
+            CompositionLocalProvider(LocalChatBackdrop provides cameraBackdropState) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.75f)),
-                    contentAlignment = Alignment.Center
+                        .background(Color.Black)
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        BasicText(
-                            text = "🌙 Ночная съемка...",
-                            style = TextStyle(
-                                color = Color.White,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        )
-                        BasicText(
-                            text = "Держите камеру неподвижно\nКадр $nightSightProgress из auto",
-                            style = TextStyle(
-                                color = monetAccentSoft,
-                                fontSize = 14.sp,
-                                textAlign = TextAlign.Center
-                            )
-                        )
-                    }
-                }
-            }
-
-            // 2. Верхняя панель (Кнопка закрытия)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopStart)
-                    .padding(top = 44.dp, start = 16.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .background(monetButtonBg, CircleShape)
-                        .clickable { onClose() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Canvas(modifier = Modifier.size(16.dp)) {
-                        val stroke = 2.5f.dp.toPx()
-                        drawLine(monetAccentSoft, Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
-                        drawLine(monetAccentSoft, Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
-                    }
-                }
-            }
-
-            // 3. Таймер записи видео
-            if (isRecordingVideo) {
-                val minutes = recordingTimeSeconds / 60
-                val seconds = recordingTimeSeconds % 60
-                val timeFormatted = String.format("%02d:%02d / 02:00", minutes, seconds)
-
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 44.dp)
-                        .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                    // 1. Захватываемый слой: чёрный фон + видоискатель CameraX (COMPATIBLE / TextureView)
                     Box(
                         modifier = Modifier
-                            .size(10.dp)
-                            .background(Color.Red, CircleShape)
-                    )
-                    BasicText(
-                        text = timeFormatted,
-                        style = TextStyle(
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    )
-                }
-            }
-
-         // 4. Нижняя панель управления
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceEvenly
-        ) {
-            // Ряд: [Колонка слева: 4:3 + Фонарик] — [Объективы по центру] — [Кнопка Луна справа]
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 28.dp, end = 28.dp, bottom = 16.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                // СЛЕВА: Колонка с кнопкой 4:3 и кнопкой фонарика ПОД НЕЙ
-                Column(
-                    modifier = Modifier.align(Alignment.CenterStart),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // Кнопка 4:3 / 1:1
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .background(monetButtonBg, CircleShape)
-                            .clickable {
-                                selectedAspectRatio = if (selectedAspectRatio == "4:3") "1:1" else "4:3"
-                            },
-                        contentAlignment = Alignment.Center
+                            .fillMaxSize()
+                            .captureChatBackdrop(cameraBackdropState)
+                            .background(Color.Black)
                     ) {
-                        BasicText(
-                            text = selectedAspectRatio,
-                            style = TextStyle(
-                                color = monetAccentSoft,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center
-                            )
-                        )
-                    }
-
-                    // Кнопка фонарика строго под 4:3
-                    if (hasFlashUnit) {
+                        val viewfinderShape = RoundedCornerShape(28.dp)
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .background(
-                                    if (isTorchOn) monetAccent else monetButtonBg,
-                                    CircleShape
-                                )
-                                .clickable { toggleTorch() },
+                                .fillMaxWidth()
+                                .aspectRatio(if (selectedAspectRatio == "1:1") 1f else 3f / 4f)
+                                .align(Alignment.Center)
+                                .clip(viewfinderShape)
+                                .background(Color(0xFF101317))
+                                .border(0.85.dp, viewfinderBorderBrush, viewfinderShape)
+                                .pointerInput(currentCamera, minZoomRatio, maxZoomRatio) {
+                                    detectTransformGestures { _, _, zoom, _ ->
+                                        currentCamera?.let { cam ->
+                                            val current = cam.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f
+                                            val target = (current * zoom).coerceIn(minZoomRatio, maxZoomRatio)
+                                            cam.cameraControl.setZoomRatio(target)
+                                            if (abs(zoom - 1f) > 0.002f) {
+                                                cameraBackdropState.pushMotionDelta((zoom - 1f) * 260f)
+                                            }
+                                        }
+                                    }
+                                }
+                        ) {
+                            AndroidView(
+                                modifier = Modifier.fillMaxSize(),
+                                factory = { ctx ->
+                                    PreviewView(ctx).apply {
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                        cachedPreviewView = this
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    // 2. Верхняя панель: [Закрыть] — [Таймер видео с волной] — [Статус-капсула режима]
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        // Кнопка закрытия (Liquid Glass)
+                        val closeInteraction = remember { MutableInteractionSource() }
+                        LiquidGlassSurface(
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .size(46.dp)
+                                .expressivePress(closeInteraction, targetScale = 0.90f)
+                                .clickable(
+                                    interactionSource = closeInteraction,
+                                    indication = LocalIndication.current
+                                ) {
+                                    RichHaptics.perform(HapticPattern.TICK)
+                                    onClose()
+                                },
+                            shape = CircleShape,
+                            cornerRadius = 23.dp,
+                            blurRadius = 6.dp,
+                            tintColor = cameraGlassTint,
+                            contentColor = monetAccentSoft,
                             contentAlignment = Alignment.Center
                         ) {
-                            Canvas(modifier = Modifier.size(18.dp)) {
-                                val path = Path().apply {
-                                    moveTo(size.width * 0.58f, 0f)
-                                    lineTo(size.width * 0.18f, size.height * 0.56f)
-                                    lineTo(size.width * 0.48f, size.height * 0.56f)
-                                    lineTo(size.width * 0.42f, size.height)
-                                    lineTo(size.width * 0.82f, size.height * 0.44f)
-                                    lineTo(size.width * 0.52f, size.height * 0.44f)
-                                    close()
-                                }
-                                drawPath(
-                                    path = path, 
-                                    color = if (isTorchOn) Color.Black else monetAccentSoft
-                                )
+                            Canvas(modifier = Modifier.size(15.dp)) {
+                                val stroke = 2.4.dp.toPx()
+                                drawLine(monetAccentSoft, Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
+                                drawLine(monetAccentSoft, Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
                             }
                         }
-                    }
-                }
 
-                // Пресеты зума по центру
-                if (lensPresets.size > 1) {
-                    Row(
-                        modifier = Modifier
-                            .background(monetButtonBg, CircleShape)
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        lensPresets.forEach { (ratio, label) ->
-                            val isSelected = kotlin.math.abs(currentZoomRatio - ratio) < 0.25f
+                        // Таймер записи видео (Liquid Glass + ExpressiveWavyRecordingBar)
+                        AnimatedVisibility(
+                            visible = isRecordingVideo,
+                            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
+                            exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.9f),
+                            modifier = Modifier.align(Alignment.Center)
+                        ) {
+                            val minutes = recordingTimeSeconds / 60
+                            val seconds = recordingTimeSeconds % 60
+                            val timeFormatted = String.format("%02d:%02d / 02:00", minutes, seconds)
+                            val pulseTransition = rememberInfiniteTransition(label = "RecPulse")
+                            val dotAlpha by pulseTransition.animateFloat(
+                                initialValue = 0.35f,
+                                targetValue = 1f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(650),
+                                    repeatMode = RepeatMode.Reverse
+                                ),
+                                label = "RecDotAlpha"
+                            )
 
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .background(
-                                        if (isSelected) monetAccent else Color.Transparent,
-                                        CircleShape
+                            LiquidGlassSurface(
+                                shape = RoundedCornerShape(22.dp),
+                                cornerRadius = 22.dp,
+                                blurRadius = 6.5.dp,
+                                tintColor = Color(0xFF1A090B).copy(alpha = 0.56f),
+                                contentColor = Color.White
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .widthIn(min = 148.dp)
+                                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(9.dp)
+                                                .graphicsLayer { alpha = dotAlpha }
+                                                .background(Color(0xFFFF4D4F), CircleShape)
+                                        )
+                                        BasicText(
+                                            text = timeFormatted,
+                                            style = TextStyle(
+                                                color = Color.White,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                        )
+                                    }
+                                    ExpressiveWavyRecordingBar(
+                                        modifier = Modifier.width(126.dp),
+                                        isActive = true,
+                                        progress = (recordingTimeSeconds / 120f).coerceIn(0.06f, 1f),
+                                        color = Color(0xFFFF5A5F),
+                                        trackColor = Color.White.copy(alpha = 0.24f),
+                                        wavelength = 16.dp,
+                                        amplitude = 2.dp,
+                                        strokeWidth = 2.4.dp
                                     )
-                                    .clickable { onSelectLens(ratio) },
-                                contentAlignment = Alignment.Center
+                                }
+                            }
+                        }
+
+                        // Индикатор активного режима справа (Night Sight или Locked)
+                        AnimatedVisibility(
+                            visible = (isNightSightActive && !isRecordingVideo) || isRecordingLocked,
+                            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
+                            exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.9f),
+                            modifier = Modifier.align(Alignment.CenterEnd)
+                        ) {
+                            LiquidGlassSurface(
+                                shape = RoundedCornerShape(percent = 50),
+                                cornerRadius = 18.dp,
+                                blurRadius = 6.dp,
+                                tintColor = if (isRecordingLocked) activeGlassTint else cameraGlassTint,
+                                contentColor = if (isRecordingLocked) monetOnAccent else monetAccent
                             ) {
                                 BasicText(
-                                    text = label,
+                                    text = if (isRecordingLocked) "LOCKED" else "NIGHT",
                                     style = TextStyle(
-                                        color = if (isSelected) Color.Black else monetAccentSoft,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        textAlign = TextAlign.Center
-                                    )
+                                        color = if (isRecordingLocked) monetOnAccent else monetAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.8.sp
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                                 )
                             }
                         }
                     }
-                }
 
-                // Кнопка ночного режима справа
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(40.dp)
-                        .background(
-                            if (isNightSightActive) monetAccent else monetButtonBg,
-                            CircleShape
-                        )
-                        .clickable {
-                            isNightSightActive = !isNightSightActive
-                            cachedPreviewView?.let { bindCamera(it) }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Canvas(modifier = Modifier.size(18.dp)) {
-                        val path = Path().apply {
-                            moveTo(size.width * 0.75f, size.height * 0.15f)
-                            cubicTo(size.width * 0.35f, size.height * 0.15f, size.width * 0.15f, size.height * 0.45f, size.width * 0.25f, size.height * 0.85f)
-                            cubicTo(size.width * 0.55f, size.height * 1.05f, size.width * 0.95f, size.height * 0.85f, size.width * 0.95f, size.height * 0.65f)
-                            cubicTo(size.width * 0.65f, size.height * 0.70f, size.width * 0.55f, size.height * 0.35f, size.width * 0.75f, size.height * 0.15f)
-                            close()
-                        }
-                        drawPath(path = path, color = if (isNightSightActive) Color.Black else monetAccentSoft)
-                    }
-                }
-            } // Закрывает Box верхнего ряда панели
-
-            // Нижний ряд: [Отмена при блокировке] — [Затвор + замок сверху] — [Переворот камеры]
-            val lockThresholdPx = with(density) { 72.dp.toPx() }
-            val lockProgress = ((-lockDragOffsetY) / lockThresholdPx).coerceIn(0f, 1f)
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 28.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Слева: кнопка отмены записи (появляется, когда запись заблокирована)
-                if (isRecordingLocked) {
-                    Box(
+                    // 3. Нижняя панель управления (Liquid Glass + M3 Expressive)
+                    Column(
                         modifier = Modifier
-                            .size(48.dp)
-                            .background(monetButtonBg, CircleShape)
-                            .clickable { cancelVideoRecording() },
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Canvas(modifier = Modifier.size(16.dp)) {
-                            val stroke = 2.5f.dp.toPx()
-                            drawLine(Color(0xFFFF6B6B), Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
-                            drawLine(Color(0xFFFF6B6B), Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
-                        }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.size(48.dp))
-                }
-
-                // Центр: плавающий индикатор замка при свайпе вверх + кнопка затвора
-                Box(
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (isRecordingVideo && !isRecordingLocked) {
-                        val badgeOffsetY = with(density) { (-88.dp.toPx() + lockProgress * 18.dp.toPx()).toDp() }
-                        val badgeBg = lerp(monetButtonBg, monetAccent, lockProgress * 0.85f)
-                        val iconTint = if (lockProgress > 0.6f) Color.Black else monetAccentSoft
-
-                        Column(
+                        // Ряд: [Колонка слева: 4:3 + Фонарик] — [Объективы по центру] — [Луна справа]
+                        Box(
                             modifier = Modifier
-                                .offset(y = badgeOffsetY)
-                                .width(40.dp)
-                                .height(58.dp)
-                                .background(badgeBg, CircleShape)
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.SpaceBetween
+                                .fillMaxWidth()
+                                .padding(start = 24.dp, end = 24.dp, bottom = 18.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            // Стрелка вверх ^
-                            Canvas(modifier = Modifier.size(12.dp, 8.dp)) {
-                                val stroke = 2.dp.toPx()
-                                drawLine(iconTint, Offset(0f, size.height), Offset(size.width / 2f, 0f), stroke, StrokeCap.Round)
-                                drawLine(iconTint, Offset(size.width / 2f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
+                            // СЛЕВА: 4:3 и Фонарик под ним
+                            Column(
+                                modifier = Modifier.align(Alignment.CenterStart),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                // Кнопка 4:3 / 1:1
+                                val ratioInteraction = remember { MutableInteractionSource() }
+                                LiquidGlassSurface(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .expressivePress(ratioInteraction, targetScale = 0.90f)
+                                        .clickable(
+                                            interactionSource = ratioInteraction,
+                                            indication = LocalIndication.current,
+                                            enabled = !isRecordingVideo
+                                        ) {
+                                            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                                            cameraBackdropState.pushMotionDelta(80f)
+                                            selectedAspectRatio = if (selectedAspectRatio == "4:3") "1:1" else "4:3"
+                                        },
+                                    shape = CircleShape,
+                                    cornerRadius = 22.dp,
+                                    blurRadius = 6.dp,
+                                    tintColor = cameraGlassTint,
+                                    contentColor = monetAccentSoft,
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    AnimatedContent(targetState = selectedAspectRatio, label = "RatioLabel") { ratio ->
+                                        BasicText(
+                                            text = ratio,
+                                            style = TextStyle(
+                                                color = monetAccentSoft,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                textAlign = TextAlign.Center
+                                            )
+                                        )
+                                    }
+                                }
+
+                                // Кнопка фонарика строго под 4:3
+                                if (hasFlashUnit) {
+                                    val torchInteraction = remember { MutableInteractionSource() }
+                                    val torchTint by animateColorAsState(
+                                        targetValue = if (isTorchOn) activeGlassTint else cameraGlassTint,
+                                        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                        label = "TorchTint"
+                                    )
+                                    val torchIconColor by animateColorAsState(
+                                        targetValue = if (isTorchOn) monetOnAccent else monetAccentSoft,
+                                        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                        label = "TorchIcon"
+                                    )
+
+                                    LiquidGlassSurface(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .expressivePress(torchInteraction, targetScale = 0.90f)
+                                            .clickable(
+                                                interactionSource = torchInteraction,
+                                                indication = LocalIndication.current
+                                            ) { toggleTorch() },
+                                        shape = CircleShape,
+                                        cornerRadius = 22.dp,
+                                        blurRadius = 6.dp,
+                                        tintColor = torchTint,
+                                        contentColor = torchIconColor,
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Canvas(modifier = Modifier.size(18.dp)) {
+                                            val path = Path().apply {
+                                                moveTo(size.width * 0.58f, 0f)
+                                                lineTo(size.width * 0.18f, size.height * 0.56f)
+                                                lineTo(size.width * 0.48f, size.height * 0.56f)
+                                                lineTo(size.width * 0.42f, size.height)
+                                                lineTo(size.width * 0.82f, size.height * 0.44f)
+                                                lineTo(size.width * 0.52f, size.height * 0.44f)
+                                                close()
+                                            }
+                                            drawPath(path = path, color = torchIconColor)
+                                        }
+                                    }
+                                }
                             }
-                            // Иконка замка (дужка опускается по мере свайпа вверх)
-                            Canvas(modifier = Modifier.size(18.dp)) {
-                                val stroke = 2.dp.toPx()
-                                val shackleLift = (1f - lockProgress) * 3.dp.toPx()
-                                translate(top = -shackleLift) {
-                                    drawArc(
-                                        color = iconTint,
-                                        startAngle = 180f,
-                                        sweepAngle = 180f,
-                                        useCenter = false,
-                                        topLeft = Offset(size.width * 0.28f, size.height * 0.08f),
-                                        size = Size(size.width * 0.44f, size.height * 0.44f),
-                                        style = Stroke(width = stroke, cap = StrokeCap.Round)
+
+                            // Пресеты зума по центру в жидкой стеклянной капсуле
+                            if (lensPresets.size > 1) {
+                                LiquidGlassSurface(
+                                    modifier = Modifier.expressiveContainerSize(),
+                                    shape = RoundedCornerShape(percent = 50),
+                                    cornerRadius = 24.dp,
+                                    blurRadius = 6.5.dp,
+                                    tintColor = cameraGlassTint,
+                                    contentColor = monetAccentSoft
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        lensPresets.forEach { (ratio, label) ->
+                                            val isSelected = abs(currentZoomRatio - ratio) < 0.25f
+                                            val lensInteraction = remember { MutableInteractionSource() }
+                                            val pillBg by animateColorAsState(
+                                                targetValue = if (isSelected) monetAccent.copy(alpha = 0.92f) else Color.Transparent,
+                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+                                                label = "LensBg"
+                                            )
+                                            val textColor by animateColorAsState(
+                                                targetValue = if (isSelected) monetOnAccent else monetAccentSoft,
+                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+                                                label = "LensText"
+                                            )
+                                            val pillScale by animateFloatAsState(
+                                                targetValue = if (isSelected) 1.04f else 0.96f,
+                                                animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
+                                                label = "LensScale"
+                                            )
+
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .graphicsLayer {
+                                                        scaleX = pillScale
+                                                        scaleY = pillScale
+                                                    }
+                                                    .expressivePress(lensInteraction, targetScale = 0.88f)
+                                                    .clip(CircleShape)
+                                                    .background(pillBg)
+                                                    .then(
+                                                        if (isSelected) {
+                                                            Modifier.border(0.75.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                                                        } else {
+                                                            Modifier
+                                                        }
+                                                    )
+                                                    .clickable(
+                                                        interactionSource = lensInteraction,
+                                                        indication = LocalIndication.current
+                                                    ) { onSelectLens(ratio) },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                BasicText(
+                                                    text = label,
+                                                    style = TextStyle(
+                                                        color = textColor,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        textAlign = TextAlign.Center
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Кнопка ночного режима справа
+                            val nightInteraction = remember { MutableInteractionSource() }
+                            val nightTint by animateColorAsState(
+                                targetValue = if (isNightSightActive) activeGlassTint else cameraGlassTint,
+                                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                label = "NightTint"
+                            )
+                            val nightIconColor by animateColorAsState(
+                                targetValue = if (isNightSightActive) monetOnAccent else monetAccentSoft,
+                                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                label = "NightIcon"
+                            )
+
+                            LiquidGlassSurface(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .size(44.dp)
+                                    .expressivePress(nightInteraction, targetScale = 0.90f)
+                                    .clickable(
+                                        interactionSource = nightInteraction,
+                                        indication = LocalIndication.current,
+                                        enabled = !isRecordingVideo
+                                    ) {
+                                        val nextNight = !isNightSightActive
+                                        isNightSightActive = nextNight
+                                        RichHaptics.perform(if (nextNight) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+                                        cameraBackdropState.pushMotionDelta(if (nextNight) -90f else 90f)
+                                        cachedPreviewView?.let { bindCamera(it) }
+                                    },
+                                shape = CircleShape,
+                                cornerRadius = 22.dp,
+                                blurRadius = 6.dp,
+                                tintColor = nightTint,
+                                contentColor = nightIconColor,
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Canvas(modifier = Modifier.size(18.dp)) {
+                                    val path = Path().apply {
+                                        moveTo(size.width * 0.75f, size.height * 0.15f)
+                                        cubicTo(size.width * 0.35f, size.height * 0.15f, size.width * 0.15f, size.height * 0.45f, size.width * 0.25f, size.height * 0.85f)
+                                        cubicTo(size.width * 0.55f, size.height * 1.05f, size.width * 0.95f, size.height * 0.85f, size.width * 0.95f, size.height * 0.65f)
+                                        cubicTo(size.width * 0.65f, size.height * 0.70f, size.width * 0.55f, size.height * 0.35f, size.width * 0.75f, size.height * 0.15f)
+                                        close()
+                                    }
+                                    drawPath(path = path, color = nightIconColor)
+                                }
+                            }
+                        }
+
+                        // Нижний ряд: [Отмена при блокировке] — [Жидкий затвор + замок сверху] — [Переворот камеры]
+                        val lockThresholdPx = with(density) { 72.dp.toPx() }
+                        val lockProgress = ((-lockDragOffsetY) / lockThresholdPx).coerceIn(0f, 1f)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 28.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // Слева: кнопка отмены заблокированной записи
+                            Box(
+                                modifier = Modifier.size(52.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedVisibility(
+                                    visible = isRecordingLocked,
+                                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
+                                    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
+                                ) {
+                                    val cancelInteraction = remember { MutableInteractionSource() }
+                                    LiquidGlassSurface(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .expressivePress(cancelInteraction, targetScale = 0.88f)
+                                            .clickable(
+                                                interactionSource = cancelInteraction,
+                                                indication = LocalIndication.current
+                                            ) {
+                                                RichHaptics.perform(HapticPattern.TOGGLE_OFF)
+                                                cancelVideoRecording()
+                                            },
+                                        shape = CircleShape,
+                                        cornerRadius = 26.dp,
+                                        blurRadius = 6.5.dp,
+                                        tintColor = dangerGlassTint,
+                                        contentColor = Color(0xFFFF6B6B),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Canvas(modifier = Modifier.size(16.dp)) {
+                                            val stroke = 2.5.dp.toPx()
+                                            drawLine(Color(0xFFFF6B6B), Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
+                                            drawLine(Color(0xFFFF6B6B), Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Центр: плавающий стеклянный замок при свайпе вверх + жидкий затвор
+                            Box(contentAlignment = Alignment.Center) {
+                                if (isRecordingVideo && !isRecordingLocked) {
+                                    val badgeOffsetY = with(density) { (-94.dp.toPx() + lockProgress * 18.dp.toPx()).toDp() }
+                                    val badgeTint = lerp(cameraGlassTint, activeGlassTint, lockProgress * 0.9f)
+                                    val iconTint = if (lockProgress > 0.55f) monetOnAccent else monetAccentSoft
+
+                                    LiquidGlassSurface(
+                                        modifier = Modifier
+                                            .offset(y = badgeOffsetY)
+                                            .width(44.dp)
+                                            .height(64.dp),
+                                        shape = RoundedCornerShape(percent = 50),
+                                        cornerRadius = 22.dp,
+                                        blurRadius = 6.5.dp,
+                                        tintColor = badgeTint,
+                                        contentColor = iconTint,
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(vertical = 10.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            // Стрелка вверх ^
+                                            Canvas(modifier = Modifier.size(12.dp, 8.dp)) {
+                                                val stroke = 2.dp.toPx()
+                                                drawLine(iconTint, Offset(0f, size.height), Offset(size.width / 2f, 0f), stroke, StrokeCap.Round)
+                                                drawLine(iconTint, Offset(size.width / 2f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
+                                            }
+                                            // Иконка замка
+                                            Canvas(modifier = Modifier.size(18.dp)) {
+                                                val stroke = 2.dp.toPx()
+                                                val shackleLift = (1f - lockProgress) * 3.dp.toPx()
+                                                translate(top = -shackleLift) {
+                                                    drawArc(
+                                                        color = iconTint,
+                                                        startAngle = 180f,
+                                                        sweepAngle = 180f,
+                                                        useCenter = false,
+                                                        topLeft = Offset(size.width * 0.28f, size.height * 0.08f),
+                                                        size = Size(size.width * 0.44f, size.height * 0.44f),
+                                                        style = Stroke(width = stroke, cap = StrokeCap.Round)
+                                                    )
+                                                }
+                                                drawRoundRect(
+                                                    color = iconTint,
+                                                    topLeft = Offset(size.width * 0.18f, size.height * 0.44f),
+                                                    size = Size(size.width * 0.64f, size.height * 0.48f),
+                                                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val shutterOffsetY = if (isRecordingVideo && !isRecordingLocked) {
+                                    with(density) { (lockDragOffsetY * 0.35f).coerceIn(-26.dp.toPx(), 0f).toDp() }
+                                } else {
+                                    0.dp
+                                }
+
+                                val shutterScale by animateFloatAsState(
+                                    targetValue = when {
+                                        isShutterPressed && !isRecordingVideo -> 0.92f
+                                        isRecordingVideo -> 1.05f
+                                        else -> 1f
+                                    },
+                                    animationSpec = spring(dampingRatio = 0.65f, stiffness = 420f),
+                                    label = "ShutterScale"
+                                )
+                                val shutterInnerPadding by animateDpAsState(
+                                    targetValue = if (isRecordingVideo) 22.dp else 9.dp,
+                                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 380f),
+                                    label = "ShutterInnerPadding"
+                                )
+                                val shutterInnerCorner by animateDpAsState(
+                                    targetValue = if (isRecordingVideo) 10.dp else 34.dp,
+                                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 380f),
+                                    label = "ShutterInnerCorner"
+                                )
+                                val shutterCoreColor by animateColorAsState(
+                                    targetValue = if (isRecordingVideo) Color(0xFFFF3B30) else monetAccent,
+                                    animationSpec = tween(180),
+                                    label = "ShutterCoreColor"
+                                )
+                                val shutterRingBorderColor by animateColorAsState(
+                                    targetValue = if (isRecordingVideo) Color(0xFFFF5A5F) else monetAccentSoft.copy(alpha = 0.85f),
+                                    animationSpec = tween(180),
+                                    label = "ShutterRingBorder"
+                                )
+
+                                // Жидкий затвор (Тап = Фото, Удержание = Видео, Свайп вверх = Блокировка, Тап при блокировке = Стоп и отправка)
+                                LiquidGlassSurface(
+                                    modifier = Modifier
+                                        .offset(y = shutterOffsetY)
+                                        .size(82.dp)
+                                        .graphicsLayer {
+                                            scaleX = shutterScale
+                                            scaleY = shutterScale
+                                        }
+                                        .border(2.5.dp, shutterRingBorderColor, CircleShape)
+                                        .pointerInput(currentImageCapture, currentVideoCapture, currentCamera, isNightSightActive, isRecordingLocked) {
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                down.consume()
+                                                isShutterPressed = true
+
+                                                try {
+                                                    if (isRecordingLocked) {
+                                                        var released = false
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                            if (change == null || !change.pressed) {
+                                                                released = true
+                                                                break
+                                                            }
+                                                        }
+                                                        if (released && (activeRecording != null || isRecordingVideo)) {
+                                                            RichHaptics.perform(HapticPattern.CLICK)
+                                                            stopVideoRecording()
+                                                        }
+                                                        return@awaitEachGesture
+                                                    }
+
+                                                    val startY = down.position.y
+                                                    var prevY = startY
+                                                    var latestDy = 0f
+                                                    var lockedInThisGesture = false
+
+                                                    val timerJob = coroutineScope.launch {
+                                                        delay(350)
+                                                        currentVideoCapture?.let { vc ->
+                                                            if (activeRecording == null) {
+                                                                startVideoRecording(vc)
+                                                                if (latestDy <= -lockThresholdPx) {
+                                                                    lockedInThisGesture = true
+                                                                    isRecordingLocked = true
+                                                                    lockDragOffsetY = 0f
+                                                                    RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    while (true) {
+                                                        val event = awaitPointerEvent()
+                                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                                        if (change == null || !change.pressed) {
+                                                            break
+                                                        }
+                                                        change.consume()
+                                                        val stepDy = change.position.y - prevY
+                                                        prevY = change.position.y
+                                                        latestDy = change.position.y - startY
+                                                        if (isRecordingVideo && !lockedInThisGesture) {
+                                                            lockDragOffsetY = latestDy.coerceAtMost(0f)
+                                                            cameraBackdropState.pushMotionDelta(stepDy * 1.6f)
+                                                            if (latestDy <= -lockThresholdPx) {
+                                                                lockedInThisGesture = true
+                                                                isRecordingLocked = true
+                                                                lockDragOffsetY = 0f
+                                                                RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                                                            }
+                                                        }
+                                                    }
+
+                                                    timerJob.cancel()
+                                                    lockDragOffsetY = 0f
+
+                                                    if (lockedInThisGesture || isRecordingLocked) {
+                                                        // Запись заблокирована — продолжаем снимать без удержания пальца
+                                                    } else if (activeRecording != null || isRecordingVideo) {
+                                                        RichHaptics.perform(HapticPattern.CLICK)
+                                                        stopVideoRecording()
+                                                    } else {
+                                                        RichHaptics.perform(HapticPattern.CLICK)
+                                                        cameraBackdropState.pushMotionDelta(-110f)
+                                                        currentImageCapture?.let { capture ->
+                                                            if (isNightSightActive) {
+                                                                isProcessingNightSight = true
+                                                            }
+                                                            takePhoto(
+                                                                imageCapture = capture,
+                                                                camera = currentCamera,
+                                                                isNightMode = isNightSightActive,
+                                                                scope = coroutineScope,
+                                                                onProgress = { frame -> nightSightProgress = frame },
+                                                                onSuccess = {
+                                                                    isProcessingNightSight = false
+                                                                    onImageCaptured()
+                                                                },
+                                                                onError = { exc ->
+                                                                    isProcessingNightSight = false
+                                                                    onError(exc)
+                                                                }
+                                                            )
+                                                        }
+                                                    }
+                                                } finally {
+                                                    isShutterPressed = false
+                                                }
+                                            }
+                                        },
+                                    shape = CircleShape,
+                                    cornerRadius = 41.dp,
+                                    blurRadius = 6.dp,
+                                    tintColor = if (isRecordingVideo) dangerGlassTint else cameraGlassTint,
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val coreShape = RoundedCornerShape(shutterInnerCorner)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(shutterInnerPadding)
+                                            .clip(coreShape)
+                                            .background(shutterCoreColor)
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    listOf(
+                                                        Color.White.copy(alpha = 0.34f),
+                                                        Color.Transparent,
+                                                        Color.Black.copy(alpha = 0.12f)
+                                                    )
+                                                )
+                                            )
+                                            .border(0.75.dp, Color.White.copy(alpha = 0.50f), coreShape)
                                     )
                                 }
-                                drawRoundRect(
-                                    color = iconTint,
-                                    topLeft = Offset(size.width * 0.18f, size.height * 0.44f),
-                                    size = Size(size.width * 0.64f, size.height * 0.48f),
-                                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
-                                )
                             }
-                        }
-                    }
 
-                    val shutterOffsetY = if (isRecordingVideo && !isRecordingLocked) {
-                        with(density) { (lockDragOffsetY * 0.35f).coerceIn(-26.dp.toPx(), 0f).toDp() }
-                    } else {
-                        0.dp
-                    }
+                            // Справа: переворот камеры (скрываем во время записи)
+                            Box(
+                                modifier = Modifier.size(52.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedVisibility(
+                                    visible = !isRecordingVideo,
+                                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
+                                    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
+                                ) {
+                                    val flipInteraction = remember { MutableInteractionSource() }
+                                    val flipRotation by animateFloatAsState(
+                                        targetValue = flipSpinTarget,
+                                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 320f),
+                                        label = "FlipCameraSpin"
+                                    )
 
-                    // Затвор (Тап = Фото, Удержание = Видео, Свайп вверх = Блокировка, Тап при блокировке = Стоп и отправка)
-                    Box(
-                        modifier = Modifier
-                            .offset(y = shutterOffsetY)
-                            .size(76.dp)
-                            .border(4.dp, if (isRecordingVideo) Color.Red else monetAccent, CircleShape)
-                            .padding(if (isRecordingVideo) 18.dp else 6.dp)
-                            .background(
-                                if (isRecordingVideo) Color.Red else monetAccent,
-                                if (isRecordingVideo) RoundedCornerShape(8.dp) else CircleShape
-                            )
-                            .pointerInput(currentImageCapture, currentVideoCapture, currentCamera, isNightSightActive, isRecordingLocked) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    down.consume()
-
-                                    // Если запись уже заблокирована — нажатие останавливает и отправляет видео
-                                    if (isRecordingLocked) {
-                                        var released = false
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == down.id }
-                                            if (change == null || !change.pressed) {
-                                                released = true
-                                                break
-                                            }
-                                        }
-                                        if (released && (activeRecording != null || isRecordingVideo)) {
-                                            stopVideoRecording()
-                                        }
-                                        return@awaitEachGesture
-                                    }
-
-                                    val startY = down.position.y
-                                    var latestDy = 0f
-                                    var lockedInThisGesture = false
-
-                                    val timerJob = coroutineScope.launch {
-                                        delay(350)
-                                        currentVideoCapture?.let { vc ->
-                                            if (activeRecording == null) {
-                                                startVideoRecording(vc)
-                                                if (latestDy <= -lockThresholdPx) {
-                                                    lockedInThisGesture = true
-                                                    isRecordingLocked = true
-                                                    lockDragOffsetY = 0f
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    LiquidGlassSurface(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .expressivePress(flipInteraction, targetScale = 0.88f)
+                                            .clickable(
+                                                interactionSource = flipInteraction,
+                                                indication = LocalIndication.current
+                                            ) {
+                                                RichHaptics.perform(HapticPattern.CLICK)
+                                                flipSpinTarget += 180f
+                                                cameraBackdropState.pushMotionDelta(120f)
+                                                if (isTorchOn) {
+                                                    currentCamera?.cameraControl?.enableTorch(false)
+                                                    isTorchOn = false
                                                 }
-                                            }
-                                        }
-                                    }
-
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id }
-                                        if (change == null || !change.pressed) {
-                                            break
-                                        }
-                                        change.consume()
-                                        latestDy = change.position.y - startY
-                                        if (isRecordingVideo && !lockedInThisGesture) {
-                                            lockDragOffsetY = latestDy.coerceAtMost(0f)
-                                            if (latestDy <= -lockThresholdPx) {
-                                                lockedInThisGesture = true
-                                                isRecordingLocked = true
-                                                lockDragOffsetY = 0f
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            }
-                                        }
-                                    }
-
-                                    timerJob.cancel()
-                                    lockDragOffsetY = 0f
-
-                                    if (lockedInThisGesture || isRecordingLocked) {
-                                        // Запись заблокирована — продолжаем снимать без удержания пальца
-                                    } else if (activeRecording != null || isRecordingVideo) {
-                                        stopVideoRecording()
-                                    } else {
-                                        currentImageCapture?.let { capture ->
-                                            if (isNightSightActive) {
-                                                isProcessingNightSight = true
-                                            }
-                                            takePhoto(
-                                                imageCapture = capture,
-                                                camera = currentCamera,
-                                                isNightMode = isNightSightActive,
-                                                scope = coroutineScope,
-                                                onProgress = { frame -> nightSightProgress = frame },
-                                                onSuccess = {
-                                                    isProcessingNightSight = false
-                                                    onImageCaptured()
-                                                },
-                                                onError = { exc ->
-                                                    isProcessingNightSight = false
-                                                    onError(exc)
+                                                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                                    CameraSelector.LENS_FACING_FRONT
+                                                } else {
+                                                    CameraSelector.LENS_FACING_BACK
                                                 }
+                                                cachedPreviewView?.let { bindCamera(it) }
+                                            },
+                                        shape = CircleShape,
+                                        cornerRadius = 26.dp,
+                                        blurRadius = 6.5.dp,
+                                        tintColor = cameraGlassTint,
+                                        contentColor = monetAccentSoft,
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Canvas(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .graphicsLayer { rotationZ = flipRotation }
+                                        ) {
+                                            val strokePx = 2.4.dp.toPx()
+                                            drawArc(
+                                                color = monetAccentSoft,
+                                                startAngle = 25f,
+                                                sweepAngle = 140f,
+                                                useCenter = false,
+                                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                            )
+                                            drawArc(
+                                                color = monetAccentSoft,
+                                                startAngle = 205f,
+                                                sweepAngle = 140f,
+                                                useCenter = false,
+                                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
                                             )
                                         }
                                     }
                                 }
                             }
-                    )
-                }
-
-                // Справа: переворот камеры (скрываем во время записи, чтобы случайно не прервать видео)
-                if (!isRecordingVideo) {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .background(monetButtonBg, CircleShape)
-                            .clickable {
-                                if (isTorchOn) {
-                                    currentCamera?.cameraControl?.enableTorch(false)
-                                    isTorchOn = false
-                                }
-                                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                                    CameraSelector.LENS_FACING_FRONT
-                                } else {
-                                    CameraSelector.LENS_FACING_BACK
-                                }
-                                cachedPreviewView?.let { bindCamera(it) }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Canvas(modifier = Modifier.size(20.dp)) {
-                            drawArc(
-                                color = monetAccentSoft,
-                                startAngle = 0f,
-                                sweepAngle = 280f,
-                                useCenter = false,
-                                style = Stroke(width = 2.5f.dp.toPx(), cap = StrokeCap.Round)
-                            )
                         }
                     }
-                } else {
-                    Spacer(modifier = Modifier.size(48.dp))
+
+                    // 4. Стеклянный оверлей обработки ночной съёмки
+                    AnimatedVisibility(
+                        visible = isProcessingNightSight,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(180)),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        val cardShape = RoundedCornerShape(28.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.45f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 36.dp)
+                                    .shadow(elevation = 16.dp, shape = cardShape, clip = false)
+                            ) {
+                                LiquidGlassSurface(
+                                    shape = cardShape,
+                                    cornerRadius = 28.dp,
+                                    blurRadius = 10.dp,
+                                    tintColor = Color(0xFF0A141C).copy(alpha = 0.62f),
+                                    contentColor = Color.White
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .widthIn(min = 230.dp)
+                                            .padding(horizontal = 24.dp, vertical = 22.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        BasicText(
+                                            text = "Ночная съёмка",
+                                            style = TextStyle(
+                                                color = Color.White,
+                                                fontSize = 18.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        )
+                                        ExpressiveWavyRecordingBar(
+                                            modifier = Modifier.width(170.dp),
+                                            isActive = true,
+                                            color = monetAccent,
+                                            trackColor = Color.White.copy(alpha = 0.2f),
+                                            wavelength = 20.dp,
+                                            amplitude = 3.2.dp,
+                                            strokeWidth = 3.dp
+                                        )
+                                        BasicText(
+                                            text = "Держите камеру неподвижно\nКадр $nightSightProgress из auto",
+                                            style = TextStyle(
+                                                color = monetAccentSoft,
+                                                fontSize = 13.5.sp,
+                                                textAlign = TextAlign.Center,
+                                                lineHeight = 19.sp
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            } // Закрывает Row нижнего ряда
-        } // Закрывает Column нижней панели
-    } // Закрывает Box экрана
-} // Закрывает функцию CameraScreen <--- УБЕДИТЕСЬ, ЧТО ЗДЕСЬ ЕСТЬ ЭТА СКОБКА
-    
-   // Функция сохранения фото (теперь полностью на вендорском драйвере)
+            }
+        }
+    }
+
     private fun takePhoto(
         imageCapture: ImageCapture,
-        camera: androidx.camera.core.Camera? = null,
+        camera: Camera? = null,
         isNightMode: Boolean = false,
         scope: kotlinx.coroutines.CoroutineScope? = null,
         onProgress: ((Int) -> Unit)? = null,
@@ -1051,8 +1434,6 @@ fun bindCamera(previewView: PreviewView) {
             }
         }
 
-        // Вендорский драйвер сам сделает ночную выдержку и обработку через ISP,
-        // если камера была привязана с ExtensionMode.NIGHT
         val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
         imageCapture.takePicture(
             outputOptions,
