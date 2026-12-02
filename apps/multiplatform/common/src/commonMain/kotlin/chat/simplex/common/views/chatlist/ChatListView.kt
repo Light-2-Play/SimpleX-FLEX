@@ -1362,7 +1362,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
         Spacer(Modifier.height(bottomClearance))
       }
-      }
+  
       val alert = bannerBadgeAlert()
       if (alert != null) {
         item {
