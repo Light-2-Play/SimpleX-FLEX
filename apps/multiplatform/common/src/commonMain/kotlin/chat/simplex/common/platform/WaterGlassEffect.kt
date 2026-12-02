@@ -271,6 +271,11 @@ fun LiquidGlassSurface(
   } else {
     lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.24f else 0.94f)
   }
+  val backdropBaseFill = if (tintColor != null && tintColor.luminance() < 0.15f) {
+    Color(0xFF0A141C)
+  } else {
+    MaterialTheme.colors.background
+  }
 
   val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
     val alphaMult = if (hasFluidShader) 0.65f else 1.0f
@@ -819,14 +824,13 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
                 null
               }
             }
-            .drawBehind {
+           .drawBehind {
               val layer = backdrop.layer
               if (layer.size.width > 0 && layer.size.height > 0) {
                 val dx = (rect.left - bleedXPx) - backdrop.rootOffsetInWindow.x
                 val dy = (rect.top - bleedYPx) - backdrop.rootOffsetInWindow.y
                 translate(left = -dx, top = -dy) {
                   drawLayer(layer)
-                  drawRect(backdropBaseFill)
                 }
               }
             }
