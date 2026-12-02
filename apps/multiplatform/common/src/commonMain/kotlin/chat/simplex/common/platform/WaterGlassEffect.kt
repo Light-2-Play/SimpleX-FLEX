@@ -142,6 +142,7 @@ class LiquidMenuRequest(
 class LiquidMenuHostState {
   var activeMenu by mutableStateOf<LiquidMenuRequest?>(null)
     private set
+  var fullScreenOverlay by mutableStateOf<(@Composable BoxScope.() -> Unit)?>(null)
 
   fun show(request: LiquidMenuRequest) {
     activeMenu = request
