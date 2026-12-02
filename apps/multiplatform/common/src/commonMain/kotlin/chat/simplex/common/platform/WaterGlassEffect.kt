@@ -10,7 +10,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.LocalContentColor
@@ -50,6 +49,17 @@ import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+object LiquidCapsuleConfig {
+  val ultraModeState = mutableStateOf(false)
+  var ultraMode: Boolean
+    get() = ultraModeState.value
+    set(value) {
+      if (ultraModeState.value != value) {
+        ultraModeState.value = value
+      }
+    }
+}
+
 expect class WaterGlassShaderHolder() {
   val supportsRealBlur: Boolean
   val supportsFluidShader: Boolean
@@ -62,7 +72,8 @@ expect class WaterGlassShaderHolder() {
     inertia: Float,
     velocity: Float,
     energy: Float,
-    isDark: Float
+    isDark: Float,
+    ultraMode: Boolean = false
   ): RenderEffect?
 }
 
@@ -83,7 +94,8 @@ expect class SettingsRimShaderHolder() {
     primaryR: Float,
     primaryG: Float,
     primaryB: Float,
-    isDark: Float
+    isDark: Float,
+    ultraMode: Boolean = false
   ): RenderEffect?
 }
 
@@ -91,7 +103,7 @@ expect class SettingsRimShaderHolder() {
 class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow by mutableStateOf(Offset.Zero)
   var hasRecordedFrame by mutableStateOf(false)
-  
+
   private var pendingScrollDeltaY: Float = 0f
 
   var sloshOffsetY by mutableFloatStateOf(0f)
@@ -110,10 +122,10 @@ class ChatBackdropState(val layer: GraphicsLayer) {
     }
   }
 
-fun pushMotionDelta(deltaY: Float) {
+  fun pushMotionDelta(deltaY: Float) {
     pendingScrollDeltaY += deltaY
   }
-  
+
   internal fun consumeScrollDelta(): Float {
     val delta = pendingScrollDeltaY
     pendingScrollDeltaY = 0f
@@ -234,7 +246,7 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         state.rootOffsetInWindow = pos
       }
     }
-   .drawWithContent {
+    .drawWithContent {
       if (size.width > 0f && size.height > 0f) {
         state.layer.record {
           this@drawWithContent.drawContent()
@@ -263,6 +275,7 @@ fun LiquidGlassSurface(
 ) {
   val backdropState = if (useBackdrop) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
+  val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
@@ -332,13 +345,14 @@ fun LiquidGlassSurface(
                 inertia = backdropState.sloshOffsetY,
                 velocity = backdropState.sloshVelocityY,
                 energy = backdropState.fluidEnergy,
-                isDark = isDarkFloat
+                isDark = isDarkFloat,
+                ultraMode = ultraMode
               )
             } else {
               null
             }
           }
-         .drawBehind {
+          .drawBehind {
             val recorded = backdropState.hasRecordedFrame
             val layer = backdropState.layer
             if (recorded && layer.size.width > 0 && layer.size.height > 0) {
@@ -382,7 +396,6 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
     BackHandler(onBack = { hostState.dismissCurrent() })
   }
 
-  var fullScreenOverlay by mutableStateOf<(@Composable BoxScope.() -> Unit)?>(null)
   var overlayOriginInWindow by remember { mutableStateOf(Offset.Zero) }
   var overlaySize by remember { mutableStateOf(IntSize.Zero) }
   var menuSize by remember(menu.id) { mutableStateOf(IntSize.Zero) }
@@ -631,9 +644,9 @@ fun rememberLiquidSettingsState(
 ): LiquidSettingsState = remember(backdrop) { LiquidSettingsState(backdrop) }
 
 /**
-- Обёртка для экрана настроек:
-- 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
-- 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
+ * Обёртка для экрана настроек:
+ * 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
+ * 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
  */
 @Composable
 fun LiquidSettingsHost(
@@ -662,8 +675,8 @@ fun LiquidSettingsHost(
 }
 
 /**
-- Карточка раздела настроек с динамическими цветами Material Design
-- и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
+ * Карточка раздела настроек с динамическими цветами Material Design
+ * и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
  */
 @Composable
 fun LiquidSettingsCard(
@@ -760,14 +773,15 @@ fun LiquidSettingsCard(
 }
 
 /**
-- Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
-- зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
+ * Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
+ * зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
  */
 @Composable
 fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
   val supportsRim = remember { SettingsRimShaderHolder().supportsRimShader }
   if (!supportsRim) return
 
+  val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
   val isDarkFloat = if (isLight) 0f else 1f
@@ -834,7 +848,8 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
                   primaryR = primary.red,
                   primaryG = primary.green,
                   primaryB = primary.blue,
-                  isDark = isDarkFloat
+                  isDark = isDarkFloat,
+                  ultraMode = ultraMode
                 )
               } else {
                 null
@@ -842,7 +857,7 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
             }
             .drawBehind {
               val layer = backdrop.layer
-              if (layer.size.width > 0 && layer.size.height > 0) {
+              if (backdrop.hasRecordedFrame && layer.size.width > 0 && layer.size.height > 0) {
                 val dx = (rect.left - bleedXPx) - backdrop.rootOffsetInWindow.x
                 val dy = (rect.top - bleedYPx) - backdrop.rootOffsetInWindow.y
                 translate(left = -dx, top = -dy) {
