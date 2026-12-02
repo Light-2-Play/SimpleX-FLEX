@@ -27,6 +27,7 @@ import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.math.roundToInt
 
 private val USER_PICKER_IMAGE_SIZE = 44.dp
 private val USER_PICKER_ROW_PADDING = 16.dp
@@ -191,7 +192,7 @@ actual fun PlatformUserPicker(modifier: Modifier, pickerState: MutableStateFlow<
   } else {
     Modifier
   }
-  Box {
+ Box {
     Box(
       Modifier
         .fillMaxSize()
@@ -204,17 +205,21 @@ actual fun PlatformUserPicker(modifier: Modifier, pickerState: MutableStateFlow<
             if (pos != 0f) resultingColor else Color.Transparent,
             alpha = calculateFraction(pos = pos)
           )
-        }
-        .graphicsLayer {
-          if (heightValue == 0) {
-            alpha = 0f
-          }
-          translationY = dismissState.offset.value
         },
       contentAlignment = Alignment.BottomCenter
     ) {
       Box(
-        Modifier.onSizeChanged { height.intValue = it.height }
+        Modifier
+          .onSizeChanged { height.intValue = it.height }
+          .graphicsLayer {
+            if (heightValue == 0) {
+              alpha = 0f
+            }
+          }
+          .offset {
+            val y = dismissState.offset.value
+            IntOffset(0, if (y.isNaN()) 0 else y.roundToInt())
+          }
       ) {
         KeyChangeEffect(pickerIsVisible) {
           if (pickerState.value.isVisible()) {
