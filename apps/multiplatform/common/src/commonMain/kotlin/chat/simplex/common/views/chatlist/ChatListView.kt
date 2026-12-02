@@ -340,17 +340,22 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
   val userPickerBackdropState = rememberChatBackdropState()
   val liquidMenuHostState = rememberLiquidMenuHostState()
 
-  val pickerStateValue by userPickerState.collectAsState()
-  val pickerVisible = pickerStateValue.isVisible()
-  var captureUserPickerBackdrop by remember { mutableStateOf(pickerVisible) }
-  LaunchedEffect(pickerVisible) {
-    if (pickerVisible) {
-      captureUserPickerBackdrop = true
-    } else {
-      delay(400L)
-      captureUserPickerBackdrop = false
-    }
-  }
+val chatListBackdropState = rememberChatBackdropState()
+  val chatListSettingsState = rememberLiquidSettingsState(chatListBackdropState)
+  val userPickerBackdropState = rememberChatBackdropState()
+  val liquidMenuHostState = rememberLiquidMenuHostState()
+
+  CompositionLocalProvider(
+    LocalChatBackdrop provides chatListBackdropState,
+    LocalLiquidSettings provides chatListSettingsState,
+    LocalLiquidMenuHost provides liquidMenuHostState
+  ) {
+    Box(
+      Modifier
+        .fillMaxSize()
+        .captureChatBackdrop(userPickerBackdropState)
+        .background(MaterialTheme.colors.background)
+    ) {
 
   CompositionLocalProvider(
     LocalChatBackdrop provides chatListBackdropState,
