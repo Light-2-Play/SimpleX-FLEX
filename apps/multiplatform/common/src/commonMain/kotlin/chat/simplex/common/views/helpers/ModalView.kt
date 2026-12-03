@@ -76,11 +76,18 @@ fun ModalView(
           LiquidSettingsRimOverlay(settingsState)
         }
 
-        // 3. Плавающая жидкая кнопка "Назад" и панель навигации
+       // 3. Плавающая жидкая кнопка "Назад" и панель навигации
         if (showAppBar) {
           if (oneHandUI.value) {
             StatusBarBackground()
           }
+
+          val backClick = if (enableClose) {
+            {
+              RichHaptics.perform(HapticPattern.CLICK)
+              close()
+            }
+          } else null
 
           if (oneHandUI.value && !showSearch && appBar == null) {
             Row(
@@ -93,22 +100,12 @@ fun ModalView(
               verticalAlignment = Alignment.CenterVertically
             ) {
               if (showClose) {
-                val backClick = if (enableClose) {
-                  {
-                    RichHaptics.perform(HapticPattern.CLICK)
-                    close()
-                  }
-                } else null
-                if (cardScreen) {
-                  LiquidGlassSurface(
-                    modifier = Modifier.size(48.dp),
-                    shape = CircleShape,
-                    cornerRadius = 24.dp,
-                    contentAlignment = Alignment.Center
-                  ) {
-                    NavigationButtonBack(onButtonClicked = backClick)
-                  }
-                } else {
+                LiquidGlassSurface(
+                  modifier = Modifier.size(48.dp),
+                  shape = CircleShape,
+                  cornerRadius = 24.dp,
+                  contentAlignment = Alignment.Center
+                ) {
                   NavigationButtonBack(onButtonClicked = backClick)
                 }
               } else {
@@ -128,7 +125,18 @@ fun ModalView(
               } else {
                 DefaultAppBar(
                   navigationButton = if (showClose) {
-                    { NavigationButtonBack(onButtonClicked = if (enableClose) close else null) }
+                    {
+                      LiquidGlassSurface(
+                        modifier = Modifier
+                          .padding(start = 6.dp)
+                          .size(44.dp),
+                        shape = CircleShape,
+                        cornerRadius = 22.dp,
+                        contentAlignment = Alignment.Center
+                      ) {
+                        NavigationButtonBack(onButtonClicked = backClick)
+                      }
+                    }
                   } else null,
                   onTop = !oneHandUI.value,
                   showSearch = showSearch,
