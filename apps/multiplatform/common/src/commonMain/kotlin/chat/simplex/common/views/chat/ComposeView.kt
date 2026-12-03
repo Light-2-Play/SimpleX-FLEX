@@ -1481,19 +1481,22 @@ fun ComposeView(
     }
   }
 
-  @Composable
+ @Composable
   fun SendMsgView_(
     disableSendButton: Boolean,
     placeholder: String? = null,
     sendToConnect: (() -> Unit)? = null
   ) {
+    val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
     val timedMessageAllowed = remember(chat.chatInfo) { chat.chatInfo.featureEnabled(ChatFeature.TimedMessages) }
     val sendButtonColor =
       if (chat.chatInfo.incognito)
         if (isInDarkTheme()) Indigo else Indigo.copy(alpha = 0.7F)
       else MaterialTheme.colors.primary
-    SendMsgView(
-      composeState,
+
+    CompositionLocalProvider(LocalPrivateKeyboardEnabled provides privateKeyboardEnabled) {
+      SendMsgView(
+        composeState,
       showVoiceRecordIcon = true,
       recState,
       chat.chatInfo is ChatInfo.Direct,
@@ -1532,7 +1535,8 @@ fun ComposeView(
       onMessageChange = ::onMessageChange,
       textStyle = textStyle,
       focusRequester = focusRequester,
-    )
+   )
+    }
   }
 
   @Composable
