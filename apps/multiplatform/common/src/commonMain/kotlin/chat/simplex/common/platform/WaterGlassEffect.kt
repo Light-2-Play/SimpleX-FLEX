@@ -937,8 +937,8 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
             }
             .drawBehind {
               // Подписываемся на scrollTick и flowPhase, чтобы dx/dy обновлялись на каждом кадре
-              @Suppress("UNUSED_VARIABLE")
-              val drawSync = backdrop.scrollTick + backdrop.flowPhase.toInt()
+             @Suppress("UNUSED_VARIABLE")
+              val drawSync = backdrop.scrollTick.toFloat() + backdrop.flowPhase
 
               val c = entry.coordinates
               val o = overlayCoords
