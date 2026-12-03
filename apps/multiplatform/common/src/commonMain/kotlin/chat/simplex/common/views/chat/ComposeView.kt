@@ -1779,7 +1779,7 @@ fun ComposeView(
       }
     }
 
-  val backdropState = LocalChatBackdrop.current
+ val backdropState = LocalChatBackdrop.current
     val hasLiveBackdrop = remember { WaterGlassShaderHolder().supportsRealBlur } && backdropState != null
     val isLight = MaterialTheme.colors.isLight
     val primary = MaterialTheme.colors.primary
@@ -1808,6 +1808,10 @@ fun ComposeView(
       tintColor = composeBarTint,
       contentColor = MaterialTheme.colors.onSurface
     ) {
+      // ... содержимое панели ввода (if / else) ...
+    }
+  }
+}
 
 private fun showLinkPreviewsConfirmAlert(socksEnabled: Boolean, onChoice: (Boolean?) -> Unit) {
   AlertManager.shared.showAlertDialogButtonsColumn(
