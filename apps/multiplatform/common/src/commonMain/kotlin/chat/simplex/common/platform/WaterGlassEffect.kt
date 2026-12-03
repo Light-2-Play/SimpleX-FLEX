@@ -665,12 +665,13 @@ class LiquidSettingsCardEntry(
   val rimWidthPx: Float
 ) {
   var coordinates by mutableStateOf<LayoutCoordinates?>(null)
+  var cardWidthPx by mutableFloatStateOf(0f)
+  var cardHeightPx by mutableFloatStateOf(0f)
 }
 
 @Stable
 class LiquidSettingsState(val backdrop: ChatBackdropState) {
   val cards = mutableStateMapOf<Any, LiquidSettingsCardEntry>()
-  var layoutTick by mutableIntStateOf(0)
 
   fun updateCard(
     id: Any,
@@ -678,18 +679,23 @@ class LiquidSettingsState(val backdrop: ChatBackdropState) {
     cornerRadiusPx: Float,
     rimWidthPx: Float
   ) {
+    val w = coordinates.size.width.toFloat()
+    val h = coordinates.size.height.toFloat()
     val existing = cards[id]
     if (existing != null && existing.cornerRadiusPx == cornerRadiusPx && existing.rimWidthPx == rimWidthPx) {
       existing.coordinates = coordinates
+      if (existing.cardWidthPx != w) existing.cardWidthPx = w
+      if (existing.cardHeightPx != h) existing.cardHeightPx = h
     } else {
       cards[id] = LiquidSettingsCardEntry(
         cornerRadiusPx = cornerRadiusPx,
         rimWidthPx = rimWidthPx
       ).apply {
         this.coordinates = coordinates
+        this.cardWidthPx = w
+        this.cardHeightPx = h
       }
     }
-    layoutTick++
   }
 
   fun removeCard(id: Any) {
@@ -849,12 +855,8 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
   val bleedXPx = with(density) { bleedXDp.toPx() }
   val bleedYPx = with(density) { bleedYDp.toPx() }
 
-  var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
-  var overlaySize by remember { mutableStateOf(IntSize.Zero) }
-
+  var overlayCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
   val backdrop = settingsState.backdrop
-  val scrollTick = backdrop.scrollTick
-  val layoutTick = settingsState.layoutTick
 
   Box(
     modifier = Modifier
@@ -862,47 +864,53 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
       .clipToBounds()
       .onGloballyPositioned { coords ->
         if (coords.isAttached) {
-          val pos = coords.positionInWindow()
-          if (overlayOrigin != pos) overlayOrigin = pos
-          if (overlaySize != coords.size) overlaySize = coords.size
+          overlayCoords = coords
         }
       }
   ) {
-    if (overlaySize.width <= 0 || overlaySize.height <= 0) return@Box
-
-    val tick = scrollTick + layoutTick
-
     settingsState.cards.entries.forEach { (cardId, entry) ->
-      val coords = entry.coordinates ?: return@forEach
-      if (!coords.isAttached) return@forEach
-
-      val cardSize = coords.size
-      if (cardSize.width <= 0 || cardSize.height <= 0) return@forEach
-
-      val pos = if (tick >= Int.MIN_VALUE) coords.positionInWindow() else Offset.Zero
-      val cardW = cardSize.width.toFloat()
-      val cardH = cardSize.height.toFloat()
-      val relLeft = pos.x - overlayOrigin.x
-      val relTop = pos.y - overlayOrigin.y
-
-      // Пропускаем карточки, полностью ушедшие за пределы экрана
-      if (relTop + cardH < -bleedYPx || relTop > overlaySize.height + bleedYPx) return@forEach
+      val cardW = entry.cardWidthPx
+      val cardH = entry.cardHeightPx
+      if (cardW <= 0f || cardH <= 0f) return@forEach
 
       key(cardId) {
         val rimShaderHolder = remember { SettingsRimShaderHolder() }
-        val boxLeft = relLeft - bleedXPx
-        val boxTop = relTop - bleedYPx
         val totalW = cardW + bleedXPx * 2f
         val totalH = cardH + bleedYPx * 2f
 
         Box(
           modifier = Modifier
-            .offset { IntOffset(boxLeft.roundToInt(), boxTop.roundToInt()) }
             .size(
               width = with(density) { totalW.toDp() },
               height = with(density) { totalH.toDp() }
             )
             .graphicsLayer {
+              // Читаем scrollTick и flowPhase уже после layout-фазы LazyColumn
+              @Suppress("UNUSED_VARIABLE")
+              val scrollSync = backdrop.scrollTick
+              val flowPhase = backdrop.flowPhase
+
+              val c = entry.coordinates
+              val o = overlayCoords
+              if (c == null || !c.isAttached || o == null || !o.isAttached) {
+                alpha = 0f
+                return@graphicsLayer
+              }
+
+              val pos = c.positionInWindow()
+              val oPos = o.positionInWindow()
+              val relLeft = pos.x - oPos.x
+              val relTop = pos.y - oPos.y
+              val oH = o.size.height.toFloat()
+
+              if (relTop + cardH < -bleedYPx || relTop > oH + bleedYPx) {
+                alpha = 0f
+                return@graphicsLayer
+              }
+
+              alpha = 1f
+              translationX = relLeft - bleedXPx
+              translationY = relTop - bleedYPx
               clip = true
               renderEffect = if (size.width > 1f && size.height > 1f) {
                 rimShaderHolder.buildRimReflectionEffect(
@@ -914,7 +922,7 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
                   bleedYPx = bleedYPx,
                   cornerRadiusPx = entry.cornerRadiusPx,
                   rimWidthPx = entry.rimWidthPx,
-                  flowPhase = backdrop.flowPhase,
+                  flowPhase = flowPhase,
                   inertia = backdrop.sloshOffsetY,
                   energy = backdrop.fluidEnergy,
                   primaryR = primary.red,
@@ -928,6 +936,20 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
               }
             }
             .drawBehind {
+              // Подписываемся на scrollTick и flowPhase, чтобы dx/dy обновлялись на каждом кадре
+              @Suppress("UNUSED_VARIABLE")
+              val drawSync = backdrop.scrollTick + backdrop.flowPhase.toInt()
+
+              val c = entry.coordinates
+              val o = overlayCoords
+              if (c == null || !c.isAttached || o == null || !o.isAttached) return@drawBehind
+
+              val pos = c.positionInWindow()
+              val oPos = o.positionInWindow()
+              val relTop = pos.y - oPos.y
+              val oH = o.size.height.toFloat()
+              if (relTop + cardH < -bleedYPx || relTop > oH + bleedYPx) return@drawBehind
+
               val layer = backdrop.layer
               if (backdrop.hasRecordedFrame && layer.size.width > 0 && layer.size.height > 0) {
                 val dx = (pos.x - bleedXPx) - backdrop.rootOffsetInWindow.x
