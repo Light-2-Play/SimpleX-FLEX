@@ -16,8 +16,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.material.*
@@ -27,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
@@ -431,7 +433,7 @@ fun MuteButton(
 
   InfoViewActionButton(
     modifier = modifier,
-    icon =  painterResource(nextNotificationMode.icon),
+    icon = painterResource(nextNotificationMode.icon),
     title = generalGetString(nextNotificationMode.text(true)),
     disabled = !groupInfo.ready,
     disabledLook = !groupInfo.ready,
@@ -449,7 +451,7 @@ fun AddGroupMembersButton(
 ) {
   InfoViewActionButton(
     modifier = modifier,
-    icon =  if (groupInfo.incognito) painterResource(MR.images.ic_add_link) else painterResource(MR.images.ic_person_add_500),
+    icon = if (groupInfo.incognito) painterResource(MR.images.ic_add_link) else painterResource(MR.images.ic_person_add_500),
     title = stringResource(MR.strings.action_button_add_members),
     disabled = !groupInfo.ready,
     disabledLook = !groupInfo.ready,
@@ -544,15 +546,18 @@ fun ModalData.GroupChatInfoLayout(
   manageGroupLink: () -> Unit,
   manageWebPage: () -> Unit,
   setSimplexName: () -> Unit,
-  close: () -> Unit = { ModalManager.closeAllModalsEverywhere()},
+  close: () -> Unit = { ModalManager.closeAllModalsEverywhere() },
   onSearchClicked: () -> Unit,
   deletingItems: State<Boolean>
 ) {
-  val listState = remember { appBarHandler.listState }
+  val scrollState = rememberScrollState()
+  val appBarConnection = LocalAppBarHandler.current?.connection
   val scope = rememberCoroutineScope()
   val showMemberSearch = activeSortedMembers.size > 8
+  var showAllMembers by remember(chat.id) { mutableStateOf(false) }
+
   KeyChangeEffect(chat.id) {
-    scope.launch { listState.scrollToItem(0) }
+    scope.launch { scrollState.scrollTo(0) }
   }
   val searchText = remember(chat.id) { stateGetOrPut("searchText:${chat.id}") { TextFieldValue() } }
   val filteredMembers = remember(activeSortedMembers, searchText) {
@@ -566,280 +571,283 @@ fun ModalData.GroupChatInfoLayout(
     val selectedItemsBarHeight = if (selectedItems.value != null) AppBarHeight * fontSizeSqrtMultiplier else 0.dp
     val navBarPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val imePadding = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
-    LazyColumnWithScrollBar(
-      state = listState,
-      contentPadding = if (oneHandUI.value) {
-        PaddingValues(
-          top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + DEFAULT_PADDING + 5.dp,
-          bottom = navBarPadding +
-              imePadding +
-              selectedItemsBarHeight +
-              (if (navBarPadding > 0.dp && imePadding > 0.dp) 0.dp else AppBarHeight * fontSizeSqrtMultiplier)
-        )
-      } else {
-        PaddingValues(
-          top = topPaddingToContent(false),
-          bottom = if (imePadding > 0.dp) {
-            imePadding + selectedItemsBarHeight
-          } else {
-            navBarPadding + selectedItemsBarHeight
-          }
-        )
-      }
+    val contentPadding = if (oneHandUI.value) {
+      PaddingValues(
+        top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + DEFAULT_PADDING + 5.dp,
+        bottom = navBarPadding +
+            imePadding +
+            selectedItemsBarHeight +
+            (if (navBarPadding > 0.dp && imePadding > 0.dp) 0.dp else AppBarHeight * fontSizeSqrtMultiplier)
+      )
+    } else {
+      PaddingValues(
+        top = topPaddingToContent(false),
+        bottom = if (imePadding > 0.dp) {
+          imePadding + selectedItemsBarHeight
+        } else {
+          navBarPadding + selectedItemsBarHeight
+        }
+      )
+    }
+
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .then(if (appBarConnection != null) Modifier.nestedScroll(appBarConnection) else Modifier)
+        .verticalScroll(scrollState)
+        .padding(contentPadding)
     ) {
-      item {
+      Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center
+      ) {
+        GroupChatInfoHeader(chat.chatInfo, groupInfo)
+      }
+
+      LocalAliasEditor(chat.id, groupInfo.localAlias, isContact = false, updateValue = onLocalAliasChanged)
+
+      SectionDividerSpaced()
+
+      Box(
+        Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
+      ) {
+        val showThreeButtons = if (groupInfo.useRelays) groupInfo.isOwner else groupInfo.canAddMembers
         Row(
-          Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.Center
+          Modifier
+            .widthIn(max = if (showThreeButtons) 320.dp else 230.dp)
+            .padding(horizontal = DEFAULT_PADDING),
+          horizontalArrangement = Arrangement.SpaceEvenly,
+          verticalAlignment = Alignment.CenterVertically
         ) {
-          GroupChatInfoHeader(chat.chatInfo, groupInfo)
-        }
-
-        LocalAliasEditor(chat.id, groupInfo.localAlias, isContact = false, updateValue = onLocalAliasChanged)
-
-        SectionDividerSpaced()
-
-        Box(
-          Modifier.fillMaxWidth(),
-          contentAlignment = Alignment.Center
-        ) {
-          val showThreeButtons = if (groupInfo.useRelays) groupInfo.isOwner else groupInfo.canAddMembers
-          Row(
-            Modifier
-              .widthIn(max = if (showThreeButtons) 320.dp else 230.dp)
-              .padding(horizontal = DEFAULT_PADDING),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            if (groupInfo.useRelays && groupInfo.isOwner) {
-              SearchButton(modifier = Modifier.fillMaxWidth(0.33f), chat, groupInfo, close, onSearchClicked)
-              ChannelLinkActionButton(modifier = Modifier.fillMaxWidth(0.5f), groupInfo, groupLinkLoaded, manageGroupLink)
-              MuteButton(modifier = Modifier.fillMaxWidth(1f), chat, groupInfo)
-            } else if (!groupInfo.useRelays && groupInfo.canAddMembers) {
-              SearchButton(modifier = Modifier.fillMaxWidth(0.33f), chat, groupInfo, close, onSearchClicked)
-              AddGroupMembersButton(modifier = Modifier.fillMaxWidth(0.5f), chat, groupInfo)
-              MuteButton(modifier = Modifier.fillMaxWidth(1f), chat, groupInfo)
-            } else {
-              SearchButton(modifier = Modifier.fillMaxWidth(0.5f), chat, groupInfo, close, onSearchClicked)
-              MuteButton(modifier = Modifier.fillMaxWidth(1f), chat, groupInfo)
-            }
+          if (groupInfo.useRelays && groupInfo.isOwner) {
+            SearchButton(modifier = Modifier.fillMaxWidth(0.33f), chat, groupInfo, close, onSearchClicked)
+            ChannelLinkActionButton(modifier = Modifier.fillMaxWidth(0.5f), groupInfo, groupLinkLoaded, manageGroupLink)
+            MuteButton(modifier = Modifier.fillMaxWidth(1f), chat, groupInfo)
+          } else if (!groupInfo.useRelays && groupInfo.canAddMembers) {
+            SearchButton(modifier = Modifier.fillMaxWidth(0.33f), chat, groupInfo, close, onSearchClicked)
+            AddGroupMembersButton(modifier = Modifier.fillMaxWidth(0.5f), chat, groupInfo)
+            MuteButton(modifier = Modifier.fillMaxWidth(1f), chat, groupInfo)
+          } else {
+            SearchButton(modifier = Modifier.fillMaxWidth(0.5f), chat, groupInfo, close, onSearchClicked)
+            MuteButton(modifier = Modifier.fillMaxWidth(1f), chat, groupInfo)
           }
         }
       }
 
-      item {
+      SectionDividerSpaced()
+
+      if (groupInfo.useRelays && groupInfo.membership.memberIncognito) {
+        SectionView(generalGetString(MR.strings.incognito)) {
+          SectionItemViewSpaceBetween {
+            Text(generalGetString(MR.strings.incognito_random_profile))
+            Text(groupInfo.membership.chatViewName, color = Indigo)
+          }
+        }
         SectionDividerSpaced()
-        
-        if (groupInfo.useRelays && groupInfo.membership.memberIncognito) {
-          SectionView(generalGetString(MR.strings.incognito)) {
-            SectionItemViewSpaceBetween {
-              Text(generalGetString(MR.strings.incognito_random_profile))
-              Text(groupInfo.membership.chatViewName, color = Indigo)
+      }
+
+      var anyTopSectionRowShow = false
+      val channelLink = groupInfo.groupProfile.publicGroup?.groupLink
+      val showUserSupportChat = groupInfo.membership.memberActive &&
+        ((groupInfo.fullGroupPreferences.support.on && groupInfo.membership.memberRole < GroupMemberRole.Moderator)
+          || groupInfo.membership.supportChat != null)
+
+      if (groupInfo.useRelays) {
+        SectionView {
+          if (groupInfo.isOwner && groupLink != null) {
+            anyTopSectionRowShow = true
+            ChannelLinkButton(manageGroupLink)
+          } else if (channelLink != null && (groupLinkLoaded || !groupInfo.isOwner)) {
+            anyTopSectionRowShow = true
+            ChannelLinkQRCodeSection(channelLink)
+            ShareViaChatButton {
+              chatModel.sharedContent.value = SharedContent.ChatLink(groupInfo)
+              chatModel.chatId.value = null
+              ModalManager.closeAllModalsEverywhere()
             }
           }
+          if (groupInfo.canModerate || activeSortedMembers.any { it.memberRole >= GroupMemberRole.Owner }) {
+            anyTopSectionRowShow = true
+            ChannelMembersButton(chat.remoteHostId, groupInfo, showMemberInfo)
+          }
+          if (groupInfo.membership.memberRole >= GroupMemberRole.Moderator) {
+            anyTopSectionRowShow = true
+            MemberSupportButton(chat, openMemberSupport)
+          }
+          if (showUserSupportChat) {
+            anyTopSectionRowShow = true
+            UserSupportChatButton(chat, groupInfo, scrollToItemId)
+          }
+        }
+        if (!groupInfo.isOwner && channelLink != null) {
+          SectionTextFooter(stringResource(MR.strings.you_can_share_channel_link_anybody_will_be_able_to_connect))
+        }
+      }
+
+      if (groupInfo.isOwner && groupLink != null) {
+        if (groupInfo.useRelays && anyTopSectionRowShow) {
           SectionDividerSpaced()
         }
+        val channelDomain = groupInfo.groupProfile.publicGroup?.publicGroupAccess?.groupDomainClaim?.shortName
+        SectionView(title = if (channelDomain != null) generalGetString(MR.strings.channel_simplex_name) else null) {
+          SettingsActionItem(
+            painterResource(MR.images.ic_tag),
+            channelDomain ?: generalGetString(MR.strings.get_simplex_name_beta),
+            setSimplexName,
+            iconColor = MaterialTheme.colors.secondary
+          )
+        }
+        SectionDividerSpaced()
+      }
 
-        var anyTopSectionRowShow = false
-        val channelLink = groupInfo.groupProfile.publicGroup?.groupLink
-        val showUserSupportChat = groupInfo.membership.memberActive &&
+      if (!groupInfo.useRelays) {
+        val showAddLink = groupInfo.canAddMembers && groupInfo.businessChat == null
+        val showMemberSupport = groupInfo.businessChat == null && groupInfo.membership.memberRole >= GroupMemberRole.Moderator
+        val showReports = groupInfo.canModerate
+        val showUserSupport = groupInfo.membership.memberActive &&
           ((groupInfo.fullGroupPreferences.support.on && groupInfo.membership.memberRole < GroupMemberRole.Moderator)
             || groupInfo.membership.supportChat != null)
+        val anyGroupTopSectionRowShow = showAddLink || showMemberSupport || showReports || showUserSupport
 
-        if (groupInfo.useRelays) {
+        if (anyGroupTopSectionRowShow) {
           SectionView {
-            if (groupInfo.isOwner && groupLink != null) {
-              anyTopSectionRowShow = true
-              ChannelLinkButton(manageGroupLink)
-            } else if (channelLink != null && (groupLinkLoaded || !groupInfo.isOwner)) {
-              anyTopSectionRowShow = true
-              ChannelLinkQRCodeSection(channelLink)
-              ShareViaChatButton {
-                chatModel.sharedContent.value = SharedContent.ChatLink(groupInfo)
-                chatModel.chatId.value = null
-                ModalManager.closeAllModalsEverywhere()
+            if (showAddLink) {
+              if (groupLink == null) {
+                CreateGroupLinkButton(manageGroupLink)
+              } else {
+                GroupLinkButton(manageGroupLink)
               }
             }
-            if (groupInfo.canModerate || activeSortedMembers.any { it.memberRole >= GroupMemberRole.Owner }) {
-              anyTopSectionRowShow = true
-              ChannelMembersButton(chat.remoteHostId, groupInfo, showMemberInfo)
-            }
-            if (groupInfo.membership.memberRole >= GroupMemberRole.Moderator) {
-              anyTopSectionRowShow = true
+            if (showMemberSupport) {
               MemberSupportButton(chat, openMemberSupport)
             }
-            if (showUserSupportChat) {
-              anyTopSectionRowShow = true
+            if (showReports) {
+              GroupReportsButton(chat) {
+                scope.launch {
+                  showGroupReportsView(chatModel.chatId, scrollToItemId, chat.chatInfo)
+                }
+              }
+            }
+            if (showUserSupport) {
               UserSupportChatButton(chat, groupInfo, scrollToItemId)
             }
           }
-          if (!groupInfo.isOwner && channelLink != null) {
-            SectionTextFooter(stringResource(MR.strings.you_can_share_channel_link_anybody_will_be_able_to_connect))
-          }
-        }
-        
-       if (groupInfo.isOwner && groupLink != null) {
-          if (groupInfo.useRelays && anyTopSectionRowShow) {
-            SectionDividerSpaced()
-          }
-          val channelDomain = groupInfo.groupProfile.publicGroup?.publicGroupAccess?.groupDomainClaim?.shortName
-          SectionView(title = if (channelDomain != null) generalGetString(MR.strings.channel_simplex_name) else null) {
-            SettingsActionItem(
-              painterResource(MR.images.ic_tag),
-              channelDomain ?: generalGetString(MR.strings.get_simplex_name_beta),
-              setSimplexName,
-              iconColor = MaterialTheme.colors.secondary
-            )
-          }
           SectionDividerSpaced()
         }
       }
 
-      item {
+      SectionView {
+        if (groupInfo.isOwner && groupInfo.businessChat?.chatType == null) {
+          val editProfileTitleId = if (groupInfo.useRelays) MR.strings.button_edit_channel_profile else MR.strings.button_edit_group_profile
+          EditGroupProfileButton(editProfileTitleId, editGroupProfile)
+        }
+        if (groupInfo.groupProfile.description != null || (groupInfo.isOwner && groupInfo.businessChat?.chatType == null)) {
+          AddOrEditWelcomeMessage(groupInfo.groupProfile.description, addOrEditWelcomeMessage)
+        }
+        val prefsTitleId = if (groupInfo.useRelays) MR.strings.channel_preferences
+          else if (groupInfo.businessChat == null) MR.strings.group_preferences
+          else MR.strings.chat_preferences
+        GroupPreferencesButton(prefsTitleId, openPreferences)
+        GroupFeedsButton(openFeeds)
+      }
+      val footerId = if (groupInfo.useRelays) MR.strings.only_channel_owners_can_change_prefs
+        else if (groupInfo.businessChat == null) MR.strings.only_group_owners_can_change_prefs
+        else MR.strings.only_chat_owners_can_change_prefs
+      SectionTextFooter(stringResource(footerId))
+      SectionDividerSpaced()
+
+      SectionView {
+        if (groupInfo.canAddMembers && groupInfo.businessChat == null && groupLinkLoaded) {
+          if (groupLink == null) {
+            CreateGroupLinkButton(manageGroupLink)
+          }
+        }
         if (!groupInfo.useRelays) {
-          val showAddLink = groupInfo.canAddMembers && groupInfo.businessChat == null
-          val showMemberSupport = groupInfo.businessChat == null && groupInfo.membership.memberRole >= GroupMemberRole.Moderator
-          val showReports = groupInfo.canModerate
-          val showUserSupport = groupInfo.membership.memberActive &&
-            ((groupInfo.fullGroupPreferences.support.on && groupInfo.membership.memberRole < GroupMemberRole.Moderator)
-              || groupInfo.membership.supportChat != null)
-          val anyTopSectionRowShow = showAddLink || showMemberSupport || showReports || showUserSupport
-
-          if (anyTopSectionRowShow) {
-            SectionView {
-              if (showAddLink) {
-                if (groupLink == null) {
-                  CreateGroupLinkButton(manageGroupLink)
-                } else {
-                  GroupLinkButton(manageGroupLink)
-                }
-              }
-              if (showMemberSupport) {
-                MemberSupportButton(chat, openMemberSupport)
-              }
-              if (showReports) {
-                GroupReportsButton(chat) {
-                  scope.launch {
-                    showGroupReportsView(chatModel.chatId, scrollToItemId, chat.chatInfo)
-                  }
-                }
-              }
-              if (showUserSupport) {
-                UserSupportChatButton(chat, groupInfo, scrollToItemId)
-              }
-            }
-            // Разделитель вынесен ЗА пределы SectionView!
-            SectionDividerSpaced()
+          if (activeSortedMembers.filter { it.memberCurrent }.size <= SMALL_GROUPS_RCPS_MEM_LIMIT) {
+            SendReceiptsOption(currentUser, sendReceipts, setSendReceipts)
+          } else {
+            SendReceiptsOptionDisabled()
           }
         }
-        
-        SectionView {
-          if (groupInfo.isOwner && groupInfo.businessChat?.chatType == null) {
-            val editProfileTitleId = if (groupInfo.useRelays) MR.strings.button_edit_channel_profile else MR.strings.button_edit_group_profile
-            EditGroupProfileButton(editProfileTitleId, editGroupProfile)
+        WallpaperButton {
+          ModalManager.end.showModal(cardScreen = true) {
+            val chatDerived = remember { derivedStateOf { chatModel.chats.value.firstOrNull { it.id == chat.id } } }
+            val c = chatDerived.value
+            if (c != null) {
+              ChatWallpaperEditorModal(c)
+            }
           }
-          if (groupInfo.groupProfile.description != null || (groupInfo.isOwner && groupInfo.businessChat?.chatType == null)) {
-            AddOrEditWelcomeMessage(groupInfo.groupProfile.description, addOrEditWelcomeMessage)
-          }
-          val prefsTitleId = if (groupInfo.useRelays) MR.strings.channel_preferences
-            else if (groupInfo.businessChat == null) MR.strings.group_preferences
-            else MR.strings.chat_preferences
-          GroupPreferencesButton(prefsTitleId, openPreferences)
-          GroupFeedsButton(openFeeds)
         }
-        val footerId = if (groupInfo.useRelays) MR.strings.only_channel_owners_can_change_prefs
-          else if (groupInfo.businessChat == null) MR.strings.only_group_owners_can_change_prefs
-          else MR.strings.only_chat_owners_can_change_prefs
-        SectionTextFooter(stringResource(footerId))
-        SectionDividerSpaced()
-
-        SectionView {
-          if (groupInfo.canAddMembers && groupInfo.businessChat == null && groupLinkLoaded) {
-            if (groupLink == null) {
-              CreateGroupLinkButton(manageGroupLink)
-            }
+        val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
+        SectionItemViewSpaceBetween(
+          click = {
+            val next = !privateKeyboardEnabled
+            RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+            PrivateKeyboardManager.setEnabled(chat.id, next)
           }
-          if (!groupInfo.useRelays) {
-            if (activeSortedMembers.filter { it.memberCurrent }.size <= SMALL_GROUPS_RCPS_MEM_LIMIT) {
-              SendReceiptsOption(currentUser, sendReceipts, setSendReceipts)
-            } else {
-              SendReceiptsOptionDisabled()
-            }
+        ) {
+          Row(
+            modifier = Modifier.weight(1f).padding(end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+          ) {
+            Icon(
+              painterResource(MR.images.ic_lock),
+              contentDescription = null,
+              tint = if (privateKeyboardEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+            )
+            Text(
+              text = "Private Keyboard",
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
           }
-          WallpaperButton {
-            ModalManager.end.showModal(cardScreen = true) {
-              val chatDerived = remember { derivedStateOf { chatModel.chats.value.firstOrNull { it.id == chat.id } } }
-              val c = chatDerived.value
-              if (c != null) {
-                ChatWallpaperEditorModal(c)
-              }
-            }
-          }
-         val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
-          SectionItemViewSpaceBetween(
-            click = {
-              val next = !privateKeyboardEnabled
+          DefaultSwitch(
+            checked = privateKeyboardEnabled,
+            onCheckedChange = { next ->
               RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
               PrivateKeyboardManager.setEnabled(chat.id, next)
             }
-          ) {
-            Row(
-              modifier = Modifier.weight(1f).padding(end = 12.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-              Icon(
-                painterResource(MR.images.ic_lock),
-                contentDescription = null,
-                tint = if (privateKeyboardEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
-              )
-              Text(
-                text = "Private Keyboard",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-              )
-            }
-            DefaultSwitch(
-              checked = privateKeyboardEnabled,
-              onCheckedChange = { next ->
-                RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
-                PrivateKeyboardManager.setEnabled(chat.id, next)
-              }
-            )
-          }
-          ChatTTLOption(chatItemTTL, setChatItemTTL, deletingItems)
+          )
         }
-        SectionTextFooter(stringResource(MR.strings.chat_ttl_options_footer))
-        SectionDividerSpaced()
-
-        if (!groupInfo.nextConnectPrepared && !groupInfo.useRelays) {
-          SectionView(title = String.format(generalGetString(MR.strings.group_info_section_title_num_members), activeSortedMembers.count() + 1), cardShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)) {
-            if (groupInfo.canAddMembers) {
-              val onAddMembersClick = if (chat.chatInfo.incognito) ::cantInviteIncognitoAlert else addMembers
-              val tint = if (chat.chatInfo.incognito) MaterialTheme.colors.secondary else MaterialTheme.colors.primary
-              val addMembersTitleId = when (groupInfo.businessChat?.chatType) {
-                BusinessChatType.Customer -> MR.strings.button_add_team_members
-                BusinessChatType.Business -> MR.strings.button_add_friends
-                null -> MR.strings.button_add_members
-              }
-              AddMembersButton(addMembersTitleId, tint, onAddMembersClick)
-            }
-            if (showMemberSearch) {
-              SectionItemView(padding = PaddingValues(start = 14.dp, end = DEFAULT_PADDING_HALF)) {
-                MemberListSearchRowView(searchText)
-              }
-            }
-            SectionItemView(minHeight = 54.dp, padding = PaddingValues(horizontal = DEFAULT_PADDING)) {
-              MemberRow(groupInfo.membership, user = true, isChannel = groupInfo.isChannel)
-            }
-          }
-        }
+        ChatTTLOption(chatItemTTL, setChatItemTTL, deletingItems)
       }
-      
+      SectionTextFooter(stringResource(MR.strings.chat_ttl_options_footer))
+      SectionDividerSpaced()
+
       if (!groupInfo.nextConnectPrepared && !groupInfo.useRelays) {
-        if (filteredMembers.value.isNotEmpty()) {
-          itemsIndexed(filteredMembers.value, key = { _, m -> m.groupMemberId }) { index, member ->
-            val isLast = index == filteredMembers.value.lastIndex
+        SectionView(
+          title = String.format(generalGetString(MR.strings.group_info_section_title_num_members), activeSortedMembers.count() + 1),
+          cardShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+        ) {
+          if (groupInfo.canAddMembers) {
+            val onAddMembersClick = if (chat.chatInfo.incognito) ::cantInviteIncognitoAlert else addMembers
+            val tint = if (chat.chatInfo.incognito) MaterialTheme.colors.secondary else MaterialTheme.colors.primary
+            val addMembersTitleId = when (groupInfo.businessChat?.chatType) {
+              BusinessChatType.Customer -> MR.strings.button_add_team_members
+              BusinessChatType.Business -> MR.strings.button_add_friends
+              null -> MR.strings.button_add_members
+            }
+            AddMembersButton(addMembersTitleId, tint, onAddMembersClick)
+          }
+          if (showMemberSearch) {
+            SectionItemView(padding = PaddingValues(start = 14.dp, end = DEFAULT_PADDING_HALF)) {
+              MemberListSearchRowView(searchText)
+            }
+          }
+          SectionItemView(minHeight = 54.dp, padding = PaddingValues(horizontal = DEFAULT_PADDING)) {
+            MemberRow(groupInfo.membership, user = true, isChannel = groupInfo.isChannel)
+          }
+        }
+
+        val allFiltered = filteredMembers.value
+        val visibleMembers = if (showAllMembers || allFiltered.size <= 50) allFiltered else allFiltered.take(50)
+        val hasMoreMembers = visibleMembers.size < allFiltered.size
+
+        visibleMembers.forEachIndexed { index, member ->
+          key(member.groupMemberId) {
+            val isLast = index == visibleMembers.lastIndex && !hasMoreMembers
             val shape = if (isLast) RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp) else RectangleShape
             Column(Modifier.padding(horizontal = CARD_PADDING).fillMaxWidth().clip(shape).background(sectionCardColor())) {
               Divider()
@@ -873,52 +881,69 @@ fun ModalData.GroupChatInfoLayout(
             }
           }
         }
-      }
-      
-      item {
-        if (!groupInfo.nextConnectPrepared && !groupInfo.useRelays) {
-          SectionDividerSpaced()
-        }
-        SectionView {
-          if (groupInfo.useRelays && (groupInfo.isOwner || activeSortedMembers.any { it.memberRole == GroupMemberRole.Relay })) {
-            ChannelRelaysButton(chat.remoteHostId, groupInfo, showMemberInfo)
-          }
-          ClearChatButton(clearChat)
-          if (groupInfo.canDelete) {
-            val titleId = if (groupInfo.useRelays) MR.strings.button_delete_channel
-              else if (groupInfo.businessChat == null) MR.strings.button_delete_group
-              else MR.strings.button_delete_chat
-            DeleteGroupButton(titleId, deleteGroup)
-          }
-          if (groupInfo.membership.memberCurrentOrPending) {
-            val hasOtherOwner = activeSortedMembers.any {
-              it.memberRole == GroupMemberRole.Owner && it.groupMemberId != groupInfo.membership.groupMemberId
-            }
-            if (!groupInfo.useRelays || !groupInfo.isOwner || hasOtherOwner) {
-              val titleId = if (groupInfo.useRelays) MR.strings.button_leave_channel
-                else if (groupInfo.businessChat == null) MR.strings.button_leave_group
-                else MR.strings.button_leave_chat
-              LeaveGroupButton(titleId, leaveGroup)
+
+        if (hasMoreMembers) {
+          Column(
+            Modifier
+              .padding(horizontal = CARD_PADDING)
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp))
+              .background(sectionCardColor())
+          ) {
+            Divider()
+            SectionItemView(click = { showAllMembers = true }) {
+              Text(
+                text = "+ ${allFiltered.size - visibleMembers.size}",
+                color = MaterialTheme.colors.primary,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center
+              )
             }
           }
         }
 
-        if (groupInfo.useRelays && groupInfo.isOwner) {
-          SectionDividerSpaced()
-          SectionView(title = stringResource(MR.strings.advanced_options)) {
-            ChannelWebPageButton(groupInfo, manageWebPage)
-          }
-        }
-
-        if (developerTools) {
-          SectionDividerSpaced()
-          SectionView(title = stringResource(MR.strings.section_title_for_console)) {
-            InfoRow(stringResource(MR.strings.info_row_local_name), groupInfo.localDisplayName)
-            InfoRow(stringResource(MR.strings.info_row_database_id), groupInfo.apiId.toString())
-          }
-        }
-        SectionBottomSpacer()
+        SectionDividerSpaced()
       }
+
+      SectionView {
+        if (groupInfo.useRelays && (groupInfo.isOwner || activeSortedMembers.any { it.memberRole == GroupMemberRole.Relay })) {
+          ChannelRelaysButton(chat.remoteHostId, groupInfo, showMemberInfo)
+        }
+        ClearChatButton(clearChat)
+        if (groupInfo.canDelete) {
+          val titleId = if (groupInfo.useRelays) MR.strings.button_delete_channel
+            else if (groupInfo.businessChat == null) MR.strings.button_delete_group
+            else MR.strings.button_delete_chat
+          DeleteGroupButton(titleId, deleteGroup)
+        }
+        if (groupInfo.membership.memberCurrentOrPending) {
+          val hasOtherOwner = activeSortedMembers.any {
+            it.memberRole == GroupMemberRole.Owner && it.groupMemberId != groupInfo.membership.groupMemberId
+          }
+          if (!groupInfo.useRelays || !groupInfo.isOwner || hasOtherOwner) {
+            val titleId = if (groupInfo.useRelays) MR.strings.button_leave_channel
+              else if (groupInfo.businessChat == null) MR.strings.button_leave_group
+              else MR.strings.button_leave_chat
+            LeaveGroupButton(titleId, leaveGroup)
+          }
+        }
+      }
+
+      if (groupInfo.useRelays && groupInfo.isOwner) {
+        SectionDividerSpaced()
+        SectionView(title = stringResource(MR.strings.advanced_options)) {
+          ChannelWebPageButton(groupInfo, manageWebPage)
+        }
+      }
+
+      if (developerTools) {
+        SectionDividerSpaced()
+        SectionView(title = stringResource(MR.strings.section_title_for_console)) {
+          InfoRow(stringResource(MR.strings.info_row_local_name), groupInfo.localDisplayName)
+          InfoRow(stringResource(MR.strings.info_row_database_id), groupInfo.apiId.toString())
+        }
+      }
+      SectionBottomSpacer()
     }
     if (!oneHandUI.value) {
       NavigationBarBackground(oneHandUI.value, oneHandUI.value)
