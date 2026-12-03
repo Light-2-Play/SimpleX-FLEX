@@ -341,6 +341,7 @@ val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
         }
       ) {
         Row(
+          modifier = Modifier.weight(1f).padding(end = 12.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -349,14 +350,11 @@ val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
             contentDescription = null,
             tint = if (privateKeyboardEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
           )
-          Column {
-            Text("Private Keyboard")
-            Text(
-              "Incognito keyboard mode in this chat",
-              style = MaterialTheme.typography.caption,
-              color = MaterialTheme.colors.secondary
-            )
-          }
+          Text(
+            text = "Private Keyboard",
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+          )
         }
         DefaultSwitch(
           checked = privateKeyboardEnabled,
