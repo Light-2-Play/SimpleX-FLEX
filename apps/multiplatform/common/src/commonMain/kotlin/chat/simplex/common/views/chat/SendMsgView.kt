@@ -1,8 +1,11 @@
 package chat.simplex.common.views.chat
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.awaitEachPointer
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
@@ -12,12 +15,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import chat.simplex.common.model.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.chat.item.ItemAction
@@ -29,6 +38,7 @@ import dev.icerock.moko.resources.compose.stringResource
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.*
 import java.net.URI
+import kotlin.math.roundToInt
 
 // Spec: spec/client/compose.md#SendMsgView
 @Composable
@@ -67,7 +77,7 @@ fun SendMsgView(
   val showCustomDisappearingMessageDialog = remember { mutableStateOf(false) }
   val padding = if (appPlatform.isAndroid) PaddingValues(vertical = 8.dp) else PaddingValues(top = 3.dp, bottom = 4.dp)
 
-  Box(Modifier.padding(padding)) {
+  Box(Modifier.fillMaxWidth().padding(padding)) {
     val cs = composeState.value
     val showVoiceButton = !nextConnect && cs.message.text.isEmpty() && showVoiceRecordIcon && !composeState.value.editing &&
         !composeState.value.forwarding && cs.liveMessage == null && (cs.preview is ComposePreview.NoPreview || recState.value is RecordingState.Started) && (cs.contextItem !is ComposeContextItem.ReportedItem)
@@ -142,7 +152,7 @@ fun SendMsgView(
           Row(verticalAlignment = Alignment.CenterVertically) {
             val stopRecOnNextClick = remember { mutableStateOf(false) }
 
-            // 1. Кнопка микрофона
+            // 1. Кнопка микрофона (удержание + свайп вверх для фиксации)
             when {
               needToAllowVoiceToContact || !allowedVoiceByPrefs -> {
                 DisallowedVoiceButton {
@@ -156,13 +166,25 @@ fun SendMsgView(
               !allowedToRecordVoiceByPlatform() ->
                 VoiceButtonWithoutPermissionByPlatform()
               else ->
-                RecordVoiceView(recState, stopRecOnNextClick)
+                RecordVoiceView(
+                  recState = recState,
+                  stopRecOnNextClick = stopRecOnNextClick,
+                  sendButtonColor = sendButtonColor,
+                  onStopAndSend = { filePath, durationMs ->
+                    composeState.value = composeState.value.copy(
+                      preview = ComposePreview.VoicePreview(filePath, durationMs, finished = true)
+                    )
+                    sendMessage(null)
+                  }
+                )
             }
 
-            // 2. Кнопка Live Messages (справа от микрофона)
+            // 2. Кнопка Live Messages (скрывается во время записи голосового)
             if (sendLiveMessage != null
               && updateLiveMessage != null
-              && (cs.preview !is ComposePreview.VoicePreview || !stopRecOnNextClick.value)
+              && recState.value !is RecordingState.Started
+              && !stopRecOnNextClick.value
+              && cs.preview !is ComposePreview.VoicePreview
               && cs.contextItem is ComposeContextItem.NoContextItem
             ) {
               Spacer(Modifier.width(10.dp))
@@ -224,7 +246,7 @@ fun SendMsgView(
           if (!hideSendButton) {
             val menuItems = MenuItems()
             if (menuItems.isNotEmpty()) {
-             SendMsgButton(icon, sendButtonSize, sendButtonAlpha, sendButtonColor, !sendMsgButtonDisabled, sendToConnect, sendMessage) { showDropdown.value = true }
+              SendMsgButton(icon, sendButtonSize, sendButtonAlpha, sendButtonColor, !sendMsgButtonDisabled, sendToConnect, sendMessage) { showDropdown.value = true }
               LiquidGlassDropdownMenu(
                 expanded = showDropdown.value,
                 onDismissRequest = { showDropdown.value = false }
@@ -309,9 +331,37 @@ private fun BoxScope.DeleteTextButton(composeState: MutableState<ComposeState>) 
 }
 
 @Composable
-private fun RecordVoiceView(recState: MutableState<RecordingState>, stopRecOnNextClick: MutableState<Boolean>) {
+private fun RecordVoiceView(
+  recState: MutableState<RecordingState>,
+  stopRecOnNextClick: MutableState<Boolean>,
+  sendButtonColor: Color,
+  onStopAndSend: (filePath: String, durationMs: Int) -> Unit
+) {
   val rec: RecorderInterface = remember { RecorderNative() }
   DisposableEffect(Unit) { onDispose { rec.stop() } }
+
+  val backdropState = LocalChatBackdrop.current
+  val density = LocalDensity.current
+  val lockThresholdPx = with(density) { 52.dp.toPx() }
+  val popupBaseOffsetPx = with(density) { 62.dp.roundToPx() }
+
+  var isHolding by remember { mutableStateOf(false) }
+  var dragUpPx by remember { mutableFloatStateOf(0f) }
+
+  val startRecording: () -> Unit = {
+    val filePath = rec.start { progress: Int?, finished: Boolean ->
+      val state = recState.value
+      if (state is RecordingState.Started && progress != null) {
+        recState.value = if (!finished)
+          RecordingState.Started(state.filePath, progress)
+        else
+          RecordingState.Finished(state.filePath, progress)
+      }
+    }
+    if (filePath.isNotEmpty()) {
+      recState.value = RecordingState.Started(filePath = filePath)
+    }
+  }
 
   val stopRecordingAndAddAudio: () -> Unit = {
     recState.value.filePathNullable?.let {
@@ -319,51 +369,232 @@ private fun RecordVoiceView(recState: MutableState<RecordingState>, stopRecOnNex
     }
   }
 
-  if (stopRecOnNextClick.value) {
-    LaunchedEffect(recState.value) {
-      if (recState.value is RecordingState.NotStarted) {
-        stopRecOnNextClick.value = false
+  val stopRecordingAndSendNow: () -> Unit = {
+    val filePath = recState.value.filePathNullable
+    if (filePath != null) {
+      val durationMs = rec.stop()
+      stopRecOnNextClick.value = false
+      if (durationMs > 300) {
+        recState.value = RecordingState.NotStarted
+        onStopAndSend(filePath, durationMs)
+      } else {
+        recState.value = RecordingState.Finished(filePath, durationMs)
       }
     }
-    LockToCurrentOrientationUntilDispose()
-    StopRecordButton(stopRecordingAndAddAudio)
-  } else {
-    val startRecording: () -> Unit = {
-      val filePath = rec.start { progress: Int?, finished: Boolean ->
-        val state = recState.value
-        if (state is RecordingState.Started && progress != null) {
-          recState.value = if (!finished)
-            RecordingState.Started(state.filePath, progress)
-          else
-            RecordingState.Finished(state.filePath, progress)
-        }
-      }
-      if (filePath.isNotEmpty()) {
-        recState.value = RecordingState.Started(filePath = filePath)
-      }
-    }
+  }
 
-   val interactionSource = interactionSourceWithTapDetection(
-      onPress = {
-        if (recState.value is RecordingState.NotStarted) {
-          startRecording()
-        }
-      },
-      onClick = {
-        if (stopRecOnNextClick.value) {
-          stopRecordingAndAddAudio()
-        } else {
-          stopRecOnNextClick.value = true
-        }
-      },
-      onCancel = {
-        stopRecordingAndAddAudio()
-      },
-      onRelease = {
+  LaunchedEffect(recState.value) {
+    if (recState.value is RecordingState.NotStarted) {
+      stopRecOnNextClick.value = false
+      isHolding = false
+      dragUpPx = 0f
+    }
+  }
+
+  if (stopRecOnNextClick.value) {
+    LockToCurrentOrientationUntilDispose()
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      StopRecordButton {
+        RichHaptics.perform(HapticPattern.TICK)
+        stopRecOnNextClick.value = false
         stopRecordingAndAddAudio()
       }
+      Box(
+        modifier = Modifier
+          .requiredSize(36.dp)
+          .clip(CircleShape)
+          .background(sendButtonColor)
+          .clickable(role = Role.Button) {
+            stopRecordingAndSendNow()
+          },
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          painterResource(MR.images.ic_arrow_upward),
+          contentDescription = stringResource(MR.strings.icon_descr_send_message),
+          tint = Color.White,
+          modifier = Modifier.size(22.dp)
+        )
+      }
+    }
+  } else {
+    val lockProgress = (dragUpPx / lockThresholdPx).coerceIn(0f, 1f)
+    val holdScale by animateFloatAsState(
+      targetValue = if (isHolding) 1.24f else 1f,
+      animationSpec = spring(dampingRatio = 0.62f, stiffness = 420f),
+      label = "VoiceHoldScale"
     )
-    RecordVoiceButton(interactionSource)
+    val micBgColor by animateColorAsState(
+      targetValue = if (isHolding) MaterialTheme.colors.primary else Color.Transparent,
+      animationSpec = tween(140),
+      label = "VoiceHoldBg"
+    )
+    val micTintColor by animateColorAsState(
+      targetValue = if (isHolding) Color.White else MaterialTheme.colors.primary,
+      animationSpec = tween(140),
+      label = "VoiceHoldTint"
+    )
+
+    Box(contentAlignment = Alignment.Center) {
+      // Всплывающая капсула замка над кнопкой микрофона (не обрезается LiquidGlassSurface)
+      if (isHolding) {
+        val dynamicOffsetY = -(popupBaseOffsetPx + (dragUpPx * 0.42f).roundToInt())
+        Popup(
+          alignment = Alignment.BottomCenter,
+          offset = IntOffset(0, dynamicOffsetY),
+          properties = PopupProperties(focusable = false, clippingEnabled = false)
+        ) {
+          VoiceLockCapsuleIndicator(progress = lockProgress)
+        }
+      }
+
+      Box(
+        modifier = Modifier
+          .size(36.dp)
+          .graphicsLayer {
+            scaleX = holdScale
+            scaleY = holdScale
+            translationY = -(dragUpPx * 0.25f)
+          }
+          .clip(CircleShape)
+          .background(micBgColor)
+          .pointerInput(lockThresholdPx) {
+            awaitEachPointer {
+              val down = awaitFirstDown(requireUnconsumed = false)
+              val downTime = System.currentTimeMillis()
+              var totalDragY = 0f
+              var lockedBySlide = false
+              var halfwayHapticDone = false
+
+              isHolding = true
+              dragUpPx = 0f
+              RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+              if (recState.value is RecordingState.NotStarted) {
+                startRecording()
+              }
+
+              try {
+                while (true) {
+                  val event = awaitPointerEvent()
+                  val change = event.changes.firstOrNull { it.id == down.id }
+                  if (change == null || !change.pressed) {
+                    val elapsed = System.currentTimeMillis() - downTime
+                    if (!lockedBySlide) {
+                      if (elapsed < 260L) {
+                        // Короткий тап — режим записи без удержания
+                        stopRecOnNextClick.value = true
+                        RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                      } else {
+                        // Обычное удержание и отпускание — завершаем запись
+                        stopRecordingAndAddAudio()
+                        RichHaptics.perform(HapticPattern.TICK)
+                      }
+                    }
+                    break
+                  }
+
+                  val dy = change.positionChange().y
+                  if (dy != 0f) {
+                    totalDragY += dy
+                    val upward = (-totalDragY).coerceAtLeast(0f)
+                    dragUpPx = upward.coerceAtMost(lockThresholdPx * 1.15f)
+                    if (upward > 6f) {
+                      change.consume()
+                    }
+                    if (!halfwayHapticDone && upward >= lockThresholdPx * 0.55f) {
+                      halfwayHapticDone = true
+                      RichHaptics.perform(HapticPattern.TICK)
+                    }
+                    if (upward >= lockThresholdPx) {
+                      lockedBySlide = true
+                      stopRecOnNextClick.value = true
+                      RichHaptics.perform(HapticPattern.SUCCESS)
+                      backdropState?.pushMotionDelta(-120f)
+                      break
+                    }
+                  }
+                }
+              } finally {
+                isHolding = false
+                dragUpPx = 0f
+              }
+            }
+          },
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          painterResource(MR.images.ic_keyboard_voice_filled),
+          stringResource(MR.strings.icon_descr_record_voice_message),
+          tint = micTintColor,
+          modifier = Modifier
+            .size(34.dp)
+            .padding(4.dp)
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun VoiceLockCapsuleIndicator(progress: Float) {
+  val primary = MaterialTheme.colors.primary
+  val isLight = MaterialTheme.colors.isLight
+  val capsuleHeight = (68.dp - 22.dp * progress).coerceAtLeast(46.dp)
+  val chevronAlpha = (1f - progress * 1.6f).coerceIn(0f, 1f)
+  val isAlmostLocked = progress >= 0.72f
+
+  val tint = if (isAlmostLocked) {
+    primary.copy(alpha = 0.88f)
+  } else if (isLight) {
+    lerp(Color(0xFFF3FAFF), primary, 0.14f).copy(alpha = 0.92f)
+  } else {
+    lerp(Color(0xFF0A141C), primary, 0.22f).copy(alpha = 0.92f)
+  }
+
+  val iconTint = if (isAlmostLocked) Color.White else primary
+
+  Box(
+    modifier = Modifier
+      .shadow(elevation = 10.dp, shape = RoundedCornerShape(percent = 50), clip = false)
+  ) {
+    LiquidGlassSurface(
+      modifier = Modifier
+        .width(44.dp)
+        .height(capsuleHeight),
+      shape = RoundedCornerShape(percent = 50),
+      cornerRadius = 22.dp,
+      blurRadius = 6.dp,
+      tintColor = tint,
+      contentColor = iconTint,
+      useBackdrop = false,
+      contentAlignment = Alignment.Center
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween
+      ) {
+        Icon(
+          painter = painterResource(if (isAlmostLocked) MR.images.ic_lock_filled else MR.images.ic_lock),
+          contentDescription = null,
+          tint = iconTint,
+          modifier = Modifier.size(20.dp)
+        )
+        if (chevronAlpha > 0.05f) {
+          Icon(
+            painter = painterResource(MR.images.ic_chevron_up),
+            contentDescription = null,
+            tint = iconTint.copy(alpha = 0.65f * chevronAlpha),
+            modifier = Modifier.size(16.dp)
+          )
+        }
+      }
+    }
   }
 }
 
@@ -397,28 +628,20 @@ fun VoiceButtonWithoutPermission(onClick: () -> Unit) {
 
 @Composable
 private fun StopRecordButton(onClick: () -> Unit) {
-  IconButton(onClick, Modifier.size(36.dp)) {
+  val isLight = MaterialTheme.colors.isLight
+  Box(
+    modifier = Modifier
+      .size(36.dp)
+      .clip(CircleShape)
+      .background(Color(0xFFFF3B30).copy(alpha = if (isLight) 0.14f else 0.24f))
+      .clickable(role = Role.Button, onClick = onClick),
+    contentAlignment = Alignment.Center
+  ) {
     Icon(
       painterResource(MR.images.ic_stop_filled),
       stringResource(MR.strings.icon_descr_record_voice_message),
-      tint = MaterialTheme.colors.primary,
-      modifier = Modifier
-        .size(36.dp)
-        .padding(4.dp)
-    )
-  }
-}
-
-@Composable
-private fun RecordVoiceButton(interactionSource: MutableInteractionSource) {
-  IconButton({}, Modifier.size(36.dp), interactionSource = interactionSource) {
-    Icon(
-      painterResource(MR.images.ic_keyboard_voice_filled),
-      stringResource(MR.strings.icon_descr_record_voice_message),
-      tint = MaterialTheme.colors.primary,
-      modifier = Modifier
-        .size(34.dp)
-        .padding(4.dp)
+      tint = Color(0xFFFF3B30),
+      modifier = Modifier.size(22.dp)
     )
   }
 }
@@ -485,7 +708,7 @@ private fun SendMsgButton(
         .alpha(alpha.value)
         .clip(CircleShape)
         .background(
-          if (enabled) sendButtonColor 
+          if (enabled) sendButtonColor
           else MaterialTheme.colors.onSurface.copy(alpha = 0.12f)
         )
         .padding(7.dp)
