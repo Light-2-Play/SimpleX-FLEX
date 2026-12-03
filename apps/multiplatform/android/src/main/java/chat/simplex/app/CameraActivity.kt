@@ -874,13 +874,13 @@ class CameraActivity : ComponentActivity() {
                         ) {
                             val maxWheelWidth = maxWidth.coerceAtMost(360.dp)
 
-                            // СЛЕВА: 4:3 и Фонарик под ним (мягко скрываются при раскрытом колесе зума)
-                            AnimatedVisibility(
-                                visible = !isZoomWheelExpanded,
-                                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
-                                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
-                                modifier = Modifier.align(Alignment.CenterStart)
-                            ) {
+                           // СЛЕВА: 4:3 и Фонарик под ним
+androidx.compose.animation.AnimatedVisibility(
+    visible = !isZoomWheelExpanded,
+    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
+    exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
+    modifier = Modifier.align(Alignment.CenterStart)
+) {
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1324,13 +1324,13 @@ class CameraActivity : ComponentActivity() {
                                 }
                             }
 
-                            // СПРАВА: кнопка ночного режима (скрывается при раскрытом колесе зума)
-                            AnimatedVisibility(
-                                visible = !isZoomWheelExpanded,
-                                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
-                                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
-                                modifier = Modifier.align(Alignment.CenterEnd)
-                            ) {
+                           // СПРАВА: кнопка ночного режима
+androidx.compose.animation.AnimatedVisibility(
+    visible = !isZoomWheelExpanded,
+    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
+    exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
+    modifier = Modifier.align(Alignment.CenterEnd)
+) {
                                 val nightInteraction = remember { MutableInteractionSource() }
                                 val nightTint by animateColorAsState(
                                     targetValue = if (isNightSightActive) activeGlassTint else cameraGlassTint,
@@ -1392,16 +1392,16 @@ class CameraActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Слева: кнопка отмены заблокированной записи
-                            Box(
-                                modifier = Modifier.size(52.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                AnimatedVisibility(
-                                    visible = isRecordingLocked,
-                                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
-                                    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
-                                ) {
+                           // Слева: кнопка отмены заблокированной записи
+Box(
+    modifier = Modifier.size(52.dp),
+    contentAlignment = Alignment.Center
+) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = isRecordingLocked,
+        enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
+        exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
+    ) {
                                     val cancelInteraction = remember { MutableInteractionSource() }
                                     LiquidGlassSurface(
                                         modifier = Modifier
@@ -1661,16 +1661,16 @@ class CameraActivity : ComponentActivity() {
                                 }
                             }
 
-                            // Справа: переворот камеры (скрываем во время записи)
-                            Box(
-                                modifier = Modifier.size(52.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                AnimatedVisibility(
-                                    visible = !isRecordingVideo,
-                                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
-                                    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
-                                ) {
+                           // Справа: переворот камеры
+Box(
+    modifier = Modifier.size(52.dp),
+    contentAlignment = Alignment.Center
+) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = !isRecordingVideo,
+        enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
+        exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
+    ) {
                                     val flipInteraction = remember { MutableInteractionSource() }
                                     val flipRotation by animateFloatAsState(
                                         targetValue = flipSpinTarget,
