@@ -36,6 +36,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.*
@@ -136,17 +137,31 @@ class ChatBackdropState(val layer: GraphicsLayer) {
   var flowPhase by mutableFloatStateOf(0f)
   var fluidEnergy by mutableFloatStateOf(0f)
 
+ var scrollTick by mutableIntStateOf(0)
+
   val nestedScrollConnection = object : NestedScrollConnection {
+    override fun onPreScroll(
+      available: Offset,
+      source: NestedScrollSource
+    ): Offset {
+      if (available.y != 0f || available.x != 0f) {
+        scrollTick++
+      }
+      return Offset.Zero
+    }
+
     override fun onPostScroll(
       consumed: Offset,
       available: Offset,
       source: NestedScrollSource
     ): Offset {
       pendingScrollDeltaY += consumed.y + available.y * 0.35f
+      if (consumed.y != 0f || available.y != 0f) {
+        scrollTick++
+      }
       return Offset.Zero
     }
   }
-
   fun pushMotionDelta(deltaY: Float) {
     pendingScrollDeltaY += deltaY
   }
@@ -644,21 +659,37 @@ fun LiquidGlassDropdownMenu(
 // =====================================================================
 // LIQUID SETTINGS: ДИНАМИЧЕСКОЕ ОТРАЖЕНИЕ ВЕРХНИХ И НИЖНИХ ПУНКТОВ НА ОБОДКАХ
 // =====================================================================
-@Immutable
-data class LiquidSettingsCardBounds(
-  val rectInWindow: Rect,
+@Stable
+class LiquidSettingsCardEntry(
   val cornerRadiusPx: Float,
   val rimWidthPx: Float
-)
+) {
+  var coordinates by mutableStateOf<LayoutCoordinates?>(null)
+}
 
 @Stable
 class LiquidSettingsState(val backdrop: ChatBackdropState) {
-  val cards = mutableStateMapOf<Any, LiquidSettingsCardBounds>()
+  val cards = mutableStateMapOf<Any, LiquidSettingsCardEntry>()
+  var layoutTick by mutableIntStateOf(0)
 
-  fun updateCard(id: Any, bounds: LiquidSettingsCardBounds) {
-    if (cards[id] != bounds) {
-      cards[id] = bounds
+  fun updateCard(
+    id: Any,
+    coordinates: LayoutCoordinates,
+    cornerRadiusPx: Float,
+    rimWidthPx: Float
+  ) {
+    val existing = cards[id]
+    if (existing != null && existing.cornerRadiusPx == cornerRadiusPx && existing.rimWidthPx == rimWidthPx) {
+      existing.coordinates = coordinates
+    } else {
+      cards[id] = LiquidSettingsCardEntry(
+        cornerRadiusPx = cornerRadiusPx,
+        rimWidthPx = rimWidthPx
+      ).apply {
+        this.coordinates = coordinates
+      }
     }
+    layoutTick++
   }
 
   fun removeCard(id: Any) {
@@ -674,9 +705,9 @@ fun rememberLiquidSettingsState(
 ): LiquidSettingsState = remember(backdrop) { LiquidSettingsState(backdrop) }
 
 /**
- * Обёртка для экрана настроек:
- * 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
- * 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
+- Обёртка для экрана настроек:
+- 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
+- 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
  */
 @Composable
 fun LiquidSettingsHost(
@@ -705,8 +736,8 @@ fun LiquidSettingsHost(
 }
 
 /**
- * Карточка раздела настроек с динамическими цветами Material Design
- * и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
+- Карточка раздела настроек с динамическими цветами Material Design
+- и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
  */
 @Composable
 fun LiquidSettingsCard(
@@ -782,16 +813,12 @@ fun LiquidSettingsCard(
     modifier = modifier
       .clip(shape)
       .onGloballyPositioned { coords ->
-        if (settingsState != null && coords.size.width > 0 && coords.size.height > 0) {
-          val pos = coords.positionInWindow()
-          val rect = Rect(pos, Size(coords.size.width.toFloat(), coords.size.height.toFloat()))
+        if (settingsState != null && coords.isAttached && coords.size.width > 0 && coords.size.height > 0) {
           settingsState.updateCard(
-            cardId,
-            LiquidSettingsCardBounds(
-              rectInWindow = rect,
-              cornerRadiusPx = cornerRadiusPx,
-              rimWidthPx = rimWidthPx
-            )
+            id = cardId,
+            coordinates = coords,
+            cornerRadiusPx = cornerRadiusPx,
+            rimWidthPx = rimWidthPx
           )
         }
       }
@@ -803,8 +830,8 @@ fun LiquidSettingsCard(
 }
 
 /**
- * Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
- * зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
+- Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
+- зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
  */
 @Composable
 fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
@@ -825,33 +852,48 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
   var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
   var overlaySize by remember { mutableStateOf(IntSize.Zero) }
 
+  val backdrop = settingsState.backdrop
+  val scrollTick = backdrop.scrollTick
+  val layoutTick = settingsState.layoutTick
+
   Box(
     modifier = Modifier
       .fillMaxSize()
       .clipToBounds()
       .onGloballyPositioned { coords ->
-        val pos = coords.positionInWindow()
-        if (overlayOrigin != pos) overlayOrigin = pos
-        if (overlaySize != coords.size) overlaySize = coords.size
+        if (coords.isAttached) {
+          val pos = coords.positionInWindow()
+          if (overlayOrigin != pos) overlayOrigin = pos
+          if (overlaySize != coords.size) overlaySize = coords.size
+        }
       }
   ) {
     if (overlaySize.width <= 0 || overlaySize.height <= 0) return@Box
 
-    val backdrop = settingsState.backdrop
-    settingsState.cards.entries.forEach { (cardId, bounds) ->
-      val rect = bounds.rectInWindow
-      val relLeft = rect.left - overlayOrigin.x
-      val relTop = rect.top - overlayOrigin.y
+    val tick = scrollTick + layoutTick
+
+    settingsState.cards.entries.forEach { (cardId, entry) ->
+      val coords = entry.coordinates ?: return@forEach
+      if (!coords.isAttached) return@forEach
+
+      val cardSize = coords.size
+      if (cardSize.width <= 0 || cardSize.height <= 0) return@forEach
+
+      val pos = if (tick >= Int.MIN_VALUE) coords.positionInWindow() else Offset.Zero
+      val cardW = cardSize.width.toFloat()
+      val cardH = cardSize.height.toFloat()
+      val relLeft = pos.x - overlayOrigin.x
+      val relTop = pos.y - overlayOrigin.y
 
       // Пропускаем карточки, полностью ушедшие за пределы экрана
-      if (relTop + rect.height < -bleedYPx || relTop > overlaySize.height + bleedYPx) return@forEach
+      if (relTop + cardH < -bleedYPx || relTop > overlaySize.height + bleedYPx) return@forEach
 
       key(cardId) {
         val rimShaderHolder = remember { SettingsRimShaderHolder() }
         val boxLeft = relLeft - bleedXPx
         val boxTop = relTop - bleedYPx
-        val totalW = rect.width + bleedXPx * 2f
-        val totalH = rect.height + bleedYPx * 2f
+        val totalW = cardW + bleedXPx * 2f
+        val totalH = cardH + bleedYPx * 2f
 
         Box(
           modifier = Modifier
@@ -866,12 +908,12 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
                 rimShaderHolder.buildRimReflectionEffect(
                   totalWidthPx = size.width,
                   totalHeightPx = size.height,
-                  cardWidthPx = rect.width,
-                  cardHeightPx = rect.height,
+                  cardWidthPx = cardW,
+                  cardHeightPx = cardH,
                   bleedXPx = bleedXPx,
                   bleedYPx = bleedYPx,
-                  cornerRadiusPx = bounds.cornerRadiusPx,
-                  rimWidthPx = bounds.rimWidthPx,
+                  cornerRadiusPx = entry.cornerRadiusPx,
+                  rimWidthPx = entry.rimWidthPx,
                   flowPhase = backdrop.flowPhase,
                   inertia = backdrop.sloshOffsetY,
                   energy = backdrop.fluidEnergy,
@@ -888,8 +930,8 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
             .drawBehind {
               val layer = backdrop.layer
               if (backdrop.hasRecordedFrame && layer.size.width > 0 && layer.size.height > 0) {
-                val dx = (rect.left - bleedXPx) - backdrop.rootOffsetInWindow.x
-                val dy = (rect.top - bleedYPx) - backdrop.rootOffsetInWindow.y
+                val dx = (pos.x - bleedXPx) - backdrop.rootOffsetInWindow.x
+                val dy = (pos.y - bleedYPx) - backdrop.rootOffsetInWindow.y
                 translate(left = -dx, top = -dy) {
                   drawLayer(layer)
                 }
@@ -900,7 +942,6 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
     }
   }
 }
-
 // =====================================================================
 // LIQUID SWITCH: ТУМБЛЕР В СТИЛЕ ВЯЗКОЙ ЖИДКОСТИ + MATERIAL YOU
 // =====================================================================
