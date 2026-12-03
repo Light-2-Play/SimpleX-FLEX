@@ -94,6 +94,8 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -112,7 +114,6 @@ import chat.simplex.common.platform.LiquidGlassSurface
 import chat.simplex.common.platform.LocalChatBackdrop
 import chat.simplex.common.platform.captureChatBackdrop
 import chat.simplex.common.platform.rememberChatBackdropState
-import chat.simplex.common.views.helpers.expressiveContainerSize
 import chat.simplex.common.views.helpers.expressivePress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -120,6 +121,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.log2
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 class CameraActivity : ComponentActivity() {
 
@@ -186,6 +192,27 @@ class CameraActivity : ComponentActivity() {
         }
     }
 
+    private fun formatZoomLabel(zoom: Float, compactPreset: Boolean = false): String {
+        return when {
+            zoom < 0.95f -> {
+                val rounded = (zoom * 10f).roundToInt() / 10f
+                if (compactPreset && abs(rounded - 0.5f) < 0.06f) ".5"
+                else if (compactPreset) String.format(".%d", (rounded * 10f).roundToInt())
+                else String.format("%.1f×", rounded)
+            }
+            zoom >= 9.95f -> "${zoom.roundToInt()}×"
+            else -> {
+                val rounded = (zoom * 10f).roundToInt() / 10f
+                val whole = rounded.roundToInt()
+                if (abs(rounded - whole) < 0.05f && compactPreset) {
+                    "${whole}×"
+                } else {
+                    String.format("%.1f×", rounded)
+                }
+            }
+        }
+    }
+
     @Composable
     private fun CameraScreen(
         onImageCaptured: () -> Unit,
@@ -240,6 +267,18 @@ class CameraActivity : ComponentActivity() {
         var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
         var maxZoomRatio by remember { mutableFloatStateOf(1.0f) }
         var currentZoomRatio by remember { mutableFloatStateOf(1.0f) }
+
+        // Состояния Horizontal Zoom Wheel (механика Pixel Camera)
+        var isZoomWheelExpanded by remember { mutableStateOf(false) }
+        var isZoomWheelInteracting by remember { mutableStateOf(false) }
+        var zoomInteractionCounter by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(isZoomWheelExpanded, isZoomWheelInteracting, zoomInteractionCounter) {
+            if (isZoomWheelExpanded && !isZoomWheelInteracting) {
+                delay(2400L)
+                isZoomWheelExpanded = false
+            }
+        }
 
         var nightSightProgress by remember { mutableIntStateOf(0) }
         var isProcessingNightSight by remember { mutableStateOf(false) }
@@ -400,7 +439,9 @@ class CameraActivity : ComponentActivity() {
                         camera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
                             minZoomRatio = state.minZoomRatio
                             maxZoomRatio = state.maxZoomRatio
-                            currentZoomRatio = state.zoomRatio
+                            if (!isZoomWheelInteracting) {
+                                currentZoomRatio = state.zoomRatio
+                            }
                         }
 
                         val exposureState = camera.cameraInfo.exposureState
@@ -544,36 +585,62 @@ class CameraActivity : ComponentActivity() {
 
         val lensPresets = remember(minZoomRatio, maxZoomRatio, lensFacing) {
             if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                listOf(1.0f to "1×")
+                buildList {
+                    if (minZoomRatio <= 0.85f) {
+                        add(minZoomRatio to formatZoomLabel(minZoomRatio, compactPreset = true))
+                    }
+                    add(1.0f to "1×")
+                    if (maxZoomRatio >= 2.0f) {
+                        add(2.0f to "2×")
+                    }
+                }
             } else {
-                val list = mutableListOf<Pair<Float, String>>()
-                if (minZoomRatio <= 0.75f) {
-                    list.add(minZoomRatio to ".5")
+                buildList {
+                    if (minZoomRatio <= 0.78f) {
+                        add(minZoomRatio to formatZoomLabel(minZoomRatio, compactPreset = true))
+                    }
+                    add(1.0f to "1×")
+                    if (maxZoomRatio >= 2.0f) {
+                        add(2.0f to "2×")
+                    }
+                    if (maxZoomRatio >= 5.0f) {
+                        add(5.0f to "5×")
+                    }
                 }
-                list.add(1.0f to "1×")
-                if (maxZoomRatio >= 2.0f) {
-                    list.add(2.0f to "2×")
-                }
-                if (maxZoomRatio >= 5.0f) {
-                    list.add(5.0f to "5×")
-                }
-                list
             }
         }
 
+        // Опорные метки на горизонтальном колесе зума
+        val majorWheelMarks = remember(minZoomRatio, maxZoomRatio) {
+            val candidates = listOf(minZoomRatio, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f, 30.0f)
+                .filter { it >= minZoomRatio - 0.01f && it <= maxZoomRatio + 0.01f }
+                .map { it.coerceIn(minZoomRatio, maxZoomRatio) }
+            val result = mutableListOf<Pair<Float, String>>()
+            for (v in candidates) {
+                val tooClose = result.any { abs(log2(v / it.first)) < 0.22f }
+                if (!tooClose) {
+                    result.add(v to formatZoomLabel(v, compactPreset = true))
+                }
+            }
+            result
+        }
+
+        val supportsZoomWheel = maxZoomRatio > minZoomRatio + 0.05f
         val cameraBackdropState = rememberChatBackdropState()
         val zoomAnim = remember { Animatable(1.0f) }
 
         val onSelectLens: (Float) -> Unit = { targetRatio ->
-            hapticTick()
-            val impulse = (targetRatio - currentZoomRatio).coerceIn(-2f, 2f) * 95f
+            val clamped = targetRatio.coerceIn(minZoomRatio, maxZoomRatio)
+            hapticClick()
+            val impulse = (clamped - currentZoomRatio).coerceIn(-2f, 2f) * 95f
             cameraBackdropState.pushMotionDelta(impulse)
             coroutineScope.launch {
                 zoomAnim.snapTo(currentZoomRatio)
                 zoomAnim.animateTo(
-                    targetValue = targetRatio,
-                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                    targetValue = clamped,
+                    animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing)
                 ) {
+                    currentZoomRatio = this.value
                     currentCamera?.cameraControl?.setZoomRatio(this.value)
                 }
             }
@@ -598,49 +665,63 @@ class CameraActivity : ComponentActivity() {
                         .fillMaxSize()
                         .background(Color.Black)
                 ) {
-                    // 1. Захватываемый слой: чёрный фон + видоискатель CameraX (COMPATIBLE / TextureView)
+                    // 1. Захватываемый слой: чёрный фон + поднятый видоискатель CameraX
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .captureChatBackdrop(cameraBackdropState)
                             .background(Color.Black)
                     ) {
-                        val viewfinderShape = RoundedCornerShape(28.dp)
+                        // Безопасная зона видоискателя: строго между верхней панелью и нижними кнопками (4:3 + Фонарик)
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(if (selectedAspectRatio == "1:1") 1f else 3f / 4f)
-                                .align(Alignment.Center)
-                                .clip(viewfinderShape)
-                                .background(Color(0xFF101317))
-                                .border(0.85.dp, viewfinderBorderBrush, viewfinderShape)
-                                .pointerInput(currentCamera, minZoomRatio, maxZoomRatio) {
-                                    detectTransformGestures { _, _, zoom, _ ->
-                                        currentCamera?.let { cam ->
-                                            val current = cam.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f
-                                            val target = (current * zoom).coerceIn(minZoomRatio, maxZoomRatio)
-                                            cam.cameraControl.setZoomRatio(target)
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                                .padding(top = 68.dp, bottom = 216.dp),
+                            contentAlignment = if (selectedAspectRatio == "1:1") Alignment.Center else Alignment.TopCenter
+                        ) {
+                            val viewfinderShape = RoundedCornerShape(28.dp)
+                            Box(
+                                modifier = Modifier
+                                    .aspectRatio(if (selectedAspectRatio == "1:1") 1f else 3f / 4f)
+                                    .clip(viewfinderShape)
+                                    .background(Color(0xFF101317))
+                                    .border(0.85.dp, viewfinderBorderBrush, viewfinderShape)
+                                    .pointerInput(currentCamera, minZoomRatio, maxZoomRatio) {
+                                        detectTransformGestures { _, _, zoom, _ ->
                                             if (abs(zoom - 1f) > 0.002f) {
-                                                cameraBackdropState.pushMotionDelta((zoom - 1f) * 260f)
+                                                currentCamera?.let { cam ->
+                                                    coroutineScope.launch { zoomAnim.stop() }
+                                                    val current = cam.cameraInfo.zoomState.value?.zoomRatio ?: currentZoomRatio
+                                                    val target = (current * zoom).coerceIn(minZoomRatio, maxZoomRatio)
+                                                    currentZoomRatio = target
+                                                    cam.cameraControl.setZoomRatio(target)
+                                                    if (maxZoomRatio > minZoomRatio + 0.05f) {
+                                                        isZoomWheelExpanded = true
+                                                        zoomInteractionCounter++
+                                                    }
+                                                    cameraBackdropState.pushMotionDelta((zoom - 1f) * 260f)
+                                                }
                                             }
                                         }
                                     }
-                                }
-                        ) {
-                            AndroidView(
-                                modifier = Modifier.fillMaxSize(),
-                                factory = { ctx ->
-                                    PreviewView(ctx).apply {
-                                        layoutParams = ViewGroup.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT
-                                        )
-                                        scaleType = PreviewView.ScaleType.FILL_CENTER
-                                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                                        cachedPreviewView = this
+                            ) {
+                                AndroidView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    factory = { ctx ->
+                                        PreviewView(ctx).apply {
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT
+                                            )
+                                            scaleType = PreviewView.ScaleType.FILL_CENTER
+                                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                            cachedPreviewView = this
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
 
@@ -650,9 +731,8 @@ class CameraActivity : ComponentActivity() {
                             .fillMaxWidth()
                             .align(Alignment.TopCenter)
                             .statusBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
-                        // Кнопка закрытия (Liquid Glass)
                         val closeInteraction = remember { MutableInteractionSource() }
                         LiquidGlassSurface(
                             modifier = Modifier
@@ -680,7 +760,6 @@ class CameraActivity : ComponentActivity() {
                             }
                         }
 
-                        // Таймер записи видео (Liquid Glass + ExpressiveWavyRecordingBar)
                         AnimatedVisibility(
                             visible = isRecordingVideo,
                             enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
@@ -749,7 +828,6 @@ class CameraActivity : ComponentActivity() {
                             }
                         }
 
-                        // Индикатор активного режима справа (Night Sight или Locked)
                         AnimatedVisibility(
                             visible = (isNightSightActive && !isRecordingVideo) || isRecordingLocked,
                             enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
@@ -777,228 +855,531 @@ class CameraActivity : ComponentActivity() {
                         }
                     }
 
-                    // 3. Нижняя панель управления (Liquid Glass + M3 Expressive)
+                    // 3. Нижняя панель управления (Liquid Glass + Pixel Horizontal Zoom Wheel)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(bottom = 18.dp),
+                            .padding(bottom = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        // Ряд: [Колонка слева: 4:3 + Фонарик] — [Объективы по центру] — [Луна справа]
-                        Box(
+                        // Ряд: [Слева: 4:3 + Фонарик] — [По центру: Зум-капсула / Horizontal Zoom Wheel] — [Справа: Луна]
+                        BoxWithConstraints(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 24.dp, end = 24.dp, bottom = 18.dp),
+                                .height(94.dp)
+                                .padding(horizontal = 20.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            // СЛЕВА: 4:3 и Фонарик под ним
-                            Column(
-                                modifier = Modifier.align(Alignment.CenterStart),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            val maxWheelWidth = maxWidth.coerceAtMost(360.dp)
+
+                            // СЛЕВА: 4:3 и Фонарик под ним (мягко скрываются при раскрытом колесе зума)
+                            AnimatedVisibility(
+                                visible = !isZoomWheelExpanded,
+                                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
+                                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
+                                modifier = Modifier.align(Alignment.CenterStart)
                             ) {
-                                // Кнопка 4:3 / 1:1
-                                val ratioInteraction = remember { MutableInteractionSource() }
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val ratioInteraction = remember { MutableInteractionSource() }
+                                    LiquidGlassSurface(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .expressivePress(ratioInteraction, targetScale = 0.90f)
+                                            .clickable(
+                                                interactionSource = ratioInteraction,
+                                                indication = LocalIndication.current,
+                                                enabled = !isRecordingVideo
+                                            ) {
+                                                hapticTick()
+                                                cameraBackdropState.pushMotionDelta(80f)
+                                                selectedAspectRatio = if (selectedAspectRatio == "4:3") "1:1" else "4:3"
+                                            },
+                                        shape = CircleShape,
+                                        cornerRadius = 21.dp,
+                                        blurRadius = 6.dp,
+                                        tintColor = cameraGlassTint,
+                                        contentColor = monetAccentSoft,
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        AnimatedContent(targetState = selectedAspectRatio, label = "RatioLabel") { ratio ->
+                                            BasicText(
+                                                text = ratio,
+                                                style = TextStyle(
+                                                    color = monetAccentSoft,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            )
+                                        }
+                                    }
+
+                                    if (hasFlashUnit) {
+                                        val torchInteraction = remember { MutableInteractionSource() }
+                                        val torchTint by animateColorAsState(
+                                            targetValue = if (isTorchOn) activeGlassTint else cameraGlassTint,
+                                            animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                            label = "TorchTint"
+                                        )
+                                        val torchIconColor by animateColorAsState(
+                                            targetValue = if (isTorchOn) monetOnAccent else monetAccentSoft,
+                                            animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                            label = "TorchIcon"
+                                        )
+
+                                        LiquidGlassSurface(
+                                            modifier = Modifier
+                                                .size(42.dp)
+                                                .expressivePress(torchInteraction, targetScale = 0.90f)
+                                                .clickable(
+                                                    interactionSource = torchInteraction,
+                                                    indication = LocalIndication.current
+                                                ) { toggleTorch() },
+                                            shape = CircleShape,
+                                            cornerRadius = 21.dp,
+                                            blurRadius = 6.dp,
+                                            tintColor = torchTint,
+                                            contentColor = torchIconColor,
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Canvas(modifier = Modifier.size(17.dp)) {
+                                                val path = Path().apply {
+                                                    moveTo(size.width * 0.58f, 0f)
+                                                    lineTo(size.width * 0.18f, size.height * 0.56f)
+                                                    lineTo(size.width * 0.48f, size.height * 0.56f)
+                                                    lineTo(size.width * 0.42f, size.height)
+                                                    lineTo(size.width * 0.82f, size.height * 0.44f)
+                                                    lineTo(size.width * 0.52f, size.height * 0.44f)
+                                                    close()
+                                                }
+                                                drawPath(path = path, color = torchIconColor)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ЦЕНТР: Пресеты объективов + раскрываемое Horizontal Zoom Wheel (Pixel Camera)
+                            if (supportsZoomWheel) {
+                                val collapsedWidth = (lensPresets.size * 38 + (lensPresets.size - 1).coerceAtLeast(0) * 4 + 10).dp
+                                val targetWheelWidth by animateDpAsState(
+                                    targetValue = if (isZoomWheelExpanded) maxWheelWidth else collapsedWidth,
+                                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+                                    label = "ZoomWheelWidth"
+                                )
+                                val targetWheelHeight by animateDpAsState(
+                                    targetValue = if (isZoomWheelExpanded) 56.dp else 46.dp,
+                                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+                                    label = "ZoomWheelHeight"
+                                )
+
+                                val pxPerOctave = with(density) { 120.dp.toPx() }
+                                val dragSlopPx = with(density) { 8.dp.toPx() }
+                                val ticksPerOctave = 10
+                                var containerWindowX by remember { mutableFloatStateOf(0f) }
+
+                                Column(
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    // Живой индикатор зума над центром колеса
+                                    AnimatedVisibility(
+                                        visible = isZoomWheelExpanded,
+                                        enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.85f),
+                                        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.85f)
+                                    ) {
+                                        LiquidGlassSurface(
+                                            shape = RoundedCornerShape(percent = 50),
+                                            cornerRadius = 14.dp,
+                                            blurRadius = 6.dp,
+                                            tintColor = activeGlassTint,
+                                            contentColor = monetOnAccent
+                                        ) {
+                                            BasicText(
+                                                text = formatZoomLabel(currentZoomRatio, compactPreset = false),
+                                                style = TextStyle(
+                                                    color = monetOnAccent,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    textAlign = TextAlign.Center
+                                                ),
+                                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+
+                                    // Основная стеклянная капсула (единый стабильный pointerInput для тапа, удержания и свайпа)
+                                    Box(
+                                        modifier = Modifier
+                                            .width(targetWheelWidth)
+                                            .height(targetWheelHeight)
+                                            .onGloballyPositioned { coords ->
+                                                containerWindowX = coords.positionInWindow().x
+                                            }
+                                            .pointerInput(currentCamera, minZoomRatio, maxZoomRatio, lensPresets, majorWheelMarks) {
+                                                awaitEachGesture {
+                                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                                    down.consume()
+
+                                                    val wasExpandedAtDown = isZoomWheelExpanded
+                                                    var expandedByHold = false
+                                                    var didDrag = false
+                                                    val downWindowX = containerWindowX + down.position.x
+                                                    var prevWindowX = downWindowX
+                                                    val minSafe = minZoomRatio.coerceAtLeast(0.1f)
+                                                    val maxSafe = maxZoomRatio.coerceAtLeast(minSafe + 0.01f)
+                                                    val logMin = ln(minSafe)
+                                                    val logMax = ln(maxSafe)
+                                                    var trackedLogZoom = ln(currentZoomRatio.coerceIn(minSafe, maxSafe))
+                                                    var lastTickIdx = (log2(currentZoomRatio.coerceIn(minSafe, maxSafe) / minSafe) * ticksPerOctave).roundToInt()
+
+                                                    isZoomWheelInteracting = true
+                                                    zoomInteractionCounter++
+
+                                                    val holdJob = coroutineScope.launch {
+                                                        if (!wasExpandedAtDown) {
+                                                            delay(220L)
+                                                            if (!didDrag) {
+                                                                expandedByHold = true
+                                                                isZoomWheelExpanded = true
+                                                                hapticClick()
+                                                            }
+                                                        }
+                                                    }
+
+                                                    try {
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                            if (change == null || !change.pressed) {
+                                                                break
+                                                            }
+
+                                                            val currWindowX = containerWindowX + change.position.x
+                                                            val totalDx = currWindowX - downWindowX
+                                                            val stepDx = currWindowX - prevWindowX
+                                                            prevWindowX = currWindowX
+
+                                                            if (!didDrag && abs(totalDx) > dragSlopPx) {
+                                                                didDrag = true
+                                                                holdJob.cancel()
+                                                                if (!isZoomWheelExpanded) {
+                                                                    isZoomWheelExpanded = true
+                                                                    hapticClick()
+                                                                }
+                                                                coroutineScope.launch { zoomAnim.stop() }
+                                                                trackedLogZoom = ln(currentZoomRatio.coerceIn(minSafe, maxSafe))
+                                                                lastTickIdx = (log2(currentZoomRatio.coerceIn(minSafe, maxSafe) / minSafe) * ticksPerOctave).roundToInt()
+                                                            }
+
+                                                            if (didDrag && stepDx != 0f) {
+                                                                change.consume()
+                                                                // Тянем шкалу влево -> приближаем (механика Pixel Camera)
+                                                                val deltaLog = (-stepDx / pxPerOctave) * ln(2f)
+                                                                trackedLogZoom = (trackedLogZoom + deltaLog).coerceIn(logMin, logMax)
+                                                                val newZoom = exp(trackedLogZoom).coerceIn(minSafe, maxSafe)
+                                                                currentZoomRatio = newZoom
+                                                                currentCamera?.cameraControl?.setZoomRatio(newZoom)
+                                                                cameraBackdropState.pushMotionDelta(stepDx * 0.9f)
+
+                                                                val tickIdx = (log2(newZoom / minSafe) * ticksPerOctave).roundToInt()
+                                                                if (tickIdx != lastTickIdx) {
+                                                                    val crossedMajor = majorWheelMarks.any { (m, _) ->
+                                                                        val mIdx = (log2(m / minSafe) * ticksPerOctave).roundToInt()
+                                                                        (lastTickIdx < mIdx && tickIdx >= mIdx) || (lastTickIdx > mIdx && tickIdx <= mIdx)
+                                                                    }
+                                                                    if (crossedMajor) hapticClick() else hapticTick()
+                                                                    lastTickIdx = tickIdx
+                                                                }
+                                                            }
+                                                        }
+
+                                                        holdJob.cancel()
+
+                                                        if (!didDrag && !expandedByHold) {
+                                                            if (!wasExpandedAtDown) {
+                                                                // Короткий тап по пресету в свёрнутой капсуле
+                                                                if (lensPresets.isNotEmpty() && size.width > 0) {
+                                                                    val idx = ((down.position.x / size.width.toFloat()) * lensPresets.size)
+                                                                        .toInt()
+                                                                        .coerceIn(0, lensPresets.lastIndex)
+                                                                    onSelectLens(lensPresets[idx].first)
+                                                                }
+                                                            } else {
+                                                                // Тап по шкале в раскрытом колесе: плавно доезжаем до нажатой отметки
+                                                                val offsetFromCenter = down.position.x - (size.width / 2f)
+                                                                if (abs(offsetFromCenter) > with(density) { 10.dp.toPx() }) {
+                                                                    val targetLog = (ln(currentZoomRatio.coerceIn(minSafe, maxSafe)) + (offsetFromCenter / pxPerOctave) * ln(2f))
+                                                                        .coerceIn(logMin, logMax)
+                                                                    val rawTarget = exp(targetLog).coerceIn(minSafe, maxSafe)
+                                                                    val nearestMajor = majorWheelMarks.minByOrNull { abs(log2(rawTarget / it.first)) }
+                                                                    val finalTarget = if (nearestMajor != null && abs(log2(rawTarget / nearestMajor.first)) < 0.18f) {
+                                                                        nearestMajor.first
+                                                                    } else {
+                                                                        rawTarget
+                                                                    }
+                                                                    onSelectLens(finalTarget)
+                                                                }
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        holdJob.cancel()
+                                                        isZoomWheelInteracting = false
+                                                        zoomInteractionCounter++
+                                                    }
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        LiquidGlassSurface(
+                                            modifier = Modifier.fillMaxSize(),
+                                            shape = RoundedCornerShape(percent = 50),
+                                            cornerRadius = 28.dp,
+                                            blurRadius = 6.5.dp,
+                                            tintColor = cameraGlassTint,
+                                            contentColor = monetAccentSoft,
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isZoomWheelExpanded) {
+                                                // Раскрытое горизонтальное колесо с рисками и метками объективов
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .clip(RoundedCornerShape(percent = 50)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    val minSafe = minZoomRatio.coerceAtLeast(0.1f)
+                                                    val maxSafe = maxZoomRatio.coerceAtLeast(minSafe + 0.01f)
+                                                    val totalOctaves = log2(maxSafe / minSafe).coerceAtLeast(0.01f)
+                                                    val currentOctave = log2(currentZoomRatio.coerceIn(minSafe, maxSafe) / minSafe)
+
+                                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                                        val centerX = size.width / 2f
+                                                        val halfW = (size.width / 2f).coerceAtLeast(1f)
+                                                        val totalTicks = (totalOctaves * ticksPerOctave).roundToInt()
+                                                        val tickBottomY = size.height - 9.dp.toPx()
+
+                                                        // Мелкие и средние риски
+                                                        for (i in 0..totalTicks) {
+                                                            val tickOctave = i / ticksPerOctave.toFloat()
+                                                            val x = centerX + (tickOctave - currentOctave) * pxPerOctave
+                                                            if (x < -4f || x > size.width + 4f) continue
+
+                                                            val isMajorSlot = majorWheelMarks.any { (m, _) ->
+                                                                abs(log2(m / minSafe) - tickOctave) < 0.055f
+                                                            }
+                                                            if (isMajorSlot) continue
+
+                                                            val normDist = (abs(x - centerX) / halfW).coerceIn(0f, 1f)
+                                                            val edgeAlpha = (1f - normDist.pow(2.0f)).coerceIn(0f, 1f)
+                                                            val isMidTick = i % 5 == 0
+                                                            val tickH = if (isMidTick) 13.dp.toPx() else 8.5.dp.toPx()
+                                                            val strokeW = if (isMidTick) 1.6.dp.toPx() else 1.2.dp.toPx()
+
+                                                            drawLine(
+                                                                color = monetAccentSoft.copy(alpha = (if (isMidTick) 0.56f else 0.34f) * edgeAlpha),
+                                                                start = Offset(x, tickBottomY - tickH),
+                                                                end = Offset(x, tickBottomY),
+                                                                strokeWidth = strokeW,
+                                                                cap = StrokeCap.Round
+                                                            )
+                                                        }
+
+                                                        // Главные риски пресетов (0.5x, 1x, 2x, 5x, 10x...)
+                                                        majorWheelMarks.forEach { (markZoom, _) ->
+                                                            val markOctave = log2(markZoom / minSafe)
+                                                            val x = centerX + (markOctave - currentOctave) * pxPerOctave
+                                                            if (x < -8f || x > size.width + 8f) return@forEach
+
+                                                            val normDist = (abs(x - centerX) / halfW).coerceIn(0f, 1f)
+                                                            val edgeAlpha = (1f - normDist.pow(1.8f)).coerceIn(0f, 1f)
+                                                            val isActiveMark = abs(markOctave - currentOctave) < 0.06f
+                                                            val tickH = 16.5.dp.toPx()
+
+                                                            drawLine(
+                                                                color = (if (isActiveMark) monetAccent else Color.White).copy(alpha = 0.92f * edgeAlpha),
+                                                                start = Offset(x, tickBottomY - tickH),
+                                                                end = Offset(x, tickBottomY),
+                                                                strokeWidth = 2.1.dp.toPx(),
+                                                                cap = StrokeCap.Round
+                                                            )
+                                                        }
+
+                                                        // Фиксированный центральный указатель (Monet Accent)
+                                                        val needleH = 22.dp.toPx()
+                                                        drawLine(
+                                                            color = monetAccent,
+                                                            start = Offset(centerX, tickBottomY - needleH - 2.dp.toPx()),
+                                                            end = Offset(centerX, tickBottomY + 2.dp.toPx()),
+                                                            strokeWidth = 3.dp.toPx(),
+                                                            cap = StrokeCap.Round
+                                                        )
+                                                    }
+
+                                                    // Подписи опорных пресетов над рисками
+                                                    val halfWheelPx = with(density) { (targetWheelWidth / 2f).toPx().coerceAtLeast(1f) }
+                                                    majorWheelMarks.forEach { (markZoom, markLabel) ->
+                                                        val markOctave = log2(markZoom / minSafe)
+                                                        val dxPx = (markOctave - currentOctave) * pxPerOctave
+                                                        if (abs(dxPx) <= halfWheelPx - 10f) {
+                                                            val normDist = (abs(dxPx) / halfWheelPx).coerceIn(0f, 1f)
+                                                            val labelAlpha = (1f - normDist.pow(1.9f)).coerceIn(0f, 1f)
+                                                            val isNearCenter = abs(markOctave - currentOctave) < 0.08f
+                                                            BasicText(
+                                                                text = markLabel,
+                                                                style = TextStyle(
+                                                                    color = (if (isNearCenter) monetAccent else monetAccentSoft).copy(alpha = labelAlpha * 0.92f),
+                                                                    fontSize = 10.sp,
+                                                                    fontWeight = if (isNearCenter) FontWeight.Bold else FontWeight.Medium,
+                                                                    textAlign = TextAlign.Center
+                                                                ),
+                                                                modifier = Modifier
+                                                                    .align(Alignment.TopCenter)
+                                                                    .padding(top = 6.dp)
+                                                                    .graphicsLayer { translationX = dxPx }
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                // Свёрнутая капсула пресетов объективов
+                                                val activePresetIdx = remember(currentZoomRatio, lensPresets) {
+                                                    var bestIdx = 0
+                                                    for (i in lensPresets.indices) {
+                                                        if (currentZoomRatio >= lensPresets[i].first - 0.08f) {
+                                                            bestIdx = i
+                                                        }
+                                                    }
+                                                    bestIdx
+                                                }
+
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 5.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    lensPresets.forEachIndexed { idx, (ratio, label) ->
+                                                        val isSelected = idx == activePresetIdx
+                                                        val displayLabel = if (isSelected && abs(currentZoomRatio - ratio) >= 0.12f) {
+                                                            formatZoomLabel(currentZoomRatio, compactPreset = false)
+                                                        } else {
+                                                            label
+                                                        }
+                                                        val pillBg by animateColorAsState(
+                                                            targetValue = if (isSelected) monetAccent.copy(alpha = 0.92f) else Color.Transparent,
+                                                            animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+                                                            label = "LensBg"
+                                                        )
+                                                        val textColor by animateColorAsState(
+                                                            targetValue = if (isSelected) monetOnAccent else monetAccentSoft,
+                                                            animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+                                                            label = "LensText"
+                                                        )
+                                                        val pillScale by animateFloatAsState(
+                                                            targetValue = if (isSelected) 1.04f else 0.96f,
+                                                            animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
+                                                            label = "LensScale"
+                                                        )
+
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(36.dp)
+                                                                .graphicsLayer {
+                                                                    scaleX = pillScale
+                                                                    scaleY = pillScale
+                                                                }
+                                                                .clip(CircleShape)
+                                                                .background(pillBg)
+                                                                .then(
+                                                                    if (isSelected) {
+                                                                        Modifier.border(0.75.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                                                                    } else {
+                                                                        Modifier
+                                                                    }
+                                                                ),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            BasicText(
+                                                                text = displayLabel,
+                                                                style = TextStyle(
+                                                                    color = textColor,
+                                                                    fontSize = if (displayLabel.length >= 4) 10.5.sp else 12.sp,
+                                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                                    textAlign = TextAlign.Center
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // СПРАВА: кнопка ночного режима (скрывается при раскрытом колесе зума)
+                            AnimatedVisibility(
+                                visible = !isZoomWheelExpanded,
+                                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
+                                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
+                                modifier = Modifier.align(Alignment.CenterEnd)
+                            ) {
+                                val nightInteraction = remember { MutableInteractionSource() }
+                                val nightTint by animateColorAsState(
+                                    targetValue = if (isNightSightActive) activeGlassTint else cameraGlassTint,
+                                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                    label = "NightTint"
+                                )
+                                val nightIconColor by animateColorAsState(
+                                    targetValue = if (isNightSightActive) monetOnAccent else monetAccentSoft,
+                                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                                    label = "NightIcon"
+                                )
+
                                 LiquidGlassSurface(
                                     modifier = Modifier
                                         .size(44.dp)
-                                        .expressivePress(ratioInteraction, targetScale = 0.90f)
+                                        .expressivePress(nightInteraction, targetScale = 0.90f)
                                         .clickable(
-                                            interactionSource = ratioInteraction,
+                                            interactionSource = nightInteraction,
                                             indication = LocalIndication.current,
                                             enabled = !isRecordingVideo
                                         ) {
-                                            hapticTick()
-                                            cameraBackdropState.pushMotionDelta(80f)
-                                            selectedAspectRatio = if (selectedAspectRatio == "4:3") "1:1" else "4:3"
+                                            val nextNight = !isNightSightActive
+                                            isNightSightActive = nextNight
+                                            hapticClick()
+                                            cameraBackdropState.pushMotionDelta(if (nextNight) -90f else 90f)
+                                            cachedPreviewView?.let { bindCamera(it) }
                                         },
                                     shape = CircleShape,
                                     cornerRadius = 22.dp,
                                     blurRadius = 6.dp,
-                                    tintColor = cameraGlassTint,
-                                    contentColor = monetAccentSoft,
+                                    tintColor = nightTint,
+                                    contentColor = nightIconColor,
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    AnimatedContent(targetState = selectedAspectRatio, label = "RatioLabel") { ratio ->
-                                        BasicText(
-                                            text = ratio,
-                                            style = TextStyle(
-                                                color = monetAccentSoft,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                textAlign = TextAlign.Center
-                                            )
-                                        )
-                                    }
-                                }
-
-                                // Кнопка фонарика строго под 4:3
-                                if (hasFlashUnit) {
-                                    val torchInteraction = remember { MutableInteractionSource() }
-                                    val torchTint by animateColorAsState(
-                                        targetValue = if (isTorchOn) activeGlassTint else cameraGlassTint,
-                                        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                        label = "TorchTint"
-                                    )
-                                    val torchIconColor by animateColorAsState(
-                                        targetValue = if (isTorchOn) monetOnAccent else monetAccentSoft,
-                                        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                        label = "TorchIcon"
-                                    )
-
-                                    LiquidGlassSurface(
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .expressivePress(torchInteraction, targetScale = 0.90f)
-                                            .clickable(
-                                                interactionSource = torchInteraction,
-                                                indication = LocalIndication.current
-                                            ) { toggleTorch() },
-                                        shape = CircleShape,
-                                        cornerRadius = 22.dp,
-                                        blurRadius = 6.dp,
-                                        tintColor = torchTint,
-                                        contentColor = torchIconColor,
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Canvas(modifier = Modifier.size(18.dp)) {
-                                            val path = Path().apply {
-                                                moveTo(size.width * 0.58f, 0f)
-                                                lineTo(size.width * 0.18f, size.height * 0.56f)
-                                                lineTo(size.width * 0.48f, size.height * 0.56f)
-                                                lineTo(size.width * 0.42f, size.height)
-                                                lineTo(size.width * 0.82f, size.height * 0.44f)
-                                                lineTo(size.width * 0.52f, size.height * 0.44f)
-                                                close()
-                                            }
-                                            drawPath(path = path, color = torchIconColor)
+                                    Canvas(modifier = Modifier.size(18.dp)) {
+                                        val path = Path().apply {
+                                            moveTo(size.width * 0.75f, size.height * 0.15f)
+                                            cubicTo(size.width * 0.35f, size.height * 0.15f, size.width * 0.15f, size.height * 0.45f, size.width * 0.25f, size.height * 0.85f)
+                                            cubicTo(size.width * 0.55f, size.height * 1.05f, size.width * 0.95f, size.height * 0.85f, size.width * 0.95f, size.height * 0.65f)
+                                            cubicTo(size.width * 0.65f, size.height * 0.70f, size.width * 0.55f, size.height * 0.35f, size.width * 0.75f, size.height * 0.15f)
+                                            close()
                                         }
+                                        drawPath(path = path, color = nightIconColor)
                                     }
-                                }
-                            }
-
-                            // Пресеты зума по центру в жидкой стеклянной капсуле
-                            if (lensPresets.size > 1) {
-                                LiquidGlassSurface(
-                                    modifier = Modifier.expressiveContainerSize(),
-                                    shape = RoundedCornerShape(percent = 50),
-                                    cornerRadius = 24.dp,
-                                    blurRadius = 6.5.dp,
-                                    tintColor = cameraGlassTint,
-                                    contentColor = monetAccentSoft
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 5.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        lensPresets.forEach { (ratio, label) ->
-                                            val isSelected = abs(currentZoomRatio - ratio) < 0.25f
-                                            val lensInteraction = remember { MutableInteractionSource() }
-                                            val pillBg by animateColorAsState(
-                                                targetValue = if (isSelected) monetAccent.copy(alpha = 0.92f) else Color.Transparent,
-                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
-                                                label = "LensBg"
-                                            )
-                                            val textColor by animateColorAsState(
-                                                targetValue = if (isSelected) monetOnAccent else monetAccentSoft,
-                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
-                                                label = "LensText"
-                                            )
-                                            val pillScale by animateFloatAsState(
-                                                targetValue = if (isSelected) 1.04f else 0.96f,
-                                                animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
-                                                label = "LensScale"
-                                            )
-
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(36.dp)
-                                                    .graphicsLayer {
-                                                        scaleX = pillScale
-                                                        scaleY = pillScale
-                                                    }
-                                                    .expressivePress(lensInteraction, targetScale = 0.88f)
-                                                    .clip(CircleShape)
-                                                    .background(pillBg)
-                                                    .then(
-                                                        if (isSelected) {
-                                                            Modifier.border(0.75.dp, Color.White.copy(alpha = 0.45f), CircleShape)
-                                                        } else {
-                                                            Modifier
-                                                        }
-                                                    )
-                                                    .clickable(
-                                                        interactionSource = lensInteraction,
-                                                        indication = LocalIndication.current
-                                                    ) { onSelectLens(ratio) },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                BasicText(
-                                                    text = label,
-                                                    style = TextStyle(
-                                                        color = textColor,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                        textAlign = TextAlign.Center
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Кнопка ночного режима справа
-                            val nightInteraction = remember { MutableInteractionSource() }
-                            val nightTint by animateColorAsState(
-                                targetValue = if (isNightSightActive) activeGlassTint else cameraGlassTint,
-                                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                label = "NightTint"
-                            )
-                            val nightIconColor by animateColorAsState(
-                                targetValue = if (isNightSightActive) monetOnAccent else monetAccentSoft,
-                                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                label = "NightIcon"
-                            )
-
-                            LiquidGlassSurface(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .size(44.dp)
-                                    .expressivePress(nightInteraction, targetScale = 0.90f)
-                                    .clickable(
-                                        interactionSource = nightInteraction,
-                                        indication = LocalIndication.current,
-                                        enabled = !isRecordingVideo
-                                    ) {
-                                        val nextNight = !isNightSightActive
-                                        isNightSightActive = nextNight
-                                        hapticClick()
-                                        cameraBackdropState.pushMotionDelta(if (nextNight) -90f else 90f)
-                                        cachedPreviewView?.let { bindCamera(it) }
-                                    },
-                                shape = CircleShape,
-                                cornerRadius = 22.dp,
-                                blurRadius = 6.dp,
-                                tintColor = nightTint,
-                                contentColor = nightIconColor,
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Canvas(modifier = Modifier.size(18.dp)) {
-                                    val path = Path().apply {
-                                        moveTo(size.width * 0.75f, size.height * 0.15f)
-                                        cubicTo(size.width * 0.35f, size.height * 0.15f, size.width * 0.15f, size.height * 0.45f, size.width * 0.25f, size.height * 0.85f)
-                                        cubicTo(size.width * 0.55f, size.height * 1.05f, size.width * 0.95f, size.height * 0.85f, size.width * 0.95f, size.height * 0.65f)
-                                        cubicTo(size.width * 0.65f, size.height * 0.70f, size.width * 0.55f, size.height * 0.35f, size.width * 0.75f, size.height * 0.15f)
-                                        close()
-                                    }
-                                    drawPath(path = path, color = nightIconColor)
                                 }
                             }
                         }
+
+                        Spacer(Modifier.height(14.dp))
 
                         // Нижний ряд: [Отмена при блокировке] — [Жидкий затвор + замок сверху] — [Переворот камеры]
                         val lockThresholdPx = with(density) { 72.dp.toPx() }
@@ -1016,7 +1397,7 @@ class CameraActivity : ComponentActivity() {
                                 modifier = Modifier.size(52.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                androidx.compose.animation.AnimatedVisibility(
+                                AnimatedVisibility(
                                     visible = isRecordingLocked,
                                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
                                     exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
@@ -1075,13 +1456,11 @@ class CameraActivity : ComponentActivity() {
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             verticalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            // Стрелка вверх ^
                                             Canvas(modifier = Modifier.size(12.dp, 8.dp)) {
                                                 val stroke = 2.dp.toPx()
                                                 drawLine(iconTint, Offset(0f, size.height), Offset(size.width / 2f, 0f), stroke, StrokeCap.Round)
                                                 drawLine(iconTint, Offset(size.width / 2f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
                                             }
-                                            // Иконка замка
                                             Canvas(modifier = Modifier.size(18.dp)) {
                                                 val stroke = 2.dp.toPx()
                                                 val shackleLift = (1f - lockProgress) * 3.dp.toPx()
@@ -1143,7 +1522,6 @@ class CameraActivity : ComponentActivity() {
                                     label = "ShutterRingBorder"
                                 )
 
-                                // Жидкий затвор (Тап = Фото, Удержание = Видео, Свайп вверх = Блокировка, Тап при блокировке = Стоп и отправка)
                                 LiquidGlassSurface(
                                     modifier = Modifier
                                         .offset(y = shutterOffsetY)
@@ -1288,7 +1666,7 @@ class CameraActivity : ComponentActivity() {
                                 modifier = Modifier.size(52.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                androidx.compose.animation.AnimatedVisibility(
+                                AnimatedVisibility(
                                     visible = !isRecordingVideo,
                                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
                                     exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
@@ -1310,6 +1688,7 @@ class CameraActivity : ComponentActivity() {
                                             ) {
                                                 hapticClick()
                                                 flipSpinTarget += 180f
+                                                isZoomWheelExpanded = false
                                                 cameraBackdropState.pushMotionDelta(120f)
                                                 if (isTorchOn) {
                                                     currentCamera?.cameraControl?.enableTorch(false)
