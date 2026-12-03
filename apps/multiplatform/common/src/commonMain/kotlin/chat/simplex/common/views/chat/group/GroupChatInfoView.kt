@@ -775,6 +775,40 @@ fun ModalData.GroupChatInfoLayout(
               }
             }
           }
+          val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
+          SectionItemViewSpaceBetween(
+            click = {
+              val next = !privateKeyboardEnabled
+              RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+              PrivateKeyboardManager.setEnabled(chat.id, next)
+            }
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+              Icon(
+                painterResource(MR.images.ic_lock),
+                contentDescription = null,
+                tint = if (privateKeyboardEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+              )
+              Column {
+                Text("Private Keyboard")
+                Text(
+                  "Incognito keyboard mode in this chat",
+                  style = MaterialTheme.typography.caption,
+                  color = MaterialTheme.colors.secondary
+                )
+              }
+            }
+            DefaultSwitch(
+              checked = privateKeyboardEnabled,
+              onCheckedChange = { next ->
+                RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+                PrivateKeyboardManager.setEnabled(chat.id, next)
+              }
+            )
+          }
           ChatTTLOption(chatItemTTL, setChatItemTTL, deletingItems)
         }
         SectionTextFooter(stringResource(MR.strings.chat_ttl_options_footer))
