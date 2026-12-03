@@ -1145,15 +1145,16 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
         } else {
             val density = LocalDensity.current
-            Box(
+         Box(
               Modifier
+                .fillMaxWidth()
                 .align(Alignment.BottomCenter)
-              .onSizeChanged {
-  val newHeight = with(density) { it.height.toDp() }
-  if (composeViewHeight.value != newHeight) {
-    composeViewHeight.value = newHeight
-  }
-}
+                .onSizeChanged {
+                  val newHeight = with(density) { it.height.toDp() }
+                  if (composeViewHeight.value != newHeight) {
+                    composeViewHeight.value = newHeight
+                  }
+                }
                 .imePadding()
                 .navigationBarsPadding()
                 .then(if (oneHandUI.value && chatBottomBar.value) Modifier.padding(bottom = AppBarHeight * fontSizeSqrtMultiplier) else Modifier)
