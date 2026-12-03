@@ -40,7 +40,6 @@ import chat.simplex.common.ui.theme.CurrentColors
 import chat.simplex.common.views.chat.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.res.*
-import dev.icerock.moko.resources.StringResource
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import java.lang.reflect.Field
@@ -70,8 +69,11 @@ actual fun PlatformTextField(
   val paddingTop = with(LocalDensity.current) { 7.dp.roundToPx() }
   val paddingEnd = with(LocalDensity.current) { 50.dp.roundToPx() }
   val paddingBottom = with(LocalDensity.current) { 7.dp.roundToPx() }
+  val privateKeyboardEnabled = LocalPrivateKeyboardEnabled.current
+  val privateKeyboardState = rememberUpdatedState(privateKeyboardEnabled)
   var showKeyboard by remember { mutableStateOf(false) }
   var freeFocus by remember { mutableStateOf(false) }
+
   LaunchedEffect(cs.contextItem) {
     if (cs.contextItem is ComposeContextItem.QuotedItem) {
       delay(100)
@@ -96,8 +98,8 @@ actual fun PlatformTextField(
   }
 
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-  AndroidView(modifier = Modifier, factory = { context ->
-    val editText = @SuppressLint("AppCompatCustomView") object: EditText(context) {
+  AndroidView(modifier = Modifier.fillMaxWidth(), factory = { context ->
+    val editText = @SuppressLint("AppCompatCustomView") object : EditText(context) {
       override fun setOnReceiveContentListener(
         mimeTypes: Array<out String>?,
         listener: OnReceiveContentListener?
@@ -107,6 +109,14 @@ actual fun PlatformTextField(
 
       override fun onCreateInputConnection(editorInfo: EditorInfo): InputConnection {
         val connection = super.onCreateInputConnection(editorInfo)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          val incognitoFlag = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+          editorInfo.imeOptions = if (privateKeyboardState.value) {
+            editorInfo.imeOptions or incognitoFlag
+          } else {
+            editorInfo.imeOptions and incognitoFlag.inv()
+          }
+        }
         EditorInfoCompat.setContentMimeTypes(editorInfo, arrayOf("image/*"))
         val onCommit = InputConnectionCompat.OnCommitContentListener { inputContentInfo, _, _ ->
           try {
@@ -130,6 +140,14 @@ actual fun PlatformTextField(
     editText.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
     editText.maxLines = 16
     editText.inputType = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or editText.inputType
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val incognitoFlag = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+      editText.imeOptions = if (privateKeyboardState.value) {
+        editText.imeOptions or incognitoFlag
+      } else {
+        editText.imeOptions and incognitoFlag.inv()
+      }
+    }
     editText.setTextColor(textColor.toArgb())
     editText.textSize = textStyle.value.fontSize.value * appPrefs.fontScale.get()
     editText.background = ColorDrawable(Color.Transparent.toArgb())
@@ -151,8 +169,6 @@ actual fun PlatformTextField(
       }
     }
     editText.onFocusChangeListener = View.OnFocusChangeListener { _, hasFocus ->
-      // shows keyboard when user had search field on ChatView focused before clicking on this text field
-      // it still produce weird animation of closing/opening keyboard but the solution is to replace this Android EditText with Compose BasicTextField
       if (hasFocus) {
         showKeyboard = true
       }
@@ -178,6 +194,23 @@ actual fun PlatformTextField(
     it.textSize = textStyle.value.fontSize.value * appPrefs.fontScale.get()
     it.isFocusable = composeState.value.preview !is ComposePreview.VoicePreview
     it.isFocusableInTouchMode = it.isFocusable
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val incognitoFlag = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+      val hasFlag = (it.imeOptions and incognitoFlag) != 0
+      if (hasFlag != privateKeyboardEnabled) {
+        it.imeOptions = if (privateKeyboardEnabled) {
+          it.imeOptions or incognitoFlag
+        } else {
+          it.imeOptions and incognitoFlag.inv()
+        }
+        val imm = androidAppContext.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (imm.isActive(it)) {
+          imm.restartInput(it)
+        }
+      }
+    }
+
     if (cs.message.text != it.text.toString() || cs.message.selection.start != it.selectionStart || cs.message.selection.end != it.selectionEnd) {
       it.setText(cs.message.text)
       it.setSelection(cs.message.selection.start, cs.message.selection.end)
