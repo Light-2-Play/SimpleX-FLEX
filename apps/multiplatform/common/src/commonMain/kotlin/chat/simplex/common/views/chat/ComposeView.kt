@@ -1779,8 +1779,8 @@ fun ComposeView(
       }
     }
 
-    val backdropState = LocalChatBackdrop.current
-    val hasLiveBackdrop = remember { WaterGlassShaderHolder().supportsRealBlur } && backdropState != null
+   val backdropState = LocalChatBackdrop.current
+    val hasLiveBackdrop = backdropState != null
     val isLight = MaterialTheme.colors.isLight
     val primary = MaterialTheme.colors.primary
     val composeBarTint = remember(isLight, primary, hasLiveBackdrop) {
@@ -1802,7 +1802,8 @@ fun ComposeView(
     LiquidGlassSurface(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 8.dp, vertical = 3.dp),
+        .padding(horizontal = 8.dp, vertical = 3.dp)
+        .defaultMinSize(minHeight = 52.dp),
       shape = RoundedCornerShape(28.dp),
       cornerRadius = 28.dp,
       tintColor = composeBarTint,
@@ -1824,15 +1825,17 @@ fun ComposeView(
           )
         }
       } else if (nextSendGrpInv.value) {
-        Column {
+        Column(Modifier.fillMaxWidth()) {
           ContextSendMessageToConnect(generalGetString(MR.strings.compose_send_direct_message_to_connect))
           Divider()
-          Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
+          Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
             ComposeActionButtons()
-            SendMsgView_(
-              disableSendButton = disableSendButton,
-              sendToConnect = { withApi { sendMemberContactInvitation() } }
-            )
+            Box(Modifier.weight(1f)) {
+              SendMsgView_(
+                disableSendButton = disableSendButton,
+                sendToConnect = { withApi { sendMemberContactInvitation() } }
+              )
+            }
           }
         }
       } else if (
@@ -1882,13 +1885,15 @@ fun ComposeView(
           groupDirectInv = chat.chatInfo.contact.groupDirectInv
         )
       } else {
-        Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
           ComposeActionButtons()
           val broadcastPlaceholder = (chat.chatInfo as? ChatInfo.Group)?.groupInfo?.let { gi ->
             if (gi.useRelays && gi.membership.memberRole >= GroupMemberRole.Owner && chat.chatInfo.groupChatScope() == null) generalGetString(MR.strings.compose_view_broadcast)
             else null
           }
-          SendMsgView_(disableSendButton = disableSendButton, placeholder = broadcastPlaceholder)
+          Box(Modifier.weight(1f)) {
+            SendMsgView_(disableSendButton = disableSendButton, placeholder = broadcastPlaceholder)
+          }
         }
       }
     }
