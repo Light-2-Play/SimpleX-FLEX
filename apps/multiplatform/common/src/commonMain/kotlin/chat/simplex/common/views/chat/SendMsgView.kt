@@ -4,7 +4,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.awaitEachPointer
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -462,8 +461,9 @@ private fun RecordVoiceView(
           .clip(CircleShape)
           .background(micBgColor)
           .pointerInput(lockThresholdPx) {
-            awaitEachPointer {
-              val down = awaitFirstDown(requireUnconsumed = false)
+            awaitPointerEventScope {
+              while (true) {
+                val down = awaitFirstDown(requireUnconsumed = false)
               val downTime = System.currentTimeMillis()
               var totalDragY = 0f
               var lockedBySlide = false
@@ -518,8 +518,9 @@ private fun RecordVoiceView(
                   }
                 }
               } finally {
-                isHolding = false
-                dragUpPx = 0f
+                  isHolding = false
+                  dragUpPx = 0f
+                }
               }
             }
           },
