@@ -775,7 +775,7 @@ fun ModalData.GroupChatInfoLayout(
               }
             }
           }
-          val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
+         val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
           SectionItemViewSpaceBetween(
             click = {
               val next = !privateKeyboardEnabled
@@ -784,6 +784,7 @@ fun ModalData.GroupChatInfoLayout(
             }
           ) {
             Row(
+              modifier = Modifier.weight(1f).padding(end = 12.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -792,14 +793,11 @@ fun ModalData.GroupChatInfoLayout(
                 contentDescription = null,
                 tint = if (privateKeyboardEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
               )
-              Column {
-                Text("Private Keyboard")
-                Text(
-                  "Incognito keyboard mode in this chat",
-                  style = MaterialTheme.typography.caption,
-                  color = MaterialTheme.colors.secondary
-                )
-              }
+              Text(
+                text = "Private Keyboard",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
             }
             DefaultSwitch(
               checked = privateKeyboardEnabled,
