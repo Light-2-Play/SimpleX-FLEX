@@ -142,9 +142,18 @@ fun ProfileImage(
           modifier = Modifier.fillMaxSize()
         )
       }
-    } else {
+   } else {
       val shapeMod = Modifier.fillMaxSize().profileIconShape(size, blurred)
-      if (isGifBase64(image)) {
+      val hdGifFile = if (!blurred) HdGifAvatarManager.rememberGifFile(image) else null
+      if (hdGifFile != null) {
+        AnimatedGifFileImage(
+          file = hdGifFile,
+          fallbackBase64 = image,
+          contentDescription = stringResource(MR.strings.image_descr_profile_image),
+          contentScale = ContentScale.Crop,
+          modifier = shapeMod
+        )
+      } else if (!blurred && isGifBase64(image)) {
         AnimatedGifBase64Image(
           base64ImageString = image,
           contentDescription = stringResource(MR.strings.image_descr_profile_image),
