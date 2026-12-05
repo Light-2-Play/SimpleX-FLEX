@@ -1810,10 +1810,14 @@ fun ChatInfoToolbarTitle(
       cInfo,
       size = imageSize * fontSizeSqrtMultiplier,
       iconColor = iconColor,
+      modifier = Modifier.centeredIn(imageBox * fontSizeSqrtMultiplier),
       previewOnClick = previewOnClick,
-      previewTitle = cInfo.displayName,
-      modifier = Modifier.centeredIn(imageBox * fontSizeSqrtMultiplier)
+      previewTitle = cInfo.displayName
     )
+    Column(
+      Modifier.padding(start = 8.dp),
+      horizontalAlignment = Alignment.CenterHorizontally
+    ) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         if ((cInfo as? ChatInfo.Direct)?.contact?.verified == true) {
           ContactVerifiedShield()
@@ -1848,7 +1852,7 @@ fun ChatInfoToolbarTitle(
       cInfo.contact.active &&
       chatSubStatus != null &&
       chatSubStatus != SubscriptionStatus.Active
-      ) {
+    ) {
       Box(
         Modifier.padding(start = 10.dp)
       ) {
