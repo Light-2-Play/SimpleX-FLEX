@@ -10,22 +10,25 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
-import dev.icerock.moko.resources.compose.painterResource
-import dev.icerock.moko.resources.compose.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import chat.simplex.common.model.*
+import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
+import chat.simplex.common.views.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.onboarding.ReadableText
-import chat.simplex.common.platform.*
-import chat.simplex.common.views.*
 import chat.simplex.res.*
+import dev.icerock.moko.resources.compose.painterResource
+import dev.icerock.moko.resources.compose.stringResource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URI
 
 @Composable
@@ -83,16 +86,40 @@ fun UserProfileLayout(
   val focusRequester = remember { FocusRequester() }
   val descrFocusRequester = remember { FocusRequester() }
   var editingDescription by remember { mutableStateOf(false) }
+  var compressingAvatar by remember { mutableStateOf(false) }
+  var showAvatarPreview by remember { mutableStateOf(false) }
+
+  if (showAvatarPreview && profileImage.value != null) {
+    AvatarPreviewDialog(
+      image = profileImage.value!!,
+      title = displayName.value.trim().ifEmpty { profile.displayName },
+      onDismiss = { showAvatarPreview = false }
+    )
+  }
 
   ModalBottomSheetLayout(
     scrimColor = Color.Black.copy(alpha = 0.12F),
     sheetContent = {
       GetImageBottomSheet(
         chosenImage,
-        onImageChange = { bitmap -> profileImage.value = resizeImageToStrSize(cropToSquare(bitmap), maxDataSize = 12500) },
+        onImageChange = { bitmap ->
+          val pickedUri = chosenImage.value
+          scope.launch {
+            compressingAvatar = true
+            try {
+              val gifUri = tryEncodeGifAvatarFromUri(pickedUri, maxDataSize = 12500)
+              profileImage.value = gifUri ?: withContext(Dispatchers.Default) {
+                resizeImageToStrSize(cropToSquare(bitmap), maxDataSize = 12500)
+              }
+            } finally {
+              compressingAvatar = false
+            }
+          }
+        },
         hideBottomSheet = {
           scope.launch { bottomSheetModalState.hide() }
-        })
+        }
+      )
     },
     sheetState = bottomSheetModalState,
     sheetShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
@@ -174,11 +201,11 @@ fun UserProfileLayout(
         Column(
           Modifier.fillMaxWidth()
         ) {
-          Box(
+          Column(
             Modifier
               .fillMaxWidth()
               .padding(bottom = 24.dp),
-            contentAlignment = Alignment.Center
+            horizontalAlignment = Alignment.CenterHorizontally
           ) {
             Box(contentAlignment = Alignment.TopEnd) {
               Box(contentAlignment = Alignment.Center) {
@@ -194,11 +221,33 @@ fun UserProfileLayout(
                     modifier = Modifier.centeredIn(108.dp)
                   )
                 }
-                EditImageButton { scope.launch { bottomSheetModalState.show() } }
+                if (compressingAvatar) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(32.dp),
+                    strokeWidth = 2.5.dp,
+                    color = MaterialTheme.colors.primary
+                  )
+                } else {
+                  EditImageButton { scope.launch { bottomSheetModalState.show() } }
+                }
               }
-              if (profileImage.value != null) {
+              if (profileImage.value != null && !compressingAvatar) {
                 DeleteImageButton { profileImage.value = null }
               }
+            }
+
+            if (profileImage.value != null && !compressingAvatar) {
+              Spacer(Modifier.height(6.dp))
+              val isGif = isGifBase64(profileImage.value)
+              Text(
+                text = if (isGif) "Preview GIF" else "Preview",
+                color = MaterialTheme.colors.primary,
+                fontSize = 13.sp,
+                modifier = Modifier
+                  .clip(RoundedCornerShape(12.dp))
+                  .clickable { showAvatarPreview = true }
+                  .padding(horizontal = 12.dp, vertical = 4.dp)
+              )
             }
           }
 
