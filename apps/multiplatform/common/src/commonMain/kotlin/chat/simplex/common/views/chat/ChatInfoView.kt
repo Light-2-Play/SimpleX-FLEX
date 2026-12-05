@@ -482,6 +482,20 @@ if (contact.contactLink != null) {
 // =====================================================================
 @Composable
 fun ChatInfoHeader(cInfo: ChatInfo, contact: Contact) {
+  val allStories by TemporaryContentManager.items.collectAsState()
+  val hasActiveStories = remember(allStories, contact.contactId) {
+    TemporaryContentManager.getActiveItemsFor(contact.contactId).isNotEmpty()
+  }
+  var showAvatarPreview by remember(cInfo.image) { mutableStateOf(false) }
+
+  if (showAvatarPreview && cInfo.image != null) {
+    AvatarPreviewDialog(
+      image = cInfo.image!!,
+      title = contact.profile.displayName.trim(),
+      onDismiss = { showAvatarPreview = false }
+    )
+  }
+
   Column(
     modifier = Modifier
       .fillMaxWidth()
@@ -493,7 +507,28 @@ fun ChatInfoHeader(cInfo: ChatInfo, contact: Contact) {
       contactId = contact.contactId,
       avatarSize = 192.dp
     ) {
-      ChatInfoImage(cInfo, size = 192.dp, iconColor = if (isInDarkTheme()) GroupDark else SettingsSecondaryLight)
+      ChatInfoImage(
+        cInfo,
+        size = 192.dp,
+        iconColor = if (isInDarkTheme()) GroupDark else SettingsSecondaryLight,
+        previewOnClick = !hasActiveStories,
+        previewTitle = contact.profile.displayName.trim()
+      )
+    }
+    if (hasActiveStories && cInfo.image != null) {
+      Spacer(Modifier.height(6.dp))
+      Text(
+        text = if (isGifBase64(cInfo.image)) "Preview GIF" else "Preview",
+        color = MaterialTheme.colors.primary,
+        fontSize = 13.sp,
+        modifier = Modifier
+          .clip(RoundedCornerShape(12.dp))
+          .clickable {
+            RichHaptics.perform(HapticPattern.CLICK)
+            showAvatarPreview = true
+          }
+          .padding(horizontal = 12.dp, vertical = 4.dp)
+      )
     }
     Spacer(Modifier.height(14.dp))
     val displayName = contact.profile.displayName.trim()
