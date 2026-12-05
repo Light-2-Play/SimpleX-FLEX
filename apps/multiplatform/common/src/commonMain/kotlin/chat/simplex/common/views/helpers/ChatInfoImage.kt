@@ -51,16 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-@Composable
 fun ChatInfoImage(
-  chatInfo: ChatInfo,
-  size: Dp,
-  iconColor: Color = MaterialTheme.colors.secondaryVariant,
-  shadow: Boolean = false,
-  previewOnClick: Boolean = false,
-  previewTitle: String? = null,
-  modifier: Modifier = Modifier
-) {
   val icon =
     when (chatInfo) {
       is ChatInfo.Group -> chatInfo.groupInfo.chatIconName
@@ -98,10 +89,10 @@ fun ProfileImage(
   backgroundColor: Color? = null,
   blurred: Boolean = false,
   async: Boolean = false,
+  modifier: Modifier = Modifier,
   previewOnClick: Boolean = false,
-  previewTitle: String? = null,
-  modifier: Modifier = Modifier
-) {
+  previewTitle: String? = null
+)
   var showPreview by remember(image) { mutableStateOf(false) }
   if (showPreview && image != null) {
     AvatarPreviewDialog(
