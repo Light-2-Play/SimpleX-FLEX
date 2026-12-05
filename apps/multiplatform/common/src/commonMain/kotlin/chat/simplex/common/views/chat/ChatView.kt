@@ -1612,7 +1612,7 @@ fun BoxScope.ChatInfoToolbar(
           }
         }
 
-   // 2. Остров «Информация о чате»
+  // 2. Остров «Информация о чате»
         LiquidGlassSurface(
           modifier = Modifier
             .weight(1f)
@@ -1631,7 +1631,7 @@ fun BoxScope.ChatInfoToolbar(
           cornerRadius = 24.dp,
           contentAlignment = Alignment.Center
         ) {
-          ChatInfoToolbarTitle(chatInfo)
+          ChatInfoToolbarTitle(chatInfo, previewOnClick = chatInfo !is ChatInfo.Local)
         }
 
         // 3. Острова кнопок («Поиск», «Звонок», «Меню»)
@@ -1792,7 +1792,13 @@ fun ownersContributorsCountStr(count: Int, withContributors: Boolean): String =
   else String.format(generalGetString(MR.strings.channel_owner_count_plural), count)
 
 @Composable
-fun ChatInfoToolbarTitle(cInfo: ChatInfo, imageSize: Dp = 33.dp, imageBox: Dp = 40.dp, iconColor: Color = MaterialTheme.colors.secondaryVariant.mixWith(MaterialTheme.colors.onBackground, 0.97f)) {
+fun ChatInfoToolbarTitle(
+  cInfo: ChatInfo,
+  imageSize: Dp = 33.dp,
+  imageBox: Dp = 40.dp,
+  iconColor: Color = MaterialTheme.colors.secondaryVariant.mixWith(MaterialTheme.colors.onBackground, 0.97f),
+  previewOnClick: Boolean = false
+) {
   Row(
     horizontalArrangement = Arrangement.Center,
     verticalAlignment = Alignment.CenterVertically
@@ -1800,11 +1806,14 @@ fun ChatInfoToolbarTitle(cInfo: ChatInfo, imageSize: Dp = 33.dp, imageBox: Dp = 
     if (cInfo.incognito) {
       IncognitoImage(size = 30.dp * fontSizeSqrtMultiplier, Indigo, Modifier.centeredIn(36.dp * fontSizeSqrtMultiplier))
     }
-    ChatInfoImage(cInfo, size = imageSize * fontSizeSqrtMultiplier, iconColor, modifier = Modifier.centeredIn(imageBox * fontSizeSqrtMultiplier))
-    Column(
-      Modifier.padding(start = 8.dp),
-      horizontalAlignment = Alignment.CenterHorizontally
-    ) {
+    ChatInfoImage(
+      cInfo,
+      size = imageSize * fontSizeSqrtMultiplier,
+      iconColor = iconColor,
+      previewOnClick = previewOnClick,
+      previewTitle = cInfo.displayName,
+      modifier = Modifier.centeredIn(imageBox * fontSizeSqrtMultiplier)
+    )
       Row(verticalAlignment = Alignment.CenterVertically) {
         if ((cInfo as? ChatInfo.Direct)?.contact?.verified == true) {
           ContactVerifiedShield()
@@ -2566,7 +2575,14 @@ val terminal = LocalTerminalLayout.current
           .padding(top = DEFAULT_PADDING)
           .background(MaterialTheme.appColors.receivedMessage)
       ) {
-        ChatInfoImage(chatInfo, size = alertProfileImageSize, iconColor = MaterialTheme.colors.secondaryVariant.mixWith(MaterialTheme.colors.onBackground, 0.97f), modifier = Modifier.padding(bottom = DEFAULT_PADDING_HALF))
+       ChatInfoImage(
+  chatInfo,
+  size = alertProfileImageSize,
+  iconColor = MaterialTheme.colors.secondaryVariant.mixWith(MaterialTheme.colors.onBackground, 0.97f),
+  modifier = Modifier.padding(bottom = DEFAULT_PADDING_HALF),
+  previewOnClick = true,
+  previewTitle = chatInfo.displayName
+)
         val bannerBadge = chatInfo.nameBadge
         val uriHandler = LocalUriHandler.current
         Text(
