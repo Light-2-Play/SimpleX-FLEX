@@ -30,89 +30,288 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Base64
 import kotlin.math.min
+
+const val MAX_GIF_AVATAR_BYTES: Int = 4 * 1024 * 1024 // 4 MB
 
 expect fun argbPixelsToImageBitmap(pixels: IntArray, width: Int, height: Int): ImageBitmap
 expect fun readBytesFromUri(uri: URI): ByteArray?
 
-private const val GIF_DATA_URI_PREFIX = "data:image/gif;base64,"
+@Composable
+expect fun AnimatedGifFileImage(
+  file: File,
+  fallbackBase64: String,
+  contentDescription: String?,
+  contentScale: ContentScale,
+  modifier: Modifier = Modifier
+)
+
+@Composable
+expect fun AnimatedGifBase64Image(
+  base64ImageString: String,
+  contentDescription: String?,
+  contentScale: ContentScale,
+  modifier: Modifier = Modifier
+)
 
 fun isGifBase64(image: String?): Boolean {
   if (image == null) return false
   return image.startsWith("data:image/gif", ignoreCase = true)
 }
 
-/**
- * Если выбранный файл — GIF, сжимает его (квадрат 1:1 + дельта-кадры + адаптивная палитра)
- * под лимит SimpleX Data URI (по умолчанию 12500 символов).
- * Для обычных фото возвращает null, чтобы сработал стандартный resizeImageToStrSize.
- */
-suspend fun tryEncodeGifAvatarFromUri(
-  uri: URI?,
-  maxDataSize: Int = 12500
-): String? = withContext(Dispatchers.Default) {
-  if (uri == null) return@withContext null
-  val bytes = withContext(Dispatchers.IO) { readBytesFromUri(uri) } ?: return@withContext null
-  if (!ImageFileType.GIF.matches(bytes)) return@withContext null
-  encodeGifAvatarBytes(bytes, maxDataSize)
+fun avatarKey(imageBase64: String): String {
+  val digest = MessageDigest.getInstance("SHA-256")
+    .digest(imageBase64.toByteArray(Charsets.UTF_8))
+  val sb = StringBuilder(24)
+  for (i in 0 until 12) {
+    val b = digest[i].toInt() and 0xFF
+    sb.append("0123456789abcdef"[b ushr 4])
+    sb.append("0123456789abcdef"[b and 0x0F])
+  }
+  return sb.toString()
 }
 
-fun encodeGifAvatarBytes(
-  gifBytes: ByteArray,
-  maxDataSize: Int = 12500
-): String? {
-  val decoded = Gif89aCodec.decode(gifBytes, maxFrames = 64)
-  if (decoded.isEmpty()) return null
-  val first = decoded.first()
+data class PreparedAvatar(
+  val staticImage: String,
+  val gifFile: File? = null,
+  val gifKey: String? = null,
+  val gifTooLargeFallback: Boolean = false
+)
 
-  // Если исходный GIF уже квадратный и помещается в лимит — сохраняем без потерь
-  if (first.width == first.height && first.width <= 160) {
-    val direct = GIF_DATA_URI_PREFIX + Base64.getEncoder().encodeToString(gifBytes)
-    if (direct.length <= maxDataSize) {
-      return direct
+// =====================================================================
+// МЕНЕДЖЕР ЛОКАЛЬНЫХ И ПРИНЯТЫХ ПО XFTP 1:1 GIF-АВАТАРОК (ДО 4 МБ)
+// =====================================================================
+object HdGifAvatarManager {
+  private val filesByKey = mutableStateMapOf<String, File>()
+  private val missingKeys = mutableSetOf<String>()
+  private val contactKeyMap = mutableMapOf<Long, String>()
+
+  private fun dir(): File = File(getAppFilePath("gif_avatars")).apply {
+    if (!exists()) mkdirs()
+  }
+
+  private fun contactMapFile(): File = File(dir(), "contacts_map.txt")
+
+  init {
+    loadContactMap()
+  }
+
+  private fun loadContactMap() {
+    try {
+      val f = contactMapFile()
+      if (!f.exists()) return
+      f.readLines().forEach { line ->
+        val parts = line.split("=")
+        if (parts.size == 2) {
+          val cid = parts[0].toLongOrNull()
+          val key = parts[1].trim()
+          if (cid != null && key.isNotEmpty()) {
+            contactKeyMap[cid] = key
+          }
+        }
+      }
+    } catch (_: Exception) {
     }
   }
 
-  // Ступенчатый подбор разрешения, числа кадров и палитры под лимит SMP
+  private fun persistContactMap() {
+    try {
+      val content = contactKeyMap.entries.joinToString("\n") { "${it.key}=${it.value}" }
+      contactMapFile().writeText(content)
+    } catch (_: Exception) {
+    }
+  }
+
+  fun targetFileForKey(key: String): File = File(dir(), "$key.gif")
+
+  fun registerGifAvatar(key: String, file: File, contactId: Long? = null) {
+    if (!file.exists() || file.length() <= 64L) return
+    val dest = targetFileForKey(key)
+    if (file.absolutePath != dest.absolutePath) {
+      file.copyTo(dest, overwrite = true)
+    }
+    synchronized(missingKeys) { missingKeys.remove(key) }
+    filesByKey[key] = dest
+    if (contactId != null) {
+      val prevKey = contactKeyMap.put(contactId, key)
+      if (prevKey != null && prevKey != key) {
+        removeByKey(prevKey)
+      }
+      persistContactMap()
+    }
+  }
+
+  fun removeContactGifAvatar(contactId: Long) {
+    val key = contactKeyMap.remove(contactId)
+    if (key != null) {
+      removeByKey(key)
+      persistContactMap()
+    }
+  }
+
+  fun removeByKey(key: String) {
+    filesByKey.remove(key)
+    synchronized(missingKeys) { missingKeys.add(key) }
+    try {
+      val f = targetFileForKey(key)
+      if (f.exists()) f.delete()
+    } catch (_: Exception) {
+    }
+  }
+
+  fun getGifFileSync(imageBase64: String?): File? {
+    if (imageBase64.isNullOrEmpty()) return null
+    val key = avatarKey(imageBase64)
+    filesByKey[key]?.let { if (it.exists() && it.length() > 64L) return it }
+    synchronized(missingKeys) {
+      if (key in missingKeys) return null
+    }
+    val diskFile = targetFileForKey(key)
+    return if (diskFile.exists() && diskFile.length() > 64L) {
+      filesByKey[key] = diskFile
+      diskFile
+    } else {
+      synchronized(missingKeys) { missingKeys.add(key) }
+      null
+    }
+  }
+
+  @Composable
+  fun rememberGifFile(imageBase64: String?): File? {
+    if (imageBase64.isNullOrEmpty()) return null
+    val key = remember(imageBase64) { avatarKey(imageBase64) }
+    // Чтение mutableStateMapOf подписывает UI на появление/удаление GIF
+    val liveFile = filesByKey[key]
+    if (liveFile != null && liveFile.exists() && liveFile.length() > 64L) {
+      return liveFile
+    }
+    LaunchedEffect(key) {
+      val alreadyMissing = synchronized(missingKeys) { key in missingKeys }
+      if (!alreadyMissing) {
+        val diskFile = withContext(Dispatchers.IO) {
+          val f = targetFileForKey(key)
+          if (f.exists() && f.length() > 64L) f else null
+        }
+        if (diskFile != null) {
+          filesByKey[key] = diskFile
+        } else {
+          synchronized(missingKeys) { missingKeys.add(key) }
+        }
+      }
+    }
+    return null
+  }
+}
+
+/**
+ * Обрабатывает выбранный файл:
+ * - Если это GIF -> обрезает/масштабирует в квадрат 1:1 до 4 МБ, сохраняет в HdGifAvatarManager
+ *   и генерирует 1:1 статичный фолбэк (<= 12.5 КБ) для стандартного поля Profile.image.
+ * - Если обычное фото -> сжимает как обычно в 1:1.
+ */
+suspend fun prepareAvatarFromUri(
+  uri: URI?,
+  fallbackBitmap: ImageBitmap,
+  maxStaticDataSize: Int = 12500,
+  maxGifBytes: Int = MAX_GIF_AVATAR_BYTES
+): PreparedAvatar = withContext(Dispatchers.Default) {
+  val rawBytes = if (uri != null) withContext(Dispatchers.IO) { readBytesFromUri(uri) } else null
+  if (rawBytes != null && ImageFileType.GIF.matches(rawBytes)) {
+    val processed = processGifToSquare1x1(rawBytes, maxGifBytes)
+    if (processed != null) {
+      val (squareGifBytes, firstFrameBitmap) = processed
+      val staticStr = resizeImageToStrSize(cropToSquare(firstFrameBitmap), maxDataSize = maxStaticDataSize.toLong())
+      val key = avatarKey(staticStr)
+      val outFile = HdGifAvatarManager.targetFileForKey(key)
+      withContext(Dispatchers.IO) {
+        outFile.writeBytes(squareGifBytes)
+      }
+      HdGifAvatarManager.registerGifAvatar(key, outFile)
+      return@withContext PreparedAvatar(
+        staticImage = staticStr,
+        gifFile = outFile,
+        gifKey = key
+      )
+    } else {
+      val staticStr = resizeImageToStrSize(cropToSquare(fallbackBitmap), maxDataSize = maxStaticDataSize.toLong())
+      return@withContext PreparedAvatar(
+        staticImage = staticStr,
+        gifTooLargeFallback = true
+      )
+    }
+  }
+
+  val staticStr = resizeImageToStrSize(cropToSquare(fallbackBitmap), maxDataSize = maxStaticDataSize.toLong())
+  PreparedAvatar(staticImage = staticStr)
+}
+
+/**
+ * Гарантирует соотношение сторон 1:1 и размер <= maxGifBytes (по умолчанию 4 МБ).
+ * Если исходный GIF уже квадратный (<= 512px) и <= 4 МБ — сохраняется 1-в-1 без потерь качества.
+ */
+private fun processGifToSquare1x1(
+  gifBytes: ByteArray,
+  maxGifBytes: Int
+): Pair<ByteArray, ImageBitmap>? {
+  val headerSize = Gif89aCodec.readDimensions(gifBytes) ?: return null
+  val (origW, origH) = headerSize
+
+  // Быстрый путь: исходник уже 1:1, адекватного разрешения и помещается в 4 МБ
+  if (origW == origH && origW in 1..512 && gifBytes.size <= maxGifBytes) {
+    val firstFrameOnly = Gif89aCodec.decode(gifBytes, maxFrames = 1, maxSide = 320).firstOrNull()
+    if (firstFrameOnly != null) {
+      val firstBmp = argbPixelsToImageBitmap(firstFrameOnly.pixels, firstFrameOnly.width, firstFrameOnly.height)
+      return gifBytes to firstBmp
+    }
+  }
+
+  // Прямоугольный GIF или > 4 МБ: декодируем с защитным даунскейлом, кропаем центр 1:1 и перекодируем
+  val decoded = Gif89aCodec.decode(gifBytes, maxFrames = 75, maxSide = 320)
+  if (decoded.isEmpty()) return null
+
+  val firstRaw = decoded.first()
+  val firstSquarePixels = scaleCenterCropSquare(firstRaw.pixels, firstRaw.width, firstRaw.height, min(firstRaw.width, firstRaw.height).coerceIn(64, 320))
+  val firstSide = min(firstRaw.width, firstRaw.height).coerceIn(64, 320)
+  val firstBmp = argbPixelsToImageBitmap(firstSquarePixels, firstSide, firstSide)
+
   data class Preset(val size: Int, val maxFrames: Int, val colors: Int)
   val presets = listOf(
-    Preset(80, 14, 32),
-    Preset(72, 12, 32),
-    Preset(64, 12, 32),
-    Preset(64, 10, 16),
-    Preset(56, 10, 16),
-    Preset(48, 8, 16),
-    Preset(44, 8, 16),
-    Preset(40, 6, 16),
-    Preset(36, 6, 8),
-    Preset(32, 5, 8)
+    Preset(320, 75, 128),
+    Preset(256, 60, 128),
+    Preset(224, 50, 64),
+    Preset(192, 45, 64),
+    Preset(160, 36, 64),
+    Preset(128, 30, 32),
+    Preset(96, 24, 32)
   )
 
   for (preset in presets) {
+    val targetSide = preset.size.coerceAtMost(min(firstRaw.width, firstRaw.height).coerceAtLeast(64))
     val sampled = sampleFramesPreservingDuration(decoded, preset.maxFrames)
     val scaledFrames = sampled.map { frame ->
-      scaleCenterCropSquare(frame.pixels, frame.width, frame.height, preset.size)
+      scaleCenterCropSquare(frame.pixels, frame.width, frame.height, targetSide)
     }
     val delays = sampled.map { it.delayMs }
-    val encodedBytes = Gif89aCodec.encode(
+    val encoded = Gif89aCodec.encode(
       frames = scaledFrames,
       delaysMs = delays,
-      width = preset.size,
-      height = preset.size,
+      width = targetSide,
+      height = targetSide,
       maxColors = preset.colors
     )
-    val dataUri = GIF_DATA_URI_PREFIX + Base64.getEncoder().encodeToString(encodedBytes)
-    if (dataUri.length <= maxDataSize) {
-      return dataUri
+    if (encoded.size <= maxGifBytes) {
+      return encoded to firstBmp
     }
   }
   return null
 }
 
 // =====================================================================
-// КЕШ И COMPOSE-РЕНДЕР АНИМИРОВАННЫХ GIF-АВАТАРОК
+// FALLBACK COMPOSE-ПЛЕЕР (ДЛЯ DESKTOP И ANDROID API < 28)
 // =====================================================================
 data class DecodedGifFrame(
   val bitmap: ImageBitmap,
@@ -120,7 +319,7 @@ data class DecodedGifFrame(
 )
 
 private object GifAvatarFrameCache {
-  private const val MAX_ENTRIES = 48
+  private const val MAX_ENTRIES = 24
   private val lock = Any()
   private val cache = object : LinkedHashMap<String, List<DecodedGifFrame>>(MAX_ENTRIES, 0.75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<DecodedGifFrame>>?): Boolean =
@@ -128,52 +327,33 @@ private object GifAvatarFrameCache {
   }
 
   fun get(key: String): List<DecodedGifFrame>? = synchronized(lock) { cache[key] }
-
-  fun put(key: String, frames: List<DecodedGifFrame>) = synchronized(lock) {
-    cache[key] = frames
-  }
-}
-
-private fun decodeGifBase64ToFrames(base64ImageString: String): List<DecodedGifFrame> {
-  val cacheKey = "${base64ImageString.length}:${base64ImageString.hashCode()}"
-  GifAvatarFrameCache.get(cacheKey)?.let { return it }
-
-  val rawBase64 = base64ImageString.substringAfter("base64,", base64ImageString)
-    .replace("\n", "")
-    .replace("\r", "")
-  val bytes = try {
-    Base64.getDecoder().decode(rawBase64)
-  } catch (_: Exception) {
-    return emptyList()
-  }
-  val rawFrames = Gif89aCodec.decode(bytes, maxFrames = 64)
-  if (rawFrames.isEmpty()) return emptyList()
-
-  val result = rawFrames.map { frame ->
-    DecodedGifFrame(
-      bitmap = argbPixelsToImageBitmap(frame.pixels, frame.width, frame.height),
-      delayMs = frame.delayMs
-    )
-  }
-  GifAvatarFrameCache.put(cacheKey, result)
-  return result
+  fun put(key: String, frames: List<DecodedGifFrame>) = synchronized(lock) { cache[key] = frames }
 }
 
 @Composable
-fun AnimatedGifBase64Image(
-  base64ImageString: String,
+internal fun FallbackGifBytesPlayer(
+  cacheKey: String,
+  loadBytes: () -> ByteArray?,
+  fallbackBase64: String,
   contentDescription: String?,
   contentScale: ContentScale,
   modifier: Modifier = Modifier
 ) {
-  val frames by produceState<List<DecodedGifFrame>>(initialValue = emptyList(), base64ImageString) {
+  val frames by produceState<List<DecodedGifFrame>>(initialValue = emptyList(), cacheKey) {
     value = withContext(Dispatchers.Default) {
-      decodeGifBase64ToFrames(base64ImageString)
+      GifAvatarFrameCache.get(cacheKey)?.let { return@withContext it }
+      val bytes = loadBytes() ?: return@withContext emptyList()
+      val rawFrames = Gif89aCodec.decode(bytes, maxFrames = 64, maxSide = 256)
+      if (rawFrames.isEmpty()) return@withContext emptyList()
+      val decoded = rawFrames.map { f ->
+        DecodedGifFrame(argbPixelsToImageBitmap(f.pixels, f.width, f.height), f.delayMs)
+      }
+      GifAvatarFrameCache.put(cacheKey, decoded)
+      decoded
     }
   }
 
-  var frameIndex by remember(base64ImageString) { mutableIntStateOf(0) }
-
+  var frameIndex by remember(cacheKey) { mutableIntStateOf(0) }
   LaunchedEffect(frames) {
     if (frames.size <= 1) {
       frameIndex = 0
@@ -182,23 +362,22 @@ fun AnimatedGifBase64Image(
     var idx = 0
     while (true) {
       frameIndex = idx
-      val waitMs = frames[idx].delayMs.coerceIn(20, 2000).toLong()
-      delay(waitMs)
+      delay(frames[idx].delayMs.coerceIn(20, 2000).toLong())
       idx = (idx + 1) % frames.size
     }
   }
 
-  val currentBitmap = frames.getOrNull(frameIndex)?.bitmap ?: frames.firstOrNull()?.bitmap
-  if (currentBitmap != null) {
+  val current = frames.getOrNull(frameIndex)?.bitmap ?: frames.firstOrNull()?.bitmap
+  if (current != null) {
     Image(
-      bitmap = currentBitmap,
+      bitmap = current,
       contentDescription = contentDescription,
       contentScale = contentScale,
       modifier = modifier
     )
   } else {
     Base64AsyncImage(
-      base64ImageString = base64ImageString,
+      base64ImageString = fallbackBase64,
       contentDescription = contentDescription,
       contentScale = contentScale,
       modifier = modifier
@@ -215,7 +394,8 @@ fun AvatarPreviewDialog(
   title: String? = null,
   onDismiss: () -> Unit
 ) {
-  val isGif = remember(image) { isGifBase64(image) }
+  val hdGifFile = HdGifAvatarManager.rememberGifFile(image)
+  val isGif = hdGifFile != null || isGifBase64(image)
   var circularPreview by remember { mutableStateOf(true) }
 
   Dialog(
@@ -232,7 +412,6 @@ fun AvatarPreviewDialog(
           onClick = onDismiss
         )
     ) {
-      // Верхняя панель с именем, бейджем GIF и кнопкой закрытия
       Row(
         modifier = Modifier
           .fillMaxWidth()
@@ -282,7 +461,6 @@ fun AvatarPreviewDialog(
         }
       }
 
-      // Увеличенная аватарка по центру (тап по ней переключает круг / квадрат)
       val previewShape = if (circularPreview) CircleShape else RoundedCornerShape(24.dp)
       Box(
         modifier = Modifier
@@ -299,7 +477,15 @@ fun AvatarPreviewDialog(
           ),
         contentAlignment = Alignment.Center
       ) {
-        if (isGif) {
+        if (hdGifFile != null) {
+          AnimatedGifFileImage(
+            file = hdGifFile,
+            fallbackBase64 = image,
+            contentDescription = title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+          )
+        } else if (isGifBase64(image)) {
           AnimatedGifBase64Image(
             base64ImageString = image,
             contentDescription = title,
@@ -320,7 +506,7 @@ fun AvatarPreviewDialog(
 }
 
 // =====================================================================
-// ЧИСТЫЙ KOTLIN GIF89a ДЕКОДЕР + ДЕЛЬТА-КОДЕР (LZW + MEDIAN-CUT)
+// GIF89a ДЕКОДЕР + ДЕЛЬТА-КОДЕР 1:1 (LZW + MEDIAN-CUT)
 // =====================================================================
 internal class RawGifFrame(
   val pixels: IntArray,
@@ -405,7 +591,6 @@ private fun scaleCenterCropSquare(
       val b = ((c00 and 0xFF) * w00 + (c10 and 0xFF) * w10 +
         (c01 and 0xFF) * w01 + (c11 and 0xFF) * w11).toInt()
 
-      // Композитинг прозрачности на тёмный фон, чтобы не терять индекс 0 дельта-сжатия
       val af = a / 255f
       val fr = (r * af + 20f * (1f - af)).toInt().coerceIn(0, 255)
       val fg = (g * af + 24f * (1f - af)).toInt().coerceIn(0, 255)
@@ -419,7 +604,15 @@ private fun scaleCenterCropSquare(
 
 internal object Gif89aCodec {
 
-  fun decode(data: ByteArray, maxFrames: Int = 64): List<RawGifFrame> {
+  fun readDimensions(data: ByteArray): Pair<Int, Int>? {
+    if (data.size < 10) return null
+    if (data[0] != 'G'.code.toByte() || data[1] != 'I'.code.toByte() || data[2] != 'F'.code.toByte()) return null
+    val w = (data[6].toInt() and 0xFF) or ((data[7].toInt() and 0xFF) shl 8)
+    val h = (data[8].toInt() and 0xFF) or ((data[9].toInt() and 0xFF) shl 8)
+    return if (w > 0 && h > 0) w to h else null
+  }
+
+  fun decode(data: ByteArray, maxFrames: Int = 75, maxSide: Int = 320): List<RawGifFrame> {
     if (data.size < 14) return emptyList()
     if (data[0] != 'G'.code.toByte() || data[1] != 'I'.code.toByte() || data[2] != 'F'.code.toByte()) {
       return emptyList()
@@ -452,17 +645,20 @@ internal object Gif89aCodec {
 
     val lsWidth = u16()
     val lsHeight = u16()
-    if (lsWidth <= 0 || lsHeight <= 0 || lsWidth > 2048 || lsHeight > 2048) return emptyList()
+    if (lsWidth <= 0 || lsHeight <= 0 || lsWidth > 4096 || lsHeight > 4096) return emptyList()
 
     val packed = u8()
     val hasGct = (packed and 0x80) != 0
     val gctSize = 1 shl ((packed and 0x07) + 1)
-    u8() // bgColorIndex
-    u8() // pixelAspect
+    u8()
+    u8()
 
     val gct = if (hasGct) readColorTable(gctSize) else IntArray(256)
     val canvas = IntArray(lsWidth * lsHeight)
     val frames = ArrayList<RawGifFrame>()
+
+    val needsDownscale = lsWidth > maxSide || lsHeight > maxSide || lsWidth != lsHeight
+    val outSide = min(lsWidth, lsHeight).coerceAtMost(maxSide)
 
     var disposal = 0
     var hasTransparency = false
@@ -470,11 +666,11 @@ internal object Gif89aCodec {
     var delayMs = 100
 
     while (pos < data.size && frames.size < maxFrames) {
-      when (val blockId = u8()) {
-        0x3B -> break // Trailer
-        0x21 -> { // Extension
+      when (u8()) {
+        0x3B -> break
+        0x21 -> {
           val label = u8()
-          if (label == 0xF9) { // Graphic Control Extension
+          if (label == 0xF9) {
             val blockSize = u8()
             if (blockSize >= 4) {
               val gcePacked = u8()
@@ -492,7 +688,7 @@ internal object Gif89aCodec {
             skipSubBlocks()
           }
         }
-        0x2C -> { // Image Descriptor
+        0x2C -> {
           val left = u16()
           val top = u16()
           val w = u16()
@@ -552,7 +748,12 @@ internal object Gif89aCodec {
               }
             }
 
-            frames.add(RawGifFrame(canvas.copyOf(), lsWidth, lsHeight, delayMs))
+            if (needsDownscale) {
+              val sq = scaleCenterCropSquare(canvas, lsWidth, lsHeight, outSide)
+              frames.add(RawGifFrame(sq, outSide, outSide, delayMs))
+            } else {
+              frames.add(RawGifFrame(canvas.copyOf(), lsWidth, lsHeight, delayMs))
+            }
 
             when (disposal) {
               2 -> {
@@ -673,14 +874,13 @@ internal object Gif89aCodec {
     delaysMs: List<Int>,
     width: Int,
     height: Int,
-    maxColors: Int = 32
+    maxColors: Int = 128
   ): ByteArray {
     var colorBits = 2
     while ((1 shl colorBits) < maxColors && colorBits < 8) colorBits++
     val tableSize = 1 shl colorBits
     val palette = buildMedianCutPalette(frames, tableSize)
 
-    // Квантуем все кадры в индексы 1..(tableSize - 1); индекс 0 зарезервирован под дельта-прозрачность
     val lookupCache = IntArray(32768) { -1 }
     val indexedFrames = frames.map { pixels ->
       ByteArray(pixels.size) { i ->
@@ -688,7 +888,6 @@ internal object Gif89aCodec {
       }
     }
 
-    // Объединяем подряд идущие идентичные кадры, суммируя их задержку
     val mergedFrames = ArrayList<ByteArray>(indexedFrames.size)
     val mergedDelays = ArrayList<Int>(delaysMs.size)
     for (i in indexedFrames.indices) {
@@ -702,21 +901,19 @@ internal object Gif89aCodec {
       }
     }
 
-    val out = ByteArrayOutputStream(8192)
+    val out = ByteArrayOutputStream(32768)
     fun write16(v: Int) {
       out.write(v and 0xFF)
       out.write((v ushr 8) and 0xFF)
     }
 
-    // Header + Logical Screen Descriptor
     out.write("GIF89a".toByteArray(Charsets.US_ASCII))
     write16(width)
     write16(height)
-    out.write(0x80 or ((colorBits - 1) shl 4) or (colorBits - 1)) // GCT flag + size
-    out.write(0) // bg index
-    out.write(0) // aspect
+    out.write(0x80 or ((colorBits - 1) shl 4) or (colorBits - 1))
+    out.write(0)
+    out.write(0)
 
-    // Global Color Table
     for (i in 0 until tableSize) {
       val c = palette[i]
       out.write((c ushr 16) and 0xFF)
@@ -724,7 +921,6 @@ internal object Gif89aCodec {
       out.write(c and 0xFF)
     }
 
-    // NETSCAPE2.0 Infinite Loop Extension
     if (mergedFrames.size > 1) {
       out.write(0x21)
       out.write(0xFF)
@@ -732,7 +928,7 @@ internal object Gif89aCodec {
       out.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
       out.write(3)
       out.write(1)
-      write16(0) // infinite loop
+      write16(0)
       out.write(0)
     }
 
@@ -750,18 +946,13 @@ internal object Gif89aCodec {
       val useTrans: Boolean
 
       if (i == 0) {
-        left = 0
-        top = 0
-        subW = width
-        subH = height
+        left = 0; top = 0; subW = width; subH = height
         subIndices = cur
         useTrans = false
       } else {
         val prev = mergedFrames[i - 1]
-        var minX = width
-        var minY = height
-        var maxX = -1
-        var maxY = -1
+        var minX = width; var minY = height
+        var maxX = -1; var maxY = -1
         for (y in 0 until height) {
           val rowOff = y * width
           for (x in 0 until width) {
@@ -778,8 +969,7 @@ internal object Gif89aCodec {
           subIndices = byteArrayOf(0)
           useTrans = true
         } else {
-          left = minX
-          top = minY
+          left = minX; top = minY
           subW = maxX - minX + 1
           subH = maxY - minY + 1
           subIndices = ByteArray(subW * subH)
@@ -795,36 +985,33 @@ internal object Gif89aCodec {
         }
       }
 
-      // Graphic Control Extension (disposal = 1 -> keep previous canvas)
       out.write(0x21)
       out.write(0xF9)
       out.write(4)
       out.write((1 shl 2) or (if (useTrans) 1 else 0))
       write16(delayCs)
-      out.write(0) // transparent index = 0
+      out.write(0)
       out.write(0)
 
-      // Image Descriptor
       out.write(0x2C)
       write16(left)
       write16(top)
       write16(subW)
       write16(subH)
-      out.write(0) // use GCT, not interlaced
+      out.write(0)
 
       lzwEncode(subIndices, minCodeSize, out)
     }
 
-    out.write(0x3B) // Trailer
+    out.write(0x3B)
     return out.toByteArray()
   }
 
   private fun buildMedianCutPalette(frames: List<IntArray>, tableSize: Int): IntArray {
     val usable = (tableSize - 1).coerceAtLeast(1)
-    // Сэмплируем до ~4096 пикселей со всех кадров
     val totalPixels = frames.sumOf { it.size }.coerceAtLeast(1)
-    val stride = (totalPixels / 4096).coerceAtLeast(1)
-    val samples = ArrayList<Int>(4096)
+    val stride = (totalPixels / 8192).coerceAtLeast(1)
+    val samples = ArrayList<Int>(8192)
     var counter = 0
     for (frame in frames) {
       for (p in frame) {
@@ -836,7 +1023,7 @@ internal object Gif89aCodec {
     }
     if (samples.isEmpty()) return IntArray(tableSize)
 
-    var boxes = mutableListOf(samples.toIntArray())
+    val boxes = mutableListOf(samples.toIntArray())
     while (boxes.size < usable) {
       var bestIdx = -1
       var bestRange = -1
@@ -880,7 +1067,7 @@ internal object Gif89aCodec {
     }
 
     val palette = IntArray(tableSize)
-    palette[0] = 0x000000 // прозрачный индекс
+    palette[0] = 0x000000
     for (i in boxes.indices) {
       if (i + 1 >= tableSize) break
       val box = boxes[i]
