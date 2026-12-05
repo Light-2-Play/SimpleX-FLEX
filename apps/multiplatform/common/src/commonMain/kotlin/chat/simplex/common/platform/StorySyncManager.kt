@@ -13,6 +13,8 @@ object StorySyncManager {
   private const val LOADED_TAG_PREFIX = "[STORY:LOADED:"
   private const val REACT_TAG_PREFIX = "[STORY:REACT:"
   private const val PUBLIC_REACT_TAG_PREFIX = "[STORY:PUBLIC_REACT:"
+  private const val AVATAR_GIF_TAG_PREFIX = "[AVATAR_GIF:"
+  private const val AVATAR_GIF_DELETE_TAG = "[AVATAR_GIF:DELETE]"
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var observerJob: Job? = null
@@ -175,6 +177,78 @@ object StorySyncManager {
         removeStoryItemFromChat(chatModel, chat, pubItem)
       }
 
+// 4.5. ОБРАБОТКА HD GIF-АВАТАРОК КОНТАКТОВ (ДО 4 МБ ПО XFTP)
+      val avatarDeleteItems = items.filter {
+        it.content.text.startsWith(AVATAR_GIF_DELETE_TAG) && !processedServiceItemIds.contains(it.id)
+      }
+      for (delItem in avatarDeleteItems) {
+        if (!processedServiceItemIds.add(delItem.id)) continue
+        if (!delItem.chatDir.sent) {
+          HdGifAvatarManager.removeContactGifAvatar(directContact.contactId)
+        }
+        removeStoryItemFromChat(chatModel, chat, delItem)
+      }
+
+      val avatarGifItems = items.filter {
+        it.content.text.startsWith(AVATAR_GIF_TAG_PREFIX) &&
+          !it.content.text.startsWith(AVATAR_GIF_DELETE_TAG) &&
+          !importedItemIds.contains(it.id)
+      }
+      for (item in avatarGifItems) {
+        val key = item.content.text.substringAfter(AVATAR_GIF_TAG_PREFIX).substringBefore("]").trim()
+        if (key.isEmpty()) {
+          importedItemIds.add(item.id)
+          removeStoryItemFromChat(chatModel, chat, item)
+          continue
+        }
+
+        if (item.chatDir.sent) {
+          val ciFile = item.file
+          val statusName = ciFile?.fileStatus?.let { it::class.simpleName } ?: ""
+          if (statusName.contains("Done", ignoreCase = true) || ciFile?.loaded == true) {
+            importedItemIds.add(item.id)
+            removeStoryItemFromChat(chatModel, chat, item)
+          }
+          continue
+        }
+
+        val existingFile = HdGifAvatarManager.targetFileForKey(key)
+        if (existingFile.exists() && existingFile.length() > 64L) {
+          HdGifAvatarManager.registerGifAvatar(key, existingFile, contactId = directContact.contactId)
+          importedItemIds.add(item.id)
+          removeStoryItemFromChat(chatModel, chat, item)
+          continue
+        }
+
+        val ciFile = item.file ?: continue
+        val statusName = ciFile.fileStatus::class.simpleName ?: ""
+        if (!statusName.contains("Done", ignoreCase = true) && !ciFile.loaded) {
+          if (!downloadingItemIds.contains(item.id)) {
+            downloadingItemIds.add(item.id)
+            withBGApi {
+              try { chatModel.controller.receiveFile(chat.remoteHostId, user, ciFile.fileId) } catch (_: Exception) {}
+            }
+          }
+          continue
+        }
+
+        if (statusName.contains("Done", ignoreCase = true) || ciFile.loaded) {
+          val destFile = HdGifAvatarManager.targetFileForKey(key)
+          val extracted = extractDecryptedGifFile(ciFile, destFile)
+          if (extracted && destFile.exists() && destFile.length() in 65L..(MAX_GIF_AVATAR_BYTES + 65536L)) {
+            val header = try { destFile.inputStream().use { ByteArray(6).apply { it.read(this) } } } catch (_: Exception) { ByteArray(0) }
+            if (ImageFileType.GIF.matches(header)) {
+              HdGifAvatarManager.registerGifAvatar(key, destFile, contactId = directContact.contactId)
+            } else {
+              destFile.delete()
+            }
+            importedItemIds.add(item.id)
+            downloadingItemIds.remove(item.id)
+            removeStoryItemFromChat(chatModel, chat, item)
+          }
+        }
+      }
+      
       // 5. ОБРАБОТКА НОВЫХ ИСТОРИЙ
       val storyItems = items.filter { item ->
         val txt = item.content.text
@@ -268,6 +342,102 @@ object StorySyncManager {
         }
       }
     }
+  
+  private fun extractDecryptedGifFile(ciFile: CIFile, destFile: File): Boolean {
+    return try {
+      val cryptoSource = getLoadedFileSource(ciFile)
+      val rawPath = if (cryptoSource != null) {
+        getLoadedFilePath(ciFile) ?: getAppFilePath(cryptoSource.filePath)
+      } else {
+        getLoadedFilePath(ciFile)
+      } ?: return false
+
+      val srcFile = File(rawPath)
+      if (!srcFile.exists() || srcFile.length() == 0L) return false
+      if (destFile.exists()) destFile.delete()
+
+      val args = cryptoSource?.cryptoArgs
+      if (args != null) {
+        decryptCryptoFile(srcFile.absolutePath, args, destFile.absolutePath)
+      } else {
+        srcFile.copyTo(destFile, overwrite = true)
+      }
+      destFile.exists() && destFile.length() > 64L
+    } catch (e: Exception) {
+      Log.e(TAG, "extractDecryptedGifFile error: ${e.message}")
+      false
+    }
+  }
+
+  fun broadcastGifAvatar(chatModel: ChatModel, gifFile: File, avatarKey: String, staticPreviewBase64: String) {
+    if (!gifFile.exists() || gifFile.length() <= 64L || gifFile.length() > MAX_GIF_AVATAR_BYTES + 65536L) return
+    scope.launch {
+      val recipients = chatModel.chats.value.filter { chat ->
+        val ci = chat.chatInfo
+        ci is ChatInfo.Direct &&
+          ci.contact.active &&
+          ci.contact.ready &&
+          ci.contact.sndReady &&
+          !ci.contact.chatDeleted &&
+          !ci.chatDeleted &&
+          ci.sendMsgEnabled
+      }
+      val msgContent = MsgContent.MCImage(
+        text = "$AVATAR_GIF_TAG_PREFIX$avatarKey]",
+        image = staticPreviewBase64
+      )
+      recipients.forEach { chat ->
+        try {
+          val xftpFileName = "avatar_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.gif"
+          val appFile = File(getAppFilePath(xftpFileName))
+          gifFile.copyTo(appFile, overwrite = true)
+
+          val cryptoFile = if (chatModel.controller.appPrefs.privacyEncryptLocalFiles.get()) {
+            val encFile = File(getAppFilePath("enc_${appFile.name}"))
+            val args = encryptCryptoFile(appFile.absolutePath, encFile.absolutePath)
+            appFile.delete()
+            CryptoFile(encFile.name, args)
+          } else {
+            CryptoFile.plain(appFile.name)
+          }
+
+          val cInfo = chat.chatInfo
+          chatModel.controller.apiSendMessages(
+            rh = chat.remoteHostId,
+            type = cInfo.chatType,
+            id = cInfo.apiId,
+            scope = cInfo.groupChatScope(),
+            sendAsGroup = cInfo.sendAsGroup,
+            live = false,
+            ttl = null,
+            sign = false,
+            composedMessages = listOf(
+              ComposedMessage(
+                fileSource = cryptoFile,
+                quotedItemId = null,
+                msgContent = msgContent,
+                mentions = emptyMap()
+              )
+            )
+          )
+        } catch (e: Exception) {
+          Log.e(TAG, "broadcastGifAvatar error: ${e.message}")
+        }
+      }
+    }
+  }
+
+  fun broadcastGifAvatarDeletion(chatModel: ChatModel) {
+    scope.launch {
+      val recipients = chatModel.chats.value.filter { chat ->
+        val ci = chat.chatInfo
+        ci is ChatInfo.Direct && ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
+      }
+      recipients.forEach { chat ->
+        sendTechnicalMessage(chatModel, chat, AVATAR_GIF_DELETE_TAG)
+      }
+    }
+  }
   }
 
   /**
