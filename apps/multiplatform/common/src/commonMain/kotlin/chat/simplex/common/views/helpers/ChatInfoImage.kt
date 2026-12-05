@@ -47,9 +47,20 @@ import chat.simplex.res.*
 import dev.icerock.moko.resources.ImageResource
 import kotlin.math.max
 import kotlin.math.roundToInt
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 @Composable
-fun ChatInfoImage(chatInfo: ChatInfo, size: Dp, iconColor: Color = MaterialTheme.colors.secondaryVariant, shadow: Boolean = false, modifier: Modifier = Modifier) {
+fun ChatInfoImage(
+  chatInfo: ChatInfo,
+  size: Dp,
+  iconColor: Color = MaterialTheme.colors.secondaryVariant,
+  shadow: Boolean = false,
+  previewOnClick: Boolean = false,
+  previewTitle: String? = null,
+  modifier: Modifier = Modifier
+) {
   val icon =
     when (chatInfo) {
       is ChatInfo.Group -> chatInfo.groupInfo.chatIconName
@@ -58,7 +69,15 @@ fun ChatInfoImage(chatInfo: ChatInfo, size: Dp, iconColor: Color = MaterialTheme
       is ChatInfo.ContactRequest -> peerTypeIcon(chatInfo.contactRequest.profile.peerType)
       else -> MR.images.ic_account_circle_filled
     }
-  ProfileImage(size, chatInfo.image, icon, if (chatInfo is ChatInfo.Local) NoteFolderIconColor else iconColor, modifier = modifier)
+  ProfileImage(
+    size = size,
+    image = chatInfo.image,
+    icon = icon,
+    color = if (chatInfo is ChatInfo.Local) NoteFolderIconColor else iconColor,
+    previewOnClick = previewOnClick,
+    previewTitle = previewTitle ?: chatInfo.displayName,
+    modifier = modifier
+  )
 }
 
 @Composable
@@ -79,9 +98,26 @@ fun ProfileImage(
   backgroundColor: Color? = null,
   blurred: Boolean = false,
   async: Boolean = false,
+  previewOnClick: Boolean = false,
+  previewTitle: String? = null,
   modifier: Modifier = Modifier
 ) {
-  Box(modifier.size(size)) {
+  var showPreview by remember(image) { mutableStateOf(false) }
+  if (showPreview && image != null) {
+    AvatarPreviewDialog(
+      image = image,
+      title = previewTitle,
+      onDismiss = { showPreview = false }
+    )
+  }
+
+  val clickMod = if (previewOnClick && image != null) {
+    Modifier.clip(profileImageShape(image, size)).clickable { showPreview = true }
+  } else {
+    Modifier
+  }
+
+  Box(modifier.size(size).then(clickMod)) {
     if (image == null) {
       val iconToReplace = when (icon) {
         MR.images.ic_account_circle_filled -> AccountCircleFilled
@@ -107,12 +143,20 @@ fun ProfileImage(
         )
       }
     } else {
-      if (async) {
+      val shapeMod = Modifier.fillMaxSize().profileIconShape(size, blurred)
+      if (isGifBase64(image)) {
+        AnimatedGifBase64Image(
+          base64ImageString = image,
+          contentDescription = stringResource(MR.strings.image_descr_profile_image),
+          contentScale = ContentScale.Crop,
+          modifier = shapeMod
+        )
+      } else if (async) {
         Base64AsyncImage(
           base64ImageString = image,
           contentDescription = stringResource(MR.strings.image_descr_profile_image),
           contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize().profileIconShape(size, blurred)
+          modifier = shapeMod
         )
       } else {
         val imageBitmap = base64ToBitmap(image)
@@ -120,7 +164,7 @@ fun ProfileImage(
           bitmap = imageBitmap,
           contentDescription = stringResource(MR.strings.image_descr_profile_image),
           contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize().profileIconShape(size, blurred)
+          modifier = shapeMod
         )
       }
     }
