@@ -26,16 +26,17 @@ private const val MAX_IMAGE_DIMENSION = 4320
 
 actual fun base64ToBitmap(base64ImageString: String): ImageBitmap {
   val imageString = base64ImageString
-    .removePrefix("data:image/png;base64,")
-    .removePrefix("data:image/jpg;base64,")
+    .substringAfter("base64,", base64ImageString)
+    .trim()
   return try {
-    val imageBytes = Base64.decode(imageString, Base64.NO_WRAP)
+    val imageBytes = Base64.decode(imageString, Base64.DEFAULT)
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, options)
     if (options.outWidth <= 0 || options.outHeight <= 0 || options.outWidth > MAX_IMAGE_DIMENSION || options.outHeight > MAX_IMAGE_DIMENSION || options.outHeight > options.outWidth * 256) {
       return errorBitmap.asImageBitmap()
     }
-    BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size).asImageBitmap()
+    BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)?.asImageBitmap()
+      ?: errorBitmap.asImageBitmap()
   } catch (e: Exception) {
     Log.e(TAG, "base64ToBitmap error: $e")
     errorBitmap.asImageBitmap()
