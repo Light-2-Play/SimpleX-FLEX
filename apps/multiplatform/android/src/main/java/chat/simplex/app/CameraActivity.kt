@@ -7,6 +7,7 @@ package chat.simplex.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
@@ -33,6 +34,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
@@ -129,8 +131,6 @@ import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import android.content.Context
-import androidx.camera.core.MirrorMode
 
 class CameraActivity : ComponentActivity() {
 
@@ -138,7 +138,7 @@ class CameraActivity : ComponentActivity() {
         private const val CAMERA_PREFS_NAME = "flex_camera_prefs"
         private const val KEY_ASPECT_RATIO = "selected_aspect_ratio"
     }
-    
+
     private var activeRecording: Recording? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private var outputUri: Uri? = null
@@ -264,20 +264,18 @@ class CameraActivity : ComponentActivity() {
             )
         }
 
+        val cameraPrefs = remember(context) {
+            context.getSharedPreferences(CAMERA_PREFS_NAME, Context.MODE_PRIVATE)
+        }
+
         var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
         var flipSpinTarget by remember { mutableFloatStateOf(0f) }
         var isNightSightActive by remember { mutableStateOf(false) }
-    val cameraPrefs = remember(context) {
-            context.getSharedPreferences(CAMERA_PREFS_NAME, Context.MODE_PRIVATE)
-        }
         var selectedAspectRatio by remember {
             val saved = cameraPrefs.getString(KEY_ASPECT_RATIO, "4:3")
             mutableStateOf(if (saved == "1:1") "1:1" else "4:3")
         }
 
-        var currentCamera by remember { mutableStateOf<Camera?>(null) }
-        var currentImageCapture by remember { mutableStateOf<ImageCapture?>(null) }
-        var currentVideoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
         val persistentVideoCapture = remember {
             val qualitySelector = QualitySelector.from(
                 Quality.HD,
@@ -297,7 +295,6 @@ class CameraActivity : ComponentActivity() {
         var currentVideoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(persistentVideoCapture) }
         var isRecordingVideo by remember { mutableStateOf(false) }
         var isSwitchingCamera by remember { mutableStateOf(false) }
-        var isRecordingVideo by remember { mutableStateOf(false) }
 
         var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
         var maxZoomRatio by remember { mutableFloatStateOf(1.0f) }
@@ -383,68 +380,6 @@ class CameraActivity : ComponentActivity() {
             }
         }
 
-        fun stopVideoRecording() {
-            activeRecording?.stop()
-            activeRecording = null
-        }
-
-        fun cancelVideoRecording() {
-            isCancellingRecording = true
-            activeRecording?.stop()
-            activeRecording = null
-        }
-
-        fun startVideoRecording(videoCapture: VideoCapture<Recorder>) {
-            isCancellingRecording = false
-            val videoFile = File(context.cacheDir, "VID_${System.currentTimeMillis()}.mp4")
-            val outputOptions = FileOutputOptions.Builder(videoFile).build()
-
-            var pending = videoCapture.output
-                .prepareRecording(context, outputOptions)
-                .asPersistentRecording()
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                pending = pending.withAudioEnabled()
-            }
-            activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
-                when (event) {
-                    is VideoRecordEvent.Start -> {
-                        isRecordingVideo = true
-                        hapticHeavy()
-                    }
-                    is VideoRecordEvent.Status -> {
-                        val durationSec = (event.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
-                        recordingTimeSeconds = durationSec
-                        if (durationSec >= 120) {
-                            stopVideoRecording()
-                        }
-                    }
-                    is VideoRecordEvent.Finalize -> {
-                        val wasCancelled = isCancellingRecording
-                        isCancellingRecording = false
-                        isRecordingVideo = false
-                        isRecordingLocked = false
-                        lockDragOffsetY = 0f
-                        recordingTimeSeconds = 0
-                        if (!wasCancelled && !event.hasError()) {
-                            hapticSuccess()
-                            val authority = "${context.packageName}.provider"
-                            val videoUri = FileProvider.getUriForFile(context, authority, videoFile)
-
-                            val resultIntent = Intent().apply {
-                                data = videoUri
-                                putExtra("IS_VIDEO", true)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            (context as? Activity)?.setResult(Activity.RESULT_OK, resultIntent)
-                            (context as? Activity)?.finish()
-                        } else {
-                            videoFile.delete()
-                        }
-                    }
-                }
-            }
-        }
-
         @OptIn(ExperimentalCamera2Interop::class)
         fun bindCamera(previewView: PreviewView) {
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -461,7 +396,7 @@ class CameraActivity : ComponentActivity() {
                         .build()
 
                     val isNightSupported = extensionsManager.isExtensionAvailable(baseSelector, ExtensionMode.NIGHT)
-                    val isVendorNightActive = isNightSightActive && isNightSupported
+                    val isVendorNightActive = isNightSightActive && isNightSupported && !isRecordingVideo
 
                     val finalCameraSelector = if (isVendorNightActive) {
                         extensionsManager.getExtensionEnabledCameraSelector(baseSelector, ExtensionMode.NIGHT)
@@ -552,87 +487,7 @@ class CameraActivity : ComponentActivity() {
                                 it.setSurfaceProvider(previewView.surfaceProvider)
                             }
 
-                            val captureBuilder = ImageCapture.Builder()
-                                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-
-                            val camera2Capture = Camera2Interop.Extender(captureBuilder)
-
-                            if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
-                                camera2Capture.setCaptureRequestOption(
-                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                                )
-                            }
-
-                            val imageCapture = captureBuilder.build()
-                            currentImageCapture = imageCapture
-
-                            val qualitySelector = QualitySelector.from(
-                                Quality.HD,
-                                FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
-                            )
-                            val recorder = Recorder.Builder()
-                                .setQualitySelector(qualitySelector)
-                                .setExecutor(cameraExecutor)
-                                .build()
-
-                            val videoCapture = VideoCapture.withOutput(recorder)
-                            currentVideoCapture = videoCapture
-
-                            val targetRational = if (selectedAspectRatio == "1:1") {
-                                Rational(1, 1)
-                            } else {
-                                Rational(3, 4)
-                            }
-
-                            val rotation = previewView.display?.rotation
-                                ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
-                                ?: Surface.ROTATION_0
-
-                            val viewPort = ViewPort.Builder(targetRational, rotation)
-                                .setScaleType(ViewPort.FILL_CENTER)
-                                .build()
-
-                            val useCaseGroup = UseCaseGroup.Builder()
-                                .setViewPort(viewPort)
-                                .addUseCase(preview)
-                                .addUseCase(imageCapture)
-                                .addUseCase(videoCapture)
-                                .build()
-
-                            val camera = cameraProvider.bindToLifecycle(
-                                lifecycleOwner,
-                                baseSelector,
-                                useCaseGroup
-                            )
-                            configureActiveCamera(camera)
-                        }
-                    } catch (e: Exception) {
-                        Log.e("CameraActivity", "Fatal camera binding error", e)
-                    }
-                }, ContextCompat.getMainExecutor(context))
-            }, ContextCompat.getMainExecutor(context))
-        }
-
-        LaunchedEffect(lensFacing, isNightSightActive, selectedAspectRatio, cachedPreviewView) {
-            cachedPreviewView?.let { pv ->
-                bindCamera(pv)
-            }
-        }
-
-        val lensPresets = remember(minZoomRatio, maxZoomRatio, lensFacing) {
-            if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                buildList {
-                    if (minZoomRatio <= 0.85f) {
-                        add(minZoomRatio to formatZoomLabel(minZoomRatio, compactPreset = true))
-                    }
-                    add(1.0f to "1×")
-                    if (maxZoomRatio >= 2.0f) {
-                        add(2.0f to "2×")
-                    }
-                }
-            } else {
-                val imageCapture = if (!isRecordingVideo) {
+                            val imageCapture = if (!isRecordingVideo) {
                                 val captureBuilder = ImageCapture.Builder()
                                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
 
@@ -684,6 +539,94 @@ class CameraActivity : ComponentActivity() {
                     } finally {
                         isSwitchingCamera = false
                     }
+                }, ContextCompat.getMainExecutor(context))
+            }, ContextCompat.getMainExecutor(context))
+        }
+
+        fun stopVideoRecording() {
+            activeRecording?.stop()
+            activeRecording = null
+        }
+
+        fun cancelVideoRecording() {
+            isCancellingRecording = true
+            activeRecording?.stop()
+            activeRecording = null
+        }
+
+        fun startVideoRecording(videoCapture: VideoCapture<Recorder>) {
+            isCancellingRecording = false
+            val videoFile = File(context.cacheDir, "VID_${System.currentTimeMillis()}.mp4")
+            val outputOptions = FileOutputOptions.Builder(videoFile).build()
+
+            var pending = videoCapture.output
+                .prepareRecording(context, outputOptions)
+                .asPersistentRecording()
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                pending = pending.withAudioEnabled()
+            }
+
+            activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> {
+                        isRecordingVideo = true
+                        hapticHeavy()
+                    }
+                    is VideoRecordEvent.Status -> {
+                        val durationSec = (event.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
+                        recordingTimeSeconds = durationSec
+                        if (durationSec >= 120) {
+                            stopVideoRecording()
+                        }
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        val wasCancelled = isCancellingRecording
+                        isCancellingRecording = false
+                        isRecordingVideo = false
+                        isRecordingLocked = false
+                        lockDragOffsetY = 0f
+                        recordingTimeSeconds = 0
+                        if (!wasCancelled && !event.hasError()) {
+                            hapticSuccess()
+                            val authority = "${context.packageName}.provider"
+                            val videoUri = FileProvider.getUriForFile(context, authority, videoFile)
+
+                            val resultIntent = Intent().apply {
+                                data = videoUri
+                                putExtra("IS_VIDEO", true)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            (context as? Activity)?.setResult(Activity.RESULT_OK, resultIntent)
+                            (context as? Activity)?.finish()
+                        } else {
+                            videoFile.delete()
+                            if (currentImageCapture == null) {
+                                cachedPreviewView?.let { bindCamera(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        LaunchedEffect(lensFacing, isNightSightActive, selectedAspectRatio, cachedPreviewView) {
+            cachedPreviewView?.let { pv ->
+                bindCamera(pv)
+            }
+        }
+
+        val lensPresets = remember(minZoomRatio, maxZoomRatio, lensFacing) {
+            if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                buildList {
+                    if (minZoomRatio <= 0.85f) {
+                        add(minZoomRatio to formatZoomLabel(minZoomRatio, compactPreset = true))
+                    }
+                    add(1.0f to "1×")
+                    if (maxZoomRatio >= 2.0f) {
+                        add(2.0f to "2×")
+                    }
+                }
+            } else {
                 buildList {
                     if (minZoomRatio <= 0.78f) {
                         add(minZoomRatio to formatZoomLabel(minZoomRatio, compactPreset = true))
@@ -963,13 +906,13 @@ class CameraActivity : ComponentActivity() {
                         ) {
                             val maxWheelWidth = maxWidth.coerceAtMost(360.dp)
 
-                           // СЛЕВА: 4:3 и Фонарик под ним
-androidx.compose.animation.AnimatedVisibility(
-    visible = !isZoomWheelExpanded,
-    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
-    exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
-    modifier = Modifier.align(Alignment.CenterStart)
-) {
+                            // СЛЕВА: 4:3 и Фонарик под ним
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = !isZoomWheelExpanded,
+                                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
+                                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
+                                modifier = Modifier.align(Alignment.CenterStart)
+                            ) {
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1415,13 +1358,13 @@ androidx.compose.animation.AnimatedVisibility(
                                 }
                             }
 
-                           // СПРАВА: кнопка ночного режима
-androidx.compose.animation.AnimatedVisibility(
-    visible = !isZoomWheelExpanded,
-    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
-    exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
-    modifier = Modifier.align(Alignment.CenterEnd)
-) {
+                            // СПРАВА: кнопка ночного режима
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = !isZoomWheelExpanded,
+                                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
+                                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
+                                modifier = Modifier.align(Alignment.CenterEnd)
+                            ) {
                                 val nightInteraction = remember { MutableInteractionSource() }
                                 val nightTint by animateColorAsState(
                                     targetValue = if (isNightSightActive) activeGlassTint else cameraGlassTint,
@@ -1447,7 +1390,6 @@ androidx.compose.animation.AnimatedVisibility(
                                             isNightSightActive = nextNight
                                             hapticClick()
                                             cameraBackdropState.pushMotionDelta(if (nextNight) -90f else 90f)
-                                            cachedPreviewView?.let { bindCamera(it) }
                                         },
                                     shape = CircleShape,
                                     cornerRadius = 22.dp,
@@ -1483,16 +1425,16 @@ androidx.compose.animation.AnimatedVisibility(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                           // Слева: кнопка отмены заблокированной записи
-Box(
-    modifier = Modifier.size(52.dp),
-    contentAlignment = Alignment.Center
-) {
-    androidx.compose.animation.AnimatedVisibility(
-        visible = isRecordingLocked,
-        enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
-        exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
-    ) {
+                            // Слева: кнопка отмены заблокированной записи
+                            Box(
+                                modifier = Modifier.size(52.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = isRecordingLocked,
+                                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
+                                    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
+                                ) {
                                     val cancelInteraction = remember { MutableInteractionSource() }
                                     LiquidGlassSurface(
                                         modifier = Modifier
@@ -1752,7 +1694,7 @@ Box(
                                 }
                             }
 
-                           // Справа: переворот камеры (доступен и во время записи видео)
+                            // Справа: переворот камеры (доступен и во время записи видео)
                             Box(
                                 modifier = Modifier.size(52.dp),
                                 contentAlignment = Alignment.Center
@@ -1817,7 +1759,6 @@ Box(
                                         )
                                     }
                                 }
-                            }
                             }
                         }
                     }
