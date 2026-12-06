@@ -8,6 +8,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -56,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
 import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.delay
@@ -241,7 +244,6 @@ fun TemporaryContentProfileSection() {
     }
   }
 
-  // Показываем окно создания в том же окне через LiquidMenuHost (с живым размытием и искажением)
   val menuHost = LocalLiquidMenuHost.current
   if (menuHost != null) {
     DisposableEffect(showAddDialog, addAnchorInWindow, menuHost) {
@@ -446,7 +448,7 @@ private fun TemporaryStoryTile(
 }
 
 // =====================================================================
-// 3. ОКНО СОЗДАНИЯ TEMPORARY CONTENT — ПОЛНЫЙ LIQUID GLASS + ВЫПЛЫВАНИЕ ИЗ "+"
+// 3. ОКНО СОЗДАНИЯ TEMPORARY CONTENT — LIQUID GLASS + ВЫПЛЫВАЮЩИЕ МЕНЮ
 // =====================================================================
 @Composable
 private fun AddTemporaryContentOverlay(
@@ -457,15 +459,44 @@ private fun AddTemporaryContentOverlay(
   var selectedDuration by remember { mutableStateOf(TemporaryDuration.HOURS_24) }
   var selectedMediaType by remember { mutableStateOf(TemporaryMediaType.PHOTO) }
   var selectedAudience by remember { mutableStateOf(TemporaryAudience.CONTACTS) }
+  var selectedPrivateContactIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
   var allowReactions by remember { mutableStateOf(true) }
   var selectedFilePath by remember { mutableStateOf<String?>(null) }
   var caption by remember { mutableStateOf("") }
+
+  // Настройки отправки видео: Resolution (HD/FHD/QHD) и Color (HDR/SDR)
+  var selectedResolution by remember { mutableStateOf(TemporaryVideoResolution.FHD_1080) }
+  var selectedColorMode by remember { mutableStateOf(TemporaryVideoColorMode.HDR) }
+  var videoSpecs by remember { mutableStateOf<VideoSourceSpecs?>(null) }
+
+  // Выплывающие окна выбора
+  var showResolutionPopup by remember { mutableStateOf(false) }
+  var showColorModePopup by remember { mutableStateOf(false) }
+  var showPrivateContactsPopup by remember { mutableStateOf(false) }
 
   var isUploading by remember { mutableStateOf(false) }
   var uploadProgress by remember { mutableStateOf(0) }
   var uploadStatus by remember { mutableStateOf("") }
   var isClosing by remember { mutableStateOf(false) }
   val coroutineScope = rememberCoroutineScope()
+
+  // Список активных контактов для Private Share
+  val availableContacts = remember(chatModel.chats.value) {
+    chatModel.chats.value
+      .mapNotNull { (it.chatInfo as? ChatInfo.Direct)?.contact }
+      .filter { it.active && it.ready && it.sndReady && !it.chatDeleted }
+      .distinctBy { it.contactId }
+      .sortedBy { it.displayName.lowercase() }
+  }
+
+  LaunchedEffect(selectedFilePath, selectedMediaType) {
+    val path = selectedFilePath
+    videoSpecs = if (selectedMediaType == TemporaryMediaType.VIDEO && path != null) {
+      inspectVideoSpecs(File(path))
+    } else {
+      null
+    }
+  }
 
   val backdropState = LocalChatBackdrop.current
   val hasLiveBackdrop = backdropState != null
@@ -474,11 +505,16 @@ private fun AddTemporaryContentOverlay(
   val isLight = MaterialTheme.colors.isLight
   val dialogShape = RoundedCornerShape(32.dp)
 
-  // Прозрачное жидкое стекло с живым размытием и преломлением экрана позади
   val dialogTint = if (isLight) {
     lerp(Color(0xFFF3FAFF), primary, 0.11f).copy(alpha = if (hasLiveBackdrop) 0.28f else 0.94f)
   } else {
     lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.34f else 0.95f)
+  }
+
+  val popupTint = if (isLight) {
+    lerp(Color(0xFFF5FAFF), primary, 0.08f).copy(alpha = if (hasLiveBackdrop) 0.72f else 0.96f)
+  } else {
+    lerp(Color(0xFF0C1620), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.76f else 0.96f)
   }
 
   val cardSheenBrush = remember(isLight, primary) {
@@ -557,7 +593,14 @@ private fun AddTemporaryContentOverlay(
   }
 
   if (appPlatform.isAndroid) {
-    BackHandler(onBack = requestDismiss)
+    BackHandler {
+      when {
+        showResolutionPopup -> showResolutionPopup = false
+        showColorModePopup -> showColorModePopup = false
+        showPrivateContactsPopup -> showPrivateContactsPopup = false
+        else -> requestDismiss()
+      }
+    }
   }
 
   val dialogScrollRipple = remember(backdropState) {
@@ -653,7 +696,7 @@ private fun AddTemporaryContentOverlay(
             .verticalScroll(rememberScrollState())
             .padding(20.dp)
         ) {
-          // Заголовок с жидкой иконкой и кнопкой закрытия
+          // Заголовок
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -723,7 +766,7 @@ private fun AddTemporaryContentOverlay(
 
           Spacer(Modifier.height(16.dp))
 
-          // Стеклянный сегментный переключатель Photo / Video
+          // Переключатель Photo / Video
           Row(
             modifier = Modifier
               .fillMaxWidth()
@@ -764,6 +807,7 @@ private fun AddTemporaryContentOverlay(
                     backdropState?.pushMotionDelta(65f)
                     selectedMediaType = type
                     selectedFilePath = null
+                    videoSpecs = null
                   }
               ) {
                 Row(
@@ -795,7 +839,7 @@ private fun AddTemporaryContentOverlay(
 
           Spacer(Modifier.height(12.dp))
 
-          // Стеклянная карточка выбора медиа (с превью-миниатюрой, если файл выбран)
+          // Карточка выбора медиа
           val pickerInteraction = remember { MutableInteractionSource() }
           val pickerShape = RoundedCornerShape(22.dp)
           Box(
@@ -855,7 +899,7 @@ private fun AddTemporaryContentOverlay(
               }
               Text(
                 text = if (selectedFilePath != null) {
-                  val kb = try { File(selectedFilePath!!).length() / 1024 } catch (e: Exception) { 0 }
+                  val kb = try { File(selectedFilePath!!).length() / 1024 } catch (_: Exception) { 0 }
                   "Media selected ($kb KB)"
                 } else {
                   "Tap to choose ${if (selectedMediaType == TemporaryMediaType.PHOTO) "Photo" else "Video"}"
@@ -867,9 +911,77 @@ private fun AddTemporaryContentOverlay(
             }
           }
 
+          // НАСТРОЙКИ ВИДЕО: выплывающие меню Resolution (HD/FHD/QHD) и Color (SDR/HDR)
+          AnimatedVisibility(
+            visible = selectedMediaType == TemporaryMediaType.VIDEO,
+            enter = fadeIn(tween(180)) + expandVertically(),
+            exit = fadeOut(tween(140)) + shrinkVertically()
+          ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+              Spacer(Modifier.height(14.dp))
+              Text(
+                text = "VIDEO QUALITY",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+                color = primary
+              )
+              Spacer(Modifier.height(8.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                LiquidDropdownTriggerButton(
+                  label = "Resolution",
+                  valueText = "${selectedResolution.label} (${selectedResolution.shortSidePx}p)",
+                  enabled = !isUploading,
+                  glassBg = glassTrackBg,
+                  borderBrush = pillBorderBrush,
+                  modifier = Modifier.weight(1.25f),
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    showResolutionPopup = true
+                  }
+                )
+                LiquidDropdownTriggerButton(
+                  label = "Color",
+                  valueText = selectedColorMode.label,
+                  enabled = !isUploading,
+                  glassBg = glassTrackBg,
+                  borderBrush = pillBorderBrush,
+                  modifier = Modifier.weight(0.95f),
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    showColorModePopup = true
+                  }
+                )
+              }
+
+              videoSpecs?.let { specs ->
+                Spacer(Modifier.height(6.dp))
+                val resAction = if (specs.shortSidePx > selectedResolution.shortSidePx) {
+                  "downscale to ${selectedResolution.shortSidePx}p"
+                } else {
+                  "keep ${specs.shortSidePx}p"
+                }
+                val colorAction = when {
+                  specs.isHdr && selectedColorMode == TemporaryVideoColorMode.HDR -> "keep HDR metadata"
+                  specs.isHdr && selectedColorMode == TemporaryVideoColorMode.SDR -> "convert HDR → SDR"
+                  else -> "SDR source"
+                }
+                Text(
+                  text = "Source: ${specs.shortSidePx}p ${if (specs.isHdr) "HDR" else "SDR"} • $resAction, $colorAction",
+                  fontSize = 11.5.sp,
+                  color = MaterialTheme.colors.onSurface.copy(alpha = 0.68f),
+                  modifier = Modifier.padding(horizontal = 4.dp)
+                )
+              }
+            }
+          }
+
           Spacer(Modifier.height(16.dp))
 
-          // SHARE WITH
+          // SHARE WITH (Verified / Contacts / Private Share)
           Text(
             text = "SHARE WITH",
             fontSize = 11.sp,
@@ -894,7 +1006,79 @@ private fun AddTemporaryContentOverlay(
                   RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
                   backdropState?.pushMotionDelta(45f)
                   selectedAudience = aud
+                  if (aud == TemporaryAudience.PRIVATE_SHARE) {
+                    showPrivateContactsPopup = true
+                  }
                 }
+              )
+            }
+          }
+
+          AnimatedVisibility(
+            visible = selectedAudience == TemporaryAudience.PRIVATE_SHARE,
+            enter = fadeIn(tween(160)) + expandVertically(),
+            exit = fadeOut(tween(130)) + shrinkVertically()
+          ) {
+            val selectedNames = remember(availableContacts, selectedPrivateContactIds) {
+              availableContacts
+                .filter { it.contactId in selectedPrivateContactIds }
+                .map { it.displayName }
+            }
+            val editRecipientsInteraction = remember { MutableInteractionSource() }
+            val recipientsShape = RoundedCornerShape(16.dp)
+
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp)
+                .expressivePress(editRecipientsInteraction, targetScale = 0.97f)
+                .clip(recipientsShape)
+                .background(
+                  if (selectedNames.isNotEmpty()) primary.copy(alpha = if (isLight) 0.14f else 0.22f)
+                  else glassTrackBg
+                )
+                .border(0.8.dp, pillBorderBrush, recipientsShape)
+                .clickable(
+                  interactionSource = editRecipientsInteraction,
+                  indication = LocalIndication.current,
+                  enabled = !isUploading
+                ) {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  showPrivateContactsPopup = true
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Icon(
+                  painter = rememberVectorPainter(Icons.Default.Lock),
+                  contentDescription = null,
+                  tint = primary,
+                  modifier = Modifier.size(16.dp)
+                )
+                Text(
+                  text = when {
+                    selectedNames.isEmpty() -> "Tap to choose contacts..."
+                    selectedNames.size <= 2 -> "Selected: ${selectedNames.joinToString(", ")}"
+                    else -> "Selected: ${selectedNames.take(2).joinToString(", ")} +${selectedNames.size - 2}"
+                  },
+                  fontSize = 12.5.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  color = if (selectedNames.isEmpty()) MaterialTheme.colors.onSurface.copy(alpha = 0.70f) else primary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+              Text(
+                text = if (selectedNames.isEmpty()) "Choose" else "Edit (${selectedNames.size})",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = primary
               )
             }
           }
@@ -974,7 +1158,7 @@ private fun AddTemporaryContentOverlay(
 
           Spacer(Modifier.height(14.dp))
 
-          // Стеклянное поле подписи
+          // Поле подписи
           val captionShape = RoundedCornerShape(18.dp)
           TextField(
             value = caption,
@@ -1052,7 +1236,8 @@ private fun AddTemporaryContentOverlay(
                 )
               }
 
-              val canPublish = selectedFilePath != null
+              val privateTargetsValid = selectedAudience != TemporaryAudience.PRIVATE_SHARE || selectedPrivateContactIds.isNotEmpty()
+              val canPublish = selectedFilePath != null && privateTargetsValid
               Box(
                 modifier = Modifier
                   .weight(1.25f)
@@ -1081,15 +1266,22 @@ private fun AddTemporaryContentOverlay(
                       duration = selectedDuration,
                       caption = caption.trim(),
                       audience = selectedAudience,
-                      allowReactions = allowReactions
+                      allowReactions = allowReactions,
+                      targetContactIds = selectedPrivateContactIds
                     ) ?: return@clickable
+
+                    val exportOpts = TemporaryVideoExportOptions(
+                      resolution = selectedResolution,
+                      colorMode = selectedColorMode
+                    )
 
                     isUploading = true
                     coroutineScope.launch {
                       val mediaFile = File(newItem.filePath)
                       val success = StorySyncManager.publishAndBroadcastStoryWithProgress(
                         file = mediaFile,
-                        item = newItem
+                        item = newItem,
+                        videoOptions = exportOpts
                       ) { pct, status ->
                         uploadProgress = pct
                         uploadStatus = status
@@ -1124,6 +1316,465 @@ private fun AddTemporaryContentOverlay(
             }
           }
         }
+      }
+    }
+
+    // -----------------------------------------------------------------
+    // ВЫПЛЫВАЮЩЕЕ ОКНО ВЫБОРА RESOLUTION (HD / FHD / QHD)
+    // -----------------------------------------------------------------
+    LiquidFloatingSelectionPopup(
+      visible = showResolutionPopup,
+      title = "Video Resolution",
+      subtitle = "Downscales only if source video is higher",
+      popupTint = popupTint,
+      borderBrush = pillBorderBrush,
+      hasLiveBackdrop = hasLiveBackdrop,
+      onDismiss = { showResolutionPopup = false }
+    ) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TemporaryVideoResolution.values().forEach { res ->
+          val isSelected = selectedResolution == res
+          val hint = when {
+            videoSpecs == null -> "${res.shortSidePx}p max"
+            videoSpecs!!.shortSidePx > res.shortSidePx -> "Downscale ${videoSpecs!!.shortSidePx}p → ${res.shortSidePx}p"
+            else -> "Keep original (${videoSpecs!!.shortSidePx}p)"
+          }
+          LiquidPopupOptionRow(
+            title = "${res.label} (${res.shortSidePx}p)",
+            subtitle = hint,
+            selected = isSelected,
+            glassBg = glassTrackBg,
+            borderBrush = pillBorderBrush,
+            onClick = {
+              RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+              selectedResolution = res
+              showResolutionPopup = false
+            }
+          )
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------
+    // ВЫПЛЫВАЮЩЕЕ ОКНО ВЫБОРА SDR / HDR
+    // -----------------------------------------------------------------
+    LiquidFloatingSelectionPopup(
+      visible = showColorModePopup,
+      title = "Color Range",
+      subtitle = videoSpecs?.let {
+        if (it.isHdr) "Detected HDR metadata in video" else "Source video is standard SDR"
+      } ?: "Applies regardless of resolution",
+      popupTint = popupTint,
+      borderBrush = pillBorderBrush,
+      hasLiveBackdrop = hasLiveBackdrop,
+      onDismiss = { showColorModePopup = false }
+    ) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LiquidPopupOptionRow(
+          title = "HDR",
+          subtitle = "Keep HDR metadata if present (SDR stays as-is)",
+          selected = selectedColorMode == TemporaryVideoColorMode.HDR,
+          glassBg = glassTrackBg,
+          borderBrush = pillBorderBrush,
+          onClick = {
+            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+            selectedColorMode = TemporaryVideoColorMode.HDR
+            showColorModePopup = false
+          }
+        )
+        LiquidPopupOptionRow(
+          title = "SDR",
+          subtitle = "Tone-map HDR video to standard SDR if needed",
+          selected = selectedColorMode == TemporaryVideoColorMode.SDR,
+          glassBg = glassTrackBg,
+          borderBrush = pillBorderBrush,
+          onClick = {
+            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+            selectedColorMode = TemporaryVideoColorMode.SDR
+            showColorModePopup = false
+          }
+        )
+      }
+    }
+
+    // -----------------------------------------------------------------
+    // ВЫПЛЫВАЮЩЕЕ ОКНО ВЫБОРА КОНТАКТОВ ДЛЯ PRIVATE SHARE
+    // -----------------------------------------------------------------
+    LiquidFloatingSelectionPopup(
+      visible = showPrivateContactsPopup,
+      title = "Private Share",
+      subtitle = if (selectedPrivateContactIds.isEmpty()) {
+        "Choose who will receive this Temporary Content"
+      } else {
+        "${selectedPrivateContactIds.size} contact(s) selected"
+      },
+      popupTint = popupTint,
+      borderBrush = pillBorderBrush,
+      hasLiveBackdrop = hasLiveBackdrop,
+      onDismiss = { showPrivateContactsPopup = false }
+    ) {
+      Column(modifier = Modifier.fillMaxWidth()) {
+        if (availableContacts.isEmpty()) {
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(vertical = 22.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            Text(
+              text = "No active contacts available",
+              fontSize = 13.5.sp,
+              color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
+            )
+          }
+        } else {
+          LazyColumn(
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(max = 280.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            items(availableContacts, key = { it.contactId }) { contact ->
+              val isPicked = contact.contactId in selectedPrivateContactIds
+              val rowInteraction = remember { MutableInteractionSource() }
+              val rowShape = RoundedCornerShape(18.dp)
+              val initial = contact.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .expressivePress(rowInteraction, targetScale = 0.97f)
+                  .clip(rowShape)
+                  .background(
+                    if (isPicked) primary.copy(alpha = if (isLight) 0.16f else 0.28f)
+                    else glassTrackBg
+                  )
+                  .border(
+                    width = if (isPicked) 1.dp else 0.75.dp,
+                    brush = if (isPicked) Brush.linearGradient(listOf(primary, Color.White.copy(alpha = 0.5f))) else pillBorderBrush,
+                    shape = rowShape
+                  )
+                  .clickable(
+                    interactionSource = rowInteraction,
+                    indication = LocalIndication.current
+                  ) {
+                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                    selectedPrivateContactIds = if (isPicked) {
+                      selectedPrivateContactIds - contact.contactId
+                    } else {
+                      selectedPrivateContactIds + contact.contactId
+                    }
+                  }
+                  .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(primary.copy(alpha = if (isPicked) 0.85f else 0.18f)),
+                  contentAlignment = Alignment.Center
+                ) {
+                  Text(
+                    text = initial,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isPicked) MaterialTheme.colors.onPrimary else primary
+                  )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = contact.displayName,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                  if (contact.fullName.isNotBlank() && contact.fullName != contact.displayName) {
+                    Text(
+                      text = contact.fullName,
+                      fontSize = 11.5.sp,
+                      color = MaterialTheme.colors.onSurface.copy(alpha = 0.60f),
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+                }
+                Box(
+                  modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (isPicked) primary else Color.Transparent)
+                    .border(
+                      width = 1.5.dp,
+                      color = if (isPicked) primary else MaterialTheme.colors.onSurface.copy(alpha = 0.35f),
+                      shape = CircleShape
+                    ),
+                  contentAlignment = Alignment.Center
+                ) {
+                  if (isPicked) {
+                    Icon(
+                      painter = rememberVectorPainter(Icons.Default.Check),
+                      contentDescription = null,
+                      tint = MaterialTheme.colors.onPrimary,
+                      modifier = Modifier.size(15.dp)
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        val doneInteraction = remember { MutableInteractionSource() }
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .expressivePress(doneInteraction, targetScale = 0.96f)
+            .clip(CircleShape)
+            .background(primary.copy(alpha = 0.92f))
+            .clickable(
+              interactionSource = doneInteraction,
+              indication = LocalIndication.current
+            ) {
+              RichHaptics.perform(HapticPattern.CLICK)
+              showPrivateContactsPopup = false
+            }
+            .padding(vertical = 11.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          Text(
+            text = "Done",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colors.onPrimary
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun LiquidDropdownTriggerButton(
+  label: String,
+  valueText: String,
+  enabled: Boolean,
+  glassBg: Color,
+  borderBrush: Brush,
+  modifier: Modifier = Modifier,
+  onClick: () -> Unit
+) {
+  val primary = MaterialTheme.colors.primary
+  val interaction = remember { MutableInteractionSource() }
+  val shape = RoundedCornerShape(18.dp)
+
+  Row(
+    modifier = modifier
+      .expressivePress(interaction, targetScale = 0.95f)
+      .clip(shape)
+      .background(glassBg)
+      .border(0.85.dp, borderBrush, shape)
+      .clickable(
+        interactionSource = interaction,
+        indication = LocalIndication.current,
+        enabled = enabled,
+        onClick = onClick
+      )
+      .padding(horizontal = 12.dp, vertical = 9.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween
+  ) {
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        text = label,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Medium,
+        color = MaterialTheme.colors.onSurface.copy(alpha = 0.62f),
+        maxLines = 1
+      )
+      Text(
+        text = valueText,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Bold,
+        color = primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
+    Icon(
+      painter = rememberVectorPainter(Icons.Default.KeyboardArrowDown),
+      contentDescription = null,
+      tint = primary,
+      modifier = Modifier.size(18.dp)
+    )
+  }
+}
+
+@Composable
+private fun BoxScope.LiquidFloatingSelectionPopup(
+  visible: Boolean,
+  title: String,
+  subtitle: String,
+  popupTint: Color,
+  borderBrush: Brush,
+  hasLiveBackdrop: Boolean,
+  onDismiss: () -> Unit,
+  content: @Composable () -> Unit
+) {
+  AnimatedVisibility(
+    visible = visible,
+    enter = fadeIn(tween(180)) + scaleIn(
+      initialScale = 0.88f,
+      animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f)
+    ),
+    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.90f, animationSpec = tween(140)),
+    modifier = Modifier.fillMaxSize()
+  ) {
+    val popupShape = RoundedCornerShape(28.dp)
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.36f))
+        .clickable(
+          interactionSource = remember { MutableInteractionSource() },
+          indication = null,
+          onClick = onDismiss
+        ),
+      contentAlignment = Alignment.Center
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 28.dp)
+          .shadow(elevation = 20.dp, shape = popupShape, clip = false)
+          .clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = {}
+          )
+      ) {
+        LiquidGlassSurface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = popupShape,
+          cornerRadius = 28.dp,
+          blurRadius = 10.dp,
+          tintColor = popupTint,
+          useBackdrop = hasLiveBackdrop
+        ) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(0.9.dp, borderBrush, popupShape)
+              .padding(18.dp)
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = title,
+                  fontSize = 16.5.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colors.onSurface
+                )
+                Text(
+                  text = subtitle,
+                  fontSize = 11.5.sp,
+                  color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
+                )
+              }
+              IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(32.dp)
+              ) {
+                Icon(
+                  painter = rememberVectorPainter(Icons.Default.Close),
+                  contentDescription = "Close",
+                  tint = MaterialTheme.colors.onSurface.copy(alpha = 0.75f),
+                  modifier = Modifier.size(17.dp)
+                )
+              }
+            }
+            Spacer(Modifier.height(14.dp))
+            content()
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun LiquidPopupOptionRow(
+  title: String,
+  subtitle: String,
+  selected: Boolean,
+  glassBg: Color,
+  borderBrush: Brush,
+  onClick: () -> Unit
+) {
+  val primary = MaterialTheme.colors.primary
+  val isLight = MaterialTheme.colors.isLight
+  val interaction = remember { MutableInteractionSource() }
+  val shape = RoundedCornerShape(18.dp)
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .expressivePress(interaction, targetScale = 0.96f)
+      .clip(shape)
+      .background(
+        if (selected) primary.copy(alpha = if (isLight) 0.16f else 0.28f)
+        else glassBg
+      )
+      .border(
+        width = if (selected) 1.dp else 0.75.dp,
+        brush = if (selected) Brush.linearGradient(listOf(primary, Color.White.copy(alpha = 0.45f))) else borderBrush,
+        shape = shape
+      )
+      .clickable(
+        interactionSource = interaction,
+        indication = LocalIndication.current,
+        onClick = onClick
+      )
+      .padding(horizontal = 14.dp, vertical = 11.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween
+  ) {
+    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+      Text(
+        text = title,
+        fontSize = 14.5.sp,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+        color = if (selected) primary else MaterialTheme.colors.onSurface
+      )
+      Text(
+        text = subtitle,
+        fontSize = 11.5.sp,
+        color = MaterialTheme.colors.onSurface.copy(alpha = 0.64f)
+      )
+    }
+    if (selected) {
+      Box(
+        modifier = Modifier
+          .size(24.dp)
+          .clip(CircleShape)
+          .background(primary),
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          painter = rememberVectorPainter(Icons.Default.Check),
+          contentDescription = null,
+          tint = MaterialTheme.colors.onPrimary,
+          modifier = Modifier.size(15.dp)
+        )
       }
     }
   }
@@ -1170,13 +1821,13 @@ private fun LiquidChoiceChip(
   ) {
     Text(
       text = text,
-      fontSize = 11.5.sp,
+      fontSize = 11.sp,
       fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
       color = textColor,
       textAlign = TextAlign.Center,
       maxLines = 1,
       overflow = TextOverflow.Ellipsis,
-      modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp)
+      modifier = Modifier.padding(vertical = 8.dp, horizontal = 5.dp)
     )
   }
 }
@@ -1247,7 +1898,7 @@ fun TemporaryContentStoryViewer(
           }
       ) {
         val mediaFile = remember(currentItem.filePath) { File(currentItem.filePath) }
-        val isFileReady = mediaFile.exists() && mediaFile.length() > 1000L
+        val isFileReady = mediaFile.exists() && mediaFile.length() > 512L
 
         Box(Modifier.fillMaxSize().captureChatBackdrop(storyBackdropState)) {
           if (currentItem.mediaType == TemporaryMediaType.VIDEO) {
@@ -1676,7 +2327,6 @@ fun AllStoriesFeedView(close: () -> Unit) {
   val feedBackdropState = rememberChatBackdropState()
 
   Box(Modifier.fillMaxSize()) {
-    // Захватываем весь экран ленты, чтобы окно создания мгновенно размывало и искажало его
     Box(
       Modifier
         .fillMaxSize()
