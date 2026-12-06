@@ -193,7 +193,7 @@ fun CIFileView(
     }
   }
 
- val isMusicFile = !smallView && file != null && InAppMusicPlayer.isAudioMusicFile(file.fileName)
+  val isMusicFile = !smallView && file != null && InAppMusicPlayer.isAudioMusicFile(file.fileName)
   val isHtmlFile = !smallView && file != null && HtmlGameManager.isHtmlExtension(file.fileName)
   val isZipFile = !smallView && file != null && HtmlGameManager.isZipExtension(file.fileName)
   var preparedZipGame by remember(file?.fileId, file?.fileName) { mutableStateOf<PreparedHtmlGame?>(null) }
@@ -265,6 +265,7 @@ fun CIFileView(
     )
     return
   }
+
   Row(
     Modifier
       .combinedClickable(
@@ -275,7 +276,6 @@ fun CIFileView(
         when {
           smallView -> Modifier
           terminal -> Modifier.padding(top = terminalTop, start = 6.sp.toDp(), end = 12.sp.toDp()).messageCard()
-          // Заменили BUBBLE_TEXT_INSET на 10.dp
           else -> Modifier.padding(top = 4.sp.toDp(), start = 6.sp.toDp(), end = 12.sp.toDp()).paddingFromBaseline(bottom = 10.dp)
         }
       ),
@@ -492,87 +492,7 @@ private fun CIMusicTrackView(
       )
     }
   }
- }
 
-@Composable
-private fun CIHtmlGameFileView(
-  file: CIFile,
-  preloadedGame: PreparedHtmlGame?,
-  meta: CIMeta,
-  chatTTL: Int?,
-  showViaProxy: Boolean,
-  showTimestamp: Boolean,
-  showMenu: MutableState<Boolean>,
-  terminal: Boolean,
-  terminalTop: Dp,
-  onDownload: () -> Unit,
-  onFileOptionsClick: () -> Unit
-) {
-  val secondaryColor = MaterialTheme.colors.secondary
-  val encrypted = file.fileSource?.cryptoArgs != null
-  val showStatus = shownStatus(true, meta, showTimestamp)
-  val metaReserve = buildAnnotatedString {
-    withStyle(reserveTimestampStyle) {
-      append(
-        reserveSpaceForMeta(
-          meta, chatTTL, encrypted,
-          secondaryColor = secondaryColor,
-          showStatus = showStatus,
-          showViaProxy = showViaProxy,
-          showTimestamp = showTimestamp,
-          signedFileVerified = file.loaded
-        )
-      )
-    }
-  }
-
-  Column(
-    modifier = Modifier
-      .combinedClickable(
-        onClick = {},
-        onLongClick = { showMenu.value = true }
-      )
-      .then(
-        if (terminal) {
-          Modifier.padding(top = terminalTop, start = 6.dp, end = 10.dp).messageCard()
-        } else {
-          Modifier.padding(top = 6.dp, bottom = 8.dp, start = 6.dp, end = 10.dp)
-        }
-      ),
-    verticalArrangement = Arrangement.spacedBy(4.dp)
-  ) {
-    HtmlGameChatBubbleCard(
-      ciFile = file,
-      onDownloadFile = onDownload,
-      preloadedGame = preloadedGame
-    )
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 4.dp)
-        .combinedClickable(
-          onClick = onFileOptionsClick,
-          onLongClick = { showMenu.value = true }
-        ),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-      Text(
-        buildAnnotatedString {
-          append(file.fileName)
-          append(" • ")
-          append(formatBytes(file.fileSize))
-          append(metaReserve)
-        },
-        color = secondaryColor,
-        fontSize = 12.sp,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
-    }
-  }
-}
-  
   val title = trackMeta?.title ?: InAppMusicPlayer.cleanTitleFromFileName(file.fileName)
   val subtitle = buildString {
     val artist = trackMeta?.artist
@@ -691,6 +611,85 @@ private fun CIHtmlGameFileView(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         style = LocalTextStyle.current.merge(bubbleLineHeight(13.sp * INTER_LINE_HEIGHT))
+      )
+    }
+  }
+}
+
+@Composable
+private fun CIHtmlGameFileView(
+  file: CIFile,
+  preloadedGame: PreparedHtmlGame?,
+  meta: CIMeta,
+  chatTTL: Int?,
+  showViaProxy: Boolean,
+  showTimestamp: Boolean,
+  showMenu: MutableState<Boolean>,
+  terminal: Boolean,
+  terminalTop: Dp,
+  onDownload: () -> Unit,
+  onFileOptionsClick: () -> Unit
+) {
+  val secondaryColor = MaterialTheme.colors.secondary
+  val encrypted = file.fileSource?.cryptoArgs != null
+  val showStatus = shownStatus(true, meta, showTimestamp)
+  val metaReserve = buildAnnotatedString {
+    withStyle(reserveTimestampStyle) {
+      append(
+        reserveSpaceForMeta(
+          meta, chatTTL, encrypted,
+          secondaryColor = secondaryColor,
+          showStatus = showStatus,
+          showViaProxy = showViaProxy,
+          showTimestamp = showTimestamp,
+          signedFileVerified = file.loaded
+        )
+      )
+    }
+  }
+
+  Column(
+    modifier = Modifier
+      .combinedClickable(
+        onClick = {},
+        onLongClick = { showMenu.value = true }
+      )
+      .then(
+        if (terminal) {
+          Modifier.padding(top = terminalTop, start = 6.dp, end = 10.dp).messageCard()
+        } else {
+          Modifier.padding(top = 6.dp, bottom = 8.dp, start = 6.dp, end = 10.dp)
+        }
+      ),
+    verticalArrangement = Arrangement.spacedBy(4.dp)
+  ) {
+    HtmlGameChatBubbleCard(
+      ciFile = file,
+      onDownloadFile = onDownload,
+      preloadedGame = preloadedGame
+    )
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 4.dp)
+        .combinedClickable(
+          onClick = onFileOptionsClick,
+          onLongClick = { showMenu.value = true }
+        ),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+      Text(
+        buildAnnotatedString {
+          append(file.fileName)
+          append(" • ")
+          append(formatBytes(file.fileSize))
+          append(metaReserve)
+        },
+        color = secondaryColor,
+        fontSize = 12.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
       )
     }
   }
