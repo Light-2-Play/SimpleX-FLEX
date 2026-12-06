@@ -52,8 +52,12 @@ expect fun HtmlGameWebView(
 fun HtmlGameChatBubbleCard(
   ciFile: CIFile,
   onDownloadFile: (() -> Unit)? = null,
+  preloadedGame: PreparedHtmlGame? = null,
   modifier: Modifier = Modifier
 ) {
+  var preparedGame by remember(ciFile.fileId, ciFile.fileName, preloadedGame) {
+    mutableStateOf<PreparedHtmlGame?>(preloadedGame)
+  }
   var preparedGame by remember(ciFile.fileId, ciFile.fileName) { mutableStateOf<PreparedHtmlGame?>(null) }
   var isPreparing by remember(ciFile.fileId) { mutableStateOf(false) }
   var showFullscreen by remember(ciFile.fileId) { mutableStateOf(false) }
@@ -66,8 +70,11 @@ fun HtmlGameChatBubbleCard(
   val isDownloading = ciFile.fileStatus is CIFileStatus.RcvAccepted || ciFile.fileStatus is CIFileStatus.RcvTransfer
   val needsDownload = ciFile.fileStatus is CIFileStatus.RcvInvitation || ciFile.fileStatus is CIFileStatus.RcvAborted
 
-  LaunchedEffect(ciFile.fileId, ciFile.fileStatus, isFileReady) {
-    if (isFileReady) {
+  LaunchedEffect(ciFile.fileId, ciFile.fileStatus, isFileReady, preloadedGame) {
+    if (preloadedGame != null) {
+      preparedGame = preloadedGame
+      isPreparing = false
+    } else if (isFileReady) {
       isPreparing = true
       preparedGame = HtmlGameManager.prepareGame(ciFile)
       isPreparing = false
