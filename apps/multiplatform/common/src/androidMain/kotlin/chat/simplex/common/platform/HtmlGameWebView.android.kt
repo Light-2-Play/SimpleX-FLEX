@@ -157,12 +157,12 @@ actual fun HtmlGameWebView(
             return url.scheme != "https" || url.host != HtmlGameManager.VIRTUAL_HOST
           }
 
-          override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse {
-            val url = request?.url ?: return forbiddenResponse()
-            // Блокируем любые внешние сетевые запросы (офлайн-песочница без утечки IP)
-            if (url.scheme != "https" || url.host != HtmlGameManager.VIRTUAL_HOST) {
-              return forbiddenResponse()
-            }
+       override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+  val url = request?.url ?: return forbiddenResponse()
+  if (url.scheme == "data" || url.scheme == "blob") return null
+  if (url.scheme != "https" || url.host != HtmlGameManager.VIRTUAL_HOST) {
+    return forbiddenResponse()
+  }
 
             val rawPath = url.path?.removePrefix("/") ?: return notFoundResponse()
             val expectedPrefix = "${game.gameId}/"
@@ -170,7 +170,7 @@ actual fun HtmlGameWebView(
               return forbiddenResponse()
             }
 
-            val relPath = rawPath.removePrefix(expectedPrefix).ifEmpty { game.entryRelativePath }
+           val relPath = android.net.Uri.decode(rawPath.removePrefix(expectedPrefix)).ifEmpty { game.entryRelativePath }
             val targetFile = resolveSandboxedFile(game.sandboxDir, relPath) ?: return notFoundResponse()
             val mime = guessMimeType(targetFile.name)
             val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json" || mime == "image/svg+xml") {
