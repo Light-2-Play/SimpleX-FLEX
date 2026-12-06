@@ -116,9 +116,9 @@ private fun FloatingMiniMusicPlayer(
   val capsuleShape = RoundedCornerShape(28.dp)
   val glassBlur = if (ultraMode) 3.5.dp else 5.5.dp
   val glassTint = if (isLight) {
-    lerp(Color(0xFFF3FAFF), primary, 0.14f).copy(alpha = if (ultraMode) 0.24f else 0.42f)
+    lerp(Color(0xFFF3FAFF), primary, 0.14f).copy(alpha = if (ultraMode) 0.30f else 0.48f)
   } else {
-    lerp(Color(0xFF0A141C), primary, 0.18f).copy(alpha = if (ultraMode) 0.28f else 0.48f)
+    lerp(Color(0xFF0A141C), primary, 0.18f).copy(alpha = if (ultraMode) 0.34f else 0.54f)
   }
 
   val playCorner by animateDpAsState(
@@ -366,17 +366,17 @@ private fun FullScreenMusicPlayerDialog(
   )
 
   val capsuleBlur = if (ultraMode) 3.8.dp else 6.0.dp
-  val islandTint = if (isLight) {
-    lerp(Color(0xFFF3FAFF), primary, 0.11f).copy(alpha = if (ultraMode) 0.24f else 0.44f)
+ val islandTint = if (isLight) {
+    lerp(Color(0xFFF3FAFF), primary, 0.11f).copy(alpha = if (ultraMode) 0.30f else 0.50f)
   } else {
-    lerp(Color(0xFF0A141C), primary, 0.15f).copy(alpha = if (ultraMode) 0.26f else 0.48f)
+    lerp(Color(0xFF0A141C), primary, 0.15f).copy(alpha = if (ultraMode) 0.33f else 0.54f)
   }
   val deckTint = if (isLight) {
-    lerp(Color(0xFFF5FAFF), primary, 0.10f).copy(alpha = if (ultraMode) 0.30f else 0.56f)
+    lerp(Color(0xFFF5FAFF), primary, 0.10f).copy(alpha = if (ultraMode) 0.38f else 0.62f)
   } else {
-    lerp(Color(0xFF09121A), primary, 0.14f).copy(alpha = if (ultraMode) 0.32f else 0.58f)
+    lerp(Color(0xFF09121A), primary, 0.14f).copy(alpha = if (ultraMode) 0.40f else 0.64f)
   }
-
+  
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1126,10 +1126,10 @@ private fun MusicAtmosphericBackdrop(
         x = size.width * (0.74f - 0.14f * sin(orbitPhase)),
         y = size.height * (0.76f - 0.08f * cos(orbitPhase))
       )
-      val orbAlpha = if (ultraMode) {
-        if (isLight) 0.32f else 0.36f
+     val orbAlpha = if (ultraMode) {
+        if (isLight) 0.25f else 0.28f
       } else {
-        if (isLight) 0.20f else 0.24f
+        if (isLight) 0.16f else 0.19f
       }
       drawCircle(
         brush = Brush.radialGradient(
@@ -1185,9 +1185,9 @@ fun MusicCoverArt(
             width = if (ultraMode) 1.dp else 0.75.dp,
             brush = Brush.linearGradient(
               colors = listOf(
-                Color.White.copy(alpha = if (ultraMode) 0.52f else 0.30f),
-                primary.copy(alpha = if (ultraMode) 0.32f else 0.18f),
-                Color.White.copy(alpha = if (ultraMode) 0.22f else 0.12f)
+                Color.White.copy(alpha = if (ultraMode) 0.42f else 0.24f),
+                primary.copy(alpha = if (ultraMode) 0.25f else 0.14f),
+                Color.White.copy(alpha = if (ultraMode) 0.17f else 0.10f)
               )
             ),
             shape = shape
