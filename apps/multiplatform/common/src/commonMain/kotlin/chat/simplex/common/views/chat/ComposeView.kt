@@ -1316,9 +1316,27 @@ fun ComposeView(
     }
   }
 
-  @Composable
-  fun AttachmentButton() { 
-val portalController = LocalMessagePortalController.current
+@Composable
+  fun AttachmentButton() {
+    val isGroupAndProhibitedFiles =
+      chatsCtx.secondaryContextFilter == null
+          && chat.chatInfo is ChatInfo.Group
+          && !chat.chatInfo.groupInfo.fullGroupPreferences.files.on(chat.chatInfo.groupInfo.membership)
+    val attachmentClicked = if (isGroupAndProhibitedFiles) {
+      {
+        RichHaptics.perform(HapticPattern.WARNING)
+        AlertManager.shared.showAlertMsg(
+          title = generalGetString(MR.strings.files_and_media_prohibited),
+          text = generalGetString(MR.strings.only_owners_can_enable_files_and_media)
+        )
+      }
+    } else {
+      {
+        RichHaptics.perform(HapticPattern.CLICK)
+        showChooseAttachment()
+      }
+    }
+    val portalController = LocalMessagePortalController.current
     val attachmentEnabled =
       !composeState.value.attachmentDisabled
           && sendMsgEnabled.value
@@ -1334,6 +1352,16 @@ val portalController = LocalMessagePortalController.current
       },
       enabled = attachmentEnabled
     ) {
+      Icon(
+        painterResource(MR.images.ic_attach_file_filled_500),
+        contentDescription = stringResource(MR.strings.attach),
+        tint = if (attachmentEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
+        modifier = Modifier
+          .size(28.dp)
+          .clip(CircleShape)
+      )
+    }
+  }
     
     val isGroupAndProhibitedFiles =
       chatsCtx.secondaryContextFilter == null
