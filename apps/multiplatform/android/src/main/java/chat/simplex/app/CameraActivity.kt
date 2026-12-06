@@ -126,9 +126,15 @@ import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import android.content.Context
 
 class CameraActivity : ComponentActivity() {
 
+    companion object {
+        private const val CAMERA_PREFS_NAME = "flex_camera_prefs"
+        private const val KEY_ASPECT_RATIO = "selected_aspect_ratio"
+    }
+    
     private var activeRecording: Recording? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private var outputUri: Uri? = null
@@ -257,7 +263,13 @@ class CameraActivity : ComponentActivity() {
         var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
         var flipSpinTarget by remember { mutableFloatStateOf(0f) }
         var isNightSightActive by remember { mutableStateOf(false) }
-        var selectedAspectRatio by remember { mutableStateOf("4:3") } // "4:3" или "1:1"
+    val cameraPrefs = remember(context) {
+            context.getSharedPreferences(CAMERA_PREFS_NAME, Context.MODE_PRIVATE)
+        }
+        var selectedAspectRatio by remember {
+            val saved = cameraPrefs.getString(KEY_ASPECT_RATIO, "4:3")
+            mutableStateOf(if (saved == "1:1") "1:1" else "4:3")
+        }
 
         var currentCamera by remember { mutableStateOf<Camera?>(null) }
         var currentImageCapture by remember { mutableStateOf<ImageCapture?>(null) }
@@ -897,7 +909,9 @@ androidx.compose.animation.AnimatedVisibility(
                                             ) {
                                                 hapticTick()
                                                 cameraBackdropState.pushMotionDelta(80f)
-                                                selectedAspectRatio = if (selectedAspectRatio == "4:3") "1:1" else "4:3"
+                                                val nextRatio = if (selectedAspectRatio == "4:3") "1:1" else "4:3"
+                                                selectedAspectRatio = nextRatio
+                                                cameraPrefs.edit().putString(KEY_ASPECT_RATIO, nextRatio).apply()
                                             },
                                         shape = CircleShape,
                                         cornerRadius = 21.dp,
