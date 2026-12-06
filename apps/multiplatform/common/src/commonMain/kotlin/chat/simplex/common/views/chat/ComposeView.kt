@@ -1342,7 +1342,7 @@ fun ComposeView(
           && sendMsgEnabled.value
           && !isGroupAndProhibitedFiles
           && !nextSendGrpInv.value
-    IconButton(
+   IconButton(
       attachmentClicked,
       modifier = Modifier.onGloballyPositioned { coords ->
         if (coords.isAttached) {
@@ -1350,44 +1350,6 @@ fun ComposeView(
           portalController?.updatePaperclipCenterX(pos.x + coords.size.width * 0.5f)
         }
       },
-      enabled = attachmentEnabled
-    ) {
-      Icon(
-        painterResource(MR.images.ic_attach_file_filled_500),
-        contentDescription = stringResource(MR.strings.attach),
-        tint = if (attachmentEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
-        modifier = Modifier
-          .size(28.dp)
-          .clip(CircleShape)
-      )
-    }
-  }
-    
-    val isGroupAndProhibitedFiles =
-      chatsCtx.secondaryContextFilter == null
-          && chat.chatInfo is ChatInfo.Group
-          && !chat.chatInfo.groupInfo.fullGroupPreferences.files.on(chat.chatInfo.groupInfo.membership)
-    val attachmentClicked = if (isGroupAndProhibitedFiles) {
-      {
-        RichHaptics.perform(HapticPattern.WARNING)
-        AlertManager.shared.showAlertMsg(
-          title = generalGetString(MR.strings.files_and_media_prohibited),
-          text = generalGetString(MR.strings.only_owners_can_enable_files_and_media)
-        )
-      }
-    } else {
-      {
-        RichHaptics.perform(HapticPattern.CLICK)
-        showChooseAttachment()
-      }
-    }
-    val attachmentEnabled =
-      !composeState.value.attachmentDisabled
-          && sendMsgEnabled.value
-          && !isGroupAndProhibitedFiles
-          && !nextSendGrpInv.value
-    IconButton(
-      attachmentClicked,
       enabled = attachmentEnabled
     ) {
       Icon(
