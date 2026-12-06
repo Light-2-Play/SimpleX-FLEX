@@ -15,7 +15,6 @@ enum class TemporaryMediaType {
   PHOTO, VIDEO
 }
 
-// Изменено на Float для поддержки 30 минут (0.5)
 enum class TemporaryDuration(val hours: Float, val label: String) {
   MINS_30(0.5f, "30m"),
   HOURS_1(1f, "1h"),
@@ -51,7 +50,8 @@ data class TemporaryContentItem(
   val audience: TemporaryAudience = TemporaryAudience.CONTACTS,
   val allowReactions: Boolean = true,
   val reactions: List<StoryReaction> = emptyList(),
-  val loadedByContactIds: Set<Long> = emptySet()
+  val loadedByContactIds: Set<Long> = emptySet(),
+  val sentToContactIds: Set<Long> = emptySet()
 ) {
   @Transient
   var linkedChatItem: ChatItem? = null
@@ -79,7 +79,11 @@ object TemporaryContentManager {
   private val _items = MutableStateFlow<List<TemporaryContentItem>>(emptyList())
   val items: StateFlow<List<TemporaryContentItem>> = _items.asStateFlow()
 
-  private val json = Json { ignoreUnknownKeys = true }
+  private val json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+  }
+  private val lock = Any()
 
   private fun getStorageDir(): File {
     val dir = File(getAppFilePath("temporary_content"))
@@ -98,7 +102,6 @@ object TemporaryContentManager {
     loadMetadataFromDisk()
     purgeExpired()
 
-    // Фоновый таймер: проверяет и удаляет истекший контент каждую минуту
     scope.launch {
       while (true) {
         delay(60_000L)
@@ -117,16 +120,17 @@ object TemporaryContentManager {
   ): TemporaryContentItem? {
     return try {
       val sourceFile = File(sourcePath)
-      if (!sourceFile.exists()) return null
+      if (!sourceFile.exists() || sourceFile.length() == 0L) return null
 
       val dir = getStorageDir()
       val ext = if (mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
       val id = "my_${System.currentTimeMillis()}"
       val destFile = File(dir, "$id.$ext")
 
-      // Копируем файл из временного кэша в папку историй и удаляем исходник
       sourceFile.copyTo(destFile, overwrite = true)
-      sourceFile.delete()
+      if (sourceFile.absolutePath != destFile.absolutePath) {
+        sourceFile.delete()
+      }
 
       if (mediaType == TemporaryMediaType.VIDEO) {
         val lastThumb = File(dir, "last_video_thumb.jpg")
@@ -153,10 +157,12 @@ object TemporaryContentManager {
         allowReactions = allowReactions
       )
 
-      val currentList = _items.value.toMutableList()
-      currentList.add(0, item)
-      _items.value = currentList.toList()
-      saveMetadataToDisk()
+      synchronized(lock) {
+        val currentList = _items.value.toMutableList()
+        currentList.add(0, item)
+        _items.value = currentList.toList()
+        saveMetadataToDiskLocked()
+      }
       item
     } catch (e: Exception) {
       Log.e(TAG, "addContentFromFilePath error: ${e.message}")
@@ -178,6 +184,7 @@ object TemporaryContentManager {
     allowReactions: Boolean = true
   ): TemporaryContentItem? {
     return try {
+      if (bytes.isEmpty()) return null
       val dir = getStorageDir()
       val ext = if (mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
       val id = "my_${System.currentTimeMillis()}"
@@ -209,10 +216,12 @@ object TemporaryContentManager {
         allowReactions = allowReactions
       )
 
-      val currentList = _items.value.toMutableList()
-      currentList.add(0, item)
-      _items.value = currentList.toList()
-      saveMetadataToDisk()
+      synchronized(lock) {
+        val currentList = _items.value.toMutableList()
+        currentList.add(0, item)
+        _items.value = currentList.toList()
+        saveMetadataToDiskLocked()
+      }
       item
     } catch (e: Exception) {
       Log.e(TAG, "addContentFromBytes error: ${e.message}")
@@ -233,87 +242,108 @@ object TemporaryContentManager {
     allowReactions: Boolean = true
   ) {
     try {
-      if (!decryptedFile.exists() || decryptedFile.length() <= 1000L) return
+      if (!decryptedFile.exists() || decryptedFile.length() <= 512L) return
+
+      val safeCreatedAt = if (createdAtMillis > 0L) createdAtMillis else System.currentTimeMillis()
+      val expiresAt = safeCreatedAt + (durationHours * 3600_000f).toLong()
+      if (expiresAt <= System.currentTimeMillis()) {
+        decryptedFile.delete()
+        return
+      }
 
       if (!previewBase64.isNullOrBlank()) {
         try {
-          val thumbFile = File("${decryptedFile.absolutePath}_thumb.jpg")
-          val decoded = java.util.Base64.getDecoder().decode(previewBase64)
-          thumbFile.writeBytes(decoded)
+          val cleanBase64 = previewBase64.substringAfter(",").trim()
+          if (cleanBase64.isNotEmpty()) {
+            val thumbFile = File("${decryptedFile.absolutePath}_thumb.jpg")
+            val decoded = java.util.Base64.getDecoder().decode(cleanBase64)
+            if (decoded.isNotEmpty()) {
+              thumbFile.writeBytes(decoded)
+            }
+          }
         } catch (_: Exception) {}
       }
 
-      val existingReactions = _items.value.firstOrNull { it.id == storyId }?.reactions ?: emptyList()
-      val expiresAt = createdAtMillis + (durationHours * 3600_000f).toLong()
-      val newItem = TemporaryContentItem(
-        id = storyId,
-        authorContactId = contactId,
-        authorDisplayName = displayName,
-        filePath = decryptedFile.absolutePath,
-        mediaType = mediaType,
-        createdAtMillis = createdAtMillis,
-        durationHours = durationHours,
-        expiresAtMillis = expiresAt,
-        caption = caption,
-        audience = TemporaryAudience.CONTACTS,
-        allowReactions = allowReactions,
-        reactions = existingReactions
-      )
+      synchronized(lock) {
+        val existingReactions = _items.value.firstOrNull { it.id == storyId }?.reactions ?: emptyList()
+        val newItem = TemporaryContentItem(
+          id = storyId,
+          authorContactId = contactId,
+          authorDisplayName = displayName,
+          filePath = decryptedFile.absolutePath,
+          mediaType = mediaType,
+          createdAtMillis = safeCreatedAt,
+          durationHours = durationHours,
+          expiresAtMillis = expiresAt,
+          caption = caption,
+          audience = TemporaryAudience.CONTACTS,
+          allowReactions = allowReactions,
+          reactions = existingReactions
+        )
 
-      val currentList = _items.value.toMutableList()
-      currentList.removeAll { it.id == newItem.id }
-      currentList.add(0, newItem)
-      _items.value = currentList.toList()
-      saveMetadataToDisk()
+        val currentList = _items.value.toMutableList()
+        currentList.removeAll { it.id == newItem.id }
+        currentList.add(0, newItem)
+        _items.value = currentList.toList()
+        saveMetadataToDiskLocked()
+      }
     } catch (e: Exception) {
       Log.e(TAG, "registerImportedStoryFile error: ${e.message}")
     }
   }
 
-  /**
-   * Помечает, что контакт реально скачал и загрузил фото/видео этой сторис.
-   */
-  fun markStoryLoadedBy(storyId: String, contactId: Long) {
-    val currentList = _items.value.toMutableList()
-    val index = currentList.indexOfFirst { it.id == storyId }
-    if (index == -1) return
-    val item = currentList[index]
-    if (contactId in item.loadedByContactIds) return
-    currentList[index] = item.copy(loadedByContactIds = item.loadedByContactIds + contactId)
-    _items.value = currentList.toList()
-    saveMetadataToDisk()
-  }
-
-  /**
-   * Переключает реакцию текущего пользователя на сторис.
-   * Возвращает true, если реакция добавлена, false — если снята, null — если реакции запрещены.
-   */
-  fun toggleLocalReaction(storyId: String, emoji: String): Boolean? {
-    val currentList = _items.value.toMutableList()
-    val index = currentList.indexOfFirst { it.id == storyId }
-    if (index == -1) return null
-    val item = currentList[index]
-    if (!item.allowReactions) return null
-
-    val updatedReactions = item.reactions.toMutableList()
-    val existingIdx = updatedReactions.indexOfFirst { it.senderContactId == null && it.emoji == emoji }
-    val added = if (existingIdx != -1) {
-      updatedReactions.removeAt(existingIdx)
-      false
-    } else {
-      updatedReactions.add(StoryReaction(emoji = emoji, senderContactId = null, senderName = null))
-      true
+  fun markStorySentTo(storyId: String, contactIds: Set<Long>) {
+    if (contactIds.isEmpty()) return
+    synchronized(lock) {
+      val currentList = _items.value.toMutableList()
+      val index = currentList.indexOfFirst { it.id == storyId }
+      if (index == -1) return
+      val item = currentList[index]
+      val merged = item.sentToContactIds + contactIds
+      if (merged == item.sentToContactIds) return
+      currentList[index] = item.copy(sentToContactIds = merged)
+      _items.value = currentList.toList()
+      saveMetadataToDiskLocked()
     }
-    currentList[index] = item.copy(reactions = updatedReactions)
-    _items.value = currentList.toList()
-    saveMetadataToDisk()
-    return added
   }
 
-  /**
-   * Применяет входящую публичную реакцию от контакта.
-   * Возвращает true, только если список реакций реально изменился (защита от повторной рассылки).
-   */
+  fun markStoryLoadedBy(storyId: String, contactId: Long) {
+    synchronized(lock) {
+      val currentList = _items.value.toMutableList()
+      val index = currentList.indexOfFirst { it.id == storyId }
+      if (index == -1) return
+      val item = currentList[index]
+      if (contactId in item.loadedByContactIds) return
+      currentList[index] = item.copy(loadedByContactIds = item.loadedByContactIds + contactId)
+      _items.value = currentList.toList()
+      saveMetadataToDiskLocked()
+    }
+  }
+
+  fun toggleLocalReaction(storyId: String, emoji: String): Boolean? {
+    synchronized(lock) {
+      val currentList = _items.value.toMutableList()
+      val index = currentList.indexOfFirst { it.id == storyId }
+      if (index == -1) return null
+      val item = currentList[index]
+      if (!item.allowReactions) return null
+
+      val updatedReactions = item.reactions.toMutableList()
+      val existingIdx = updatedReactions.indexOfFirst { it.senderContactId == null && it.emoji == emoji }
+      val added = if (existingIdx != -1) {
+        updatedReactions.removeAt(existingIdx)
+        false
+      } else {
+        updatedReactions.add(StoryReaction(emoji = emoji, senderContactId = null, senderName = null))
+        true
+      }
+      currentList[index] = item.copy(reactions = updatedReactions)
+      _items.value = currentList.toList()
+      saveMetadataToDiskLocked()
+      return added
+    }
+  }
+
   fun applyRemoteReaction(
     storyId: String,
     senderContactId: Long,
@@ -321,92 +351,105 @@ object TemporaryContentManager {
     emoji: String,
     added: Boolean
   ): Boolean {
-    val currentList = _items.value.toMutableList()
-    val index = currentList.indexOfFirst { it.id == storyId }
-    if (index == -1) return false
-    val item = currentList[index]
-    if (!item.allowReactions) return false
+    synchronized(lock) {
+      val currentList = _items.value.toMutableList()
+      val index = currentList.indexOfFirst { it.id == storyId }
+      if (index == -1) return false
+      val item = currentList[index]
+      if (!item.allowReactions) return false
 
-    val updatedReactions = item.reactions.toMutableList()
-    val alreadyExists = updatedReactions.any { it.senderContactId == senderContactId && it.emoji == emoji }
-    if (added && alreadyExists) return false
-    if (!added && !alreadyExists) return false
+      val updatedReactions = item.reactions.toMutableList()
+      val alreadyExists = updatedReactions.any { it.senderContactId == senderContactId && it.emoji == emoji }
+      if (added && alreadyExists) return false
+      if (!added && !alreadyExists) return false
 
-    if (added) {
-      updatedReactions.add(
-        StoryReaction(
-          emoji = emoji,
-          senderContactId = senderContactId,
-          senderName = senderName
+      if (added) {
+        updatedReactions.add(
+          StoryReaction(
+            emoji = emoji,
+            senderContactId = senderContactId,
+            senderName = senderName
+          )
         )
-      )
-    } else {
-      updatedReactions.removeAll { it.senderContactId == senderContactId && it.emoji == emoji }
+      } else {
+        updatedReactions.removeAll { it.senderContactId == senderContactId && it.emoji == emoji }
+      }
+      currentList[index] = item.copy(reactions = updatedReactions)
+      _items.value = currentList.toList()
+      saveMetadataToDiskLocked()
+      return true
     }
-    currentList[index] = item.copy(reactions = updatedReactions)
-    _items.value = currentList.toList()
-    saveMetadataToDisk()
-    return true
   }
 
   fun removeContent(id: String) {
-    val current = _items.value
-    val item = current.firstOrNull { it.id == id } ?: return
-    try {
-      val f = File(item.filePath)
-      if (f.exists()) f.delete()
-      val thumb = File("${item.filePath}_thumb.jpg")
-      if (thumb.exists()) thumb.delete()
-    } catch (_: Exception) {}
-    _items.value = current.filter { it.id != id }.toList()
-    saveMetadataToDisk()
-  }
-
-  fun purgeExpired() {
-    val now = System.currentTimeMillis()
-    val currentItems = _items.value.toMutableList()
-    val expiredItems = currentItems.filter { now >= it.expiresAtMillis }
-
-    if (expiredItems.isNotEmpty()) {
-      expiredItems.forEach { item ->
-        try {
-          File(item.filePath).delete()
-          File("${item.filePath}_thumb.jpg").delete()
-        } catch (_: Exception) {}
-      }
-
-      currentItems.removeAll(expiredItems)
-      _items.value = currentItems
-      saveMetadataToDisk()
+    synchronized(lock) {
+      val current = _items.value
+      val item = current.firstOrNull { it.id == id } ?: return
+      try {
+        val f = File(item.filePath)
+        if (f.exists()) f.delete()
+        val thumb = File("${item.filePath}_thumb.jpg")
+        if (thumb.exists()) thumb.delete()
+      } catch (_: Exception) {}
+      _items.value = current.filter { it.id != id }.toList()
+      saveMetadataToDiskLocked()
     }
   }
 
-  private fun saveMetadataToDisk() {
+  fun purgeExpired() {
+    synchronized(lock) {
+      val now = System.currentTimeMillis()
+      val currentItems = _items.value.toMutableList()
+      val expiredItems = currentItems.filter { now >= it.expiresAtMillis }
+
+      if (expiredItems.isNotEmpty()) {
+        expiredItems.forEach { item ->
+          try {
+            File(item.filePath).delete()
+            File("${item.filePath}_thumb.jpg").delete()
+          } catch (_: Exception) {}
+        }
+
+        currentItems.removeAll(expiredItems)
+        _items.value = currentItems
+        saveMetadataToDiskLocked()
+      }
+    }
+  }
+
+  private fun saveMetadataToDiskLocked() {
     try {
       val text = json.encodeToString(_items.value)
-      metadataFile.writeText(text)
+      val target = metadataFile
+      val tmp = File(target.parentFile, "${target.name}.tmp")
+      tmp.writeText(text)
+      if (!tmp.renameTo(target)) {
+        target.writeText(text)
+        tmp.delete()
+      }
     } catch (e: Exception) {
       Log.e(TAG, "saveMetadataToDisk error: ${e.message}")
     }
   }
 
   private fun loadMetadataFromDisk() {
-    try {
-      if (metadataFile.exists()) {
-        val text = metadataFile.readText()
-        val list = json.decodeFromString<List<TemporaryContentItem>>(text)
-        _items.value = list.filter {
-          val f = File(it.filePath)
-          f.exists() && f.length() > 1000L
+    synchronized(lock) {
+      try {
+        if (metadataFile.exists()) {
+          val text = metadataFile.readText()
+          val list = json.decodeFromString<List<TemporaryContentItem>>(text)
+          _items.value = list.filter {
+            val f = File(it.filePath)
+            f.exists() && f.length() > 512L
+          }
         }
+      } catch (e: Exception) {
+        Log.e(TAG, "loadMetadataFromDisk error: ${e.message}")
       }
-    } catch (e: Exception) {
-      Log.e(TAG, "loadMetadataFromDisk error: ${e.message}")
     }
   }
 
   fun reload() {
-    _items.value = emptyList()
     loadMetadataFromDisk()
     purgeExpired()
   }
