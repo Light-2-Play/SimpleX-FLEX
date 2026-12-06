@@ -728,9 +728,10 @@ object StorySyncManager {
     }
   }
 
-  suspend fun publishAndBroadcastStoryWithProgress(
+ suspend fun publishAndBroadcastStoryWithProgress(
     file: File,
     item: TemporaryContentItem,
+    videoOptions: TemporaryVideoExportOptions = TemporaryVideoExportOptions(),
     onProgress: (Int, String) -> Unit
   ): Boolean = withContext(Dispatchers.IO) {
     if (!file.exists() || file.length() == 0L) {
@@ -741,8 +742,9 @@ object StorySyncManager {
       return@withContext true
     }
 
+    var processedVideoFile: File? = null
     try {
-      onProgress(10, "Preparing media...")
+      onProgress(5, "Preparing media...")
 
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
@@ -762,9 +764,25 @@ object StorySyncManager {
         return@withContext true
       }
 
-      onProgress(25, "Generating metadata...")
-      val (previewBase64, videoDurationSec) = generateSmallPreviewAndDuration(file, item.mediaType)
+      val uploadFile = if (item.mediaType == TemporaryMediaType.VIDEO) {
+        val result = prepareTemporaryVideoForUpload(file, videoOptions) { pct ->
+          val label = if (videoOptions.colorMode == TemporaryVideoColorMode.SDR) {
+            "Processing ${videoOptions.resolution.label} SDR..."
+          } else {
+            "Processing ${videoOptions.resolution.label}..."
+          }
+          onProgress(8 + (pct * 32) / 100, label)
+        }
+        if (result.absolutePath != file.absolutePath) {
+          processedVideoFile = result
+        }
+        result
+      } else {
+        file
+      }
 
+      onProgress(42, "Generating metadata...")
+      val (previewBase64, videoDurationSec) = generateSmallPreviewAndDuration(uploadFile, item.mediaType)
       val allowFlag = if (item.allowReactions) "1" else "0"
       val taggedCaption = "${STORY_TAG_PREFIX}${item.durationHours}|${item.id}|$allowFlag] ${item.caption}".trim()
 
@@ -782,7 +800,7 @@ object StorySyncManager {
           val ext = if (item.mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
           val xftpFileName = "story_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.$ext"
           val appFile = File(getAppFilePath(xftpFileName))
-          file.copyTo(appFile, overwrite = true)
+          uploadFile.copyTo(appFile, overwrite = true)
 
           val cryptoFile = if (chatModel.controller.appPrefs.privacyEncryptLocalFiles.get()) {
             val encFile = File(getAppFilePath("enc_${appFile.name}"))
@@ -839,8 +857,9 @@ object StorySyncManager {
     } catch (e: Exception) {
       Log.e(TAG, "Publish error: ${e.message}")
       false
-    } finally {
+   } finally {
       publishingStoryIds.remove(item.id)
+      try { processedVideoFile?.delete() } catch (_: Exception) {}
     }
   }
 
