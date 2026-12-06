@@ -3,6 +3,8 @@ package chat.simplex.common.platform
 import chat.simplex.common.model.*
 import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -16,36 +18,97 @@ object StorySyncManager {
   private const val AVATAR_GIF_TAG_PREFIX = "[AVATAR_GIF:"
   private const val AVATAR_GIF_DELETE_TAG = "[AVATAR_GIF:DELETE]"
 
+  // Валидное минимальное JPEG-превью 1x1 на случай, если у видео/фото не удалось построить миниатюру
+  private const val FALLBACK_JPEG_PREVIEW =
+    "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA="
+
+  private const val MAX_DOWNLOAD_ATTEMPTS = 3
+  private const val DOWNLOAD_RETRY_COOLDOWN_MS = 15_000L
+  private const val MAX_EXTRACT_ATTEMPTS = 3
+  private const val FULL_SWEEP_INTERVAL_MS = 30_000L
+
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val scanMutex = Mutex()
   private var observerJob: Job? = null
 
   private val importedItemIds = ConcurrentHashMap.newKeySet<Long>()
-  private val downloadingItemIds = ConcurrentHashMap.newKeySet<Long>()
   private val processedServiceItemIds = ConcurrentHashMap.newKeySet<Long>()
+  private val downloadAttemptTime = ConcurrentHashMap<Long, Long>()
+  private val downloadAttemptCount = ConcurrentHashMap<Long, Int>()
+  private val extractRetryCount = ConcurrentHashMap<Long, Int>()
+
+  private val activeTransferChatIds = ConcurrentHashMap.newKeySet<String>()
+  private val lastChatSignatures = ConcurrentHashMap<String, String>()
+  @Volatile private var lastFullSweepMs: Long = 0L
+
+  // Антиспам: защита от повторной публикации, повторных LOADED и частых кликов по реакциям
+  private val publishingStoryIds = ConcurrentHashMap.newKeySet<String>()
+  private val publishedStoryIds = ConcurrentHashMap.newKeySet<String>()
+  private val reactionDebounceJobs = ConcurrentHashMap<String, Job>()
+  private val sentLoadedStoryIds: MutableSet<String> by lazy { loadSentLoadedStoryIds() }
+
+  private fun sentLoadedFile(): File {
+    val dir = File(getAppFilePath("temporary_content"))
+    if (!dir.exists()) dir.mkdirs()
+    return File(dir, "sent_loaded_ids.txt")
+  }
+
+  private fun loadSentLoadedStoryIds(): MutableSet<String> {
+    val set = ConcurrentHashMap.newKeySet<String>()
+    try {
+      val f = sentLoadedFile()
+      if (f.exists()) {
+        f.readLines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { set.add(it) }
+      }
+    } catch (_: Exception) {}
+    return set
+  }
+
+  private fun markLoadedAckSent(storyId: String): Boolean {
+    if (!sentLoadedStoryIds.add(storyId)) return false
+    scope.launch {
+      try {
+        val recent = sentLoadedStoryIds.toList().takeLast(250)
+        sentLoadedFile().writeText(recent.joinToString("\n"))
+      } catch (_: Exception) {}
+    }
+    return true
+  }
 
   fun startBackgroundObserver(chatModel: ChatModel) {
     observerJob?.cancel()
+    lastFullSweepMs = 0L
     observerJob = scope.launch {
       while (isActive) {
         try {
           val user = chatModel.currentUser.value
           if (user != null) {
-            scanAndProcessStories(chatModel, user)
+            scanAndProcessStories(chatModel, user, forceFullScan = false)
           }
         } catch (e: Exception) {
           Log.e(TAG, "Observer loop error: ${e.message}")
         }
-        delay(2000L)
+        delay(2500L)
       }
     }
   }
 
   suspend fun syncAllStoriesNow(chatModel: ChatModel) = withContext(Dispatchers.IO) {
     val user = chatModel.currentUser.value ?: return@withContext
-    scanAndProcessStories(chatModel, user)
+    scanAndProcessStories(chatModel, user, forceFullScan = true)
   }
 
-  private suspend fun scanAndProcessStories(chatModel: ChatModel, user: User) {
+  private suspend fun scanAndProcessStories(
+    chatModel: ChatModel,
+    user: User,
+    forceFullScan: Boolean
+  ) = scanMutex.withLock {
+    val now = System.currentTimeMillis()
+    val doFullSweep = forceFullScan || (now - lastFullSweepMs >= FULL_SWEEP_INTERVAL_MS)
+    if (doFullSweep) {
+      lastFullSweepMs = now
+    }
+
     val chats = chatModel.chats.value.filter {
       val ci = it.chatInfo
       ci is ChatInfo.Direct && ci.contact.active
@@ -53,6 +116,21 @@ object StorySyncManager {
 
     for (chat in chats) {
       val directContact = (chat.chatInfo as? ChatInfo.Direct)?.contact ?: continue
+      val lastCachedItem = chat.chatItems.lastOrNull()
+      val signature = "${lastCachedItem?.id}_${lastCachedItem?.file?.fileStatus?.let { it::class.simpleName }}_${chat.chatItems.size}"
+      val hasTagInMemory = chat.chatItems.any { item ->
+        val t = item.content.text
+        t.startsWith(STORY_TAG_PREFIX) ||
+          t.startsWith(LEGACY_DELETE_TAG_PREFIX) ||
+          t.startsWith(AVATAR_GIF_TAG_PREFIX)
+      }
+      val shouldFetchFromDb = doFullSweep ||
+        activeTransferChatIds.contains(chat.id) ||
+        hasTagInMemory ||
+        lastChatSignatures[chat.id] != signature
+
+      lastChatSignatures[chat.id] = signature
+      if (!shouldFetchFromDb) continue
 
       val items = try {
         val pagination = ChatPagination.Initial(20)
@@ -63,6 +141,8 @@ object StorySyncManager {
       } catch (_: Exception) {
         chat.chatItems
       }.filter { it.meta.itemDeleted == null }
+
+      var chatHasPendingTransfer = false
 
       // 1. ОБРАБОТКА КОМАНД УДАЛЕНИЯ ОТ ОТПРАВИТЕЛЯ
       val deleteItems = items.filter {
@@ -204,10 +284,19 @@ object StorySyncManager {
 
         if (item.chatDir.sent) {
           val ciFile = item.file
-          val statusName = ciFile?.fileStatus?.let { it::class.simpleName } ?: ""
-          if (statusName.contains("Done", ignoreCase = true) || ciFile?.loaded == true) {
-            importedItemIds.add(item.id)
-            removeStoryItemFromChat(chatModel, chat, item)
+          when (ciFile?.fileStatus) {
+            is CIFileStatus.SndComplete,
+            is CIFileStatus.SndCancelled,
+            is CIFileStatus.SndError,
+            is CIFileStatus.Invalid,
+            null -> {
+              importedItemIds.add(item.id)
+              removeStoryItemFromChat(chatModel, chat, item)
+            }
+            else -> {
+              // Файл ещё отправляется (SndStored / SndTransfer / SndWarning) — не удаляем!
+              chatHasPendingTransfer = true
+            }
           }
           continue
         }
@@ -221,35 +310,60 @@ object StorySyncManager {
         }
 
         val ciFile = item.file ?: continue
-        val statusName = ciFile.fileStatus::class.simpleName ?: ""
-        if (!statusName.contains("Done", ignoreCase = true) && !ciFile.loaded) {
-          if (!downloadingItemIds.contains(item.id)) {
-            downloadingItemIds.add(item.id)
-            withBGApi {
-              try { chatModel.controller.receiveFile(chat.remoteHostId, user, ciFile.fileId) } catch (_: Exception) {}
+        when (ciFile.fileStatus) {
+          is CIFileStatus.RcvInvitation,
+          is CIFileStatus.RcvAborted -> {
+            if (ciFile.expired) {
+              importedItemIds.add(item.id)
+              removeStoryItemFromChat(chatModel, chat, item)
+            } else {
+              chatHasPendingTransfer = true
+              requestDownloadThrottled(chatModel, chat, user, item.id, ciFile.fileId)
             }
           }
-          continue
-        }
-
-        if (statusName.contains("Done", ignoreCase = true) || ciFile.loaded) {
-          val destFile = HdGifAvatarManager.targetFileForKey(key)
-          val extracted = extractDecryptedGifFile(ciFile, destFile)
-          if (extracted && destFile.exists() && destFile.length() in 65L..(MAX_GIF_AVATAR_BYTES + 65536L)) {
-            val header = try { destFile.inputStream().use { ByteArray(6).apply { it.read(this) } } } catch (_: Exception) { ByteArray(0) }
-            if (ImageFileType.GIF.matches(header)) {
-              HdGifAvatarManager.registerGifAvatar(key, destFile, contactId = directContact.contactId)
+          is CIFileStatus.RcvAccepted,
+          is CIFileStatus.RcvTransfer,
+          is CIFileStatus.RcvWarning -> {
+            chatHasPendingTransfer = true
+          }
+          is CIFileStatus.RcvComplete -> {
+            val destFile = HdGifAvatarManager.targetFileForKey(key)
+            val extracted = extractDecryptedFile(ciFile, destFile, minBytes = 65L)
+            if (extracted && destFile.exists() && destFile.length() in 65L..(MAX_GIF_AVATAR_BYTES + 65536L)) {
+              val header = try {
+                destFile.inputStream().use { ByteArray(6).apply { it.read(this) } }
+              } catch (_: Exception) {
+                ByteArray(0)
+              }
+              if (ImageFileType.GIF.matches(header)) {
+                HdGifAvatarManager.registerGifAvatar(key, destFile, contactId = directContact.contactId)
+              } else {
+                destFile.delete()
+              }
+              markItemFinished(item.id)
+              removeStoryItemFromChat(chatModel, chat, item)
             } else {
-              destFile.delete()
+              val tries = (extractRetryCount[item.id] ?: 0) + 1
+              extractRetryCount[item.id] = tries
+              if (tries >= MAX_EXTRACT_ATTEMPTS) {
+                markItemFinished(item.id)
+                removeStoryItemFromChat(chatModel, chat, item)
+              } else {
+                chatHasPendingTransfer = true
+              }
             }
-            importedItemIds.add(item.id)
-            downloadingItemIds.remove(item.id)
+          }
+          is CIFileStatus.RcvCancelled,
+          is CIFileStatus.RcvError,
+          is CIFileStatus.Invalid -> {
+            markItemFinished(item.id)
             removeStoryItemFromChat(chatModel, chat, item)
           }
+          else -> {}
         }
       }
 
-      // 5. ОБРАБОТКА НОВЫХ ИСТОРИЙ
+      // 5. ОБРАБОТКА НОВЫХ ИСТОРИЙ (Temporary Content)
       val storyItems = items.filter { item ->
         val txt = item.content.text
         txt.startsWith(STORY_TAG_PREFIX) &&
@@ -269,86 +383,170 @@ object StorySyncManager {
         val allowReactions = parts.getOrNull(2)?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: true
         val storyId = "story_${directContact.contactId}_$senderStoryId"
 
-        val existing = TemporaryContentManager.items.value.firstOrNull { it.id == storyId }
-        if (existing != null && File(existing.filePath).length() > 1000L) {
-          importedItemIds.add(item.id)
+        val createdAtMs = item.meta.createdAt.toEpochMilliseconds().takeIf { it > 0L } ?: now
+        val expiresAtMs = createdAtMs + (durationHours * 3600_000f).toLong()
+
+        // Отправленные нами сторис: удаляем из чата ТОЛЬКО после полного завершения XFTP (SndComplete)!
+        if (item.chatDir.sent) {
+          val ciFile = item.file
+          when (ciFile?.fileStatus) {
+            is CIFileStatus.SndComplete,
+            is CIFileStatus.SndCancelled,
+            is CIFileStatus.SndError,
+            is CIFileStatus.Invalid,
+            null -> {
+              markItemFinished(item.id)
+              removeStoryItemFromChat(chatModel, chat, item)
+            }
+            else -> {
+              // SndStored / SndTransfer / SndWarning — ждём окончания выгрузки!
+              chatHasPendingTransfer = true
+            }
+          }
+          continue
+        }
+
+        // Если входящая сторис уже истекла — не качаем и не шлём LOADED
+        if (expiresAtMs <= now) {
+          markItemFinished(item.id)
           removeStoryItemFromChat(chatModel, chat, item)
           continue
         }
 
-        if (item.chatDir.sent) {
-          val ciFile = item.file
-          val statusName = ciFile?.fileStatus?.let { it::class.simpleName } ?: ""
-          if (statusName.contains("Done", ignoreCase = true) || ciFile?.loaded == true) {
-            importedItemIds.add(item.id)
-            removeStoryItemFromChat(chatModel, chat, item)
-          }
+        val existing = TemporaryContentManager.items.value.firstOrNull { it.id == storyId }
+        if (existing != null && File(existing.filePath).length() > 512L) {
+          markItemFinished(item.id)
+          removeStoryItemFromChat(chatModel, chat, item)
           continue
         }
 
         val ciFile = item.file ?: continue
-        val statusName = ciFile.fileStatus::class.simpleName ?: ""
-
-        if (!statusName.contains("Done", ignoreCase = true) && !ciFile.loaded) {
-          if (!downloadingItemIds.contains(item.id)) {
-            downloadingItemIds.add(item.id)
-            withBGApi {
-              try { chatModel.controller.receiveFile(chat.remoteHostId, user, ciFile.fileId) } catch (_: Exception) {}
+        when (ciFile.fileStatus) {
+          is CIFileStatus.RcvInvitation,
+          is CIFileStatus.RcvAborted -> {
+            if (ciFile.expired) {
+              markItemFinished(item.id)
+              removeStoryItemFromChat(chatModel, chat, item)
+            } else {
+              chatHasPendingTransfer = true
+              requestDownloadThrottled(chatModel, chat, user, item.id, ciFile.fileId)
             }
           }
-          continue
-        }
-
-        if (statusName.contains("Done", ignoreCase = true) || ciFile.loaded) {
-          val caption = rawText.substringAfter("]", "").trim()
-          val isVideo = item.content.msgContent is MsgContent.MCVideo || ciFile.fileName.endsWith(".mp4", ignoreCase = true)
-          val mediaType = if (isVideo) TemporaryMediaType.VIDEO else TemporaryMediaType.PHOTO
-
-          val previewBase64 = when (val content = item.content.msgContent) {
-            is MsgContent.MCVideo -> content.image
-            is MsgContent.MCImage -> content.image
-            else -> null
+          is CIFileStatus.RcvAccepted,
+          is CIFileStatus.RcvTransfer,
+          is CIFileStatus.RcvWarning -> {
+            chatHasPendingTransfer = true
           }
+          is CIFileStatus.RcvComplete -> {
+            val caption = rawText.substringAfter("]", "").trim()
+            val isVideo = item.content.msgContent is MsgContent.MCVideo ||
+              ciFile.fileName.endsWith(".mp4", ignoreCase = true)
+            val mediaType = if (isVideo) TemporaryMediaType.VIDEO else TemporaryMediaType.PHOTO
 
-          val ext = if (isVideo) "mp4" else "jpg"
-          val targetDir = File(getAppFilePath("temporary_content")).apply { if (!exists()) mkdirs() }
-          val destFile = File(targetDir, "$storyId.$ext")
-
-          val extractedOk = extractDecryptedStoryFile(ciFile, destFile)
-
-          if (extractedOk && destFile.exists() && destFile.length() > 1000L) {
-            importedItemIds.add(item.id)
-            downloadingItemIds.remove(item.id)
-
-            TemporaryContentManager.registerImportedStoryFile(
-              storyId = storyId,
-              contactId = directContact.contactId,
-              displayName = directContact.displayName,
-              decryptedFile = destFile,
-              previewBase64 = previewBase64,
-              mediaType = mediaType,
-              durationHours = durationHours,
-              caption = caption,
-              createdAtMillis = item.meta.createdAt.toEpochMilliseconds(),
-              allowReactions = allowReactions
-            )
-
-            if (allowReactions && chat.chatInfo.sendMsgEnabled) {
-              sendTechnicalMessage(chatModel, chat, "$LOADED_TAG_PREFIX$senderStoryId]")
+            val previewBase64 = when (val content = item.content.msgContent) {
+              is MsgContent.MCVideo -> content.image
+              is MsgContent.MCImage -> content.image
+              else -> null
             }
+
+            val ext = if (isVideo) "mp4" else "jpg"
+            val targetDir = File(getAppFilePath("temporary_content")).apply { if (!exists()) mkdirs() }
+            val destFile = File(targetDir, "$storyId.$ext")
+
+            val extractedOk = extractDecryptedFile(ciFile, destFile, minBytes = 513L)
+
+            if (extractedOk && destFile.exists() && destFile.length() > 512L) {
+              markItemFinished(item.id)
+
+              TemporaryContentManager.registerImportedStoryFile(
+                storyId = storyId,
+                contactId = directContact.contactId,
+                displayName = directContact.displayName,
+                decryptedFile = destFile,
+                previewBase64 = previewBase64,
+                mediaType = mediaType,
+                durationHours = durationHours,
+                caption = caption,
+                createdAtMillis = createdAtMs,
+                allowReactions = allowReactions
+              )
+
+              // Шлём подтверждение загрузки строго 1 раз за жизнь сторис (без спама при перезапуске)
+              if (allowReactions && chat.chatInfo.sendMsgEnabled && markLoadedAckSent(storyId)) {
+                sendTechnicalMessage(chatModel, chat, "$LOADED_TAG_PREFIX$senderStoryId]")
+              }
+              removeStoryItemFromChat(chatModel, chat, item)
+            } else {
+              val tries = (extractRetryCount[item.id] ?: 0) + 1
+              extractRetryCount[item.id] = tries
+              if (tries >= MAX_EXTRACT_ATTEMPTS) {
+                Log.e(TAG, "Failed to extract story file after $tries attempts: ${ciFile.fileName}")
+                markItemFinished(item.id)
+                removeStoryItemFromChat(chatModel, chat, item)
+              } else {
+                chatHasPendingTransfer = true
+              }
+            }
+          }
+          is CIFileStatus.RcvCancelled,
+          is CIFileStatus.RcvError,
+          is CIFileStatus.Invalid -> {
+            markItemFinished(item.id)
             removeStoryItemFromChat(chatModel, chat, item)
           }
+          else -> {}
         }
+      }
+
+      if (chatHasPendingTransfer) {
+        activeTransferChatIds.add(chat.id)
+      } else {
+        activeTransferChatIds.remove(chat.id)
+      }
+    }
+  }
+
+  private fun markItemFinished(itemId: Long) {
+    importedItemIds.add(itemId)
+    downloadAttemptTime.remove(itemId)
+    downloadAttemptCount.remove(itemId)
+    extractRetryCount.remove(itemId)
+  }
+
+  private fun requestDownloadThrottled(
+    chatModel: ChatModel,
+    chat: Chat,
+    user: User,
+    itemId: Long,
+    fileId: Long
+  ) {
+    val now = System.currentTimeMillis()
+    val lastTry = downloadAttemptTime[itemId] ?: 0L
+    val attempts = downloadAttemptCount[itemId] ?: 0
+    if (attempts >= MAX_DOWNLOAD_ATTEMPTS) return
+    if (now - lastTry < DOWNLOAD_RETRY_COOLDOWN_MS) return
+
+    downloadAttemptTime[itemId] = now
+    downloadAttemptCount[itemId] = attempts + 1
+
+    scope.launch {
+      try {
+        chatModel.controller.receiveFile(chat.remoteHostId, user, fileId)
+      } catch (e: Exception) {
+        Log.e(TAG, "Story receiveFile error (fileId=$fileId): ${e.message}")
       }
     }
   }
 
   /**
-   * Отправляет публичную реакцию на сторис (автору, если сторис чужая, или загрузившим зрителям, если наша).
+   * Отправляет публичную реакцию на сторис с дебаунсом 450 мс, чтобы быстрые клики не создавали спам.
    */
   fun sendStoryReaction(chatModel: ChatModel, item: TemporaryContentItem, emoji: String, added: Boolean) {
     if (!item.allowReactions) return
-    scope.launch {
+    val key = "${item.id}_$emoji"
+    reactionDebounceJobs[key]?.cancel()
+    reactionDebounceJobs[key] = scope.launch {
+      delay(450L)
       val addedFlag = if (added) "1" else "0"
       val authorId = item.authorContactId
       if (authorId == null) {
@@ -428,68 +626,73 @@ object StorySyncManager {
       )
       sent?.forEach { aChatItem ->
         processedServiceItemIds.add(aChatItem.chatItem.id)
-        removeStoryItemFromChat(chatModel, chat, aChatItem.chatItem)
+        removeStoryItemFromChat(chatModel, chat, aChatItem.chatItem, delayDbDeleteMs = 1200L)
       }
     } catch (e: Exception) {
       Log.e(TAG, "Technical message send error: ${e.message}")
     }
   }
 
-  private fun extractDecryptedStoryFile(ciFile: CIFile, destFile: File): Boolean {
-    return try {
-      val cryptoSource = getLoadedFileSource(ciFile)
-      val rawPath = if (cryptoSource != null) {
-        getLoadedFilePath(ciFile) ?: getAppFilePath(cryptoSource.filePath)
-      } else {
-        getLoadedFilePath(ciFile)
-      } ?: return false
+  private fun resolveSourceFileOnDisk(ciFile: CIFile): File? {
+    val helperPath = try {
+      chat.simplex.common.views.helpers.getLoadedFilePath(ciFile)
+    } catch (_: Exception) {
+      null
+    }
+    val candidates = buildList {
+      if (!helperPath.isNullOrBlank()) add(helperPath)
+      val sourcePath = ciFile.fileSource?.filePath
+      if (!sourcePath.isNullOrBlank()) {
+        add(sourcePath)
+        add(getAppFilePath(sourcePath))
+      }
+      if (ciFile.fileName.isNotBlank()) {
+        add(ciFile.fileName)
+        add(getAppFilePath(ciFile.fileName))
+      }
+    }
+    return candidates
+      .asSequence()
+      .map { File(it) }
+      .firstOrNull { it.exists() && it.length() > 0L }
+  }
 
-      val srcFile = File(rawPath)
-      if (!srcFile.exists() || srcFile.length() == 0L) return false
+  private fun extractDecryptedFile(ciFile: CIFile, destFile: File, minBytes: Long): Boolean {
+    return try {
+      val srcFile = resolveSourceFileOnDisk(ciFile) ?: return false
+      val cryptoArgs = getLoadedFileSource(ciFile)?.cryptoArgs ?: ciFile.fileSource?.cryptoArgs
 
       if (destFile.exists()) destFile.delete()
 
-      val args = cryptoSource?.cryptoArgs
-      if (args != null) {
-        decryptCryptoFile(srcFile.absolutePath, args, destFile.absolutePath)
+      if (cryptoArgs != null) {
+        decryptCryptoFile(srcFile.absolutePath, cryptoArgs, destFile.absolutePath)
       } else {
         srcFile.copyTo(destFile, overwrite = true)
       }
-      destFile.exists() && destFile.length() > 1000L
+      destFile.exists() && destFile.length() >= minBytes
     } catch (e: Exception) {
-      Log.e(TAG, "extractDecryptedStoryFile error: ${e.message}")
+      Log.e(TAG, "extractDecryptedFile error: ${e.message}")
       false
     }
   }
 
-  private fun extractDecryptedGifFile(ciFile: CIFile, destFile: File): Boolean {
-    return try {
-      val cryptoSource = getLoadedFileSource(ciFile)
-      val rawPath = if (cryptoSource != null) {
-        getLoadedFilePath(ciFile) ?: getAppFilePath(cryptoSource.filePath)
-      } else {
-        getLoadedFilePath(ciFile)
-      } ?: return false
-
-      val srcFile = File(rawPath)
-      if (!srcFile.exists() || srcFile.length() == 0L) return false
-      if (destFile.exists()) destFile.delete()
-
-      val args = cryptoSource?.cryptoArgs
-      if (args != null) {
-        decryptCryptoFile(srcFile.absolutePath, args, destFile.absolutePath)
-      } else {
-        srcFile.copyTo(destFile, overwrite = true)
-      }
-      destFile.exists() && destFile.length() > 64L
-    } catch (e: Exception) {
-      Log.e(TAG, "extractDecryptedGifFile error: ${e.message}")
-      false
-    }
-  }
-
-  private fun removeStoryItemFromChat(chatModel: ChatModel, chat: Chat, item: ChatItem) {
+  private fun removeStoryItemFromChat(
+    chatModel: ChatModel,
+    chat: Chat,
+    item: ChatItem,
+    delayDbDeleteMs: Long = 0L
+  ) {
     scope.launch {
+      withContext(Dispatchers.Main) {
+        try {
+          chatModel.chatsContext.removeChatItem(chat.remoteHostId, chat.chatInfo, item)
+        } catch (e: Exception) {
+          Log.e(TAG, "Failed to remove technical story item from UI: ${e.message}")
+        }
+      }
+      if (delayDbDeleteMs > 0L) {
+        delay(delayDbDeleteMs)
+      }
       try {
         chatModel.controller.apiDeleteChatItems(
           chat.remoteHostId,
@@ -502,33 +705,22 @@ object StorySyncManager {
       } catch (e: Exception) {
         Log.e(TAG, "Failed to delete technical story item from DB: ${e.message}")
       }
-      withContext(Dispatchers.Main) {
-        try {
-          chatModel.chatsContext.removeChatItem(chat.remoteHostId, chat.chatInfo, item)
-        } catch (e: Exception) {
-          Log.e(TAG, "Failed to remove technical story item from UI: ${e.message}")
-        }
-      }
     }
   }
 
-  private fun getLoadedFilePath(ciFile: CIFile): String? {
-    return try {
-      val name = ciFile.fileName
-      if (name.isBlank()) return null
-      val f1 = File(name)
-      if (f1.exists() && f1.length() > 0) return f1.absolutePath
-      val f2 = File(getAppFilePath(name))
-      if (f2.exists() && f2.length() > 0) return f2.absolutePath
-      null
-    } catch (_: Exception) { null }
-  }
-
-  // 6. ОТПРАВКА КОМАНДЫ НА ГЛОБАЛЬНОЕ УДАЛЕНИЕ
+  // 6. ОТПРАВКА КОМАНДЫ НА ГЛОБАЛЬНОЕ УДАЛЕНИЕ (только получателям этой сторис, без спама остальным)
   suspend fun broadcastStoryDeletion(chatModel: ChatModel, storyId: String) = withContext(Dispatchers.IO) {
+    val story = TemporaryContentManager.items.value.firstOrNull { it.id == storyId }
+    if (story != null && story.expiresAtMillis <= System.currentTimeMillis()) {
+      return@withContext
+    }
+
+    val knownRecipients = story?.sentToContactIds.orEmpty()
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-      ci is ChatInfo.Direct && ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
+      if (ci !is ChatInfo.Direct) return@filter false
+      if (knownRecipients.isNotEmpty() && ci.contact.contactId !in knownRecipients) return@filter false
+      ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
     }
 
     recipients.forEach { chat ->
@@ -541,6 +733,14 @@ object StorySyncManager {
     item: TemporaryContentItem,
     onProgress: (Int, String) -> Unit
   ): Boolean = withContext(Dispatchers.IO) {
+    if (!file.exists() || file.length() == 0L) {
+      Log.e(TAG, "Publish error: source file missing")
+      return@withContext false
+    }
+    if (publishedStoryIds.contains(item.id) || !publishingStoryIds.add(item.id)) {
+      return@withContext true
+    }
+
     try {
       onProgress(10, "Preparing media...")
 
@@ -557,23 +757,27 @@ object StorySyncManager {
       }
 
       if (recipients.isEmpty()) {
+        publishedStoryIds.add(item.id)
         onProgress(100, "Saved locally")
         return@withContext true
       }
 
-      onProgress(30, "Generating metadata...")
-      val previewBase64 = generateSmallPreviewBase64(file, item.mediaType)
+      onProgress(25, "Generating metadata...")
+      val (previewBase64, videoDurationSec) = generateSmallPreviewAndDuration(file, item.mediaType)
 
       val allowFlag = if (item.allowReactions) "1" else "0"
       val taggedCaption = "${STORY_TAG_PREFIX}${item.durationHours}|${item.id}|$allowFlag] ${item.caption}".trim()
 
       val msgContent = if (item.mediaType == TemporaryMediaType.VIDEO) {
-        MsgContent.MCVideo(text = taggedCaption, image = previewBase64, duration = 10)
+        MsgContent.MCVideo(text = taggedCaption, image = previewBase64, duration = videoDurationSec)
       } else {
         MsgContent.MCImage(text = taggedCaption, image = previewBase64)
       }
 
-      recipients.forEach { chat ->
+      val deliveredContactIds = mutableSetOf<Long>()
+      val total = recipients.size
+
+      recipients.forEachIndexed { index, chat ->
         try {
           val ext = if (item.mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
           val xftpFileName = "story_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.$ext"
@@ -590,81 +794,7 @@ object StorySyncManager {
           }
 
           val cInfo = chat.chatInfo
-
-          chatModel.controller.apiSendMessages(
-            rh = chat.remoteHostId, type = cInfo.chatType, id = cInfo.apiId, scope = cInfo.groupChatScope(),
-            sendAsGroup = cInfo.sendAsGroup, live = false, ttl = null, sign = false,
-            composedMessages = listOf(ComposedMessage(fileSource = cryptoFile, quotedItemId = null, msgContent = msgContent, mentions = emptyMap()))
-          )
-        } catch (e: Exception) {
-          Log.e(TAG, "Send error: ${e.message}")
-        }
-      }
-
-      for (i in 1..10) {
-        delay(150L)
-        onProgress(40 + (i * 6), "Uploading...")
-      }
-
-      onProgress(100, "Done!")
-      true
-    } catch (e: Exception) {
-      Log.e(TAG, "Publish error: ${e.message}")
-      false
-    }
-  }
-
-  private fun generateSmallPreviewBase64(file: File, mediaType: TemporaryMediaType): String {
-    return try {
-      val sourceFile = if (mediaType == TemporaryMediaType.VIDEO) {
-        val thumb = File("${file.absolutePath}_thumb.jpg")
-        if (thumb.exists()) thumb else return ""
-      } else {
-        file
-      }
-      val bytes = sourceFile.readBytes()
-      val base64Str = java.util.Base64.getEncoder().encodeToString(bytes)
-      val bitmap = base64ToBitmap(base64Str) ?: return ""
-      resizeImageToStrSize(bitmap, maxDataSize = 8500)
-    } catch (_: Exception) {
-      ""
-    }
-  }
-
-  fun broadcastGifAvatar(chatModel: ChatModel, gifFile: File, avatarKey: String, staticPreviewBase64: String) {
-    if (!gifFile.exists() || gifFile.length() <= 64L || gifFile.length() > MAX_GIF_AVATAR_BYTES + 65536L) return
-    scope.launch {
-      val recipients = chatModel.chats.value.filter { chat ->
-        val ci = chat.chatInfo
-        ci is ChatInfo.Direct &&
-          ci.contact.active &&
-          ci.contact.ready &&
-          ci.contact.sndReady &&
-          !ci.contact.chatDeleted &&
-          !ci.chatDeleted &&
-          ci.sendMsgEnabled
-      }
-      val msgContent = MsgContent.MCImage(
-        text = "$AVATAR_GIF_TAG_PREFIX$avatarKey]",
-        image = staticPreviewBase64
-      )
-      recipients.forEach { chat ->
-        try {
-          val xftpFileName = "avatar_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.gif"
-          val appFile = File(getAppFilePath(xftpFileName))
-          gifFile.copyTo(appFile, overwrite = true)
-
-          val cryptoFile = if (chatModel.controller.appPrefs.privacyEncryptLocalFiles.get()) {
-            val encFile = File(getAppFilePath("enc_${appFile.name}"))
-            val args = encryptCryptoFile(appFile.absolutePath, encFile.absolutePath)
-            appFile.delete()
-            CryptoFile(encFile.name, args)
-          } else {
-            CryptoFile.plain(appFile.name)
-          }
-
-          val cInfo = chat.chatInfo
-          chatModel.controller.apiSendMessages(
+          val sent = chatModel.controller.apiSendMessages(
             rh = chat.remoteHostId,
             type = cInfo.chatType,
             id = cInfo.apiId,
@@ -682,6 +812,129 @@ object StorySyncManager {
               )
             )
           )
+
+          if (!sent.isNullOrEmpty()) {
+            (cInfo as? ChatInfo.Direct)?.contact?.contactId?.let { deliveredContactIds.add(it) }
+            activeTransferChatIds.add(chat.id)
+          } else {
+            removeFile(cryptoFile.filePath)
+          }
+        } catch (e: Exception) {
+          Log.e(TAG, "Send story error to chat ${chat.id}: ${e.message}")
+        }
+
+        val pct = 30 + (((index + 1) * 65) / total.coerceAtLeast(1))
+        onProgress(pct.coerceIn(30, 95), "Uploading...")
+      }
+
+      if (deliveredContactIds.isNotEmpty()) {
+        TemporaryContentManager.markStorySentTo(item.id, deliveredContactIds)
+        publishedStoryIds.add(item.id)
+        onProgress(100, "Done!")
+        true
+      } else {
+        Log.e(TAG, "Publish failed: 0/${recipients.size} recipients accepted message")
+        false
+      }
+    } catch (e: Exception) {
+      Log.e(TAG, "Publish error: ${e.message}")
+      false
+    } finally {
+      publishingStoryIds.remove(item.id)
+    }
+  }
+
+  private fun generateSmallPreviewAndDuration(
+    file: File,
+    mediaType: TemporaryMediaType
+  ): Pair<String, Int> {
+    return try {
+      if (mediaType == TemporaryMediaType.VIDEO) {
+        val thumb = File("${file.absolutePath}_thumb.jpg")
+        val videoInfo = try {
+          getBitmapFromVideo(file.toURI(), withAlertOnException = false)
+        } catch (_: Exception) {
+          null
+        }
+        val durationSec = ((videoInfo?.duration ?: 10_000L) / 1000L).toInt().coerceAtLeast(1)
+        val preview = when {
+          thumb.exists() && thumb.length() > 0L -> {
+            resizeImageFileToStrSize(thumb.toURI(), maxDataSize = 8500)
+              ?: getBitmapFromUri(thumb.toURI(), withAlertOnException = false)?.let { resizeImageToStrSize(it, maxDataSize = 8500) }
+          }
+          videoInfo?.preview != null -> {
+            resizeImageToStrSize(videoInfo.preview, maxDataSize = 8500)
+          }
+          else -> null
+        }
+        (preview?.takeIf { it.isNotBlank() } ?: FALLBACK_JPEG_PREVIEW) to durationSec
+      } else {
+        val preview = resizeImageFileToStrSize(file.toURI(), maxDataSize = 8500)
+          ?: getBitmapFromUri(file.toURI(), withAlertOnException = false)?.let { resizeImageToStrSize(it, maxDataSize = 8500) }
+        (preview?.takeIf { it.isNotBlank() } ?: FALLBACK_JPEG_PREVIEW) to 0
+      }
+    } catch (_: Exception) {
+      FALLBACK_JPEG_PREVIEW to if (mediaType == TemporaryMediaType.VIDEO) 10 else 0
+    }
+  }
+
+  fun broadcastGifAvatar(chatModel: ChatModel, gifFile: File, avatarKey: String, staticPreviewBase64: String) {
+    if (!gifFile.exists() || gifFile.length() <= 64L || gifFile.length() > MAX_GIF_AVATAR_BYTES + 65536L) return
+    scope.launch {
+      val recipients = chatModel.chats.value.filter { chat ->
+        val ci = chat.chatInfo
+        ci is ChatInfo.Direct &&
+          ci.contact.active &&
+          ci.contact.ready &&
+          ci.contact.sndReady &&
+          !ci.contact.chatDeleted &&
+          !ci.chatDeleted &&
+          ci.sendMsgEnabled
+      }
+      val safePreview = staticPreviewBase64.takeIf { it.isNotBlank() } ?: FALLBACK_JPEG_PREVIEW
+      val msgContent = MsgContent.MCImage(
+        text = "$AVATAR_GIF_TAG_PREFIX$avatarKey]",
+        image = safePreview
+      )
+      recipients.forEach { chat ->
+        try {
+          val xftpFileName = "avatar_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.gif"
+          val appFile = File(getAppFilePath(xftpFileName))
+          gifFile.copyTo(appFile, overwrite = true)
+
+          val cryptoFile = if (chatModel.controller.appPrefs.privacyEncryptLocalFiles.get()) {
+            val encFile = File(getAppFilePath("enc_${appFile.name}"))
+            val args = encryptCryptoFile(appFile.absolutePath, encFile.absolutePath)
+            appFile.delete()
+            CryptoFile(encFile.name, args)
+          } else {
+            CryptoFile.plain(appFile.name)
+          }
+
+          val cInfo = chat.chatInfo
+          val sent = chatModel.controller.apiSendMessages(
+            rh = chat.remoteHostId,
+            type = cInfo.chatType,
+            id = cInfo.apiId,
+            scope = cInfo.groupChatScope(),
+            sendAsGroup = cInfo.sendAsGroup,
+            live = false,
+            ttl = null,
+            sign = false,
+            composedMessages = listOf(
+              ComposedMessage(
+                fileSource = cryptoFile,
+                quotedItemId = null,
+                msgContent = msgContent,
+                mentions = emptyMap()
+              )
+            )
+          )
+          if (!sent.isNullOrEmpty()) {
+            activeTransferChatIds.add(chat.id)
+          } else {
+            removeFile(cryptoFile.filePath)
+          }
         } catch (e: Exception) {
           Log.e(TAG, "broadcastGifAvatar error: ${e.message}")
         }
