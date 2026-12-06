@@ -97,6 +97,11 @@ kotlin {
 
         // Video support
         implementation("com.google.android.exoplayer:exoplayer:2.19.1")
+// Media3 Transformer (даунскейл 720p/1080p/1440p и сохранение HDR / тонемаппинг HDR -> SDR)
+        val media3Version = "1.5.1"
+        implementation("androidx.media3:media3-transformer:$media3Version")
+        implementation("androidx.media3:media3-effect:$media3Version")
+        implementation("androidx.media3:media3-common:$media3Version")
 
         // Biometric authentication
         implementation("androidx.biometric:biometric:1.2.0-alpha05")
