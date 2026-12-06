@@ -492,6 +492,7 @@ private fun CIMusicTrackView(
       )
     }
   }
+ }
 
 @Composable
 private fun CIHtmlGameFileView(
