@@ -27,6 +27,9 @@ data class PortalMessageEntry(
   val savedAtEpochMillis: Long
 )
 
+typealias PortalEntryList = List<PortalMessageEntry>
+typealias PortalEntriesMap = Map<String, PortalEntryList>
+
 object MessagePortalManager {
   private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val portalJson = Json {
@@ -35,8 +38,8 @@ object MessagePortalManager {
   }
   private val lock = Any()
 
-  private val _entriesByChat = MutableStateFlow>>(emptyMap())
-  val entriesByChat: StateFlow>> = _entriesByChat.asStateFlow()
+  private val _entriesByChat = MutableStateFlow<PortalEntriesMap>(emptyMap())
+  val entriesByChat: StateFlow<PortalEntriesMap> = _entriesByChat.asStateFlow()
 
   init {
     loadFromDisk()
@@ -52,14 +55,14 @@ object MessagePortalManager {
     try {
       val file = storageFile()
       if (!file.exists() || file.length() == 0L) return
-      val loaded = portalJson.decodeFromString>>(file.readText())
+      val loaded: PortalEntriesMap = portalJson.decodeFromString(file.readText())
       _entriesByChat.value = loaded
     } catch (e: Exception) {
       Log.e(TAG, "MessagePortalManager load error: ${e.message}")
     }
   }
 
-  private fun persistAsync(snapshot: Map<String, List<PortalMessageEntry>>) {
+  private fun persistAsync(snapshot: PortalEntriesMap) {
     ioScope.launch {
       synchronized(lock) {
         try {
@@ -125,7 +128,7 @@ object MessagePortalManager {
         }
       }
       currentMap[chatId] = existing.sortedByDescending { it.savedAtEpochMillis }
-      val immutable = currentMap.toMap()
+      val immutable: PortalEntriesMap = currentMap.toMap()
       _entriesByChat.value = immutable
       immutable
     }
@@ -137,7 +140,7 @@ object MessagePortalManager {
       val currentMap = _entriesByChat.value.toMutableMap()
       val list = currentMap[chatId].orEmpty().filterNot { it.id == entryId }
       if (list.isEmpty()) currentMap.remove(chatId) else currentMap[chatId] = list
-      val immutable = currentMap.toMap()
+      val immutable: PortalEntriesMap = currentMap.toMap()
       _entriesByChat.value = immutable
       immutable
     }
@@ -148,7 +151,7 @@ object MessagePortalManager {
     val updated = synchronized(lock) {
       val currentMap = _entriesByChat.value.toMutableMap()
       currentMap.remove(chatId)
-      val immutable = currentMap.toMap()
+      val immutable: PortalEntriesMap = currentMap.toMap()
       _entriesByChat.value = immutable
       immutable
     }
