@@ -41,9 +41,11 @@ object StorySyncManager {
   private val lastChatSignatures = ConcurrentHashMap<String, String>()
   @Volatile private var lastFullSweepMs: Long = 0L
 
-  // Антиспам: защита от повторной публикации, повторных LOADED и частых кликов по реакциям
+  // Антиспам: защита от повторной публикации, повторных LOADED, утечки Private Share и частых кликов по реакциям
   private val publishingStoryIds = ConcurrentHashMap.newKeySet<String>()
   private val publishedStoryIds = ConcurrentHashMap.newKeySet<String>()
+  private val deliveredRecipientsCache = ConcurrentHashMap<String, Set<Long>>()
+  private val privateStoryIdsCache = ConcurrentHashMap.newKeySet<String>()
   private val reactionDebounceJobs = ConcurrentHashMap<String, Job>()
   private val sentLoadedStoryIds: MutableSet<String> by lazy { loadSentLoadedStoryIds() }
 
@@ -294,7 +296,6 @@ object StorySyncManager {
               removeStoryItemFromChat(chatModel, chat, item)
             }
             else -> {
-              // Файл ещё отправляется (SndStored / SndTransfer / SndWarning) — не удаляем!
               chatHasPendingTransfer = true
             }
           }
@@ -399,7 +400,6 @@ object StorySyncManager {
               removeStoryItemFromChat(chatModel, chat, item)
             }
             else -> {
-              // SndStored / SndTransfer / SndWarning — ждём окончания выгрузки!
               chatHasPendingTransfer = true
             }
           }
@@ -592,6 +592,7 @@ object StorySyncManager {
       val ci = chat.chatInfo
       ci is ChatInfo.Direct &&
         ci.contact.contactId in loadedContacts &&
+        (story.audience != TemporaryAudience.PRIVATE_SHARE || ci.contact.contactId in story.targetContactIds) &&
         ci.contact.contactId != excludeContactId &&
         ci.contact.active &&
         ci.contact.ready &&
@@ -633,7 +634,7 @@ object StorySyncManager {
     }
   }
 
- private fun resolveSourceFileOnDisk(ciFile: CIFile): File? {
+  private fun resolveSourceFileOnDisk(ciFile: CIFile): File? {
     val helperPath = try {
       getLoadedFilePath(ciFile)
     } catch (_: Exception) {
@@ -708,14 +709,26 @@ object StorySyncManager {
     }
   }
 
-  // 6. ОТПРАВКА КОМАНДЫ НА ГЛОБАЛЬНОЕ УДАЛЕНИЕ (только получателям этой сторис, без спама остальным)
-  suspend fun broadcastStoryDeletion(chatModel: ChatModel, storyId: String) = withContext(Dispatchers.IO) {
-    val story = TemporaryContentManager.items.value.firstOrNull { it.id == storyId }
+  // 6. ОТПРАВКА КОМАНДЫ НА ГЛОБАЛЬНОЕ УДАЛЕНИЕ (строго получателям этой сторис, без спама остальным)
+  suspend fun broadcastStoryDeletion(
+    chatModel: ChatModel,
+    storyId: String,
+    storySnapshot: TemporaryContentItem? = null
+  ) = withContext(Dispatchers.IO) {
+    val story = storySnapshot ?: TemporaryContentManager.items.value.firstOrNull { it.id == storyId }
     if (story != null && story.expiresAtMillis <= System.currentTimeMillis()) {
       return@withContext
     }
 
+    val isPrivate = story?.audience == TemporaryAudience.PRIVATE_SHARE || privateStoryIdsCache.contains(storyId)
     val knownRecipients = story?.sentToContactIds.orEmpty()
+      .ifEmpty { deliveredRecipientsCache[storyId].orEmpty() }
+      .ifEmpty { if (isPrivate) story?.targetContactIds.orEmpty() else emptySet() }
+
+    if (isPrivate && knownRecipients.isEmpty()) {
+      return@withContext
+    }
+
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
       if (ci !is ChatInfo.Direct) return@filter false
@@ -728,7 +741,7 @@ object StorySyncManager {
     }
   }
 
- suspend fun publishAndBroadcastStoryWithProgress(
+  suspend fun publishAndBroadcastStoryWithProgress(
     file: File,
     item: TemporaryContentItem,
     videoOptions: TemporaryVideoExportOptions = TemporaryVideoExportOptions(),
@@ -746,13 +759,23 @@ object StorySyncManager {
     try {
       onProgress(5, "Preparing media...")
 
+      if (item.audience == TemporaryAudience.PRIVATE_SHARE) {
+        privateStoryIdsCache.add(item.id)
+      }
+
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
         if (ci !is ChatInfo.Direct) return@filter false
         val contact = ci.contact
 
-        if (item.audience == TemporaryAudience.VERIFIED_USERS) {
-          try { if (!contact.verified) return@filter false } catch (_: Exception) {}
+        when (item.audience) {
+          TemporaryAudience.VERIFIED_USERS -> {
+            try { if (!contact.verified) return@filter false } catch (_: Exception) {}
+          }
+          TemporaryAudience.PRIVATE_SHARE -> {
+            if (contact.contactId !in item.targetContactIds) return@filter false
+          }
+          TemporaryAudience.CONTACTS -> {}
         }
 
         contact.active && contact.ready && contact.sndReady && !contact.chatDeleted && !ci.chatDeleted && ci.sendMsgEnabled
@@ -782,7 +805,11 @@ object StorySyncManager {
       }
 
       onProgress(42, "Generating metadata...")
-      val (previewBase64, videoDurationSec) = generateSmallPreviewAndDuration(uploadFile, item.mediaType)
+      val (previewBase64, videoDurationSec) = generateSmallPreviewAndDuration(
+        file = uploadFile,
+        originalFile = file,
+        mediaType = item.mediaType
+      )
       val allowFlag = if (item.allowReactions) "1" else "0"
       val taggedCaption = "${STORY_TAG_PREFIX}${item.durationHours}|${item.id}|$allowFlag] ${item.caption}".trim()
 
@@ -841,11 +868,12 @@ object StorySyncManager {
           Log.e(TAG, "Send story error to chat ${chat.id}: ${e.message}")
         }
 
-        val pct = 30 + (((index + 1) * 65) / total.coerceAtLeast(1))
-        onProgress(pct.coerceIn(30, 95), "Uploading...")
+        val pct = 45 + (((index + 1) * 50) / total.coerceAtLeast(1))
+        onProgress(pct.coerceIn(45, 95), "Uploading...")
       }
 
       if (deliveredContactIds.isNotEmpty()) {
+        deliveredRecipientsCache[item.id] = deliveredContactIds.toSet()
         TemporaryContentManager.markStorySentTo(item.id, deliveredContactIds)
         publishedStoryIds.add(item.id)
         onProgress(100, "Done!")
@@ -857,19 +885,26 @@ object StorySyncManager {
     } catch (e: Exception) {
       Log.e(TAG, "Publish error: ${e.message}")
       false
-   } finally {
+    } finally {
       publishingStoryIds.remove(item.id)
       try { processedVideoFile?.delete() } catch (_: Exception) {}
     }
   }
 
-private suspend fun generateSmallPreviewAndDuration(
+  private suspend fun generateSmallPreviewAndDuration(
     file: File,
+    originalFile: File,
     mediaType: TemporaryMediaType
   ): Pair<String, Int> {
     return try {
       if (mediaType == TemporaryMediaType.VIDEO) {
-        val thumb = File("${file.absolutePath}_thumb.jpg")
+        val thumbProcessed = File("${file.absolutePath}_thumb.jpg")
+        val thumbOriginal = File("${originalFile.absolutePath}_thumb.jpg")
+        val thumb = when {
+          thumbProcessed.exists() && thumbProcessed.length() > 0L -> thumbProcessed
+          thumbOriginal.exists() && thumbOriginal.length() > 0L -> thumbOriginal
+          else -> null
+        }
         val videoInfo = try {
           getBitmapFromVideo(file.toURI(), withAlertOnException = false)
         } catch (_: Exception) {
@@ -877,7 +912,7 @@ private suspend fun generateSmallPreviewAndDuration(
         }
         val durationSec = ((videoInfo?.duration ?: 10_000L) / 1000L).toInt().coerceAtLeast(1)
         val preview = when {
-          thumb.exists() && thumb.length() > 0L -> {
+          thumb != null -> {
             resizeImageFileToStrSize(thumb.toURI(), maxDataSize = 8500)
               ?: getBitmapFromUri(thumb.toURI(), withAlertOnException = false)?.let { resizeImageToStrSize(it, maxDataSize = 8500) }
           }
