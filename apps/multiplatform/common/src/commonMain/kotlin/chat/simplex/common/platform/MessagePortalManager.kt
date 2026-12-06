@@ -1,0 +1,206 @@
+package chat.simplex.common.platform
+
+import chat.simplex.common.model.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+
+@Serializable
+data class PortalMessageEntry(
+  val id: String,
+  val chatId: String,
+  val chatItemId: Long,
+  val senderName: String,
+  val isSentByMe: Boolean,
+  val text: String,
+  val mediaLabel: String? = null,
+  val sentAtEpochMillis: Long,
+  val savedAtEpochMillis: Long
+)
+
+object MessagePortalManager {
+  private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val portalJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+  }
+  private val lock = Any()
+
+  private val _entriesByChat = MutableStateFlow>>(emptyMap())
+  val entriesByChat: StateFlow>> = _entriesByChat.asStateFlow()
+
+  init {
+    loadFromDisk()
+  }
+
+  private fun storageFile(): File {
+    val dir = File(getAppFilePath("message_portal"))
+    if (!dir.exists()) dir.mkdirs()
+    return File(dir, "portal_entries.json")
+  }
+
+  private fun loadFromDisk() {
+    try {
+      val file = storageFile()
+      if (!file.exists() || file.length() == 0L) return
+      val loaded = portalJson.decodeFromString>>(file.readText())
+      _entriesByChat.value = loaded
+    } catch (e: Exception) {
+      Log.e(TAG, "MessagePortalManager load error: ${e.message}")
+    }
+  }
+
+  private fun persistAsync(snapshot: Map<String, List<PortalMessageEntry>>) {
+    ioScope.launch {
+      synchronized(lock) {
+        try {
+          val file = storageFile()
+          val tmp = File(file.parentFile, "${file.name}.tmp")
+          tmp.writeText(portalJson.encodeToString(snapshot))
+          if (!tmp.renameTo(file)) {
+            file.writeText(tmp.readText())
+            tmp.delete()
+          }
+        } catch (e: Exception) {
+          Log.e(TAG, "MessagePortalManager save error: ${e.message}")
+        }
+      }
+    }
+  }
+
+  fun saveMessages(chatInfo: ChatInfo, items: List<ChatItem>) {
+    if (items.isEmpty()) return
+    val chatId = chatInfo.id
+    val now = System.currentTimeMillis()
+    val myName = chatModel.currentUser.value?.profile?.displayName?.trim()?.ifEmpty { "You" } ?: "You"
+
+    val newEntries = items.mapNotNull { item ->
+      val mediaLabel = extractMediaLabel(item)
+      val rawText = item.content.text.trim()
+      if (rawText.isEmpty() && mediaLabel == null) return@mapNotNull null
+
+      val senderName = when (val dir = item.chatDir) {
+        is CIDirection.GroupRcv -> dir.groupMember.displayName
+        is CIDirection.ChannelRcv -> chatInfo.displayName
+        else -> if (dir.sent) myName else chatInfo.displayName
+      }
+
+      val sentMillis = item.meta.itemTs.toEpochMilliseconds().takeIf { it > 0L }
+        ?: item.meta.createdAt.toEpochMilliseconds().takeIf { it > 0L }
+        ?: now
+
+      PortalMessageEntry(
+        id = "${chatId}_${item.id}",
+        chatId = chatId,
+        chatItemId = item.id,
+        senderName = senderName,
+        isSentByMe = item.chatDir.sent,
+        text = rawText,
+        mediaLabel = mediaLabel,
+        sentAtEpochMillis = sentMillis,
+        savedAtEpochMillis = now
+      )
+    }
+
+    if (newEntries.isEmpty()) return
+
+    val updated = synchronized(lock) {
+      val currentMap = _entriesByChat.value.toMutableMap()
+      val existing = currentMap[chatId].orEmpty().toMutableList()
+      for (entry in newEntries) {
+        val idx = existing.indexOfFirst { it.chatItemId == entry.chatItemId }
+        if (idx >= 0) {
+          existing[idx] = entry
+        } else {
+          existing.add(0, entry)
+        }
+      }
+      currentMap[chatId] = existing.sortedByDescending { it.savedAtEpochMillis }
+      val immutable = currentMap.toMap()
+      _entriesByChat.value = immutable
+      immutable
+    }
+    persistAsync(updated)
+  }
+
+  fun removeEntry(chatId: String, entryId: String) {
+    val updated = synchronized(lock) {
+      val currentMap = _entriesByChat.value.toMutableMap()
+      val list = currentMap[chatId].orEmpty().filterNot { it.id == entryId }
+      if (list.isEmpty()) currentMap.remove(chatId) else currentMap[chatId] = list
+      val immutable = currentMap.toMap()
+      _entriesByChat.value = immutable
+      immutable
+    }
+    persistAsync(updated)
+  }
+
+  fun clearChat(chatId: String) {
+    val updated = synchronized(lock) {
+      val currentMap = _entriesByChat.value.toMutableMap()
+      currentMap.remove(chatId)
+      val immutable = currentMap.toMap()
+      _entriesByChat.value = immutable
+      immutable
+    }
+    persistAsync(updated)
+  }
+
+  fun extractMediaLabel(item: ChatItem): String? {
+    return when (item.content.msgContent) {
+      is MsgContent.MCImage -> "Photo"
+      is MsgContent.MCVideo -> "Video"
+      is MsgContent.MCVoice -> "Voice message"
+      is MsgContent.MCFile -> {
+        val name = item.file?.fileName
+        if (name != null && InAppMusicPlayer.isAudioMusicFile(name)) "Audio • $name"
+        else if (!name.isNullOrBlank()) "File • $name"
+        else "File"
+      }
+      is MsgContent.MCLink -> "Link"
+      is MsgContent.MCChat -> "Chat link"
+      else -> null
+    }
+  }
+}
+
+fun formatPortalDateHeader(epochMillis: Long): String {
+  return try {
+    val ldt = Instant.fromEpochMilliseconds(epochMillis).toLocalDateTime(TimeZone.currentSystemDefault())
+    val monthName = when (ldt.monthNumber) {
+      1 -> "Jan"
+      2 -> "Feb"
+      3 -> "Mar"
+      4 -> "Apr"
+      5 -> "May"
+      6 -> "Jun"
+      7 -> "Jul"
+      8 -> "Aug"
+      9 -> "Sep"
+      10 -> "Oct"
+      11 -> "Nov"
+      else -> "Dec"
+    }
+    String.format("%02d %s %04d", ldt.dayOfMonth, monthName, ldt.year)
+  } catch (_: Exception) {
+    ""
+  }
+}
+
+fun formatPortalDateTime(epochMillis: Long): String {
+  return try {
+    val ldt = Instant.fromEpochMilliseconds(epochMillis).toLocalDateTime(TimeZone.currentSystemDefault())
+    String.format("%02d.%02d.%04d • %02d:%02d", ldt.dayOfMonth, ldt.monthNumber, ldt.year, ldt.hour, ldt.minute)
+  } catch (_: Exception) {
+    ""
+  }
+}
