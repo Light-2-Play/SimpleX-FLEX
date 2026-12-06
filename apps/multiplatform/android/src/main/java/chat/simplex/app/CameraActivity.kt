@@ -1,4 +1,7 @@
-@file:OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
+@file:OptIn(
+    androidx.camera.camera2.interop.ExperimentalCamera2Interop::class,
+    androidx.camera.video.ExperimentalPersistentRecording::class
+)
 
 package chat.simplex.app
 
@@ -127,6 +130,7 @@ import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import android.content.Context
+import androidx.camera.core.MirrorMode
 
 class CameraActivity : ComponentActivity() {
 
@@ -274,6 +278,25 @@ class CameraActivity : ComponentActivity() {
         var currentCamera by remember { mutableStateOf<Camera?>(null) }
         var currentImageCapture by remember { mutableStateOf<ImageCapture?>(null) }
         var currentVideoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+        val persistentVideoCapture = remember {
+            val qualitySelector = QualitySelector.from(
+                Quality.HD,
+                FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+            )
+            val recorder = Recorder.Builder()
+                .setQualitySelector(qualitySelector)
+                .setExecutor(cameraExecutor)
+                .build()
+            VideoCapture.Builder(recorder)
+                .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
+                .build()
+        }
+
+        var currentCamera by remember { mutableStateOf<Camera?>(null) }
+        var currentImageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+        var currentVideoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(persistentVideoCapture) }
+        var isRecordingVideo by remember { mutableStateOf(false) }
+        var isSwitchingCamera by remember { mutableStateOf(false) }
         var isRecordingVideo by remember { mutableStateOf(false) }
 
         var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
@@ -376,11 +399,12 @@ class CameraActivity : ComponentActivity() {
             val videoFile = File(context.cacheDir, "VID_${System.currentTimeMillis()}.mp4")
             val outputOptions = FileOutputOptions.Builder(videoFile).build()
 
-            var pending = videoCapture.output.prepareRecording(context, outputOptions)
+            var pending = videoCapture.output
+                .prepareRecording(context, outputOptions)
+                .asPersistentRecording()
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                 pending = pending.withAudioEnabled()
             }
-
             activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
@@ -449,6 +473,7 @@ class CameraActivity : ComponentActivity() {
                         currentCamera = camera
 
                         camera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
+                            if (currentCamera != camera) return@observe
                             minZoomRatio = state.minZoomRatio
                             maxZoomRatio = state.maxZoomRatio
                             if (!isZoomWheelInteracting) {
@@ -607,6 +632,58 @@ class CameraActivity : ComponentActivity() {
                     }
                 }
             } else {
+                val imageCapture = if (!isRecordingVideo) {
+                                val captureBuilder = ImageCapture.Builder()
+                                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+
+                                val camera2Capture = Camera2Interop.Extender(captureBuilder)
+                                if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                    camera2Capture.setCaptureRequestOption(
+                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                                    )
+                                }
+                                captureBuilder.build()
+                            } else {
+                                null
+                            }
+                            currentImageCapture = imageCapture
+                            currentVideoCapture = persistentVideoCapture
+
+                            val targetRational = if (selectedAspectRatio == "1:1") {
+                                Rational(1, 1)
+                            } else {
+                                Rational(3, 4)
+                            }
+
+                            val rotation = previewView.display?.rotation
+                                ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
+                                ?: Surface.ROTATION_0
+
+                            val viewPort = ViewPort.Builder(targetRational, rotation)
+                                .setScaleType(ViewPort.FILL_CENTER)
+                                .build()
+
+                            val useCaseGroupBuilder = UseCaseGroup.Builder()
+                                .setViewPort(viewPort)
+                                .addUseCase(preview)
+                                .addUseCase(persistentVideoCapture)
+                            if (imageCapture != null) {
+                                useCaseGroupBuilder.addUseCase(imageCapture)
+                            }
+
+                            val camera = cameraProvider.bindToLifecycle(
+                                lifecycleOwner,
+                                baseSelector,
+                                useCaseGroupBuilder.build()
+                            )
+                            configureActiveCamera(camera)
+                        }
+                    } catch (e: Exception) {
+                        Log.e("CameraActivity", "Fatal camera binding error", e)
+                    } finally {
+                        isSwitchingCamera = false
+                    }
                 buildList {
                     if (minZoomRatio <= 0.78f) {
                         add(minZoomRatio to formatZoomLabel(minZoomRatio, compactPreset = true))
@@ -1675,76 +1752,72 @@ Box(
                                 }
                             }
 
-                           // Справа: переворот камеры
-Box(
-    modifier = Modifier.size(52.dp),
-    contentAlignment = Alignment.Center
-) {
-    androidx.compose.animation.AnimatedVisibility(
-        visible = !isRecordingVideo,
-        enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
-        exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
-    ) {
-                                    val flipInteraction = remember { MutableInteractionSource() }
-                                    val flipRotation by animateFloatAsState(
-                                        targetValue = flipSpinTarget,
-                                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 320f),
-                                        label = "FlipCameraSpin"
-                                    )
+                           // Справа: переворот камеры (доступен и во время записи видео)
+                            Box(
+                                modifier = Modifier.size(52.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val flipInteraction = remember { MutableInteractionSource() }
+                                val flipRotation by animateFloatAsState(
+                                    targetValue = flipSpinTarget,
+                                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 320f),
+                                    label = "FlipCameraSpin"
+                                )
 
-                                    LiquidGlassSurface(
-                                        modifier = Modifier
-                                            .size(52.dp)
-                                            .expressivePress(flipInteraction, targetScale = 0.88f)
-                                            .clickable(
-                                                interactionSource = flipInteraction,
-                                                indication = LocalIndication.current
-                                            ) {
-                                                hapticClick()
-                                                flipSpinTarget += 180f
-                                                isZoomWheelExpanded = false
-                                                cameraBackdropState.pushMotionDelta(120f)
-                                                if (isTorchOn) {
-                                                    currentCamera?.cameraControl?.enableTorch(false)
-                                                    isTorchOn = false
-                                                }
-                                                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                                                    CameraSelector.LENS_FACING_FRONT
-                                                } else {
-                                                    CameraSelector.LENS_FACING_BACK
-                                                }
-                                                cachedPreviewView?.let { bindCamera(it) }
-                                            },
-                                        shape = CircleShape,
-                                        cornerRadius = 26.dp,
-                                        blurRadius = 6.5.dp,
-                                        tintColor = cameraGlassTint,
-                                        contentColor = monetAccentSoft,
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Canvas(
-                                            modifier = Modifier
-                                                .size(22.dp)
-                                                .graphicsLayer { rotationZ = flipRotation }
+                                LiquidGlassSurface(
+                                    modifier = Modifier
+                                        .size(52.dp)
+                                        .expressivePress(flipInteraction, targetScale = 0.88f)
+                                        .clickable(
+                                            interactionSource = flipInteraction,
+                                            indication = LocalIndication.current,
+                                            enabled = !isSwitchingCamera && !isProcessingNightSight
                                         ) {
-                                            val strokePx = 2.4.dp.toPx()
-                                            drawArc(
-                                                color = monetAccentSoft,
-                                                startAngle = 25f,
-                                                sweepAngle = 140f,
-                                                useCenter = false,
-                                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                                            )
-                                            drawArc(
-                                                color = monetAccentSoft,
-                                                startAngle = 205f,
-                                                sweepAngle = 140f,
-                                                useCenter = false,
-                                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                                            )
-                                        }
+                                            isSwitchingCamera = true
+                                            hapticClick()
+                                            flipSpinTarget += 180f
+                                            isZoomWheelExpanded = false
+                                            cameraBackdropState.pushMotionDelta(120f)
+                                            if (isTorchOn) {
+                                                currentCamera?.cameraControl?.enableTorch(false)
+                                                isTorchOn = false
+                                            }
+                                            lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                                CameraSelector.LENS_FACING_FRONT
+                                            } else {
+                                                CameraSelector.LENS_FACING_BACK
+                                            }
+                                        },
+                                    shape = CircleShape,
+                                    cornerRadius = 26.dp,
+                                    blurRadius = 6.5.dp,
+                                    tintColor = cameraGlassTint,
+                                    contentColor = monetAccentSoft,
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Canvas(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .graphicsLayer { rotationZ = flipRotation }
+                                    ) {
+                                        val strokePx = 2.4.dp.toPx()
+                                        drawArc(
+                                            color = monetAccentSoft,
+                                            startAngle = 25f,
+                                            sweepAngle = 140f,
+                                            useCenter = false,
+                                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                        )
+                                        drawArc(
+                                            color = monetAccentSoft,
+                                            startAngle = 205f,
+                                            sweepAngle = 140f,
+                                            useCenter = false,
+                                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                        )
                                     }
                                 }
+                            }
                             }
                         }
                     }
