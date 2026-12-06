@@ -41,6 +41,8 @@ import dev.icerock.moko.resources.StringResource
 import kotlinx.datetime.Instant
 import kotlin.math.*
 import chat.simplex.common.platform.StorySyncManager
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 
 val LocalVoiceTranscriptionWidget = staticCompositionLocalOf<@Composable (ChatItem) -> Unit> {
   { /* Пустышка для Desktop/iOS */ }
@@ -143,6 +145,27 @@ fun ChatItemView(
     showMenu.value = true
   }
   val live = remember { derivedStateOf { composeState.value.liveMessage != null } }.value
+
+  val portalController = LocalMessagePortalController.current
+  DisposableEffect(cItem.id, portalController) {
+    onDispose {
+      portalController?.unregisterItemCenter(cItem.id)
+    }
+  }
+
+  Box(
+    modifier = (if (fillMaxWidth) Modifier.fillMaxWidth() else Modifier)
+      .onGloballyPositioned { coords ->
+        if (coords.isAttached && portalController != null) {
+          val pos = coords.positionInWindow()
+          portalController.registerItemCenter(
+            cItem.id,
+            Offset(pos.x + coords.size.width * 0.5f, pos.y + coords.size.height * 0.5f)
+          )
+        }
+      },
+    contentAlignment = alignment,
+  ) {
 
   Box(
     modifier = (if (fillMaxWidth) Modifier.fillMaxWidth() else Modifier),
@@ -569,7 +592,20 @@ fun ChatItemView(
                           showMenu.value = false
                         })
                       }
-
+                      
+if (cItem.meta.itemDeleted == null && !cItem.isLiveDummy && !live) {
+                        ItemAction(
+                          text = "Portal",
+                          composable = { PortalLogoCanvas(size = 22.dp) },
+                          onClick = {
+                            RichHaptics.perform(HapticPattern.CLICK)
+                            showMenu.value = false
+                            MessagePortalManager.saveMessages(cInfo, listOf(cItem))
+                            portalController?.launchFlights(cInfo, listOf(cItem))
+                          }
+                        )
+                      }
+                      
                       ItemInfoAction(cInfo, cItem, showItemDetails, showMenu)
 
                       if (revealed.value) {
