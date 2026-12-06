@@ -518,7 +518,7 @@ fun ChatInfoHeader(cInfo: ChatInfo, contact: Contact) {
     if (hasActiveStories && cInfo.image != null) {
       Spacer(Modifier.height(6.dp))
       Text(
-        text = if (isGifBase64(cInfo.image)) "Preview GIF" else "Preview",
+        text = if (isGifBase64(cInfo.image) || HdGifAvatarManager.rememberGifFile(cInfo.image) != null) "Preview GIF" else "Preview",) "Preview GIF" else "Preview",
         color = MaterialTheme.colors.primary,
         fontSize = 13.sp,
         modifier = Modifier
