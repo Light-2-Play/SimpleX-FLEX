@@ -328,13 +328,13 @@ fun LiquidGlassSurface(
   val hasLiveBackdrop = backdropState != null && shaderHolder.supportsRealBlur
   val hasFluidShader = backdropState != null && shaderHolder.supportsFluidShader
 
- val baseTint = tintColor ?: if (isLight) {
-    lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.16f else 0.92f)
+val baseTint = tintColor ?: if (isLight) {
+    lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.20f else 0.92f)
   } else {
-    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.24f else 0.94f)
+    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.29f else 0.94f)
   }
   val resolvedTint = if (ultraMode && hasFluidShader && baseTint.alpha < 0.72f) {
-    baseTint.copy(alpha = (baseTint.alpha * 0.60f).coerceAtLeast(0.08f))
+    baseTint.copy(alpha = (baseTint.alpha * 0.72f).coerceAtLeast(0.12f))
   } else {
     baseTint
   }
@@ -344,8 +344,8 @@ fun LiquidGlassSurface(
     MaterialTheme.colors.background
   }
 
- val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
-    val alphaMult = if (hasFluidShader) 0.49f else 0.75f
+  val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
+    val alphaMult = if (hasFluidShader) 0.39f else 0.60f
     Brush.linearGradient(
       colors = if (isLight) {
         listOf(
@@ -776,22 +776,22 @@ fun LiquidSettingsCard(
     Brush.verticalGradient(
       colors = if (isLight) {
         listOf(
-          Color.White.copy(alpha = 0.36f),
+          Color.White.copy(alpha = 0.28f),
           Color.Transparent,
-          primary.copy(alpha = 0.05f)
+          primary.copy(alpha = 0.04f)
         )
       } else {
         listOf(
-          Color.White.copy(alpha = 0.07f),
+          Color.White.copy(alpha = 0.055f),
           Color.Transparent,
-          primary.copy(alpha = 0.09f)
+          primary.copy(alpha = 0.07f)
         )
       }
     )
   }
 
   val fallbackBorderBrush = remember(isLight, primary, hasRimShader) {
-    val alphaMult = if (hasRimShader) 0.45f else 1.0f
+    val alphaMult = if (hasRimShader) 0.36f else 0.80f
     Brush.verticalGradient(
       colors = if (isLight) {
         listOf(
