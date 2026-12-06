@@ -472,19 +472,19 @@ actual class WaterGlassShaderHolder {
         float outerSpecularEdge = smoothstep(-4.5, -0.4, d) * (1.0 - smoothstep(-0.4, 0.6, d));
         half3 irid = thinFilmIridescence(ndotv, flowPhase * 0.8 + tilt.x * 2.4 + (p.x - p.y) * 0.004);
 
-        // Свечение снижено на 25%
-        float reflScale = mix(0.42, 0.315, isDark);
-        float specScale = mix(0.71, 0.615, isDark);
-        float causticScale = mix(0.21, 0.165, isDark);
-        float iridScale = mix(0.135, 0.112, isDark);
+       // Свечение и bloom снижены ещё на ~18-20% для читаемости текста
+        float reflScale = mix(0.344, 0.258, isDark);
+        float specScale = mix(0.582, 0.504, isDark);
+        float causticScale = mix(0.172, 0.135, isDark);
+        float iridScale = mix(0.110, 0.092, isDark);
 
         half3 color = refracted;
-        color += bloomAvg * half(bloomMask * mix(0.24, 0.18, isDark));
+        color += bloomAvg * half(bloomMask * mix(0.192, 0.144, isDark));
         color = mix(color, envColor, half(fresnel * reflScale));
         color += irid * half((fresnel * 0.7 + innerRimGlow * 0.9) * iridScale);
-        color += half3(1.0, 0.99, 0.97) * half(specPinpoint * specScale + specMid * 0.12);
+        color += half3(1.0, 0.99, 0.97) * half(specPinpoint * specScale + specMid * 0.098);
         color += half3(0.76, 0.92, 1.0) * half(specBack * specScale * 0.62 + caustic * causticScale);
-        color += mix(half3(1.0), irid, half(0.21)) * half(outerSpecularEdge * mix(0.435, 0.33, isDark));
+        color += mix(half3(1.0), irid, half(0.21)) * half(outerSpecularEdge * mix(0.356, 0.270, isDark));
 
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
