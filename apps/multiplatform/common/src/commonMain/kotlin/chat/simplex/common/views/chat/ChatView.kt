@@ -1013,9 +1013,14 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
   ) {
    val chatBackdropState = rememberChatBackdropState()
     val liquidMenuHostState = rememberLiquidMenuHostState()
+    val portalController = remember { MessagePortalController() }
+    LaunchedEffect(chatInfo.value?.id) {
+      portalController.resetForChat()
+    }
     CompositionLocalProvider(
       LocalChatBackdrop provides chatBackdropState,
-      LocalLiquidMenuHost provides liquidMenuHostState
+      LocalLiquidMenuHost provides liquidMenuHostState,
+      LocalMessagePortalController provides portalController
     ) {
     ModalBottomSheetLayout(
       scrimColor = Color.Black.copy(alpha = 0.16F),
@@ -1239,6 +1244,25 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
           }
         }
+if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
+          MessagePortalFloatingButton(
+            controller = portalController,
+            bottomPadding = composeViewHeight.value + 8.dp
+          )
+          MessagePortalFlightOverlay(controller = portalController)
+          MessagePortalScreenOverlay(
+            controller = portalController,
+            chatInfo = chatInfo,
+            onJumpToMessage = { itemId ->
+              scrollToItemId.value = itemId
+            }
+          )
+        }
+        if (appPlatform.isAndroid) {
+          ModalManager.end.showInView()
+        }
+        LiquidMenuOverlay(liquidMenuHostState)
+        
        if (appPlatform.isAndroid) {
           ModalManager.end.showInView()
         }
@@ -4581,6 +4605,34 @@ fun FlexSelectedItemsButtonsToolbar(
       }
     }
 
+val portalController = LocalMessagePortalController.current
+
+    // 1.5. Отправка выделенных сообщений в Message Portal
+    if (chatsCtx.contentTag != MsgContentTag.Report) {
+      LiquidGlassSurface(
+        modifier = Modifier.size(56.dp),
+        shape = RoundedCornerShape(percent = 50),
+        cornerRadius = 28.dp,
+        contentAlignment = Alignment.Center
+      ) {
+        IconButton(
+          onClick = {
+            val itemsById = chatsCtx.chatItems.value.associateBy { it.id }
+            val chosen = selectedIds.mapNotNull { itemsById[it] }.sortedBy { it.meta.itemTs }
+            if (chosen.isNotEmpty()) {
+              RichHaptics.perform(HapticPattern.CLICK)
+              MessagePortalManager.saveMessages(chatInfo, chosen)
+              portalController?.launchFlights(chatInfo, chosen)
+              selectedChatItems.value = null
+            }
+          },
+          enabled = hasSelection
+        ) {
+          PortalLogoCanvas(size = 26.dp)
+        }
+      }
+    }
+    
     // 2. Пересылка
     if (chatInfo.sendMsgEnabled && chatsCtx.contentTag != MsgContentTag.Report) {
       LiquidGlassSurface(
