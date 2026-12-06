@@ -26,13 +26,14 @@ enum class TemporaryDuration(val hours: Float, val label: String) {
 
 enum class TemporaryAudience(val label: String) {
   VERIFIED_USERS("Verified"),
-  CONTACTS("Contacts")
+  CONTACTS("Contacts"),
+  PRIVATE_SHARE("Private Share")
 }
 
 @Serializable
 data class StoryReaction(
   val emoji: String,
-  val senderContactId: Long? = null, // null = текущая реакция пользователя, иначе contactId собеседника
+  val senderContactId: Long? = null,
   val senderName: String? = null
 )
 
@@ -51,7 +52,8 @@ data class TemporaryContentItem(
   val allowReactions: Boolean = true,
   val reactions: List<StoryReaction> = emptyList(),
   val loadedByContactIds: Set<Long> = emptySet(),
-  val sentToContactIds: Set<Long> = emptySet()
+  val sentToContactIds: Set<Long> = emptySet(),
+  val targetContactIds: Set<Long> = emptySet()
 ) {
   @Transient
   var linkedChatItem: ChatItem? = null
@@ -116,7 +118,8 @@ object TemporaryContentManager {
     duration: TemporaryDuration,
     caption: String,
     audience: TemporaryAudience,
-    allowReactions: Boolean = true
+    allowReactions: Boolean = true,
+    targetContactIds: Set<Long> = emptySet()
   ): TemporaryContentItem? {
     return try {
       val sourceFile = File(sourcePath)
@@ -154,7 +157,8 @@ object TemporaryContentManager {
         expiresAtMillis = expiresAt,
         caption = caption,
         audience = audience,
-        allowReactions = allowReactions
+        allowReactions = allowReactions,
+        targetContactIds = if (audience == TemporaryAudience.PRIVATE_SHARE) targetContactIds else emptySet()
       )
 
       synchronized(lock) {
@@ -181,7 +185,8 @@ object TemporaryContentManager {
     duration: TemporaryDuration,
     caption: String,
     audience: TemporaryAudience,
-    allowReactions: Boolean = true
+    allowReactions: Boolean = true,
+    targetContactIds: Set<Long> = emptySet()
   ): TemporaryContentItem? {
     return try {
       if (bytes.isEmpty()) return null
@@ -213,7 +218,8 @@ object TemporaryContentManager {
         expiresAtMillis = expiresAt,
         caption = caption,
         audience = audience,
-        allowReactions = allowReactions
+        allowReactions = allowReactions,
+        targetContactIds = if (audience == TemporaryAudience.PRIVATE_SHARE) targetContactIds else emptySet()
       )
 
       synchronized(lock) {
