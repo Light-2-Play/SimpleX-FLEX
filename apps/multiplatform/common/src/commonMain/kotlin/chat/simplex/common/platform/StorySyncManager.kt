@@ -633,9 +633,9 @@ object StorySyncManager {
     }
   }
 
-  private fun resolveSourceFileOnDisk(ciFile: CIFile): File? {
+ private fun resolveSourceFileOnDisk(ciFile: CIFile): File? {
     val helperPath = try {
-      chat.simplex.common.views.helpers.getLoadedFilePath(ciFile)
+      getLoadedFilePath(ciFile)
     } catch (_: Exception) {
       null
     }
@@ -844,7 +844,7 @@ object StorySyncManager {
     }
   }
 
-  private fun generateSmallPreviewAndDuration(
+private suspend fun generateSmallPreviewAndDuration(
     file: File,
     mediaType: TemporaryMediaType
   ): Pair<String, Int> {
