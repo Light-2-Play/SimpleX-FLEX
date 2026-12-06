@@ -155,7 +155,7 @@ fun MainScreen() {
         }
       }
       remember { chatModel.chatDbEncrypted }.value == null || localUserCreated == null -> SplashView()
-      onboarding == OnboardingStage.OnboardingComplete -> {
+     onboarding == OnboardingStage.OnboardingComplete -> {
         Box {
           showAdvertiseLAAlert = true
           val userPickerState by rememberSaveable(stateSaver = AnimatedViewState.saver()) { mutableStateOf(MutableStateFlow(if (chatModel.desktopNoUserNoRemote()) AnimatedViewState.VISIBLE else AnimatedViewState.GONE)) }
@@ -164,12 +164,20 @@ fun MainScreen() {
               userPickerState.value = AnimatedViewState.VISIBLE
             }
           }
+          LaunchedEffect(chatModel.activeCall.value) {
+            if (chatModel.activeCall.value != null) {
+              InAppMusicPlayer.pause()
+            }
+          }
           if (appPlatform.isAndroid) {
             AndroidWrapInCallLayout {
               AndroidScreen(userPickerState)
             }
           } else {
             DesktopScreen(userPickerState)
+          }
+          if (!unauthorized.value && !chatModel.fullscreenGalleryVisible.value) {
+            InAppMusicPlayerOverlay()
           }
         }
       }
