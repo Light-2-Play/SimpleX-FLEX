@@ -40,32 +40,6 @@ import chat.simplex.common.model.CIFileStatus
 import chat.simplex.common.platform.*
 
 @Composable
-expect fun HtmlGameWebView(
-  game: PreparedHtmlGame,
-  reloadToken: Int,
-  interactiveTouch: Boolean,
-  modifier: Modifier = Modifier,
-  onRuntimeCapabilities: (hasWebGl: Boolean, hasWebGpu: Boolean) -> Unit = { _, _ -> }
-)
-
-@Composable
-fun HtmlGameChatBubbleCard(
-  ciFile: CIFile,
-  onDownloadFile: (() -> Unit)? = null,
-  preloadedGame: PreparedHtmlGame? = null,
-  modifier: Modifier = Modifier
-) {
-  var preparedGame by remember(ciFile.fileId, ciFile.fileName, preloadedGame) {
-    mutableStateOf<PreparedHtmlGame?>(preloadedGame)
-  }
-  var preparedGame by remember(ciFile.fileId, ciFile.fileName) { mutableStateOf<PreparedHtmlGame?>(null) }
-  var isPreparing by remember(ciFile.fileId) { mutableStateOf(false) }
-  var showFullscreen by remember(ciFile.fileId) { mutableStateOf(false) }
-  var inlineReloadToken by remember(ciFile.fileId) { mutableIntStateOf(0) }
-  var runtimeWebGl by remember(ciFile.fileId) { mutableStateOf<Boolean?>(null) }
-  var runtimeWebGpu by remember(ciFile.fileId) { mutableStateOf<Boolean?>(null) }
-
-@Composable
 fun HtmlGameChatBubbleCard(
   ciFile: CIFile,
   onDownloadFile: (() -> Unit)? = null,
@@ -96,6 +70,7 @@ fun HtmlGameChatBubbleCard(
       isPreparing = false
     }
   }
+
   val game = preparedGame
   val isInlinePlaying = game != null && activeInlineId == game.gameId && !showFullscreen
 
