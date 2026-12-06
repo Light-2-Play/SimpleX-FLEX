@@ -22,20 +22,23 @@ import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.*
 import java.io.File
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
 actual suspend fun inspectVideoSpecs(file: File): VideoSourceSpecs? = withContext(Dispatchers.IO) {
   if (!file.exists() || file.length() == 0L) return@withContext null
 
-  var width = 0
-  var height = 0
+  var rawWidth = 0
+  var rawHeight = 0
+  var rotation = 0
   var colorTransfer = 0
   var isHdr = false
 
   val retriever = MediaMetadataRetriever()
   try {
     retriever.setDataSource(file.absolutePath)
-    width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-    height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+    rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+    rawHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+    rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
       colorTransfer = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_TRANSFER)?.toIntOrNull() ?: 0
       if (colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 || colorTransfer == MediaFormat.COLOR_TRANSFER_HLG) {
@@ -56,11 +59,14 @@ actual suspend fun inspectVideoSpecs(file: File): VideoSourceSpecs? = withContex
       val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
       if (!mime.startsWith("video/")) continue
 
-      if (width <= 0 && format.containsKey(MediaFormat.KEY_WIDTH)) {
-        width = format.getInteger(MediaFormat.KEY_WIDTH)
+      if (rawWidth <= 0 && format.containsKey(MediaFormat.KEY_WIDTH)) {
+        rawWidth = format.getInteger(MediaFormat.KEY_WIDTH)
       }
-      if (height <= 0 && format.containsKey(MediaFormat.KEY_HEIGHT)) {
-        height = format.getInteger(MediaFormat.KEY_HEIGHT)
+      if (rawHeight <= 0 && format.containsKey(MediaFormat.KEY_HEIGHT)) {
+        rawHeight = format.getInteger(MediaFormat.KEY_HEIGHT)
+      }
+      if (rotation == 0 && format.containsKey(MediaFormat.KEY_ROTATION)) {
+        rotation = format.getInteger(MediaFormat.KEY_ROTATION)
       }
       if (mime.equals("video/dolby-vision", ignoreCase = true)) {
         isHdr = true
@@ -83,8 +89,13 @@ actual suspend fun inspectVideoSpecs(file: File): VideoSourceSpecs? = withContex
     try { extractor.release() } catch (_: Exception) {}
   }
 
-  if (width <= 0 || height <= 0) return@withContext null
-  VideoSourceSpecs(width = width, height = height, isHdr = isHdr, colorTransfer = colorTransfer)
+  if (rawWidth <= 0 || rawHeight <= 0) return@withContext null
+
+  val normalizedRot = ((rotation % 360) + 360) % 360
+  val displayWidth = if (normalizedRot == 90 || normalizedRot == 270) rawHeight else rawWidth
+  val displayHeight = if (normalizedRot == 90 || normalizedRot == 270) rawWidth else rawHeight
+
+  VideoSourceSpecs(width = displayWidth, height = displayHeight, isHdr = isHdr, colorTransfer = colorTransfer)
 }
 
 @OptIn(UnstableApi::class)
@@ -104,10 +115,23 @@ actual suspend fun prepareTemporaryVideoForUpload(
     return inputFile
   }
 
+  // Переводим целевую короткую сторону в целевую высоту (чётное число для кодека) с учётом ориентации видео
+  val targetOutputHeight: Int? = if (needsDownscale) {
+    val targetShort = options.resolution.shortSidePx
+    val computed = if (specs.height > specs.width) {
+      ((specs.height.toFloat() * targetShort.toFloat()) / specs.width.toFloat()).roundToInt()
+    } else {
+      targetShort
+    }
+    (computed - (computed % 2)).coerceAtLeast(2)
+  } else {
+    null
+  }
+
   val keepHdrOutput = specs.isHdr && options.colorMode == TemporaryVideoColorMode.HDR
   val primaryResult = runMedia3Transform(
     inputFile = inputFile,
-    targetShortSide = if (needsDownscale) options.resolution.shortSidePx else null,
+    targetHeight = targetOutputHeight,
     hdrMode = if (keepHdrOutput) {
       Composition.HDR_MODE_KEEP_HDR
     } else if (needsToneMapToSdr) {
@@ -123,10 +147,10 @@ actual suspend fun prepareTemporaryVideoForUpload(
 
   // Фолбэк: если устройство не поддерживает аппаратное кодирование 10-bit HDR при даунскейле,
   // делаем даунскейл через OpenGL tone-map в SDR, чтобы отправка не сорвалась.
-  if (keepHdrOutput && needsDownscale) {
+  if (keepHdrOutput && targetOutputHeight != null) {
     val fallback = runMedia3Transform(
       inputFile = inputFile,
-      targetShortSide = options.resolution.shortSidePx,
+      targetHeight = targetOutputHeight,
       hdrMode = Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
       outputMime = MimeTypes.VIDEO_H264,
       onProgress = onProgress
@@ -140,7 +164,7 @@ actual suspend fun prepareTemporaryVideoForUpload(
 @OptIn(UnstableApi::class)
 private suspend fun runMedia3Transform(
   inputFile: File,
-  targetShortSide: Int?,
+  targetHeight: Int?,
   hdrMode: Int,
   outputMime: String,
   onProgress: (Int) -> Unit
@@ -154,8 +178,8 @@ private suspend fun runMedia3Transform(
 
     val succeeded = suspendCancellableCoroutine<Boolean> { cont ->
       val videoEffects = mutableListOf<Effect>()
-      if (targetShortSide != null) {
-        videoEffects.add(Presentation.createForShortSide(targetShortSide))
+      if (targetHeight != null) {
+        videoEffects.add(Presentation.createForHeight(targetHeight))
       }
 
       val editedMediaItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(inputFile)))
