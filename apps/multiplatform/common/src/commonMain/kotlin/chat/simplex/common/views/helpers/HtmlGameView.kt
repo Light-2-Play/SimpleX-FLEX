@@ -65,6 +65,22 @@ fun HtmlGameChatBubbleCard(
   var runtimeWebGl by remember(ciFile.fileId) { mutableStateOf<Boolean?>(null) }
   var runtimeWebGpu by remember(ciFile.fileId) { mutableStateOf<Boolean?>(null) }
 
+@Composable
+fun HtmlGameChatBubbleCard(
+  ciFile: CIFile,
+  onDownloadFile: (() -> Unit)? = null,
+  preloadedGame: PreparedHtmlGame? = null,
+  modifier: Modifier = Modifier
+) {
+  var preparedGame by remember(ciFile.fileId, ciFile.fileName, preloadedGame) {
+    mutableStateOf<PreparedHtmlGame?>(preloadedGame)
+  }
+  var isPreparing by remember(ciFile.fileId) { mutableStateOf(false) }
+  var showFullscreen by remember(ciFile.fileId) { mutableStateOf(false) }
+  var inlineReloadToken by remember(ciFile.fileId) { mutableIntStateOf(0) }
+  var runtimeWebGl by remember(ciFile.fileId) { mutableStateOf<Boolean?>(null) }
+  var runtimeWebGpu by remember(ciFile.fileId) { mutableStateOf<Boolean?>(null) }
+
   val activeInlineId by HtmlGameManager.activeInlineGameId.collectAsState()
   val isFileReady = HtmlGameManager.isFileReadyOnDisk(ciFile)
   val isDownloading = ciFile.fileStatus is CIFileStatus.RcvAccepted || ciFile.fileStatus is CIFileStatus.RcvTransfer
@@ -80,7 +96,6 @@ fun HtmlGameChatBubbleCard(
       isPreparing = false
     }
   }
-
   val game = preparedGame
   val isInlinePlaying = game != null && activeInlineId == game.gameId && !showFullscreen
 
