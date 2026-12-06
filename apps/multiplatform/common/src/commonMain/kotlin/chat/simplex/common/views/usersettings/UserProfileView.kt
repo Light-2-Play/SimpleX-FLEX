@@ -56,10 +56,17 @@ fun UserProfileView(chatModel: ChatModel, close: () -> Unit) {
           val updated = chatModel.controller.apiUpdateProfile(user.remoteHostId, updatedProfile)
           if (updated != null) {
             val (newProfile, _) = updated
-            chatModel.updateCurrentUser(user.remoteHostId, newProfile)
-            profile = newProfile
-            close()
-          }
+       val prevHadGif = HdGifAvatarManager.getGifFileSync(profile.image) != null
+       val newGifFile = HdGifAvatarManager.getGifFileSync(newProfile.image)
+       if (newGifFile != null && newProfile.image != null) {
+         StorySyncManager.broadcastGifAvatar(chatModel, newGifFile, avatarKey(newProfile.image), newProfile.image)
+       } else if (prevHadGif) {
+         StorySyncManager.broadcastGifAvatarDeletion(chatModel)
+       }
+       chatModel.updateCurrentUser(user.remoteHostId, newProfile)
+       profile = newProfile
+       close()
+     }
         }
       }
     )
@@ -102,20 +109,26 @@ fun UserProfileLayout(
     sheetContent = {
       GetImageBottomSheet(
         chosenImage,
-        onImageChange = { bitmap ->
-          val pickedUri = chosenImage.value
-          scope.launch {
-            compressingAvatar = true
-            try {
-              val gifUri = tryEncodeGifAvatarFromUri(pickedUri, maxDataSize = 12500)
-              profileImage.value = gifUri ?: withContext(Dispatchers.Default) {
-                resizeImageToStrSize(cropToSquare(bitmap), maxDataSize = 12500)
-              }
-            } finally {
-              compressingAvatar = false
-            }
-          }
-        },
+       onImageChange = { bitmap ->
+     val pickedUri = chosenImage.value
+     scope.launch {
+       compressingAvatar = true
+       try {
+         val prepared = prepareAvatarFromUri(
+           uri = pickedUri,
+           fallbackBitmap = bitmap,
+           maxStaticDataSize = 12500,
+           maxGifBytes = MAX_GIF_AVATAR_BYTES
+         )
+         if (prepared.gifTooLargeFallback) {
+           showToast("GIF exceeds 4 MB limit, saved as image")
+         }
+         profileImage.value = prepared.staticImage
+       } finally {
+         compressingAvatar = false
+       }
+     }
+   },
         hideBottomSheet = {
           scope.launch { bottomSheetModalState.hide() }
         }
@@ -238,7 +251,7 @@ fun UserProfileLayout(
 
             if (profileImage.value != null && !compressingAvatar) {
               Spacer(Modifier.height(6.dp))
-              val isGif = isGifBase64(profileImage.value)
+             val isGif = isGifBase64(profileImage.value) || HdGifAvatarManager.rememberGifFile(profileImage.value) != null
               Text(
                 text = if (isGif) "Preview GIF" else "Preview",
                 color = MaterialTheme.colors.primary,
