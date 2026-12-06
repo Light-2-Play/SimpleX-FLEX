@@ -1,8 +1,10 @@
 package chat.simplex.common.views.chat.item
 
 import SectionItemView
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
@@ -17,16 +19,18 @@ import androidx.compose.ui.layout.LastBaseline
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.*
-import dev.icerock.moko.resources.compose.painterResource
-import dev.icerock.moko.resources.compose.stringResource
 import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.res.*
+import dev.icerock.moko.resources.compose.painterResource
+import dev.icerock.moko.resources.compose.stringResource
 import java.io.File
 import java.net.URI
 
@@ -47,6 +51,7 @@ fun CIFileView(
   val fileIconSize = 40.sp * sizeMultiplier
   val progressSizeMultiplier = if (smallView) 0.7f else 1f
   val terminal = LocalTerminalLayout.current
+
   @Composable
   fun fileIcon(
     innerIcon: Painter? = null,
@@ -188,21 +193,49 @@ fun CIFileView(
     }
   }
 
+  val isMusicFile = !smallView && file != null && InAppMusicPlayer.isAudioMusicFile(file.fileName)
   val showOpenSaveMenu = rememberSaveable(file?.fileId) { mutableStateOf(false) }
   val ext = file?.fileSource?.filePath?.substringAfterLast(".")?.takeIf { it.isNotBlank() }
   val loadedFilePath = if (appPlatform.isAndroid && file?.fileSource != null && !isMarkdownFile(file)) getLoadedFilePath(file) else null
-  if (loadedFilePath != null && file?.fileSource != null) {
+
+  if (!isMusicFile && loadedFilePath != null && file?.fileSource != null) {
     val encrypted = file.fileSource.cryptoArgs != null
     SaveOrOpenFileMenu(showOpenSaveMenu, encrypted, ext, File(loadedFilePath).toURI(), file.fileSource, saveFile = { fileAction() })
   }
+
   val onClick: () -> Unit = {
-    if (appPlatform.isAndroid && loadedFilePath != null) {
+    if (isMusicFile && file != null) {
+      if (loadedFilePath != null || (file.loaded && getLoadedFilePath(file) != null)) {
+        RichHaptics.perform(HapticPattern.CLICK)
+        InAppMusicPlayer.playChatFile(file)
+      } else {
+        fileAction()
+      }
+    } else if (appPlatform.isAndroid && loadedFilePath != null) {
       showOpenSaveMenu.value = true
     } else {
       fileAction()
     }
   }
   if (file != null) OpenWhenReceivedEffect(file, smallView, onClick)
+
+  if (isMusicFile && file != null) {
+    CIMusicTrackView(
+      file = file,
+      meta = meta,
+      chatTTL = chatTTL,
+      showViaProxy = showViaProxy,
+      showTimestamp = showTimestamp,
+      showMenu = showMenu,
+      terminal = terminal,
+      terminalTop = terminalTop,
+      isLoaded = loadedFilePath != null || (file.loaded && getLoadedFilePath(file) != null),
+      onDownloadOrFallback = { fileAction() },
+      fallbackIndicator = { fileIndicator() }
+    )
+    return
+  }
+
   Row(
     Modifier
       .combinedClickable(
@@ -380,6 +413,176 @@ object CIFileViewScope {
       contentColor = LocalContentColor.current
     ) {
       Box(Modifier.size(32.sp.toDp() * sizeMultiplier))
+    }
+  }
+}
+
+@Composable
+private fun CIMusicTrackView(
+  file: CIFile,
+  meta: CIMeta,
+  chatTTL: Int?,
+  showViaProxy: Boolean,
+  showTimestamp: Boolean,
+  showMenu: MutableState<Boolean>,
+  terminal: Boolean,
+  terminalTop: Dp,
+  isLoaded: Boolean,
+  onDownloadOrFallback: () -> Unit,
+  fallbackIndicator: @Composable () -> Unit
+) {
+  val playerState by InAppMusicPlayer.state.collectAsState()
+  val isCurrentTrack = playerState.currentTrack?.fileId == file.fileId
+  val isPlayingThis = isCurrentTrack && playerState.isPlaying
+  val isLoadingThis = isCurrentTrack && playerState.isLoading
+
+  val cacheKey = "file_${file.fileId}_${file.fileName}"
+  var trackMeta by remember(cacheKey) { mutableStateOf(InAppMusicPlayer.getCachedMetadata(cacheKey)) }
+
+  LaunchedEffect(cacheKey, isLoaded) {
+    if (isLoaded && trackMeta == null) {
+      trackMeta = InAppMusicPlayer.loadMetadataForCIFile(file)
+    }
+  }
+
+  val primary = MaterialTheme.colors.primary
+  val secondaryColor = MaterialTheme.colors.secondary
+  val encrypted = file.fileSource?.cryptoArgs != null
+  val showStatus = shownStatus(true, meta, showTimestamp)
+  val metaReserve = buildAnnotatedString {
+    withStyle(reserveTimestampStyle) {
+      append(
+        reserveSpaceForMeta(
+          meta, chatTTL, encrypted,
+          secondaryColor = secondaryColor,
+          showStatus = showStatus,
+          showViaProxy = showViaProxy,
+          showTimestamp = showTimestamp,
+          signedFileVerified = file.loaded
+        )
+      )
+    }
+  }
+
+  val title = trackMeta?.title ?: InAppMusicPlayer.cleanTitleFromFileName(file.fileName)
+  val subtitle = buildString {
+    val artist = trackMeta?.artist
+    if (!artist.isNullOrBlank() && artist != "Unknown Artist" && artist != "Audio") {
+      append(artist)
+      append(" • ")
+    }
+    val dur = if (isCurrentTrack && playerState.durationMs > 0L) playerState.durationMs else trackMeta?.durationMs ?: 0L
+    if (dur > 0L) {
+      if (isCurrentTrack) {
+        append(formatMusicTime(playerState.positionMs))
+        append(" / ")
+      }
+      append(formatMusicTime(dur))
+    } else {
+      append(formatBytes(file.fileSize))
+    }
+  }
+
+  val onTrackClick: () -> Unit = {
+    if (isLoaded) {
+      RichHaptics.perform(HapticPattern.CLICK)
+      InAppMusicPlayer.playChatFile(file)
+    } else {
+      onDownloadOrFallback()
+    }
+  }
+
+  Row(
+    modifier = Modifier
+      .combinedClickable(
+        onClick = onTrackClick,
+        onLongClick = { showMenu.value = true }
+      )
+      .then(
+        if (terminal) {
+          Modifier.padding(top = terminalTop, start = 8.dp, end = 12.dp).messageCard()
+        } else {
+          Modifier.padding(top = 6.dp, bottom = 10.dp, start = 8.dp, end = 12.dp)
+        }
+      ),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(10.dp)
+  ) {
+    if (isLoaded) {
+      Box(
+        modifier = Modifier
+          .size(46.dp)
+          .clip(CircleShape)
+          .background(primary.copy(alpha = 0.16f)),
+        contentAlignment = Alignment.Center
+      ) {
+        if (trackMeta?.coverArt != null) {
+          MusicCoverArt(cover = trackMeta?.coverArt, size = 46.dp, cornerRadius = 23.dp)
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .background(Color.Black.copy(alpha = 0.38f)),
+            contentAlignment = Alignment.Center
+          ) {
+            if (isLoadingThis) {
+              CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+            } else if (isPlayingThis) {
+              MusicPauseIcon(tint = Color.White, size = 20.dp)
+            } else {
+              MusicPlayIcon(tint = Color.White, size = 20.dp)
+            }
+          }
+        } else {
+          if (isLoadingThis) {
+            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = primary)
+          } else if (isPlayingThis) {
+            MusicPauseIcon(tint = primary, size = 20.dp)
+          } else {
+            MusicPlayIcon(tint = primary, size = 20.dp)
+          }
+        }
+      }
+    } else {
+      fallbackIndicator()
+    }
+
+    Column(modifier = Modifier.widthIn(min = 140.dp, max = 230.dp)) {
+      Text(
+        text = title,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+      if (isCurrentTrack && playerState.durationMs > 0L) {
+        val progress = (playerState.positionMs.toFloat() / playerState.durationMs.toFloat()).coerceIn(0f, 1f)
+        Spacer(Modifier.height(4.dp))
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(3.dp)
+            .clip(CircleShape)
+            .background(secondaryColor.copy(alpha = 0.25f))
+        ) {
+          Box(
+            modifier = Modifier
+              .fillMaxWidth(progress)
+              .fillMaxHeight()
+              .background(primary)
+          )
+        }
+        Spacer(Modifier.height(3.dp))
+      }
+      Text(
+        buildAnnotatedString {
+          append(subtitle)
+          append(metaReserve)
+        },
+        color = secondaryColor,
+        fontSize = 13.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        style = LocalTextStyle.current.merge(bubbleLineHeight(13.sp * INTER_LINE_HEIGHT))
+      )
     }
   }
 }
