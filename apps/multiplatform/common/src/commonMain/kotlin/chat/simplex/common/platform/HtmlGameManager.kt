@@ -10,6 +10,9 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import chat.simplex.common.views.helpers.*
 
 data class PreparedHtmlGame(
   val gameId: String,
@@ -296,3 +299,12 @@ object HtmlGameManager {
     return digest.take(10).joinToString("") { "%02x".format(it) }
   }
 }
+
+@Composable
+expect fun HtmlGameWebView(
+  game: PreparedHtmlGame,
+  reloadToken: Int,
+  interactiveTouch: Boolean,
+  modifier: Modifier = Modifier,
+  onRuntimeCapabilities: (hasWebGl: Boolean, hasWebGpu: Boolean) -> Unit = { _, _ -> }
+)
