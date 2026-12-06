@@ -82,34 +82,32 @@ class MainActivity: FragmentActivity() {
     const val OLD_ANDROID_UI_FLAGS = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
   }
 
-  // 1. Меняем ByteArray на String (путь к файлу)
   private var tempContentCallback: ((String?) -> Unit)? = null
+  private var tempContentMediaType: TemporaryMediaType = TemporaryMediaType.PHOTO
 
-// 2. Обновляем лаунчер для асинхронного копирования (защита от фризов и вылетов)
   private val tempMediaLauncher = registerForActivityResult(
     androidx.activity.result.contract.ActivityResultContracts.GetContent()
   ) { uri: Uri? ->
     val cb = tempContentCallback
+    val requestedType = tempContentMediaType
     tempContentCallback = null
-    
+
     if (uri != null && cb != null) {
-      // ИСПРАВЛЕНИЕ: Переносим тяжелое копирование 4K видео в фоновый поток
       lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
         try {
-          val isVideo = contentResolver.getType(uri)?.startsWith("video/") == true
-          
-          // 1. Проверяем видео ДО того, как начать его копировать
+          val isVideo = requestedType == TemporaryMediaType.VIDEO ||
+            contentResolver.getType(uri)?.startsWith("video/") == true
+
           if (isVideo) {
             val retriever = MediaMetadataRetriever()
             try {
-              // Надежный способ чтения видео по URI в современных Android
               contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                  retriever.setDataSource(pfd.fileDescriptor)
+                retriever.setDataSource(pfd.fileDescriptor)
               }
-              
-              val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-              val durationMs = durationStr?.toLongOrNull() ?: 0L
-              
+
+              val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+
               if (durationMs > 61_000L) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                   chat.simplex.common.views.helpers.AlertManager.shared.showAlertMsg(
@@ -121,15 +119,20 @@ class MainActivity: FragmentActivity() {
                 return@launch
               }
 
-              // Извлекаем и сохраняем превью
-              val frame = retriever.getFrameAtTime(0)
+              val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 512, 512)
+              } else {
+                retriever.getFrameAtTime(0)
+              }
               if (frame != null) {
                 val thumbDir = File(getAppFilePath(""), "temporary_content")
                 if (!thumbDir.exists()) thumbDir.mkdirs()
                 val thumbFile = File(thumbDir, "last_video_thumb.jpg")
-                val stream = java.io.ByteArrayOutputStream()
-                frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, stream)
-                thumbFile.writeBytes(stream.toByteArray())
+                java.io.ByteArrayOutputStream().use { stream ->
+                  frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 78, stream)
+                  thumbFile.writeBytes(stream.toByteArray())
+                }
+                frame.recycle()
               }
             } catch (e: Exception) {
               android.util.Log.e("MainActivity", "Video processing failed: ${e.message}")
@@ -138,8 +141,8 @@ class MainActivity: FragmentActivity() {
             }
           }
 
-          // 2. Копируем файл во временный кэш
-          val tempFile = File(cacheDir, "temp_upload_${System.currentTimeMillis()}")
+          val ext = if (isVideo) "mp4" else "jpg"
+          val tempFile = File(cacheDir, "temp_upload_${System.currentTimeMillis()}.$ext")
           contentResolver.openInputStream(uri)?.use { input ->
             tempFile.outputStream().use { output ->
               input.copyTo(output)
@@ -150,8 +153,7 @@ class MainActivity: FragmentActivity() {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { cb(null) }
             return@launch
           }
-          
-          // 3. Возвращаем путь к готовому файлу в UI поток
+
           kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
             cb(tempFile.absolutePath)
           }
@@ -164,21 +166,22 @@ class MainActivity: FragmentActivity() {
       cb?.invoke(null)
     }
   }
-  
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    
-    // FLEX SECURITY: Запускаем мониторинг USB Panic. 
+
+    // FLEX SECURITY: Запускаем мониторинг USB Panic.
     // Если кабель вставлен и функция включена, метод сам вызовет exitProcess(0)
     UsbPanicDetector.startMonitoring()
-    
+
     mainActivity = WeakReference(this)
 
     StorySyncManager.startBackgroundObserver(chatModel)
-    
+
     chat.simplex.common.views.usersettings.TemporaryContentPickerBridge.pickMedia = { mediaType, callback ->
+      tempContentMediaType = mediaType
       tempContentCallback = callback
-      val mime = if (mediaType == chat.simplex.common.platform.TemporaryMediaType.VIDEO) "video/*" else "image/*"
+      val mime = if (mediaType == TemporaryMediaType.VIDEO) "video/*" else "image/*"
       tempMediaLauncher.launch(mime)
     }
 
@@ -287,106 +290,58 @@ class MainActivity: FragmentActivity() {
             )
           }
         },
-       LocalStoryVideoPlayer provides { filePath: String, modifier: androidx.compose.ui.Modifier ->
-         androidx.compose.runtime.key(filePath) {
-           androidx.compose.ui.viewinterop.AndroidView(
-             factory = { ctx ->
-               val textureView = android.view.TextureView(ctx)
-               textureView.surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
-                 var mediaPlayer: android.media.MediaPlayer? = null
-                 var realVideoWidth = 0f
-                 var realVideoHeight = 0f
-
-                 // Масштабирование без растягивания (CENTER_CROP)
-                 fun updateTextureMatrix() {
-                   val viewW = textureView.getWidth().toFloat()
-                   val viewH = textureView.getHeight().toFloat()
-                   if (realVideoWidth <= 0f || realVideoHeight <= 0f || viewW <= 0f || viewH <= 0f) return
-
-                   val matrix = android.graphics.Matrix()
-                   val viewRatio = viewW / viewH
-                   val videoRatio = realVideoWidth / realVideoHeight
-                   var scaleX = 1f
-                   var scaleY = 1f
-
-                   if (videoRatio > viewRatio) {
-                     scaleX = (viewH * videoRatio) / viewW
-                   } else {
-                     scaleY = (viewW / videoRatio) / viewH
-                   }
-
-                   matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
-                   textureView.setTransform(matrix)
-                 }
-
-                 override fun onSurfaceTextureAvailable(surfaceTexture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                   try {
-                     val file = File(filePath)
-                     if (!file.exists() || file.length() < 1000L) return
-                     val mp = android.media.MediaPlayer()
-                     mediaPlayer = mp
-
-                     val fis = java.io.FileInputStream(file)
-                     mp.setDataSource(fis.fd)
-                     fis.close()
-                     mp.setSurface(android.view.Surface(surfaceTexture))
-                     mp.isLooping = true
-
-                     mp.setOnVideoSizeChangedListener { _, vWidth, vHeight ->
-                       realVideoWidth = vWidth.toFloat()
-                       realVideoHeight = vHeight.toFloat()
-                       updateTextureMatrix()
-                     }
-
-                     mp.setOnPreparedListener { mp.start() }
-                     mp.prepareAsync()
-                   } catch (e: Exception) {
-                     android.util.Log.e("StoryVideo", "TextureView error: ${e.message}")
-                   }
-                 }
-
-                 override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                   updateTextureMatrix()
-                 }
-
-                 override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
-                   try {
-                     mediaPlayer?.stop()
-                     mediaPlayer?.release()
-                     mediaPlayer = null
-                   } catch (_: Exception) {}
-                   return true
-                 }
-
-                 override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {}
-               }
-               textureView
-             },
-             modifier = modifier
-           )
-         }
-       },
+        LocalStoryVideoPlayer provides { filePath: String, modifier: androidx.compose.ui.Modifier ->
+          androidx.compose.runtime.key(filePath) {
+            StoryHdrVideoPlayer(filePath = filePath, modifier = modifier)
+          }
+        },
         LocalStoryImageViewer provides { filePath: String, modifier: androidx.compose.ui.Modifier ->
           androidx.compose.runtime.key(filePath) {
+            var decodedBitmap by remember(filePath) { mutableStateOf<android.graphics.Bitmap?>(null) }
+            LaunchedEffect(filePath) {
+              decodedBitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                  val file = File(filePath)
+                  if (!file.exists() || file.length() <= 512L) return@withContext null
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val src = android.graphics.ImageDecoder.createSource(file)
+                    android.graphics.ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                      val maxSide = 2048
+                      val w = info.size.width
+                      val h = info.size.height
+                      if (w > maxSide || h > maxSide) {
+                        val scale = maxSide.toFloat() / maxOf(w, h).toFloat()
+                        decoder.setTargetSize(
+                          (w * scale).toInt().coerceAtLeast(1),
+                          (h * scale).toInt().coerceAtLeast(1)
+                        )
+                      }
+                      decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
+                  } else {
+                    android.graphics.BitmapFactory.decodeFile(file.absolutePath)
+                  }
+                } catch (e: Exception) {
+                  android.util.Log.e("StoryImage", "Decode error: ${e.message}")
+                  null
+                }
+              }
+            }
+
             androidx.compose.ui.viewinterop.AndroidView(
               factory = { ctx ->
                 android.widget.ImageView(ctx).apply {
                   scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                  try {
-                    val file = File(filePath)
-                    if (file.exists() && file.length() > 1000L) {
-                      setImageBitmap(android.graphics.BitmapFactory.decodeFile(file.absolutePath))
-                    }
-                  } catch (e: Exception) {
-                    android.util.Log.e("StoryImage", "ImageView error: ${e.message}")
-                  }
                 }
+              },
+              update = { iv ->
+                iv.setImageBitmap(decodedBitmap)
               },
               modifier = modifier
             )
           }
         }
-     ) {
+      ) {
         val rootBackdropState = rememberChatBackdropState()
         val isSingBoxOpen = showSingBoxDialogState.value
         Box(Modifier.fillMaxSize()) {
@@ -441,7 +396,7 @@ class MainActivity: FragmentActivity() {
     val canFinishActivity = (
       onBackPressedDispatcher.hasEnabledCallbacks()
         || Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-        || isTaskRoot 
+        || isTaskRoot
     ) && SimplexApp.context.chatModel.sharedContent.value !is SharedContent.Forward
     if (canFinishActivity) {
       super.onBackPressed()
@@ -1074,6 +1029,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
     }
   }
 }
+
 // =====================================================================
 // APP INTENTS
 // =====================================================================
