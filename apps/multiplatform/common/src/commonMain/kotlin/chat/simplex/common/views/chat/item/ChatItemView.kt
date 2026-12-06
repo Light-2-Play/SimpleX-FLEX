@@ -145,7 +145,6 @@ fun ChatItemView(
     showMenu.value = true
   }
   val live = remember { derivedStateOf { composeState.value.liveMessage != null } }.value
-
   val portalController = LocalMessagePortalController.current
   DisposableEffect(cItem.id, portalController) {
     onDispose {
@@ -164,11 +163,6 @@ fun ChatItemView(
           )
         }
       },
-    contentAlignment = alignment,
-  ) {
-
-  Box(
-    modifier = (if (fillMaxWidth) Modifier.fillMaxWidth() else Modifier),
     contentAlignment = alignment,
   ) {
     val info = cItem.meta.itemStatus.statusInto ?: cItem.meta.msgVerified?.sigMissingInfo
