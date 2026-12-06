@@ -606,6 +606,8 @@ private fun MessagePortalScreen(
     BackHandler(onBack = onClose)
   }
 
+  val oneHandUI = remember { ChatModel.controller.appPrefs.oneHandUI.state }.value
+
   val allByChat by MessagePortalManager.entriesByChat.collectAsState()
   val entries = remember(allByChat, chatInfo.id) {
     allByChat[chatInfo.id].orEmpty()
@@ -635,6 +637,109 @@ private fun MessagePortalScreen(
 
   val bgTop = if (isLight) lerp(Color(0xFFEDF5FD), primary, 0.12f) else lerp(Color(0xFF0A111A), primary, 0.16f)
   val bgBottom = if (isLight) Color(0xFFF8FBFF) else Color(0xFF06090E)
+
+  @Composable
+  fun PortalToolbar() {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      val backInteraction = remember { MutableInteractionSource() }
+      LiquidGlassSurface(
+        modifier = Modifier
+          .size(46.dp)
+          .expressivePress(backInteraction, targetScale = 0.91f)
+          .clickable(interactionSource = backInteraction, indication = null) {
+            RichHaptics.perform(HapticPattern.CLICK)
+            onClose()
+          },
+        shape = CircleShape,
+        cornerRadius = 23.dp,
+        blurRadius = glassBlur,
+        tintColor = islandTint,
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          imageVector = Icons.Default.ArrowBack,
+          contentDescription = "Back",
+          tint = primary
+        )
+      }
+
+      LiquidGlassSurface(
+        modifier = Modifier
+          .weight(1f)
+          .height(46.dp),
+        shape = RoundedCornerShape(23.dp),
+        cornerRadius = 23.dp,
+        blurRadius = glassBlur,
+        tintColor = islandTint,
+        contentAlignment = Alignment.Center
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.padding(horizontal = 14.dp)
+        ) {
+          PortalLogoCanvas(size = 24.dp)
+          Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+              text = "Portal",
+              color = onSurface,
+              fontSize = 16.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1
+            )
+            Text(
+              text = chatInfo.displayName,
+              color = onSurface.copy(alpha = 0.60f),
+              fontSize = 11.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+        }
+      }
+
+      if (entries.isNotEmpty()) {
+        val clearInteraction = remember { MutableInteractionSource() }
+        LiquidGlassSurface(
+          modifier = Modifier
+            .size(46.dp)
+            .expressivePress(clearInteraction, targetScale = 0.91f)
+            .clickable(interactionSource = clearInteraction, indication = null) {
+              RichHaptics.perform(HapticPattern.WARNING)
+              AlertManager.shared.showAlertDialog(
+                title = "Clear Portal?",
+                text = "Remove all saved messages from Portal for ${chatInfo.displayName}?",
+                confirmText = "Clear",
+                destructive = true,
+                onConfirm = {
+                  MessagePortalManager.clearChat(chatInfo.id)
+                }
+              )
+            },
+          shape = CircleShape,
+          cornerRadius = 23.dp,
+          blurRadius = glassBlur,
+          tintColor = islandTint,
+          contentAlignment = Alignment.Center
+        ) {
+          Icon(
+            painter = painterResource(MR.images.ic_delete),
+            contentDescription = "Clear Portal",
+            tint = Color.Red.copy(alpha = 0.85f),
+            modifier = Modifier.size(20.dp)
+          )
+        }
+      } else {
+        Spacer(Modifier.size(46.dp))
+      }
+    }
+  }
 
   Box(
     modifier = Modifier
@@ -682,105 +787,8 @@ private fun MessagePortalScreen(
           .statusBarsPadding()
           .navigationBarsPadding()
       ) {
-        // Верхняя островная панель «Portal»
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-          val backInteraction = remember { MutableInteractionSource() }
-          LiquidGlassSurface(
-            modifier = Modifier
-              .size(46.dp)
-              .expressivePress(backInteraction, targetScale = 0.91f)
-              .clickable(interactionSource = backInteraction, indication = null) {
-                RichHaptics.perform(HapticPattern.CLICK)
-                onClose()
-              },
-            shape = CircleShape,
-            cornerRadius = 23.dp,
-            blurRadius = glassBlur,
-            tintColor = islandTint,
-            contentAlignment = Alignment.Center
-          ) {
-            Icon(
-              imageVector = Icons.Default.ArrowBack,
-              contentDescription = "Back",
-              tint = primary
-            )
-          }
-
-          LiquidGlassSurface(
-            modifier = Modifier
-              .weight(1f)
-              .height(46.dp),
-            shape = RoundedCornerShape(23.dp),
-            cornerRadius = 23.dp,
-            blurRadius = glassBlur,
-            tintColor = islandTint,
-            contentAlignment = Alignment.Center
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              modifier = Modifier.padding(horizontal = 14.dp)
-            ) {
-              PortalLogoCanvas(size = 24.dp)
-              Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                  text = "Portal",
-                  color = onSurface,
-                  fontSize = 16.sp,
-                  fontWeight = FontWeight.Bold,
-                  maxLines = 1
-                )
-                Text(
-                  text = chatInfo.displayName,
-                  color = onSurface.copy(alpha = 0.60f),
-                  fontSize = 11.sp,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-            }
-          }
-
-          if (entries.isNotEmpty()) {
-            val clearInteraction = remember { MutableInteractionSource() }
-            LiquidGlassSurface(
-              modifier = Modifier
-                .size(46.dp)
-                .expressivePress(clearInteraction, targetScale = 0.91f)
-                .clickable(interactionSource = clearInteraction, indication = null) {
-                  RichHaptics.perform(HapticPattern.WARNING)
-                  AlertManager.shared.showAlertDialog(
-                    title = "Clear Portal?",
-                    text = "Remove all saved messages from Portal for ${chatInfo.displayName}?",
-                    confirmText = "Clear",
-                    destructive = true,
-                    onConfirm = {
-                      MessagePortalManager.clearChat(chatInfo.id)
-                    }
-                  )
-                },
-              shape = CircleShape,
-              cornerRadius = 23.dp,
-              blurRadius = glassBlur,
-              tintColor = islandTint,
-              contentAlignment = Alignment.Center
-            ) {
-              Icon(
-                painter = painterResource(MR.images.ic_delete),
-                contentDescription = "Clear Portal",
-                tint = Color.Red.copy(alpha = 0.85f),
-                modifier = Modifier.size(20.dp)
-              )
-            }
-          } else {
-            Spacer(Modifier.size(46.dp))
-          }
+        if (!oneHandUI) {
+          PortalToolbar()
         }
 
         if (entries.isEmpty()) {
@@ -871,6 +879,10 @@ private fun MessagePortalScreen(
               }
             }
           }
+        }
+
+        if (oneHandUI) {
+          PortalToolbar()
         }
       }
     }
