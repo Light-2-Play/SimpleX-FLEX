@@ -54,6 +54,8 @@ import java.io.File
 import java.net.URI
 import java.nio.file.Files
 import kotlin.math.min
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 
 const val MAX_NUMBER_OF_MENTIONS = 3
 
@@ -1315,7 +1317,24 @@ fun ComposeView(
   }
 
   @Composable
-  fun AttachmentButton() {
+  fun AttachmentButton() { 
+val portalController = LocalMessagePortalController.current
+    val attachmentEnabled =
+      !composeState.value.attachmentDisabled
+          && sendMsgEnabled.value
+          && !isGroupAndProhibitedFiles
+          && !nextSendGrpInv.value
+    IconButton(
+      attachmentClicked,
+      modifier = Modifier.onGloballyPositioned { coords ->
+        if (coords.isAttached) {
+          val pos = coords.positionInWindow()
+          portalController?.updatePaperclipCenterX(pos.x + coords.size.width * 0.5f)
+        }
+      },
+      enabled = attachmentEnabled
+    ) {
+    
     val isGroupAndProhibitedFiles =
       chatsCtx.secondaryContextFilter == null
           && chat.chatInfo is ChatInfo.Group
