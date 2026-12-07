@@ -17,6 +17,9 @@ object StorySyncManager {
   private const val PUBLIC_REACT_TAG_PREFIX = "[STORY:PUBLIC_REACT:"
   private const val AVATAR_GIF_TAG_PREFIX = "[AVATAR_GIF:"
   private const val AVATAR_GIF_DELETE_TAG = "[AVATAR_GIF:DELETE]"
+  private const val PORTAL_SHARE_TAG_PREFIX = "[STORY:PORTAL_SHARE:"
+  private const val PORTAL_UNSHARE_TAG_PREFIX = "[STORY:PORTAL_UNSHARE:"
+  private const val PORTAL_CLEAR_TAG = "[STORY:PORTAL_CLEAR]"
 
   // Валидное минимальное JPEG-превью 1x1 на случай, если у видео/фото не удалось построить миниатюру
   private const val FALLBACK_JPEG_PREVIEW =
@@ -259,6 +262,56 @@ object StorySyncManager {
         removeStoryItemFromChat(chatModel, chat, pubItem)
       }
 
+// 4.2. ОБРАБОТКА SHARED PORTAL (ТОЛЬКО В РАЗДЕЛ SHARED PORTAL ЭТОГО ЧАТА)
+      val portalShareItems = items.filter {
+        it.content.text.startsWith(PORTAL_SHARE_TAG_PREFIX) && !processedServiceItemIds.contains(it.id)
+      }
+      for (shareItem in portalShareItems) {
+        if (!processedServiceItemIds.add(shareItem.id)) continue
+        if (!shareItem.chatDir.sent) {
+          val encoded = shareItem.content.text
+            .substringAfter(PORTAL_SHARE_TAG_PREFIX)
+            .substringBefore("]")
+          val payload = MessagePortalManager.decodeSharedWirePayload(encoded)
+          if (payload != null) {
+            MessagePortalManager.receiveSharedEntry(
+              chatId = chat.chatInfo.id,
+              contactDisplayName = directContact.displayName,
+              payload = payload
+            )
+          }
+        }
+        removeStoryItemFromChat(chatModel, chat, shareItem)
+      }
+
+      val portalUnshareItems = items.filter {
+        it.content.text.startsWith(PORTAL_UNSHARE_TAG_PREFIX) && !processedServiceItemIds.contains(it.id)
+      }
+      for (unshareItem in portalUnshareItems) {
+        if (!processedServiceItemIds.add(unshareItem.id)) continue
+        if (!unshareItem.chatDir.sent) {
+          val shareId = unshareItem.content.text
+            .substringAfter(PORTAL_UNSHARE_TAG_PREFIX)
+            .substringBefore("]")
+            .trim()
+          if (shareId.isNotEmpty()) {
+            MessagePortalManager.removeReceivedSharedEntry(chat.chatInfo.id, shareId)
+          }
+        }
+        removeStoryItemFromChat(chatModel, chat, unshareItem)
+      }
+
+      val portalClearItems = items.filter {
+        it.content.text.startsWith(PORTAL_CLEAR_TAG) && !processedServiceItemIds.contains(it.id)
+      }
+      for (clearItem in portalClearItems) {
+        if (!processedServiceItemIds.add(clearItem.id)) continue
+        if (!clearItem.chatDir.sent) {
+          MessagePortalManager.clearReceivedSharedForChat(chat.chatInfo.id)
+        }
+        removeStoryItemFromChat(chatModel, chat, clearItem)
+      }
+      
       // 4.5. ОБРАБОТКА HD GIF-АВАТАРОК КОНТАКТОВ (ДО 4 МБ ПО XFTP)
       val avatarDeleteItems = items.filter {
         it.content.text.startsWith(AVATAR_GIF_DELETE_TAG) && !processedServiceItemIds.contains(it.id)
@@ -372,6 +425,19 @@ object StorySyncManager {
           !txt.startsWith(LOADED_TAG_PREFIX) &&
           !txt.startsWith(REACT_TAG_PREFIX) &&
           !txt.startsWith(PUBLIC_REACT_TAG_PREFIX) &&
+          !importedItemIds.contains(item.id)
+      }
+
+      val storyItems = items.filter { item ->
+        val txt = item.content.text
+        txt.startsWith(STORY_TAG_PREFIX) &&
+          !txt.startsWith(DELETE_TAG_PREFIX) &&
+          !txt.startsWith(LOADED_TAG_PREFIX) &&
+          !txt.startsWith(REACT_TAG_PREFIX) &&
+          !txt.startsWith(PUBLIC_REACT_TAG_PREFIX) &&
+          !txt.startsWith(PORTAL_SHARE_TAG_PREFIX) &&
+          !txt.startsWith(PORTAL_UNSHARE_TAG_PREFIX) &&
+          !txt.startsWith(PORTAL_CLEAR_TAG) &&
           !importedItemIds.contains(item.id)
       }
 
@@ -1005,6 +1071,42 @@ object StorySyncManager {
       recipients.forEach { chat ->
         sendTechnicalMessage(chatModel, chat, AVATAR_GIF_DELETE_TAG)
       }
+    }
+  }
+  fun sharePortalEntry(chatModel: ChatModel, chatInfo: ChatInfo, entry: PortalMessageEntry) {
+    if (chatInfo !is ChatInfo.Direct || entry.chatId != chatInfo.id) return
+    MessagePortalManager.markSharedByMe(chatInfo.id, entry)
+    val encoded = MessagePortalManager.encodeSharedWirePayload(entry) ?: return
+    scope.launch {
+      val targetChat = chatModel.chats.value.firstOrNull { chat ->
+        val ci = chat.chatInfo
+        ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+      } ?: return@launch
+      sendTechnicalMessage(chatModel, targetChat, "$PORTAL_SHARE_TAG_PREFIX$encoded]")
+    }
+  }
+
+  fun unsharePortalEntry(chatModel: ChatModel, chatInfo: ChatInfo, shareId: String) {
+    if (chatInfo !is ChatInfo.Direct) return
+    MessagePortalManager.unmarkSharedByMe(chatInfo.id, shareId)
+    scope.launch {
+      val targetChat = chatModel.chats.value.firstOrNull { chat ->
+        val ci = chat.chatInfo
+        ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+      } ?: return@launch
+      sendTechnicalMessage(chatModel, targetChat, "$PORTAL_UNSHARE_TAG_PREFIX$shareId]")
+    }
+  }
+
+  fun clearMySharedPortal(chatModel: ChatModel, chatInfo: ChatInfo) {
+    if (chatInfo !is ChatInfo.Direct) return
+    MessagePortalManager.clearSharedByMeForChat(chatInfo.id)
+    scope.launch {
+      val targetChat = chatModel.chats.value.firstOrNull { chat ->
+        val ci = chat.chatInfo
+        ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+      } ?: return@launch
+      sendTechnicalMessage(chatModel, targetChat, PORTAL_CLEAR_TAG)
     }
   }
 }
