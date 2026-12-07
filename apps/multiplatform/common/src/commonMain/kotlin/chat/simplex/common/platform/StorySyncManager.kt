@@ -36,6 +36,7 @@ object StorySyncManager {
 
   private val importedItemIds = ConcurrentHashMap.newKeySet<Long>()
   private val processedServiceItemIds = ConcurrentHashMap.newKeySet<Long>()
+  private val deletingItemAt = ConcurrentHashMap<Long, Long>()
   private val downloadAttemptTime = ConcurrentHashMap<Long, Long>()
   private val downloadAttemptCount = ConcurrentHashMap<Long, Int>()
   private val extractRetryCount = ConcurrentHashMap<Long, Int>()
@@ -51,6 +52,16 @@ object StorySyncManager {
   private val privateStoryIdsCache = ConcurrentHashMap.newKeySet<String>()
   private val reactionDebounceJobs = ConcurrentHashMap<String, Job>()
   private val sentLoadedStoryIds: MutableSet<String> by lazy { loadSentLoadedStoryIds() }
+
+  fun isTechnicalText(text: String?): Boolean {
+    val trimmed = text?.trimStart() ?: return false
+    if (trimmed.isEmpty()) return false
+    return trimmed.startsWith(STORY_TAG_PREFIX) ||
+      trimmed.startsWith(LEGACY_DELETE_TAG_PREFIX) ||
+      trimmed.startsWith(AVATAR_GIF_TAG_PREFIX)
+  }
+
+  fun isTechnicalChatItem(item: ChatItem): Boolean = isTechnicalText(item.content.text)
 
   private fun sentLoadedFile(): File {
     val dir = File(getAppFilePath("temporary_content"))
@@ -114,6 +125,7 @@ object StorySyncManager {
       lastFullSweepMs = now
     }
 
+    val openChatId = chatModel.chatId.value
     val chats = chatModel.chats.value.filter {
       val ci = it.chatInfo
       ci is ChatInfo.Direct && ci.contact.active
@@ -123,13 +135,10 @@ object StorySyncManager {
       val directContact = (chat.chatInfo as? ChatInfo.Direct)?.contact ?: continue
       val lastCachedItem = chat.chatItems.lastOrNull()
       val signature = "${lastCachedItem?.id}_${lastCachedItem?.file?.fileStatus?.let { it::class.simpleName }}_${chat.chatItems.size}"
-      val hasTagInMemory = chat.chatItems.any { item ->
-        val t = item.content.text
-        t.startsWith(STORY_TAG_PREFIX) ||
-          t.startsWith(LEGACY_DELETE_TAG_PREFIX) ||
-          t.startsWith(AVATAR_GIF_TAG_PREFIX)
-      }
+      val hasTagInMemory = chat.chatItems.any { isTechnicalChatItem(it) }
+      val isOpenChat = openChatId == chat.id
       val shouldFetchFromDb = doFullSweep ||
+        isOpenChat ||
         activeTransferChatIds.contains(chat.id) ||
         hasTagInMemory ||
         lastChatSignatures[chat.id] != signature
@@ -149,14 +158,21 @@ object StorySyncManager {
 
       var chatHasPendingTransfer = false
 
+      fun cleanupServiceItem(serviceItem: ChatItem) {
+        val ageMs = now - serviceItem.meta.createdAt.toEpochMilliseconds()
+        val delayMs = if (serviceItem.chatDir.sent && ageMs in 0L..1499L) 1500L - ageMs else 0L
+        if (delayMs > 0L) {
+          chatHasPendingTransfer = true
+        }
+        removeStoryItemFromChat(chatModel, chat, serviceItem, delayDbDeleteMs = delayMs)
+      }
+
       // 1. ОБРАБОТКА КОМАНД УДАЛЕНИЯ ОТ ОТПРАВИТЕЛЯ
       val deleteItems = items.filter {
-        (it.content.text.startsWith(DELETE_TAG_PREFIX) || it.content.text.startsWith(LEGACY_DELETE_TAG_PREFIX)) &&
-          !processedServiceItemIds.contains(it.id)
+        it.content.text.startsWith(DELETE_TAG_PREFIX) || it.content.text.startsWith(LEGACY_DELETE_TAG_PREFIX)
       }
       for (delItem in deleteItems) {
-        if (!processedServiceItemIds.add(delItem.id)) continue
-        if (!delItem.chatDir.sent) {
+        if (!delItem.chatDir.sent && processedServiceItemIds.add(delItem.id)) {
           val raw = delItem.content.text
           val senderStoryId = if (raw.startsWith(DELETE_TAG_PREFIX)) {
             raw.substringAfter(DELETE_TAG_PREFIX).substringBefore("]")
@@ -166,31 +182,25 @@ object StorySyncManager {
           val storyIdToDelete = "story_${directContact.contactId}_$senderStoryId"
           TemporaryContentManager.removeContent(storyIdToDelete)
         }
-        removeStoryItemFromChat(chatModel, chat, delItem)
+        cleanupServiceItem(delItem)
       }
 
       // 2. ПОДТВЕРЖДЕНИЯ ЗАГРУЗКИ МЕДИА ОТ ЗРИТЕЛЕЙ (чтобы слать реакции только им)
-      val loadedItems = items.filter {
-        it.content.text.startsWith(LOADED_TAG_PREFIX) && !processedServiceItemIds.contains(it.id)
-      }
+      val loadedItems = items.filter { it.content.text.startsWith(LOADED_TAG_PREFIX) }
       for (loadedItem in loadedItems) {
-        if (!processedServiceItemIds.add(loadedItem.id)) continue
-        if (!loadedItem.chatDir.sent) {
+        if (!loadedItem.chatDir.sent && processedServiceItemIds.add(loadedItem.id)) {
           val originalStoryId = loadedItem.content.text.substringAfter(LOADED_TAG_PREFIX).substringBefore("]")
           if (originalStoryId.isNotEmpty()) {
             TemporaryContentManager.markStoryLoadedBy(originalStoryId, directContact.contactId)
           }
         }
-        removeStoryItemFromChat(chatModel, chat, loadedItem)
+        cleanupServiceItem(loadedItem)
       }
 
       // 3. ОБРАБОТКА ВХОДЯЩИХ РЕАКЦИЙ ОТ ЗРИТЕЛЕЙ (наши сторис)
-      val reactItems = items.filter {
-        it.content.text.startsWith(REACT_TAG_PREFIX) && !processedServiceItemIds.contains(it.id)
-      }
+      val reactItems = items.filter { it.content.text.startsWith(REACT_TAG_PREFIX) }
       for (reactItem in reactItems) {
-        if (!processedServiceItemIds.add(reactItem.id)) continue
-        if (!reactItem.chatDir.sent) {
+        if (!reactItem.chatDir.sent && processedServiceItemIds.add(reactItem.id)) {
           val payload = reactItem.content.text.substringAfter(REACT_TAG_PREFIX).substringBefore("]")
           val parts = payload.split("|")
           if (parts.size >= 3) {
@@ -218,16 +228,13 @@ object StorySyncManager {
             }
           }
         }
-        removeStoryItemFromChat(chatModel, chat, reactItem)
+        cleanupServiceItem(reactItem)
       }
 
       // 4. ОБРАБОТКА ПУБЛИЧНЫХ РЕАКЦИЙ ОТ АВТОРА СТОРИС
-      val publicReactItems = items.filter {
-        it.content.text.startsWith(PUBLIC_REACT_TAG_PREFIX) && !processedServiceItemIds.contains(it.id)
-      }
+      val publicReactItems = items.filter { it.content.text.startsWith(PUBLIC_REACT_TAG_PREFIX) }
       for (pubItem in publicReactItems) {
-        if (!processedServiceItemIds.add(pubItem.id)) continue
-        if (!pubItem.chatDir.sent) {
+        if (!pubItem.chatDir.sent && processedServiceItemIds.add(pubItem.id)) {
           val payload = pubItem.content.text.substringAfter(PUBLIC_REACT_TAG_PREFIX).substringBefore("]")
           val parts = payload.split("|")
           if (parts.size >= 5) {
@@ -259,16 +266,13 @@ object StorySyncManager {
             }
           }
         }
-        removeStoryItemFromChat(chatModel, chat, pubItem)
+        cleanupServiceItem(pubItem)
       }
 
-// 4.2. ОБРАБОТКА SHARED PORTAL (ТОЛЬКО В РАЗДЕЛ SHARED PORTAL ЭТОГО ЧАТА)
-      val portalShareItems = items.filter {
-        it.content.text.startsWith(PORTAL_SHARE_TAG_PREFIX) && !processedServiceItemIds.contains(it.id)
-      }
+      // 4.2. ОБРАБОТКА SHARED PORTAL (ТОЛЬКО В РАЗДЕЛ SHARED PORTAL ЭТОГО ЧАТА)
+      val portalShareItems = items.filter { it.content.text.startsWith(PORTAL_SHARE_TAG_PREFIX) }
       for (shareItem in portalShareItems) {
-        if (!processedServiceItemIds.add(shareItem.id)) continue
-        if (!shareItem.chatDir.sent) {
+        if (!shareItem.chatDir.sent && processedServiceItemIds.add(shareItem.id)) {
           val encoded = shareItem.content.text
             .substringAfter(PORTAL_SHARE_TAG_PREFIX)
             .substringBefore("]")
@@ -281,15 +285,12 @@ object StorySyncManager {
             )
           }
         }
-        removeStoryItemFromChat(chatModel, chat, shareItem)
+        cleanupServiceItem(shareItem)
       }
 
-      val portalUnshareItems = items.filter {
-        it.content.text.startsWith(PORTAL_UNSHARE_TAG_PREFIX) && !processedServiceItemIds.contains(it.id)
-      }
+      val portalUnshareItems = items.filter { it.content.text.startsWith(PORTAL_UNSHARE_TAG_PREFIX) }
       for (unshareItem in portalUnshareItems) {
-        if (!processedServiceItemIds.add(unshareItem.id)) continue
-        if (!unshareItem.chatDir.sent) {
+        if (!unshareItem.chatDir.sent && processedServiceItemIds.add(unshareItem.id)) {
           val shareId = unshareItem.content.text
             .substringAfter(PORTAL_UNSHARE_TAG_PREFIX)
             .substringBefore("]")
@@ -298,30 +299,24 @@ object StorySyncManager {
             MessagePortalManager.removeReceivedSharedEntry(chat.chatInfo.id, shareId)
           }
         }
-        removeStoryItemFromChat(chatModel, chat, unshareItem)
+        cleanupServiceItem(unshareItem)
       }
 
-      val portalClearItems = items.filter {
-        it.content.text.startsWith(PORTAL_CLEAR_TAG) && !processedServiceItemIds.contains(it.id)
-      }
+      val portalClearItems = items.filter { it.content.text.startsWith(PORTAL_CLEAR_TAG) }
       for (clearItem in portalClearItems) {
-        if (!processedServiceItemIds.add(clearItem.id)) continue
-        if (!clearItem.chatDir.sent) {
+        if (!clearItem.chatDir.sent && processedServiceItemIds.add(clearItem.id)) {
           MessagePortalManager.clearReceivedSharedForChat(chat.chatInfo.id)
         }
-        removeStoryItemFromChat(chatModel, chat, clearItem)
+        cleanupServiceItem(clearItem)
       }
-      
+
       // 4.5. ОБРАБОТКА HD GIF-АВАТАРОК КОНТАКТОВ (ДО 4 МБ ПО XFTP)
-      val avatarDeleteItems = items.filter {
-        it.content.text.startsWith(AVATAR_GIF_DELETE_TAG) && !processedServiceItemIds.contains(it.id)
-      }
+      val avatarDeleteItems = items.filter { it.content.text.startsWith(AVATAR_GIF_DELETE_TAG) }
       for (delItem in avatarDeleteItems) {
-        if (!processedServiceItemIds.add(delItem.id)) continue
-        if (!delItem.chatDir.sent) {
+        if (!delItem.chatDir.sent && processedServiceItemIds.add(delItem.id)) {
           HdGifAvatarManager.removeContactGifAvatar(directContact.contactId)
         }
-        removeStoryItemFromChat(chatModel, chat, delItem)
+        cleanupServiceItem(delItem)
       }
 
       val avatarGifItems = items.filter {
@@ -417,7 +412,7 @@ object StorySyncManager {
         }
       }
 
-     // 5. ОБРАБОТКА НОВЫХ ИСТОРИЙ (Temporary Content)
+      // 5. ОБРАБОТКА НОВЫХ ИСТОРИЙ (Temporary Content)
       val storyItems = items.filter { item ->
         val txt = item.content.text
         txt.startsWith(STORY_TAG_PREFIX) &&
@@ -683,7 +678,8 @@ object StorySyncManager {
       )
       sent?.forEach { aChatItem ->
         processedServiceItemIds.add(aChatItem.chatItem.id)
-        removeStoryItemFromChat(chatModel, chat, aChatItem.chatItem, delayDbDeleteMs = 1200L)
+        activeTransferChatIds.add(chat.id)
+        removeStoryItemFromChat(chatModel, chat, aChatItem.chatItem, delayDbDeleteMs = 1500L)
       }
     } catch (e: Exception) {
       Log.e(TAG, "Technical message send error: ${e.message}")
@@ -739,28 +735,49 @@ object StorySyncManager {
     item: ChatItem,
     delayDbDeleteMs: Long = 0L
   ) {
+    val now = System.currentTimeMillis()
+    val prev = deletingItemAt[item.id]
+    if (prev != null && now - prev < (delayDbDeleteMs + 1500L)) return
+    deletingItemAt[item.id] = now
+
     scope.launch {
-      withContext(Dispatchers.Main) {
-        try {
-          chatModel.chatsContext.removeChatItem(chat.remoteHostId, chat.chatInfo, item)
-        } catch (e: Exception) {
-          Log.e(TAG, "Failed to remove technical story item from UI: ${e.message}")
-        }
-      }
-      if (delayDbDeleteMs > 0L) {
-        delay(delayDbDeleteMs)
-      }
       try {
-        chatModel.controller.apiDeleteChatItems(
-          chat.remoteHostId,
-          type = chat.chatInfo.chatType,
-          id = chat.chatInfo.apiId,
-          scope = chat.chatInfo.groupChatScope(),
-          itemIds = listOf(item.id),
-          mode = CIDeleteMode.cidmInternal
-        )
-      } catch (e: Exception) {
-        Log.e(TAG, "Failed to delete technical story item from DB: ${e.message}")
+        withContext(Dispatchers.Main) {
+          try {
+            chatModel.chatsContext.removeChatItem(chat.remoteHostId, chat.chatInfo, item)
+          } catch (e: Exception) {
+            Log.e(TAG, "Failed to remove technical story item from UI: ${e.message}")
+          }
+        }
+        if (delayDbDeleteMs > 0L) {
+          delay(delayDbDeleteMs)
+        }
+        try {
+          chatModel.controller.apiDeleteChatItems(
+            chat.remoteHostId,
+            type = chat.chatInfo.chatType,
+            id = chat.chatInfo.apiId,
+            scope = chat.chatInfo.groupChatScope(),
+            itemIds = listOf(item.id),
+            mode = CIDeleteMode.cidmInternal
+          )
+        } catch (e: Exception) {
+          Log.e(TAG, "Failed to delete technical story item from DB: ${e.message}")
+        }
+        // Повторно убираем из UI после удаления из БД, чтобы события SndSent / ChatItemUpdated не возвращали пузырь
+        withContext(Dispatchers.Main) {
+          try {
+            chatModel.chatsContext.removeChatItem(chat.remoteHostId, chat.chatInfo, item)
+          } catch (_: Exception) {}
+        }
+        delay(400L)
+        withContext(Dispatchers.Main) {
+          try {
+            chatModel.chatsContext.removeChatItem(chat.remoteHostId, chat.chatInfo, item)
+          } catch (_: Exception) {}
+        }
+      } finally {
+        deletingItemAt.remove(item.id)
       }
     }
   }
@@ -1063,6 +1080,7 @@ object StorySyncManager {
       }
     }
   }
+
   fun sharePortalEntry(chatModel: ChatModel, chatInfo: ChatInfo, entry: PortalMessageEntry) {
     if (chatInfo !is ChatInfo.Direct || entry.chatId != chatInfo.id) return
     MessagePortalManager.markSharedByMe(chatInfo.id, entry)
