@@ -33,10 +33,10 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
-import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.*
@@ -44,12 +44,13 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import chat.simplex.common.views.helpers.*
+import kotlinx.coroutines.flow.first
+import java.io.File
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import java.io.File
 
 object LiquidCapsuleConfig {
   var onUltraModeChanged: ((Boolean) -> Unit)? = null
@@ -130,6 +131,10 @@ class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow by mutableStateOf(Offset.Zero)
   var hasRecordedFrame by mutableStateOf(false)
 
+  // Счётчик активных стеклянных поверхностей: при 0 отключаются запись GraphicsLayer и цикл физики
+  var activeConsumers by mutableIntStateOf(0)
+    private set
+
   private var pendingScrollDeltaY: Float = 0f
 
   var sloshOffsetY by mutableFloatStateOf(0f)
@@ -137,14 +142,22 @@ class ChatBackdropState(val layer: GraphicsLayer) {
   var flowPhase by mutableFloatStateOf(0f)
   var fluidEnergy by mutableFloatStateOf(0f)
 
- var scrollTick by mutableIntStateOf(0)
+  var scrollTick by mutableIntStateOf(0)
+
+  fun acquireConsumer() {
+    activeConsumers++
+  }
+
+  fun releaseConsumer() {
+    if (activeConsumers > 0) activeConsumers--
+  }
 
   val nestedScrollConnection = object : NestedScrollConnection {
     override fun onPreScroll(
       available: Offset,
       source: NestedScrollSource
     ): Offset {
-      if (available.y != 0f || available.x != 0f) {
+      if (activeConsumers > 0 && (available.y != 0f || available.x != 0f)) {
         scrollTick++
       }
       return Offset.Zero
@@ -155,15 +168,20 @@ class ChatBackdropState(val layer: GraphicsLayer) {
       available: Offset,
       source: NestedScrollSource
     ): Offset {
-      pendingScrollDeltaY += consumed.y + available.y * 0.35f
-      if (consumed.y != 0f || available.y != 0f) {
-        scrollTick++
+      if (activeConsumers > 0) {
+        pendingScrollDeltaY += consumed.y + available.y * 0.35f
+        if (consumed.y != 0f || available.y != 0f) {
+          scrollTick++
+        }
       }
       return Offset.Zero
     }
   }
+
   fun pushMotionDelta(deltaY: Float) {
-    pendingScrollDeltaY += deltaY
+    if (activeConsumers > 0) {
+      pendingScrollDeltaY += deltaY
+    }
   }
 
   internal fun consumeScrollDelta(): Float {
@@ -226,48 +244,53 @@ fun rememberChatBackdropState(): ChatBackdropState {
 
   if (supportsFluid) {
     LaunchedEffect(state) {
-      var lastFrameNanos = 0L
       var smoothedScrollSpeed = 0f
       var currentVel = 0f
       var currentOffset = 0f
-      var currentPhase = 0f
+      var currentPhase = state.flowPhase
       var currentEnergy = 0f
 
       while (true) {
-        withFrameNanos { frameTimeNanos ->
-          if (lastFrameNanos == 0L) {
+        // Не крутим withFrameNanos, пока на экране нет ни одной активной стеклянной поверхности
+        snapshotFlow { state.activeConsumers > 0 }.first { it }
+
+        var lastFrameNanos = 0L
+        while (state.activeConsumers > 0) {
+          withFrameNanos { frameTimeNanos ->
+            if (lastFrameNanos == 0L) {
+              lastFrameNanos = frameTimeNanos
+              return@withFrameNanos
+            }
+            val dt = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
             lastFrameNanos = frameTimeNanos
-            return@withFrameNanos
+
+            val deltaPx = state.consumeScrollDelta()
+            val rawSpeed = ((deltaPx / dt) / 2200f).coerceIn(-2.6f, 2.6f)
+
+            val speedSmoothing = 1f - exp(-14f * dt)
+            smoothedScrollSpeed += (rawSpeed - smoothedScrollSpeed) * speedSmoothing
+
+            val stiffness = 20f
+            val damping = 5.6f
+            val targetOffset = smoothedScrollSpeed.coerceIn(-1.45f, 1.45f)
+            val accel = (targetOffset - currentOffset) * stiffness - currentVel * damping
+            currentVel += accel * dt
+            currentOffset += currentVel * dt
+
+            val idleDrift = 0.24f
+            currentPhase += (idleDrift + currentOffset * 2.9f + currentVel * 0.45f) * dt
+            if (currentPhase > 628.3185f) currentPhase -= 628.3185f
+            if (currentPhase < -628.3185f) currentPhase += 628.3185f
+
+            val targetEnergy = (abs(currentOffset) * 0.78f + abs(currentVel) * 0.28f).coerceIn(0f, 1.25f)
+            val energyRate = if (targetEnergy > currentEnergy) 10f else 3.0f
+            currentEnergy += (targetEnergy - currentEnergy) * (1f - exp(-energyRate * dt))
+
+            state.sloshOffsetY = currentOffset
+            state.sloshVelocityY = currentVel
+            state.flowPhase = currentPhase
+            state.fluidEnergy = currentEnergy
           }
-          val dt = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
-          lastFrameNanos = frameTimeNanos
-
-          val deltaPx = state.consumeScrollDelta()
-          val rawSpeed = ((deltaPx / dt) / 2200f).coerceIn(-2.6f, 2.6f)
-
-          val speedSmoothing = 1f - exp(-14f * dt)
-          smoothedScrollSpeed += (rawSpeed - smoothedScrollSpeed) * speedSmoothing
-
-          val stiffness = 20f
-          val damping = 5.6f
-          val targetOffset = smoothedScrollSpeed.coerceIn(-1.45f, 1.45f)
-          val accel = (targetOffset - currentOffset) * stiffness - currentVel * damping
-          currentVel += accel * dt
-          currentOffset += currentVel * dt
-
-          val idleDrift = 0.24f
-          currentPhase += (idleDrift + currentOffset * 2.9f + currentVel * 0.45f) * dt
-          if (currentPhase > 628.3185f) currentPhase -= 628.3185f
-          if (currentPhase < -628.3185f) currentPhase += 628.3185f
-
-          val targetEnergy = (abs(currentOffset) * 0.78f + abs(currentVel) * 0.28f).coerceIn(0f, 1.25f)
-          val energyRate = if (targetEnergy > currentEnergy) 10f else 3.0f
-          currentEnergy += (targetEnergy - currentEnergy) * (1f - exp(-energyRate * dt))
-
-          state.sloshOffsetY = currentOffset
-          state.sloshVelocityY = currentVel
-          state.flowPhase = currentPhase
-          state.fluidEnergy = currentEnergy
         }
       }
     }
@@ -287,7 +310,7 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
       }
     }
     .drawWithContent {
-      if (size.width > 0f && size.height > 0f) {
+      if (state.activeConsumers > 0 && size.width > 0f && size.height > 0f) {
         state.layer.record {
           this@drawWithContent.drawContent()
         }
@@ -328,7 +351,14 @@ fun LiquidGlassSurface(
   val hasLiveBackdrop = backdropState != null && shaderHolder.supportsRealBlur
   val hasFluidShader = backdropState != null && shaderHolder.supportsFluidShader
 
-val baseTint = tintColor ?: if (isLight) {
+  if (hasLiveBackdrop && backdropState != null) {
+    DisposableEffect(backdropState) {
+      backdropState.acquireConsumer()
+      onDispose { backdropState.releaseConsumer() }
+    }
+  }
+
+  val baseTint = tintColor ?: if (isLight) {
     lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.20f else 0.92f)
   } else {
     lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.29f else 0.94f)
@@ -374,7 +404,7 @@ val baseTint = tintColor ?: if (isLight) {
       },
     contentAlignment = contentAlignment
   ) {
-    if (backdropState != null && shaderHolder.supportsRealBlur) {
+    if (hasLiveBackdrop && backdropState != null) {
       Box(
         modifier = Modifier
           .matchParentSize()
@@ -683,7 +713,7 @@ class LiquidSettingsState(val backdrop: ChatBackdropState) {
     val h = coordinates.size.height.toFloat()
     val existing = cards[id]
     if (existing != null && existing.cornerRadiusPx == cornerRadiusPx && existing.rimWidthPx == rimWidthPx) {
-      existing.coordinates = coordinates
+      if (existing.coordinates !== coordinates) existing.coordinates = coordinates
       if (existing.cardWidthPx != w) existing.cardWidthPx = w
       if (existing.cardHeightPx != h) existing.cardHeightPx = h
     } else {
@@ -710,11 +740,6 @@ fun rememberLiquidSettingsState(
   backdrop: ChatBackdropState = rememberChatBackdropState()
 ): LiquidSettingsState = remember(backdrop) { LiquidSettingsState(backdrop) }
 
-/**
-- Обёртка для экрана настроек:
-- 1) Записывает всю ленту настроек в GraphicsLayer и снимает скорость прокрутки;
-- 2) Поверх ленты рисует LiquidSettingsRimOverlay с реальным отражением верхних/нижних пунктов на ободках.
- */
 @Composable
 fun LiquidSettingsHost(
   modifier: Modifier = Modifier,
@@ -741,10 +766,6 @@ fun LiquidSettingsHost(
   }
 }
 
-/**
-- Карточка раздела настроек с динамическими цветами Material Design
-- и регистрацией границ для живого отражения соседних пунктов на верхнем и нижнем ободках.
- */
 @Composable
 fun LiquidSettingsCard(
   modifier: Modifier = Modifier,
@@ -765,7 +786,6 @@ fun LiquidSettingsCard(
 
   val hasRimShader = remember { SettingsRimShaderHolder().supportsRimShader } && settingsState != null
 
-  // Сохраняем динамическую палитру Material Design (M3 Tonal Surface)
   val cardSurface = backgroundColor ?: if (isLight) {
     lerp(Color.White, primary, 0.045f).copy(alpha = 0.90f)
   } else {
@@ -835,14 +855,19 @@ fun LiquidSettingsCard(
   )
 }
 
-/**
-- Второй проход рендера: рисует поверх карточек настроек только их жидкие ободки,
-- зеркально отражающие реальные пиксели верхних и нижних пунктов из settingsState.backdrop.layer.
- */
 @Composable
 fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
   val supportsRim = remember { SettingsRimShaderHolder().supportsRimShader }
   if (!supportsRim) return
+
+  val backdrop = settingsState.backdrop
+  val hasCards = settingsState.cards.isNotEmpty()
+  if (hasCards) {
+    DisposableEffect(backdrop) {
+      backdrop.acquireConsumer()
+      onDispose { backdrop.releaseConsumer() }
+    }
+  }
 
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   val density = LocalDensity.current
@@ -856,14 +881,13 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
   val bleedYPx = with(density) { bleedYDp.toPx() }
 
   var overlayCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-  val backdrop = settingsState.backdrop
 
   Box(
     modifier = Modifier
       .fillMaxSize()
       .clipToBounds()
       .onGloballyPositioned { coords ->
-        if (coords.isAttached) {
+        if (coords.isAttached && overlayCoords !== coords) {
           overlayCoords = coords
         }
       }
@@ -885,7 +909,6 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
               height = with(density) { totalH.toDp() }
             )
             .graphicsLayer {
-              // Читаем scrollTick и flowPhase уже после layout-фазы LazyColumn
               @Suppress("UNUSED_VARIABLE")
               val scrollSync = backdrop.scrollTick
               val flowPhase = backdrop.flowPhase
@@ -936,9 +959,9 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
               }
             }
             .drawBehind {
-              // Подписываемся на scrollTick и flowPhase, чтобы dx/dy обновлялись на каждом кадре
-             @Suppress("UNUSED_VARIABLE")
-              val drawSync = backdrop.scrollTick.toFloat() + backdrop.flowPhase
+              // Подписываемся ТОЛЬКО на scrollTick (не на flowPhase), чтобы не перезаписывать RenderNode в покое
+              @Suppress("UNUSED_VARIABLE")
+              val drawSync = backdrop.scrollTick
 
               val c = entry.coordinates
               val o = overlayCoords
@@ -964,6 +987,7 @@ fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
     }
   }
 }
+
 // =====================================================================
 // LIQUID SWITCH: ТУМБЛЕР В СТИЛЕ ВЯЗКОЙ ЖИДКОСТИ + MATERIAL YOU
 // =====================================================================
@@ -979,13 +1003,11 @@ fun LiquidSwitch(
   val onPrimary = MaterialTheme.colors.onPrimary
   val onSurface = MaterialTheme.colors.onSurface
 
-  // Плавный пружинный сдвиг бегунка + эффект вязкого растяжения в полёте
   val progress by animateFloatAsState(
     targetValue = if (checked) 1f else 0f,
     animationSpec = spring(dampingRatio = 0.62f, stiffness = 360f),
     label = "LiquidSwitchProgress"
   )
-  // Максимальное растяжение капли в середине траектории (progress ≈ 0.5)
   val midFlightStretch = (1f - abs(progress * 2f - 1f)).coerceIn(0f, 1f)
 
   val trackColor by animateColorAsState(
@@ -1049,14 +1071,26 @@ fun LiquidSwitch(
     )
   }
 
+  val thumbSheen = remember(checked, primary) {
+    Brush.verticalGradient(
+      colors = listOf(
+        Color.White.copy(alpha = if (checked) 0.65f else 0.42f),
+        Color.Transparent,
+        primary.copy(alpha = if (checked) 0.16f else 0.12f)
+      )
+    )
+  }
+
+  val pillShape = RoundedCornerShape(percent = 50)
+
   Box(
     modifier = modifier
       .size(width = trackWidth, height = trackHeight)
-      .clip(RoundedCornerShape(percent = 50))
+      .clip(pillShape)
       .then(toggleModifier)
       .background(trackColor)
       .background(trackSheen)
-      .border(width = 1.dp, color = trackBorderColor, shape = RoundedCornerShape(percent = 50)),
+      .border(width = 1.dp, color = trackBorderColor, shape = pillShape),
     contentAlignment = Alignment.CenterStart
   ) {
     val thumbHeight = 20.dp + (4.dp * progress) - (1.5.dp * midFlightStretch)
@@ -1069,22 +1103,14 @@ fun LiquidSwitch(
       modifier = Modifier
         .offset(x = thumbOffsetX)
         .size(width = thumbWidth, height = thumbHeight)
-        .shadow(elevation = if (checked) 4.dp else 1.5.dp, shape = RoundedCornerShape(percent = 50), clip = false)
-        .clip(RoundedCornerShape(percent = 50))
+        .shadow(elevation = if (checked) 4.dp else 1.5.dp, shape = pillShape, clip = false)
+        .clip(pillShape)
         .background(thumbBaseColor)
-        .background(
-          Brush.verticalGradient(
-            colors = listOf(
-              Color.White.copy(alpha = if (checked) 0.65f else 0.42f),
-              Color.Transparent,
-              primary.copy(alpha = if (checked) 0.16f else 0.12f)
-            )
-          )
-        )
+        .background(thumbSheen)
         .border(
           width = 0.75.dp,
           color = Color.White.copy(alpha = if (checked) 0.85f else 0.45f),
-          shape = RoundedCornerShape(percent = 50)
+          shape = pillShape
         )
     )
   }
