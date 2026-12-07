@@ -13,6 +13,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.Base64
 
 @Serializable
 data class PortalMessageEntry(
@@ -27,8 +28,33 @@ data class PortalMessageEntry(
   val savedAtEpochMillis: Long
 )
 
+@Serializable
+data class SharedPortalEntry(
+  val id: String,
+  val shareId: String,
+  val chatId: String,
+  val localChatItemId: Long? = null,
+  val senderName: String,
+  val sharedByMe: Boolean,
+  val sharedByDisplayName: String,
+  val text: String,
+  val mediaLabel: String? = null,
+  val sentAtEpochMillis: Long,
+  val sharedAtEpochMillis: Long
+)
+
+@Serializable
+data class SharedPortalWirePayload(
+  val shareId: String,
+  val senderName: String,
+  val text: String,
+  val mediaLabel: String? = null,
+  val sentAt: Long
+)
+
 typealias PortalEntryList = List<PortalMessageEntry>
 typealias PortalEntriesMap = Map<String, PortalEntryList>
+typealias SharedPortalEntriesMap = Map<String, List<SharedPortalEntry>>
 
 object MessagePortalManager {
   private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -41,14 +67,24 @@ object MessagePortalManager {
   private val _entriesByChat = MutableStateFlow<PortalEntriesMap>(emptyMap())
   val entriesByChat: StateFlow<PortalEntriesMap> = _entriesByChat.asStateFlow()
 
+  private val _sharedEntriesByChat = MutableStateFlow<SharedPortalEntriesMap>(emptyMap())
+  val sharedEntriesByChat: StateFlow<SharedPortalEntriesMap> = _sharedEntriesByChat.asStateFlow()
+
   init {
     loadFromDisk()
+    loadSharedFromDisk()
   }
 
   private fun storageFile(): File {
     val dir = File(getAppFilePath("message_portal"))
     if (!dir.exists()) dir.mkdirs()
     return File(dir, "portal_entries.json")
+  }
+
+  private fun sharedStorageFile(): File {
+    val dir = File(getAppFilePath("message_portal"))
+    if (!dir.exists()) dir.mkdirs()
+    return File(dir, "shared_portal_entries.json")
   }
 
   private fun loadFromDisk() {
@@ -59,6 +95,17 @@ object MessagePortalManager {
       _entriesByChat.value = loaded
     } catch (e: Exception) {
       Log.e(TAG, "MessagePortalManager load error: ${e.message}")
+    }
+  }
+
+  private fun loadSharedFromDisk() {
+    try {
+      val file = sharedStorageFile()
+      if (!file.exists() || file.length() == 0L) return
+      val loaded: SharedPortalEntriesMap = portalJson.decodeFromString(file.readText())
+      _sharedEntriesByChat.value = loaded
+    } catch (e: Exception) {
+      Log.e(TAG, "MessagePortalManager load shared error: ${e.message}")
     }
   }
 
@@ -75,6 +122,24 @@ object MessagePortalManager {
           }
         } catch (e: Exception) {
           Log.e(TAG, "MessagePortalManager save error: ${e.message}")
+        }
+      }
+    }
+  }
+
+  private fun persistSharedAsync(snapshot: SharedPortalEntriesMap) {
+    ioScope.launch {
+      synchronized(lock) {
+        try {
+          val file = sharedStorageFile()
+          val tmp = File(file.parentFile, "${file.name}.tmp")
+          tmp.writeText(portalJson.encodeToString(snapshot))
+          if (!tmp.renameTo(file)) {
+            file.writeText(tmp.readText())
+            tmp.delete()
+          }
+        } catch (e: Exception) {
+          Log.e(TAG, "MessagePortalManager save shared error: ${e.message}")
         }
       }
     }
@@ -156,6 +221,148 @@ object MessagePortalManager {
       immutable
     }
     persistAsync(updated)
+  }
+
+  // =====================================================================
+  // SHARED PORTAL (ИЗОЛИРОВАННО ПОД КОНКРЕТНЫЙ CHAT ID)
+  // =====================================================================
+  fun markSharedByMe(chatId: String, entry: PortalMessageEntry) {
+    // Разрешаем шарить исключительно записи из этого же Portal
+    if (entry.chatId != chatId) return
+    val myName = chatModel.currentUser.value?.profile?.displayName?.trim()?.ifEmpty { "You" } ?: "You"
+    val now = System.currentTimeMillis()
+    val sharedItem = SharedPortalEntry(
+      id = "out_${chatId}_${entry.id}",
+      shareId = entry.id,
+      chatId = chatId,
+      localChatItemId = entry.chatItemId,
+      senderName = entry.senderName,
+      sharedByMe = true,
+      sharedByDisplayName = myName,
+      text = entry.text,
+      mediaLabel = entry.mediaLabel,
+      sentAtEpochMillis = entry.sentAtEpochMillis,
+      sharedAtEpochMillis = now
+    )
+
+    val updated = synchronized(lock) {
+      val map = _sharedEntriesByChat.value.toMutableMap()
+      val list = map[chatId].orEmpty().filterNot { it.sharedByMe && it.shareId == entry.id }.toMutableList()
+      list.add(0, sharedItem)
+      map[chatId] = list.sortedByDescending { it.sharedAtEpochMillis }
+      val immutable = map.toMap()
+      _sharedEntriesByChat.value = immutable
+      immutable
+    }
+    persistSharedAsync(updated)
+  }
+
+  fun unmarkSharedByMe(chatId: String, shareId: String) {
+    val updated = synchronized(lock) {
+      val map = _sharedEntriesByChat.value.toMutableMap()
+      val list = map[chatId].orEmpty().filterNot { it.sharedByMe && it.shareId == shareId }
+      if (list.isEmpty()) map.remove(chatId) else map[chatId] = list
+      val immutable = map.toMap()
+      _sharedEntriesByChat.value = immutable
+      immutable
+    }
+    persistSharedAsync(updated)
+  }
+
+  fun clearSharedByMeForChat(chatId: String) {
+    val updated = synchronized(lock) {
+      val map = _sharedEntriesByChat.value.toMutableMap()
+      val list = map[chatId].orEmpty().filterNot { it.sharedByMe }
+      if (list.isEmpty()) map.remove(chatId) else map[chatId] = list
+      val immutable = map.toMap()
+      _sharedEntriesByChat.value = immutable
+      immutable
+    }
+    persistSharedAsync(updated)
+  }
+
+  fun receiveSharedEntry(
+    chatId: String,
+    contactDisplayName: String,
+    payload: SharedPortalWirePayload
+  ) {
+    if (payload.shareId.isBlank()) return
+    val now = System.currentTimeMillis()
+    val incoming = SharedPortalEntry(
+      id = "in_${chatId}_${payload.shareId}",
+      shareId = payload.shareId,
+      chatId = chatId,
+      localChatItemId = null,
+      senderName = payload.senderName.ifBlank { contactDisplayName },
+      sharedByMe = false,
+      sharedByDisplayName = contactDisplayName,
+      text = payload.text,
+      mediaLabel = payload.mediaLabel,
+      sentAtEpochMillis = payload.sentAt.takeIf { it > 0L } ?: now,
+      sharedAtEpochMillis = now
+    )
+
+    val updated = synchronized(lock) {
+      val map = _sharedEntriesByChat.value.toMutableMap()
+      val list = map[chatId].orEmpty().filterNot { !it.sharedByMe && it.shareId == payload.shareId }.toMutableList()
+      list.add(0, incoming)
+      map[chatId] = list.sortedByDescending { it.sharedAtEpochMillis }
+      val immutable = map.toMap()
+      _sharedEntriesByChat.value = immutable
+      immutable
+    }
+    persistSharedAsync(updated)
+  }
+
+  fun removeReceivedSharedEntry(chatId: String, shareId: String) {
+    val updated = synchronized(lock) {
+      val map = _sharedEntriesByChat.value.toMutableMap()
+      val list = map[chatId].orEmpty().filterNot { !it.sharedByMe && it.shareId == shareId }
+      if (list.isEmpty()) map.remove(chatId) else map[chatId] = list
+      val immutable = map.toMap()
+      _sharedEntriesByChat.value = immutable
+      immutable
+    }
+    persistSharedAsync(updated)
+  }
+
+  fun clearReceivedSharedForChat(chatId: String) {
+    val updated = synchronized(lock) {
+      val map = _sharedEntriesByChat.value.toMutableMap()
+      val list = map[chatId].orEmpty().filter { it.sharedByMe }
+      if (list.isEmpty()) map.remove(chatId) else map[chatId] = list
+      val immutable = map.toMap()
+      _sharedEntriesByChat.value = immutable
+      immutable
+    }
+    persistSharedAsync(updated)
+  }
+
+  fun encodeSharedWirePayload(entry: PortalMessageEntry): String? {
+    return try {
+      val payload = SharedPortalWirePayload(
+        shareId = entry.id,
+        senderName = entry.senderName.take(80),
+        text = entry.text.take(3000),
+        mediaLabel = entry.mediaLabel?.take(120),
+        sentAt = entry.sentAtEpochMillis
+      )
+      val jsonBytes = portalJson.encodeToString(payload).toByteArray(Charsets.UTF_8)
+      Base64.getUrlEncoder().withoutPadding().encodeToString(jsonBytes)
+    } catch (e: Exception) {
+      Log.e(TAG, "encodeSharedWirePayload error: ${e.message}")
+      null
+    }
+  }
+
+  fun decodeSharedWirePayload(encoded: String): SharedPortalWirePayload? {
+    return try {
+      val raw = Base64.getUrlDecoder().decode(encoded.trim())
+      portalJson.decodeFromString(String(raw, Charsets.UTF_8))
+    } catch (e: Exception) {
+      Log.e(TAG, "decodeSharedWirePayload error: ${e.message}")
+      null
+    }
   }
 
   fun extractMediaLabel(item: ChatItem): String? {
