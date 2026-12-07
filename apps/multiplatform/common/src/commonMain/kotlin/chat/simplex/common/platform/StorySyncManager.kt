@@ -417,17 +417,7 @@ object StorySyncManager {
         }
       }
 
-      // 5. ОБРАБОТКА НОВЫХ ИСТОРИЙ (Temporary Content)
-      val storyItems = items.filter { item ->
-        val txt = item.content.text
-        txt.startsWith(STORY_TAG_PREFIX) &&
-          !txt.startsWith(DELETE_TAG_PREFIX) &&
-          !txt.startsWith(LOADED_TAG_PREFIX) &&
-          !txt.startsWith(REACT_TAG_PREFIX) &&
-          !txt.startsWith(PUBLIC_REACT_TAG_PREFIX) &&
-          !importedItemIds.contains(item.id)
-      }
-
+     // 5. ОБРАБОТКА НОВЫХ ИСТОРИЙ (Temporary Content)
       val storyItems = items.filter { item ->
         val txt = item.content.text
         txt.startsWith(STORY_TAG_PREFIX) &&
