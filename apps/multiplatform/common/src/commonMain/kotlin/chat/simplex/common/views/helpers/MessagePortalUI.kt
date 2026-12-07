@@ -14,7 +14,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,7 +97,6 @@ class MessagePortalController {
 
   fun launchFlights(chatInfo: ChatInfo, items: List<ChatItem>) {
     if (items.isEmpty()) return
-    // Ограничиваем до 5 визуальных «капсул» за раз, чтобы анимация оставалась плавной
     val visualItems = items.take(5)
     visualItems.forEachIndexed { idx, item ->
       val media = MessagePortalManager.extractMediaLabel(item)
@@ -169,7 +172,6 @@ fun PortalLogoCanvas(
     val steps = 72
     val twoPi = (2.0 * PI).toFloat()
 
-    // 1. Внешнее мягкое свечение портала
     drawCircle(
       brush = Brush.radialGradient(
         colors = listOf(
@@ -184,7 +186,6 @@ fun PortalLogoCanvas(
       center = Offset(cx, cy)
     )
 
-    // 2. Внешний плавающий органический контур
     outerPath.reset()
     for (i in 0..steps) {
       val a = (i.toFloat() / steps.toFloat()) * twoPi
@@ -198,7 +199,6 @@ fun PortalLogoCanvas(
     }
     outerPath.close()
 
-    // 3. Внутренний противофазный плавающий контур
     innerPath.reset()
     val innerBase = baseRadius * 0.78f
     for (i in 0..steps) {
@@ -212,7 +212,6 @@ fun PortalLogoCanvas(
     }
     innerPath.close()
 
-    // Глубокий центр портала
     drawPath(
       path = outerPath,
       brush = Brush.radialGradient(
@@ -226,7 +225,6 @@ fun PortalLogoCanvas(
       )
     )
 
-    // Плавающий край #1 (главный вихревой ободок)
     val ringSweep = Brush.sweepGradient(
       colors = listOf(primary, secondaryTint, highlightTint, primary),
       center = Offset(cx, cy)
@@ -243,7 +241,6 @@ fun PortalLogoCanvas(
       )
     }
 
-    // Плавающий край #2 (тонкий внутренний вихрь)
     rotate(degrees = -(phase * 180f / PI.toFloat()) * 1.4f, pivot = Offset(cx, cy)) {
       drawPath(
         path = innerPath,
@@ -255,7 +252,6 @@ fun PortalLogoCanvas(
         )
       )
 
-      // Три дуги затягивания внутри портала
       val arcRadius = innerBase * 0.68f
       val arcRectTopLeft = Offset(cx - arcRadius, cy - arcRadius)
       val arcRectSize = Size(arcRadius * 2f, arcRadius * 2f)
@@ -272,7 +268,6 @@ fun PortalLogoCanvas(
       }
     }
 
-    // Ядро портала
     drawCircle(
       color = highlightTint.copy(alpha = 0.48f + pulseIntensity * 0.45f),
       radius = minDim * (0.075f + pulseIntensity * 0.04f),
@@ -282,7 +277,95 @@ fun PortalLogoCanvas(
 }
 
 // =====================================================================
-// ПЛАВАЮЩАЯ КНОПКА PORTAL НАД СКРЕПКОЙ (БЕЗ СЧЁТЧИКА)
+// ФИРМЕННАЯ ИКОНКА SHARED PORTAL (ДВА СВЯЗАННЫХ ЖИДКИХ КОЛЬЦА ПОРТАЛА)
+// =====================================================================
+@Composable
+fun SharedPortalLogoCanvas(
+  size: Dp,
+  modifier: Modifier = Modifier
+) {
+  val primary = MaterialTheme.colors.primary
+  val isLight = MaterialTheme.colors.isLight
+  val ultraMode = LiquidCapsuleConfig.ultraModeState.value
+
+  val infinite = rememberInfiniteTransition(label = "SharedPortalOrbit")
+  val phase by infinite.animateFloat(
+    initialValue = 0f,
+    targetValue = (2.0 * PI).toFloat(),
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = if (ultraMode) 3800 else 4800, easing = LinearEasing),
+      repeatMode = RepeatMode.Restart
+    ),
+    label = "SharedPortalPhase"
+  )
+
+  val secondaryTint = remember(primary, isLight, ultraMode) {
+    if (ultraMode) lerp(primary, Color(0xFF64E8FF), 0.52f)
+    else lerp(primary, if (isLight) Color(0xFF00ACC1) else Color(0xFF80DEEA), 0.45f)
+  }
+  val highlight = remember(primary, isLight) {
+    if (isLight) Color.White else lerp(Color.White, primary, 0.20f)
+  }
+
+  Canvas(modifier = modifier.size(size)) {
+    val w = this.size.width
+    val h = this.size.height
+    val minDim = this.size.minDimension
+    val strokeW = (minDim * 0.088f).coerceAtLeast(1.6.dp.toPx())
+    val ringR = minDim * 0.25f
+    val sway = sin(phase) * (minDim * 0.028f)
+
+    val leftCenter = Offset(w * 0.36f, h * 0.50f + sway)
+    val rightCenter = Offset(w * 0.64f, h * 0.50f - sway)
+
+    // Мягкое фоновое свечение
+    drawCircle(
+      brush = Brush.radialGradient(
+        colors = listOf(primary.copy(alpha = 0.24f), Color.Transparent),
+        center = Offset(w * 0.5f, h * 0.5f),
+        radius = minDim * 0.52f
+      ),
+      radius = minDim * 0.52f,
+      center = Offset(w * 0.5f, h * 0.5f)
+    )
+
+    // Левое кольцо (твой Portal)
+    rotate(degrees = (phase * 180f / PI.toFloat()), pivot = leftCenter) {
+      drawCircle(
+        brush = Brush.sweepGradient(
+          colors = listOf(primary, highlight, primary.copy(alpha = 0.72f), primary),
+          center = leftCenter
+        ),
+        radius = ringR,
+        center = leftCenter,
+        style = Stroke(width = strokeW, cap = StrokeCap.Round)
+      )
+    }
+
+    // Правое кольцо (Portal собеседника)
+    rotate(degrees = -(phase * 180f / PI.toFloat()), pivot = rightCenter) {
+      drawCircle(
+        brush = Brush.sweepGradient(
+          colors = listOf(secondaryTint, highlight, secondaryTint.copy(alpha = 0.72f), secondaryTint),
+          center = rightCenter
+        ),
+        radius = ringR,
+        center = rightCenter,
+        style = Stroke(width = strokeW, cap = StrokeCap.Round)
+      )
+    }
+
+    // Световая точка пересечения (мост передачи)
+    drawCircle(
+      color = highlight.copy(alpha = 0.85f),
+      radius = minDim * 0.065f,
+      center = Offset(w * 0.50f, h * 0.50f)
+    )
+  }
+}
+
+// =====================================================================
+// ПЛАВАЮЩАЯ КНОПКА PORTAL НАД СКРЕПКОЙ
 // =====================================================================
 @Composable
 fun BoxScope.MessagePortalFloatingButton(
@@ -302,7 +385,6 @@ fun BoxScope.MessagePortalFloatingButton(
 
   var containerOriginX by remember { mutableFloatStateOf(0f) }
 
-  // Точное выравнивание по центру кнопки "Скрепка"
   val targetStartPx = controller.paperclipCenterXInWindow?.let { clipCenterX ->
     (clipCenterX - containerOriginX - buttonSizePx * 0.5f).coerceIn(minStartPx, maxStartPx)
   } ?: defaultStartPx
@@ -313,7 +395,6 @@ fun BoxScope.MessagePortalFloatingButton(
     label = "PortalAlignX"
   )
 
-  // Импульс поглощения, когда сообщение влетает в портал
   val pulseAnim = remember { Animatable(0f) }
   val rippleAnim = remember { Animatable(0f) }
   LaunchedEffect(controller.absorptionPulseTick) {
@@ -372,7 +453,6 @@ fun BoxScope.MessagePortalFloatingButton(
         },
       contentAlignment = Alignment.Center
     ) {
-      // Волна-вспышка вокруг портала при поглощении сообщения
       if (rippleAnim.value > 0f) {
         val rProg = rippleAnim.value
         Canvas(modifier = Modifier.size(buttonSize * 1.45f)) {
@@ -481,7 +561,6 @@ private fun FlyingPortalMessageCapsule(
   )
   val targetLocal = targetInWindow?.let { it - overlayOrigin } ?: fallbackTarget
 
-  // Контрольная точка кривой Безье — мягкая дуга в сторону портала
   val ctrlX = (startLocal.x + targetLocal.x) * 0.5f + with(density) { 46.dp.toPx() }
   val ctrlY = min(startLocal.y, targetLocal.y) - with(density) { 82.dp.toPx() }
 
@@ -490,7 +569,6 @@ private fun FlyingPortalMessageCapsule(
   val curX = oneMinusT * oneMinusT * startLocal.x + 2f * oneMinusT * t * ctrlX + t * t * targetLocal.x
   val curY = oneMinusT * oneMinusT * startLocal.y + 2f * oneMinusT * t * ctrlY + t * t * targetLocal.y
 
-  // Плавное сжатие и вращение при втягивании в воронку портала
   val scale = if (t < 0.20f) {
     1f + (t / 0.20f) * 0.06f
   } else {
@@ -512,7 +590,6 @@ private fun FlyingPortalMessageCapsule(
     lerp(Color(0xFF101924), primary, 0.26f).copy(alpha = 0.94f)
   }
 
-  // Лёгкий световой след вдоль траектории
   Canvas(modifier = Modifier.fillMaxSize()) {
     val tailT = (t - 0.14f).coerceAtLeast(0f)
     val om = 1f - tailT
@@ -567,7 +644,7 @@ private fun FlyingPortalMessageCapsule(
 }
 
 // =====================================================================
-// ОТДЕЛЬНЫЙ ПОЛНОЭКРАННЫЙ РАЗДЕЛ «PORTAL» ДЛЯ ТЕКУЩЕГО ЧАТА
+// ОТДЕЛЬНЫЙ ПОЛНОЭКРАННЫЙ РАЗДЕЛ «PORTAL» И «SHARED PORTAL»
 // =====================================================================
 @Composable
 fun BoxScope.MessagePortalScreenOverlay(
@@ -602,11 +679,20 @@ private fun MessagePortalScreen(
   onClose: () -> Unit,
   onJumpToMessage: (Long) -> Unit
 ) {
+  var isSharedPortalOpen by remember(chatInfo.id) { mutableStateOf(false) }
+
   if (appPlatform.isAndroid) {
-    BackHandler(onBack = onClose)
+    BackHandler {
+      if (isSharedPortalOpen) {
+        isSharedPortalOpen = false
+      } else {
+        onClose()
+      }
+    }
   }
 
   val oneHandUI = remember { ChatModel.controller.appPrefs.oneHandUI.state }.value
+  val isDirectChat = chatInfo is ChatInfo.Direct
 
   val allByChat by MessagePortalManager.entriesByChat.collectAsState()
   val entries = remember(allByChat, chatInfo.id) {
@@ -614,6 +700,23 @@ private fun MessagePortalScreen(
   }
   val grouped = remember(entries) {
     entries.groupBy { formatPortalDateHeader(it.sentAtEpochMillis) }
+  }
+
+  val allSharedByChat by MessagePortalManager.sharedEntriesByChat.collectAsState()
+  val sharedEntries = remember(allSharedByChat, chatInfo.id) {
+    allSharedByChat[chatInfo.id].orEmpty()
+  }
+  val mySharedIds = remember(sharedEntries) {
+    sharedEntries.filter { it.sharedByMe }.map { it.shareId }.toSet()
+  }
+  val receivedSharedCount = remember(sharedEntries) {
+    sharedEntries.count { !it.sharedByMe }
+  }
+
+  LaunchedEffect(chatInfo.id) {
+    if (isDirectChat) {
+      StorySyncManager.syncAllStoriesNow(chatModel)
+    }
   }
 
   val isLight = MaterialTheme.colors.isLight
@@ -704,6 +807,51 @@ private fun MessagePortalScreen(
         }
       }
 
+      // Отдельный кружок в нашем Liquid Glass дизайне для перехода в Shared Portal этого чата
+      if (isDirectChat) {
+        val sharedBtnInteraction = remember { MutableInteractionSource() }
+        Box(modifier = Modifier.size(46.dp)) {
+          LiquidGlassSurface(
+            modifier = Modifier
+              .fillMaxSize()
+              .expressivePress(sharedBtnInteraction, targetScale = 0.90f)
+              .clickable(interactionSource = sharedBtnInteraction, indication = null) {
+                RichHaptics.perform(HapticPattern.CLICK)
+                portalBackdrop.pushMotionDelta(-90f)
+                isSharedPortalOpen = true
+              },
+            shape = CircleShape,
+            cornerRadius = 23.dp,
+            blurRadius = glassBlur,
+            tintColor = islandTint,
+            contentAlignment = Alignment.Center
+          ) {
+            SharedPortalLogoCanvas(size = 30.dp)
+          }
+
+          if (receivedSharedCount > 0) {
+            Box(
+              modifier = Modifier
+                .align(Alignment.TopEnd)
+                .offset(x = 2.dp, y = (-2).dp)
+                .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                .clip(CircleShape)
+                .background(primary)
+                .border(1.dp, if (isLight) Color.White else Color(0xFF0A141C), CircleShape)
+                .padding(horizontal = 4.dp),
+              contentAlignment = Alignment.Center
+            ) {
+              Text(
+                text = if (receivedSharedCount > 99) "99+" else receivedSharedCount.toString(),
+                color = MaterialTheme.colors.onPrimary,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold
+              )
+            }
+          }
+        }
+      }
+
       if (entries.isNotEmpty()) {
         val clearInteraction = remember { MutableInteractionSource() }
         LiquidGlassSurface(
@@ -719,6 +867,9 @@ private fun MessagePortalScreen(
                 destructive = true,
                 onConfirm = {
                   MessagePortalManager.clearChat(chatInfo.id)
+                  if (isDirectChat && mySharedIds.isNotEmpty()) {
+                    StorySyncManager.clearMySharedPortal(chatModel, chatInfo)
+                  }
                 }
               )
             },
@@ -735,7 +886,7 @@ private fun MessagePortalScreen(
             modifier = Modifier.size(20.dp)
           )
         }
-      } else {
+      } else if (!isDirectChat) {
         Spacer(Modifier.size(46.dp))
       }
     }
@@ -750,7 +901,6 @@ private fun MessagePortalScreen(
         onClick = {}
       )
   ) {
-    // Фоновый слой для живого преломления Liquid Capsule / Ultra
     Box(
       modifier = Modifier
         .fillMaxSize()
@@ -781,108 +931,798 @@ private fun MessagePortalScreen(
     }
 
     CompositionLocalProvider(LocalChatBackdrop provides portalBackdrop) {
-      Column(
-        modifier = Modifier
-          .fillMaxSize()
-          .statusBarsPadding()
-          .navigationBarsPadding()
-      ) {
-        if (!oneHandUI) {
-          PortalToolbar()
-        }
-
-        if (entries.isEmpty()) {
-          // Пустое состояние раздела Portal
-          Box(
-            modifier = Modifier
-              .weight(1f)
-              .fillMaxWidth()
-              .padding(horizontal = 32.dp),
-            contentAlignment = Alignment.Center
-          ) {
-            Column(
-              horizontalAlignment = Alignment.CenterHorizontally,
-              verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-              PortalLogoCanvas(size = 112.dp)
-              Text(
-                text = "Portal",
-                color = onSurface,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold
-              )
-              Text(
-                text = "Select messages or long-press any message in this chat to send it into the Portal with its date.",
-                color = onSurface.copy(alpha = 0.65f),
-                fontSize = 14.sp,
-                textAlign = TextAlign.Center,
-                lineHeight = 20.sp
-              )
-            }
+      if (isSharedPortalOpen && isDirectChat) {
+        SharedPortalSection(
+          chatInfo = chatInfo,
+          oneHandUI = oneHandUI,
+          portalEntries = entries,
+          sharedEntries = sharedEntries,
+          mySharedIds = mySharedIds,
+          glassBlur = glassBlur,
+          islandTint = islandTint,
+          cardTint = cardTint,
+          onBack = {
+            RichHaptics.perform(HapticPattern.CLICK)
+            portalBackdrop.pushMotionDelta(90f)
+            isSharedPortalOpen = false
+          },
+          onJumpToMessage = onJumpToMessage
+        )
+      } else {
+        Column(
+          modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+        ) {
+          if (!oneHandUI) {
+            PortalToolbar()
           }
-        } else {
-          LazyColumn(
-            modifier = Modifier
-              .weight(1f)
-              .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-          ) {
-            grouped.forEach { (dateHeader, dayEntries) ->
-              item(key = "header_$dateHeader") {
-                Box(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                  contentAlignment = Alignment.Center
-                ) {
-                  LiquidGlassSurface(
-                    shape = RoundedCornerShape(percent = 50),
-                    cornerRadius = 14.dp,
-                    blurRadius = glassBlur,
-                    tintColor = islandTint,
+
+          if (entries.isEmpty()) {
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 32.dp),
+              contentAlignment = Alignment.Center
+            ) {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+              ) {
+                PortalLogoCanvas(size = 112.dp)
+                Text(
+                  text = "Portal",
+                  color = onSurface,
+                  fontSize = 24.sp,
+                  fontWeight = FontWeight.Bold
+                )
+                Text(
+                  text = "Select messages or long-press any message in this chat to send it into the Portal with its date.",
+                  color = onSurface.copy(alpha = 0.65f),
+                  fontSize = 14.sp,
+                  textAlign = TextAlign.Center,
+                  lineHeight = 20.sp
+                )
+              }
+            }
+          } else {
+            LazyColumn(
+              modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              grouped.forEach { (dateHeader, dayEntries) ->
+                item(key = "header_$dateHeader") {
+                  Box(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(vertical = 4.dp),
                     contentAlignment = Alignment.Center
                   ) {
-                    Text(
-                      text = dateHeader,
-                      color = onSurface.copy(alpha = 0.82f),
-                      fontSize = 12.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
-                    )
+                    LiquidGlassSurface(
+                      shape = RoundedCornerShape(percent = 50),
+                      cornerRadius = 14.dp,
+                      blurRadius = glassBlur,
+                      tintColor = islandTint,
+                      contentAlignment = Alignment.Center
+                    ) {
+                      Text(
+                        text = dateHeader,
+                        color = onSurface.copy(alpha = 0.82f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                      )
+                    }
                   }
                 }
-              }
 
-              items(dayEntries, key = { it.id }) { entry ->
-                PortalSavedMessageCard(
-                  entry = entry,
-                  glassBlur = glassBlur,
-                  cardTint = cardTint,
-                  onJump = {
-                    RichHaptics.perform(HapticPattern.CLICK)
-                    onJumpToMessage(entry.chatItemId)
-                  },
-                  onCopy = {
-                    val copyText = entry.text.ifEmpty { entry.mediaLabel.orEmpty() }
-                    if (copyText.isNotEmpty()) {
-                      RichHaptics.perform(HapticPattern.SUCCESS)
-                      clipboard.setText(AnnotatedString(copyText))
-                      showToast(generalGetString(MR.strings.copied))
+                items(dayEntries, key = { it.id }) { entry ->
+                  val isShared = entry.id in mySharedIds
+                  PortalSavedMessageCard(
+                    entry = entry,
+                    canShare = isDirectChat,
+                    isShared = isShared,
+                    glassBlur = glassBlur,
+                    cardTint = cardTint,
+                    onToggleShare = {
+                      if (isShared) {
+                        RichHaptics.perform(HapticPattern.TICK)
+                        StorySyncManager.unsharePortalEntry(chatModel, chatInfo, entry.id)
+                        showToast("Removed from Shared Portal")
+                      } else {
+                        RichHaptics.perform(HapticPattern.SUCCESS)
+                        StorySyncManager.sharePortalEntry(chatModel, chatInfo, entry)
+                        showToast("Shared to Shared Portal")
+                      }
+                    },
+                    onJump = {
+                      RichHaptics.perform(HapticPattern.CLICK)
+                      onJumpToMessage(entry.chatItemId)
+                    },
+                    onCopy = {
+                      val copyText = entry.text.ifEmpty { entry.mediaLabel.orEmpty() }
+                      if (copyText.isNotEmpty()) {
+                        RichHaptics.perform(HapticPattern.SUCCESS)
+                        clipboard.setText(AnnotatedString(copyText))
+                        showToast(generalGetString(MR.strings.copied))
+                      }
+                    },
+                    onRemove = {
+                      RichHaptics.perform(HapticPattern.TICK)
+                      MessagePortalManager.removeEntry(chatInfo.id, entry.id)
+                      if (isDirectChat && isShared) {
+                        StorySyncManager.unsharePortalEntry(chatModel, chatInfo, entry.id)
+                      }
                     }
+                  )
+                }
+              }
+            }
+          }
+
+          if (oneHandUI) {
+            PortalToolbar()
+          }
+        }
+      }
+    }
+  }
+}
+
+// =====================================================================
+// РАЗДЕЛ «SHARED PORTAL» — СТРОГО ДЛЯ ТЕКУЩЕГО ЧАТА
+// =====================================================================
+@Composable
+private fun SharedPortalSection(
+  chatInfo: ChatInfo,
+  oneHandUI: Boolean,
+  portalEntries: List<PortalMessageEntry>,
+  sharedEntries: List<SharedPortalEntry>,
+  mySharedIds: Set<String>,
+  glassBlur: Dp,
+  islandTint: Color,
+  cardTint: Color,
+  onBack: () -> Unit,
+  onJumpToMessage: (Long) -> Unit
+) {
+  val primary = MaterialTheme.colors.primary
+  val onSurface = MaterialTheme.colors.onSurface
+  val isLight = MaterialTheme.colors.isLight
+  val clipboard = LocalClipboardManager.current
+
+  val receivedEntries = remember(sharedEntries) { sharedEntries.filter { !it.sharedByMe } }
+  val mySharedEntries = remember(sharedEntries) { sharedEntries.filter { it.sharedByMe } }
+
+  // 0 = From contact, 1 = Shared by you
+  var selectedTab by remember(chatInfo.id) {
+    mutableIntStateOf(if (receivedEntries.isEmpty() && mySharedEntries.isNotEmpty()) 1 else 0)
+  }
+  var showPickFromPortal by remember { mutableStateOf(false) }
+
+  LaunchedEffect(chatInfo.id) {
+    StorySyncManager.syncAllStoriesNow(chatModel)
+  }
+
+  val activeList = if (selectedTab == 0) receivedEntries else mySharedEntries
+  val grouped = remember(activeList) {
+    activeList.groupBy { formatPortalDateHeader(it.sentAtEpochMillis) }
+  }
+
+  @Composable
+  fun SharedPortalToolbar() {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      val backInteraction = remember { MutableInteractionSource() }
+      LiquidGlassSurface(
+        modifier = Modifier
+          .size(46.dp)
+          .expressivePress(backInteraction, targetScale = 0.91f)
+          .clickable(interactionSource = backInteraction, indication = null, onClick = onBack),
+        shape = CircleShape,
+        cornerRadius = 23.dp,
+        blurRadius = glassBlur,
+        tintColor = islandTint,
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          imageVector = Icons.Default.ArrowBack,
+          contentDescription = "Back to Portal",
+          tint = primary
+        )
+      }
+
+      LiquidGlassSurface(
+        modifier = Modifier
+          .weight(1f)
+          .height(46.dp),
+        shape = RoundedCornerShape(23.dp),
+        cornerRadius = 23.dp,
+        blurRadius = glassBlur,
+        tintColor = islandTint,
+        contentAlignment = Alignment.Center
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.padding(horizontal = 14.dp)
+        ) {
+          SharedPortalLogoCanvas(size = 24.dp)
+          Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+              text = "Shared Portal",
+              color = onSurface,
+              fontSize = 15.5.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1
+            )
+            Text(
+              text = chatInfo.displayName,
+              color = onSurface.copy(alpha = 0.60f),
+              fontSize = 11.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+        }
+      }
+
+      // Кнопка выбора сообщений исключительно из этого Portal для отправки собеседнику
+      val sharePickerInteraction = remember { MutableInteractionSource() }
+      LiquidGlassSurface(
+        modifier = Modifier
+          .size(46.dp)
+          .expressivePress(sharePickerInteraction, targetScale = 0.91f)
+          .clickable(interactionSource = sharePickerInteraction, indication = null) {
+            RichHaptics.perform(HapticPattern.CLICK)
+            if (portalEntries.isEmpty()) {
+              showToast("Save messages to this Portal first")
+            } else {
+              showPickFromPortal = true
+            }
+          },
+        shape = CircleShape,
+        cornerRadius = 23.dp,
+        blurRadius = glassBlur,
+        tintColor = islandTint,
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          imageVector = Icons.Default.Add,
+          contentDescription = "Share from Portal",
+          tint = primary
+        )
+      }
+    }
+  }
+
+  @Composable
+  fun SharedPortalTabs() {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      val tabs = listOf(
+        0 to "From ${chatInfo.displayName} (${receivedEntries.size})",
+        1 to "Shared by you (${mySharedEntries.size})"
+      )
+      tabs.forEach { (idx, label) ->
+        val selected = selectedTab == idx
+        val tabInteraction = remember { MutableInteractionSource() }
+        val activeTint = primary.copy(alpha = if (isLight) 0.86f else 0.80f)
+        LiquidGlassSurface(
+          modifier = Modifier
+            .weight(1f)
+            .height(38.dp)
+            .expressivePress(tabInteraction, targetScale = 0.95f)
+            .clickable(interactionSource = tabInteraction, indication = null) {
+              RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+              selectedTab = idx
+            },
+          shape = RoundedCornerShape(19.dp),
+          cornerRadius = 19.dp,
+          blurRadius = glassBlur,
+          tintColor = if (selected) activeTint else islandTint,
+          contentAlignment = Alignment.Center
+        ) {
+          Text(
+            text = label,
+            color = if (selected) MaterialTheme.colors.onPrimary else onSurface.copy(alpha = 0.82f),
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp)
+          )
+        }
+      }
+    }
+  }
+
+  Box(modifier = Modifier.fillMaxSize()) {
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .statusBarsPadding()
+        .navigationBarsPadding()
+    ) {
+      if (!oneHandUI) {
+        SharedPortalToolbar()
+        SharedPortalTabs()
+      }
+
+      if (activeList.isEmpty()) {
+        Box(
+          modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+          ) {
+            SharedPortalLogoCanvas(size = 104.dp)
+            Text(
+              text = if (selectedTab == 0) "No shared messages yet" else "Nothing shared yet",
+              color = onSurface,
+              fontSize = 20.sp,
+              fontWeight = FontWeight.Bold,
+              textAlign = TextAlign.Center
+            )
+            Text(
+              text = if (selectedTab == 0) {
+                "Messages that ${chatInfo.displayName} shares from their Portal in this chat will appear here."
+              } else {
+                "Tap + to share messages exclusively from this chat's Portal with ${chatInfo.displayName}."
+              },
+              color = onSurface.copy(alpha = 0.65f),
+              fontSize = 13.5.sp,
+              textAlign = TextAlign.Center,
+              lineHeight = 19.sp
+            )
+            if (selectedTab == 1 && portalEntries.isNotEmpty()) {
+              val ctaInteraction = remember { MutableInteractionSource() }
+              LiquidGlassSurface(
+                modifier = Modifier
+                  .expressivePress(ctaInteraction, targetScale = 0.94f)
+                  .clickable(interactionSource = ctaInteraction, indication = null) {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    showPickFromPortal = true
                   },
-                  onRemove = {
-                    RichHaptics.perform(HapticPattern.TICK)
-                    MessagePortalManager.removeEntry(chatInfo.id, entry.id)
-                  }
+                shape = CircleShape,
+                cornerRadius = 20.dp,
+                blurRadius = glassBlur,
+                tintColor = primary.copy(alpha = 0.88f)
+              ) {
+                Text(
+                  text = "Choose from this Portal",
+                  color = MaterialTheme.colors.onPrimary,
+                  fontSize = 13.5.sp,
+                  fontWeight = FontWeight.Bold,
+                  modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
                 )
               }
             }
           }
         }
+      } else {
+        LazyColumn(
+          modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth(),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+          grouped.forEach { (dateHeader, dayEntries) ->
+            item(key = "shared_header_${selectedTab}_$dateHeader") {
+              Box(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                LiquidGlassSurface(
+                  shape = RoundedCornerShape(percent = 50),
+                  cornerRadius = 14.dp,
+                  blurRadius = glassBlur,
+                  tintColor = islandTint,
+                  contentAlignment = Alignment.Center
+                ) {
+                  Text(
+                    text = dateHeader,
+                    color = onSurface.copy(alpha = 0.82f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                  )
+                }
+              }
+            }
 
-        if (oneHandUI) {
-          PortalToolbar()
+            items(dayEntries, key = { it.id }) { sharedEntry ->
+              SharedPortalEntryCard(
+                entry = sharedEntry,
+                glassBlur = glassBlur,
+                cardTint = cardTint,
+                onJump = sharedEntry.localChatItemId?.let { localId ->
+                  {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    onJumpToMessage(localId)
+                  }
+                },
+                onCopy = {
+                  val copyText = sharedEntry.text.ifEmpty { sharedEntry.mediaLabel.orEmpty() }
+                  if (copyText.isNotEmpty()) {
+                    RichHaptics.perform(HapticPattern.SUCCESS)
+                    clipboard.setText(AnnotatedString(copyText))
+                    showToast(generalGetString(MR.strings.copied))
+                  }
+                },
+                onRemoveOrUnshare = {
+                  RichHaptics.perform(HapticPattern.TICK)
+                  if (sharedEntry.sharedByMe) {
+                    StorySyncManager.unsharePortalEntry(chatModel, chatInfo, sharedEntry.shareId)
+                    showToast("Removed from Shared Portal")
+                  } else {
+                    MessagePortalManager.removeReceivedSharedEntry(chatInfo.id, sharedEntry.shareId)
+                  }
+                }
+              )
+            }
+          }
+        }
+      }
+
+      if (oneHandUI) {
+        SharedPortalTabs()
+        SharedPortalToolbar()
+      }
+    }
+
+    // Выплывающее окно выбора сообщений СТРОГО из этого Portal
+    AnimatedVisibility(
+      visible = showPickFromPortal,
+      enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.92f),
+      exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.94f),
+      modifier = Modifier.fillMaxSize()
+    ) {
+      val sheetShape = RoundedCornerShape(28.dp)
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(Color.Black.copy(alpha = 0.42f))
+          .clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = { showPickFromPortal = false }
+          )
+          .statusBarsPadding()
+          .navigationBarsPadding(),
+        contentAlignment = Alignment.Center
+      ) {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 24.dp)
+            .shadow(elevation = 18.dp, shape = sheetShape, clip = false)
+            .clickable(
+              interactionSource = remember { MutableInteractionSource() },
+              indication = null,
+              onClick = {}
+            )
+        ) {
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = sheetShape,
+            cornerRadius = 28.dp,
+            blurRadius = glassBlur + 2.dp,
+            tintColor = cardTint
+          ) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Share from this Portal",
+                    color = onSurface,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "Only messages saved in ${chatInfo.displayName}'s Portal",
+                    color = onSurface.copy(alpha = 0.62f),
+                    fontSize = 12.sp
+                  )
+                }
+                IconButton(
+                  onClick = { showPickFromPortal = false },
+                  modifier = Modifier.size(34.dp)
+                ) {
+                  Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close",
+                    tint = onSurface.copy(alpha = 0.75f)
+                  )
+                }
+              }
+
+              LazyColumn(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                items(portalEntries, key = { it.id }) { entry ->
+                  val isShared = entry.id in mySharedIds
+                  val rowInteraction = remember { MutableInteractionSource() }
+                  val rowShape = RoundedCornerShape(18.dp)
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .expressivePress(rowInteraction, targetScale = 0.97f)
+                      .clip(rowShape)
+                      .background(
+                        if (isShared) primary.copy(alpha = if (isLight) 0.16f else 0.26f)
+                        else onSurface.copy(alpha = if (isLight) 0.05f else 0.07f)
+                      )
+                      .border(
+                        width = if (isShared) 1.dp else 0.6.dp,
+                        color = if (isShared) primary.copy(alpha = 0.65f) else onSurface.copy(alpha = 0.14f),
+                        shape = rowShape
+                      )
+                      .clickable(interactionSource = rowInteraction, indication = null) {
+                        if (isShared) {
+                          RichHaptics.perform(HapticPattern.TICK)
+                          StorySyncManager.unsharePortalEntry(chatModel, chatInfo, entry.id)
+                        } else {
+                          RichHaptics.perform(HapticPattern.SUCCESS)
+                          StorySyncManager.sharePortalEntry(chatModel, chatInfo, entry)
+                        }
+                      }
+                      .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                        Text(
+                          text = entry.senderName,
+                          color = if (entry.isSentByMe) primary else onSurface,
+                          fontSize = 12.5.sp,
+                          fontWeight = FontWeight.Bold,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                          modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                          text = formatPortalDateTime(entry.sentAtEpochMillis),
+                          color = onSurface.copy(alpha = 0.52f),
+                          fontSize = 10.5.sp,
+                          fontFamily = FontFamily.Monospace
+                        )
+                      }
+                      Text(
+                        text = entry.text.ifEmpty { entry.mediaLabel ?: "Message" },
+                        color = onSurface.copy(alpha = 0.88f),
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                      )
+                    }
+                    Box(
+                      modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(if (isShared) primary else Color.Transparent)
+                        .border(
+                          width = 1.5.dp,
+                          color = if (isShared) primary else onSurface.copy(alpha = 0.35f),
+                          shape = CircleShape
+                        ),
+                      contentAlignment = Alignment.Center
+                    ) {
+                      if (isShared) {
+                        Icon(
+                          imageVector = Icons.Default.Check,
+                          contentDescription = "Shared",
+                          tint = MaterialTheme.colors.onPrimary,
+                          modifier = Modifier.size(16.dp)
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+
+              val doneInteraction = remember { MutableInteractionSource() }
+              Box(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .expressivePress(doneInteraction, targetScale = 0.96f)
+                  .clip(CircleShape)
+                  .background(primary.copy(alpha = 0.92f))
+                  .clickable(interactionSource = doneInteraction, indication = null) {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    showPickFromPortal = false
+                    selectedTab = 1
+                  }
+                  .padding(vertical = 11.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                Text(
+                  text = "Done",
+                  color = MaterialTheme.colors.onPrimary,
+                  fontSize = 14.sp,
+                  fontWeight = FontWeight.Bold
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SharedPortalEntryCard(
+  entry: SharedPortalEntry,
+  glassBlur: Dp,
+  cardTint: Color,
+  onJump: (() -> Unit)?,
+  onCopy: () -> Unit,
+  onRemoveOrUnshare: () -> Unit
+) {
+  val primary = MaterialTheme.colors.primary
+  val onSurface = MaterialTheme.colors.onSurface
+  val cardInteraction = remember { MutableInteractionSource() }
+
+  LiquidGlassSurface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .then(
+        if (onJump != null) {
+          Modifier
+            .expressivePress(cardInteraction, targetScale = 0.985f)
+            .clickable(interactionSource = cardInteraction, indication = null, onClick = onJump)
+        } else {
+          Modifier
+        }
+      ),
+    shape = RoundedCornerShape(24.dp),
+    cornerRadius = 24.dp,
+    blurRadius = glassBlur,
+    tintColor = cardTint
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+      ) {
+        Text(
+          text = entry.senderName,
+          color = if (entry.sharedByMe) primary else onSurface,
+          fontSize = 13.5.sp,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f).padding(end = 8.dp)
+        )
+        Text(
+          text = formatPortalDateTime(entry.sentAtEpochMillis),
+          color = onSurface.copy(alpha = 0.56f),
+          fontSize = 11.5.sp,
+          fontFamily = FontFamily.Monospace
+        )
+      }
+
+      if (!entry.mediaLabel.isNullOrBlank()) {
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(primary.copy(alpha = 0.14f))
+            .padding(horizontal = 9.dp, vertical = 3.dp)
+        ) {
+          Text(
+            text = entry.mediaLabel,
+            color = primary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+      }
+
+      if (entry.text.isNotEmpty()) {
+        Text(
+          text = entry.text,
+          color = onSurface.copy(alpha = 0.92f),
+          fontSize = 14.5.sp,
+          lineHeight = 20.sp,
+          maxLines = 10,
+          overflow = TextOverflow.Ellipsis
+        )
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Box(
+          modifier = Modifier
+            .clip(CircleShape)
+            .background(primary.copy(alpha = 0.14f))
+            .padding(horizontal = 9.dp, vertical = 3.dp)
+        ) {
+          Text(
+            text = if (entry.sharedByMe) "Shared by you" else "Shared by ${entry.sharedByDisplayName}",
+            color = primary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          IconButton(onClick = onCopy, modifier = Modifier.size(34.dp)) {
+            Icon(
+              painter = painterResource(MR.images.ic_content_copy),
+              contentDescription = "Copy",
+              tint = onSurface.copy(alpha = 0.65f),
+              modifier = Modifier.size(17.dp)
+            )
+          }
+          if (onJump != null) {
+            IconButton(onClick = onJump, modifier = Modifier.size(34.dp)) {
+              Icon(
+                painter = painterResource(MR.images.ic_arrow_forward),
+                contentDescription = "Go to message",
+                tint = primary,
+                modifier = Modifier.size(18.dp)
+              )
+            }
+          }
+          IconButton(onClick = onRemoveOrUnshare, modifier = Modifier.size(34.dp)) {
+            Icon(
+              painter = painterResource(MR.images.ic_close),
+              contentDescription = if (entry.sharedByMe) "Unshare" else "Remove",
+              tint = onSurface.copy(alpha = 0.55f),
+              modifier = Modifier.size(17.dp)
+            )
+          }
         }
       }
     }
@@ -892,8 +1732,11 @@ private fun MessagePortalScreen(
 @Composable
 private fun PortalSavedMessageCard(
   entry: PortalMessageEntry,
+  canShare: Boolean,
+  isShared: Boolean,
   glassBlur: Dp,
   cardTint: Color,
+  onToggleShare: () -> Unit,
   onJump: () -> Unit,
   onCopy: () -> Unit,
   onRemove: () -> Unit
@@ -971,32 +1814,63 @@ private fun PortalSavedMessageCard(
 
       Row(
         modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-        horizontalArrangement = Arrangement.End,
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
-        IconButton(onClick = onCopy, modifier = Modifier.size(34.dp)) {
-          Icon(
-            painter = painterResource(MR.images.ic_content_copy),
-            contentDescription = "Copy",
-            tint = onSurface.copy(alpha = 0.65f),
-            modifier = Modifier.size(17.dp)
-          )
+        if (canShare) {
+          val sharePillInteraction = remember { MutableInteractionSource() }
+          Row(
+            modifier = Modifier
+              .expressivePress(sharePillInteraction, targetScale = 0.93f)
+              .clip(CircleShape)
+              .background(if (isShared) primary.copy(alpha = 0.22f) else onSurface.copy(alpha = 0.08f))
+              .clickable(interactionSource = sharePillInteraction, indication = null, onClick = onToggleShare)
+              .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+          ) {
+            Icon(
+              imageVector = if (isShared) Icons.Default.Check else Icons.Default.Share,
+              contentDescription = if (isShared) "Shared" else "Share to Shared Portal",
+              tint = if (isShared) primary else onSurface.copy(alpha = 0.72f),
+              modifier = Modifier.size(14.dp)
+            )
+            Text(
+              text = if (isShared) "Shared" else "Share",
+              color = if (isShared) primary else onSurface.copy(alpha = 0.75f),
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.SemiBold
+            )
+          }
+        } else {
+          Spacer(Modifier.width(1.dp))
         }
-        IconButton(onClick = onJump, modifier = Modifier.size(34.dp)) {
-          Icon(
-            painter = painterResource(MR.images.ic_arrow_forward),
-            contentDescription = "Go to message",
-            tint = primary,
-            modifier = Modifier.size(18.dp)
-          )
-        }
-        IconButton(onClick = onRemove, modifier = Modifier.size(34.dp)) {
-          Icon(
-            painter = painterResource(MR.images.ic_close),
-            contentDescription = "Remove",
-            tint = onSurface.copy(alpha = 0.55f),
-            modifier = Modifier.size(17.dp)
-          )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          IconButton(onClick = onCopy, modifier = Modifier.size(34.dp)) {
+            Icon(
+              painter = painterResource(MR.images.ic_content_copy),
+              contentDescription = "Copy",
+              tint = onSurface.copy(alpha = 0.65f),
+              modifier = Modifier.size(17.dp)
+            )
+          }
+          IconButton(onClick = onJump, modifier = Modifier.size(34.dp)) {
+            Icon(
+              painter = painterResource(MR.images.ic_arrow_forward),
+              contentDescription = "Go to message",
+              tint = primary,
+              modifier = Modifier.size(18.dp)
+            )
+          }
+          IconButton(onClick = onRemove, modifier = Modifier.size(34.dp)) {
+            Icon(
+              painter = painterResource(MR.images.ic_close),
+              contentDescription = "Remove",
+              tint = onSurface.copy(alpha = 0.55f),
+              modifier = Modifier.size(17.dp)
+            )
+          }
         }
       }
     }
