@@ -1347,7 +1347,7 @@ fun ComposeView(
       attachmentEnabled = attachmentEnabled,
       onAttachmentClick = attachmentClicked
     )
-
+  }
 
   @Composable
   fun ComposeActionButtons() {
