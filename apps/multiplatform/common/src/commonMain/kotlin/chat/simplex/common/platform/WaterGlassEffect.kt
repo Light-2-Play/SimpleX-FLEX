@@ -316,13 +316,13 @@ fun rememberChatBackdropState(): ChatBackdropState {
               state.flowPhase = currentPhase
               state.fluidEnergy = currentEnergy
             }
-          }
-        }
-    }
-  }
+          } // закрывает withFrameNanos
+        } // закрывает while (state.activeConsumers > 0)
+      } // закрывает if (active) / snapshotFlow.collectLatest
+  } // закрывает LaunchedEffect(state)
 
   return state
-}
+} // закрывает rememberChatBackdropState()
 
 fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
   if (state == null) return this
