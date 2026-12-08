@@ -25,9 +25,11 @@ data class VideoSourceSpecs(
   val colorTransfer: Int = 0,
   val colorStandard: Int = 0,
   val bitrateBps: Int = 0,
-  val mimeType: String = ""
+  val mimeType: String = "",
+  val rotation: Int = 0
 ) {
   val shortSidePx: Int get() = minOf(width, height)
+  val isPortrait: Boolean get() = height > width
 }
 
 expect suspend fun inspectVideoSpecs(file: File): VideoSourceSpecs?
