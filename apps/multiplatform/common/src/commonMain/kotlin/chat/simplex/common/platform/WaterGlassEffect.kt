@@ -267,7 +267,9 @@ fun rememberChatBackdropState(): ChatBackdropState {
         // Не крутим withFrameNanos, пока на экране нет ни одной активной стеклянной поверхности
         snapshotFlow { state.activeConsumers > 0 }.first { it }
 
-        var lastFrameNanos = 0L
+       var lastFrameNanos = 0L
+        var lastCommitNanos = 0L
+        var wasIdle = false
         while (state.activeConsumers > 0) {
           withFrameNanos { frameTimeNanos ->
             if (lastFrameNanos == 0L) {
@@ -299,13 +301,23 @@ fun rememberChatBackdropState(): ChatBackdropState {
             val energyRate = if (targetEnergy > currentEnergy) 10f else 3.0f
             currentEnergy += (targetEnergy - currentEnergy) * (1f - exp(-energyRate * dt))
 
-            state.sloshOffsetY = currentOffset
-            state.sloshVelocityY = currentVel
-            state.flowPhase = currentPhase
-            state.fluidEnergy = currentEnergy
+            val isIdle = abs(currentOffset) < 0.005f && abs(currentVel) < 0.005f && currentEnergy < 0.01f
+            val minCommitGapNanos = if (isIdle && wasIdle) {
+              if (LiquidCapsuleConfig.ultraMode) 20_000_000L else 33_000_000L
+            } else {
+              0L
+            }
+
+            if (minCommitGapNanos == 0L || (frameTimeNanos - lastCommitNanos) >= minCommitGapNanos) {
+              lastCommitNanos = frameTimeNanos
+              wasIdle = isIdle
+              state.sloshOffsetY = currentOffset
+              state.sloshVelocityY = currentVel
+              state.flowPhase = currentPhase
+              state.fluidEnergy = currentEnergy
+            }
           }
         }
-      }
     }
   }
 
@@ -778,7 +790,10 @@ fun LiquidSettingsHost(
           .captureChatBackdrop(settingsState.backdrop),
         content = content
       )
-      LiquidSettingsRimOverlay(settingsState)
+     LiquidSettingsRimOverlay(
+        settingsState = settingsState,
+        paused = menuHostState.fullScreenOverlay != null
+      )
       LiquidMenuOverlay(menuHostState)
     }
   }
@@ -874,9 +889,12 @@ fun LiquidSettingsCard(
 }
 
 @Composable
-fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
+fun LiquidSettingsRimOverlay(
+  settingsState: LiquidSettingsState,
+  paused: Boolean = false
+) {
   val supportsRim = remember { SettingsRimShaderHolder().supportsRimShader }
-  if (!supportsRim) return
+  if (!supportsRim || paused || BackdropCaptureLock.suspendCount > 0) return
   if (BackdropCaptureLock.suspendCount > 0) return
 
   val backdrop = settingsState.backdrop
