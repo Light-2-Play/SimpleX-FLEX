@@ -36,6 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @Composable
 actual fun QRCodeScanner(
@@ -114,15 +115,15 @@ private fun QRCodeCameraPreview(
   val currentOnBarcode by rememberUpdatedState(onBarcode)
   var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
-  DisposableEffect(previewViewRef, lifecycleOwner) {
+ DisposableEffect(previewViewRef, lifecycleOwner) {
     val previewView = previewViewRef ?: return@DisposableEffect onDispose {}
 
     val appContext = context.applicationContext
     val mainExecutor = ContextCompat.getMainExecutor(appContext)
     val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     val checkingLink = AtomicBoolean(false)
-    @Volatile var lastHandledCode = ""
-    @Volatile var disposed = false
+    val lastHandledCode = AtomicReference("")
+    val disposed = AtomicBoolean(false)
 
     var boundProvider: ProcessCameraProvider? = null
     var previewUseCase: Preview? = null
@@ -130,10 +131,10 @@ private fun QRCodeCameraPreview(
 
     val cameraProviderFuture = ProcessCameraProvider.getInstance(appContext)
     cameraProviderFuture.addListener({
-      if (disposed) return@addListener
+      if (disposed.get()) return@addListener
       try {
         val cameraProvider = cameraProviderFuture.get()
-        if (disposed) return@addListener
+        if (disposed.get()) return@addListener
         boundProvider = cameraProvider
 
         val cameraSelector = when {
@@ -160,7 +161,7 @@ private fun QRCodeCameraPreview(
 
         imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
           val detectedCode: String? = try {
-            if (disposed || checkingLink.get()) {
+            if (disposed.get() || checkingLink.get()) {
               null
             } else {
               val mediaImage = imageProxy.image
@@ -176,20 +177,19 @@ private fun QRCodeCameraPreview(
             Log.e(TAG, "QRCodeScanner analyze error: ${e.message}")
             null
           } finally {
-            // Закрываем ImageProxy всегда, чтобы очередь CameraX никогда не зависала
             imageProxy.close()
           }
 
           if (
-            !disposed &&
+            !disposed.get() &&
             !detectedCode.isNullOrEmpty() &&
-            detectedCode != lastHandledCode &&
+            detectedCode != lastHandledCode.get() &&
             checkingLink.compareAndSet(false, true)
           ) {
             coroutineScope.launch {
               try {
                 if (currentOnBarcode(detectedCode)) {
-                  lastHandledCode = detectedCode
+                  lastHandledCode.set(detectedCode)
                 }
                 delay(1000L)
               } catch (e: Throwable) {
@@ -210,7 +210,7 @@ private fun QRCodeCameraPreview(
     }, mainExecutor)
 
     onDispose {
-      disposed = true
+      disposed.set(true)
       try {
         analysisUseCase?.clearAnalyzer()
         val provider = boundProvider
