@@ -38,6 +38,9 @@ import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -282,6 +285,7 @@ class CameraActivity : ComponentActivity() {
                 FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
             )
             val recorder = Recorder.Builder()
+                .setAspectRatio(AspectRatio.RATIO_4_3)
                 .setQualitySelector(qualitySelector)
                 .setExecutor(cameraExecutor)
                 .build()
@@ -445,7 +449,7 @@ class CameraActivity : ComponentActivity() {
                             )
                             configureActiveCamera(camera)
                             Log.d("CameraActivity", "Vendor Night Sight successfully bound!")
-                        } else {
+                       } else {
                             val cameraInfo = cameraProvider.getCameraInfo(baseSelector)
                             val camera2Info = Camera2CameraInfo.from(cameraInfo)
 
@@ -459,79 +463,119 @@ class CameraActivity : ComponentActivity() {
 
                             val supportsOis = availableOisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
 
-                            val previewBuilder = Preview.Builder()
-                            val camera2Preview = Camera2Interop.Extender(previewBuilder)
-
-                            if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
-                                camera2Preview.setCaptureRequestOption(
-                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                                )
-                            }
-
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                availableStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
-                            ) {
-                                camera2Preview.setCaptureRequestOption(
-                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-                                )
-                            } else if (availableStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
-                                camera2Preview.setCaptureRequestOption(
-                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                                )
-                            }
-
-                            val preview = previewBuilder.build().also {
-                                it.setSurfaceProvider(previewView.surfaceProvider)
-                            }
-
-                            val imageCapture = if (!isRecordingVideo) {
-                                val captureBuilder = ImageCapture.Builder()
-                                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-
-                                val camera2Capture = Camera2Interop.Extender(captureBuilder)
-                                if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
-                                    camera2Capture.setCaptureRequestOption(
-                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                                    )
-                                }
-                                captureBuilder.build()
-                            } else {
-                                null
-                            }
-                            currentImageCapture = imageCapture
-                            currentVideoCapture = persistentVideoCapture
-
-                            val targetRational = if (selectedAspectRatio == "1:1") {
-                                Rational(1, 1)
-                            } else {
-                                Rational(3, 4)
-                            }
-
                             val rotation = previewView.display?.rotation
                                 ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
                                 ?: Surface.ROTATION_0
+
+                            val isLandscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
+                            val targetRational = when {
+                                selectedAspectRatio == "1:1" -> Rational(1, 1)
+                                isLandscape -> Rational(4, 3)
+                                else -> Rational(3, 4)
+                            }
 
                             val viewPort = ViewPort.Builder(targetRational, rotation)
                                 .setScaleType(ViewPort.FILL_CENTER)
                                 .build()
 
-                            val useCaseGroupBuilder = UseCaseGroup.Builder()
-                                .setViewPort(viewPort)
-                                .addUseCase(preview)
-                                .addUseCase(persistentVideoCapture)
-                            if (imageCapture != null) {
-                                useCaseGroupBuilder.addUseCase(imageCapture)
+                            fun bindMatchedStreams(
+                                aspectStrategy: AspectRatioStrategy,
+                                videoCaptureToBind: VideoCapture<Recorder>
+                            ): Camera {
+                                val resolutionSelector = ResolutionSelector.Builder()
+                                    .setAspectRatioStrategy(aspectStrategy)
+                                    .build()
+
+                                val previewBuilder = Preview.Builder()
+                                    .setResolutionSelector(resolutionSelector)
+                                    .setTargetRotation(rotation)
+                                val camera2Preview = Camera2Interop.Extender(previewBuilder)
+
+                                if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                    camera2Preview.setCaptureRequestOption(
+                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                                    )
+                                }
+
+                                // Используем только PREVIEW_STABILIZATION (API 33+), чтобы EIS одинаково кропил и превью, и видео
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    availableStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
+                                ) {
+                                    camera2Preview.setCaptureRequestOption(
+                                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                                    )
+                                }
+
+                                val preview = previewBuilder.build().also {
+                                    it.setSurfaceProvider(previewView.surfaceProvider)
+                                }
+
+                                val imageCapture = if (!isRecordingVideo) {
+                                    val captureBuilder = ImageCapture.Builder()
+                                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                                        .setResolutionSelector(resolutionSelector)
+                                        .setTargetRotation(rotation)
+
+                                    val camera2Capture = Camera2Interop.Extender(captureBuilder)
+                                    if (supportsOis && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                        camera2Capture.setCaptureRequestOption(
+                                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                                        )
+                                    }
+                                    captureBuilder.build()
+                                } else {
+                                    null
+                                }
+
+                                videoCaptureToBind.setTargetRotation(rotation)
+                                currentImageCapture = imageCapture
+                                currentVideoCapture = videoCaptureToBind
+
+                                val useCaseGroupBuilder = UseCaseGroup.Builder()
+                                    .setViewPort(viewPort)
+                                    .addUseCase(preview)
+                                    .addUseCase(videoCaptureToBind)
+                                if (imageCapture != null) {
+                                    useCaseGroupBuilder.addUseCase(imageCapture)
+                                }
+
+                                return cameraProvider.bindToLifecycle(
+                                    lifecycleOwner,
+                                    baseSelector,
+                                    useCaseGroupBuilder.build()
+                                )
                             }
 
-                            val camera = cameraProvider.bindToLifecycle(
-                                lifecycleOwner,
-                                baseSelector,
-                                useCaseGroupBuilder.build()
-                            )
+                            val camera = try {
+                                // Единый 4:3 сенсорный поток для Preview, ImageCapture и VideoCapture -> 100% совпадение 1:1 и 4:3
+                                bindMatchedStreams(
+                                    aspectStrategy = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY,
+                                    videoCaptureToBind = persistentVideoCapture
+                                )
+                            } catch (e: IllegalArgumentException) {
+                                Log.w("CameraActivity", "4:3 video bind unsupported, falling back to 16:9 matched streams", e)
+                                cameraProvider.unbindAll()
+                                val fallbackRecorder = Recorder.Builder()
+                                    .setAspectRatio(AspectRatio.RATIO_16_9)
+                                    .setQualitySelector(
+                                        QualitySelector.from(
+                                            Quality.HD,
+                                            FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+                                        )
+                                    )
+                                    .setExecutor(cameraExecutor)
+                                    .build()
+                                val fallbackVideoCapture = VideoCapture.Builder(fallbackRecorder)
+                                    .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
+                                    .build()
+                                bindMatchedStreams(
+                                    aspectStrategy = AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY,
+                                    videoCaptureToBind = fallbackVideoCapture
+                                )
+                            }
                             configureActiveCamera(camera)
                         }
                     } catch (e: Exception) {
