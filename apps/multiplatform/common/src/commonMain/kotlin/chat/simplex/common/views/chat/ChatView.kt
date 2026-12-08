@@ -1244,11 +1244,8 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
           }
         }
-if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
-          MessagePortalFloatingButton(
-            controller = portalController,
-            bottomPadding = composeViewHeight.value + 8.dp
-          )
+        if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
+          MessagePortalSwitcherOverlay(controller = portalController)
           MessagePortalFlightOverlay(controller = portalController)
           MessagePortalScreenOverlay(
             controller = portalController,
@@ -1262,16 +1259,7 @@ if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
           ModalManager.end.showInView()
         }
         LiquidMenuOverlay(liquidMenuHostState)
-        
-       if (appPlatform.isAndroid) {
-          ModalManager.end.showInView()
-        }
-        LiquidMenuOverlay(liquidMenuHostState)
-      }
-      }
-    }
-  }
-}
+
 
 @Composable
 fun BoxScope.ChatInfoToolbar(
