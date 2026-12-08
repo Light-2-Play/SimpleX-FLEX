@@ -22,7 +22,10 @@ data class VideoSourceSpecs(
   val width: Int,
   val height: Int,
   val isHdr: Boolean,
-  val colorTransfer: Int = 0
+  val colorTransfer: Int = 0,
+  val colorStandard: Int = 0,
+  val bitrateBps: Int = 0,
+  val mimeType: String = ""
 ) {
   val shortSidePx: Int get() = minOf(width, height)
 }
