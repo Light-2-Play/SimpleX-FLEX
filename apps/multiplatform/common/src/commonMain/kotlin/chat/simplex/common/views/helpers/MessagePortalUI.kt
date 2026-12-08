@@ -164,19 +164,6 @@ class MessagePortalController {
   }
 }
 
-
-  fun onFlightArrived(flightId: Long) {
-    absorptionPulseTick++
-    activeFlights.removeAll { it.flightId == flightId }
-  }
-
-  fun resetForChat() {
-    isPortalOpen = false
-    activeFlights.clear()
-    itemCentersInWindow.clear()
-  }
-}
-
 val LocalMessagePortalController = staticCompositionLocalOf<MessagePortalController?> { null }
 
 // =====================================================================
