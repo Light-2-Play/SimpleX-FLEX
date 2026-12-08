@@ -860,7 +860,7 @@ object StorySyncManager {
         return@withContext true
       }
 
-      val uploadFile = if (item.mediaType == TemporaryMediaType.VIDEO) {
+     val uploadFile = if (item.mediaType == TemporaryMediaType.VIDEO) {
         val result = prepareTemporaryVideoForUpload(file, videoOptions) { pct ->
           val label = if (videoOptions.colorMode == TemporaryVideoColorMode.SDR) {
             "Processing ${videoOptions.resolution.label} SDR..."
@@ -869,12 +869,24 @@ object StorySyncManager {
           }
           onProgress(8 + (pct * 32) / 100, label)
         }
-        if (result.absolutePath != file.absolutePath) {
+        if (result.absolutePath != file.absolutePath && result.exists() && result.length() > 1024L) {
           processedVideoFile = result
+          // Обновляем локальный файл Temporary Content, чтобы в «My Content» отображался результат конвертации
+          try {
+            result.copyTo(file, overwrite = true)
+          } catch (e: Exception) {
+            Log.e(TAG, "Failed to replace local story file with processed video: ${e.message}")
+          }
         }
-        result
+        if (file.exists() && file.length() > 1024L) file else result
       } else {
         file
+      }
+
+      if (recipients.isEmpty()) {
+        publishedStoryIds.add(item.id)
+        onProgress(100, "Saved locally")
+        return@withContext true
       }
 
       onProgress(42, "Generating metadata...")
