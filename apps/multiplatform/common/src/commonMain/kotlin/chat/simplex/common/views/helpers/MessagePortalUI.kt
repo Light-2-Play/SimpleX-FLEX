@@ -46,6 +46,11 @@ import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.*
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.combinedClickable
+import dev.icerock.moko.resources.compose.stringResource
+
 
 @Stable
 data class PortalFlightItem(
@@ -61,7 +66,17 @@ class MessagePortalController {
   var isPortalOpen by mutableStateOf(false)
     private set
 
+  // false = в слоте Скрепка (вложения), true = в слоте Portal
+  var isPortalButtonActive by mutableStateOf(false)
+    private set
+
+  // Открыта ли выезжающая кнопка переключения над скрепкой
+  var isSwitcherExpanded by mutableStateOf(false)
+    private set
+
   var portalTargetInWindow by mutableStateOf<Offset?>(null)
+  var paperclipCenterInWindow by mutableStateOf<Offset?>(null)
+    private set
   var paperclipCenterXInWindow by mutableStateOf<Float?>(null)
     private set
 
@@ -79,6 +94,28 @@ class MessagePortalController {
     }
   }
 
+  fun updatePaperclipAnchor(centerInWindow: Offset) {
+    val prev = paperclipCenterInWindow
+    if (prev == null || abs(prev.x - centerInWindow.x) > 0.5f || abs(prev.y - centerInWindow.y) > 0.5f) {
+      paperclipCenterInWindow = centerInWindow
+      paperclipCenterXInWindow = centerInWindow.x
+      portalTargetInWindow = centerInWindow
+    }
+  }
+
+  fun toggleSwitcher() {
+    isSwitcherExpanded = !isSwitcherExpanded
+  }
+
+  fun dismissSwitcher() {
+    isSwitcherExpanded = false
+  }
+
+  fun swapActiveButton() {
+    isPortalButtonActive = !isPortalButtonActive
+    isSwitcherExpanded = false
+  }
+
   fun registerItemCenter(itemId: Long, centerInWindow: Offset) {
     itemCentersInWindow[itemId] = centerInWindow
   }
@@ -88,6 +125,7 @@ class MessagePortalController {
   }
 
   fun openPortal() {
+    isSwitcherExpanded = false
     isPortalOpen = true
   }
 
@@ -112,6 +150,20 @@ class MessagePortalController {
       )
     }
   }
+
+  fun onFlightArrived(flightId: Long) {
+    absorptionPulseTick++
+    activeFlights.removeAll { it.flightId == flightId }
+  }
+
+  fun resetForChat() {
+    isPortalOpen = false
+    isSwitcherExpanded = false
+    activeFlights.clear()
+    itemCentersInWindow.clear()
+  }
+}
+
 
   fun onFlightArrived(flightId: Long) {
     absorptionPulseTick++
@@ -365,40 +417,28 @@ fun SharedPortalLogoCanvas(
 }
 
 // =====================================================================
-// ПЛАВАЮЩАЯ КНОПКА PORTAL НАД СКРЕПКОЙ
+// КНОПКА-СЛОТ В ПАНЕЛИ ВВОДА: СКРЕПКА ⇄ PORTAL (УДЕРЖАНИЕ ДЛЯ ПЕРЕКЛЮЧЕНИЯ)
 // =====================================================================
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun BoxScope.MessagePortalFloatingButton(
-  controller: MessagePortalController,
-  bottomPadding: Dp
+fun PaperclipPortalSlotButton(
+  portalController: MessagePortalController?,
+  attachmentEnabled: Boolean,
+  onAttachmentClick: () -> Unit,
+  modifier: Modifier = Modifier
 ) {
-  val density = LocalDensity.current
   val primary = MaterialTheme.colors.primary
+  val secondary = MaterialTheme.colors.secondary
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   val backdrop = LocalChatBackdrop.current
 
-  val buttonSize = 48.dp
-  val buttonSizePx = with(density) { buttonSize.toPx() }
-  val defaultStartPx = with(density) { 11.dp.toPx() }
-  val minStartPx = with(density) { 8.dp.toPx() }
-  val maxStartPx = with(density) { 96.dp.toPx() }
-
-  var containerOriginX by remember { mutableFloatStateOf(0f) }
-
-  val targetStartPx = controller.paperclipCenterXInWindow?.let { clipCenterX ->
-    (clipCenterX - containerOriginX - buttonSizePx * 0.5f).coerceIn(minStartPx, maxStartPx)
-  } ?: defaultStartPx
-
-  val animatedStartPx by animateFloatAsState(
-    targetValue = targetStartPx,
-    animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
-    label = "PortalAlignX"
-  )
+  val isPortalActive = portalController?.isPortalButtonActive == true
+  val pulseTick = portalController?.absorptionPulseTick ?: 0
 
   val pulseAnim = remember { Animatable(0f) }
   val rippleAnim = remember { Animatable(0f) }
-  LaunchedEffect(controller.absorptionPulseTick) {
-    if (controller.absorptionPulseTick > 0) {
+  LaunchedEffect(pulseTick) {
+    if (pulseTick > 0) {
       RichHaptics.perform(HapticPattern.SUCCESS)
       backdrop?.pushMotionDelta(if (ultraMode) 36f else 22f)
       launch {
@@ -421,74 +461,237 @@ fun BoxScope.MessagePortalFloatingButton(
 
   val interaction = remember { MutableInteractionSource() }
   val scaleBoost = 1f + pulseAnim.value * 0.16f
+  val canClick = if (isPortalActive) portalController != null else attachmentEnabled
+  val canInteract = canClick || portalController != null
 
   Box(
-    modifier = Modifier
-      .fillMaxWidth()
-      .align(Alignment.BottomStart)
+    modifier = modifier
+      .size(48.dp)
       .onGloballyPositioned { coords ->
         if (coords.isAttached) {
-          val x = coords.positionInWindow().x
-          if (abs(containerOriginX - x) > 0.5f) containerOriginX = x
-        }
-      }
-      .padding(bottom = bottomPadding)
-  ) {
-    Box(
-      modifier = Modifier
-        .offset { IntOffset(animatedStartPx.roundToInt(), 0) }
-        .size(buttonSize)
-        .graphicsLayer {
-          scaleX = scaleBoost
-          scaleY = scaleBoost
-        }
-        .onGloballyPositioned { coords ->
-          if (coords.isAttached) {
-            val pos = coords.positionInWindow()
-            controller.portalTargetInWindow = Offset(
+          val pos = coords.positionInWindow()
+          portalController?.updatePaperclipAnchor(
+            Offset(
               x = pos.x + coords.size.width * 0.5f,
               y = pos.y + coords.size.height * 0.5f
             )
-          }
-        },
-      contentAlignment = Alignment.Center
-    ) {
-      if (rippleAnim.value > 0f) {
-        val rProg = rippleAnim.value
-        Canvas(modifier = Modifier.size(buttonSize * 1.45f)) {
-          val rad = (size.minDimension * 0.34f) + (size.minDimension * 0.24f * rProg)
-          drawCircle(
-            color = primary.copy(alpha = (1f - rProg) * 0.58f),
-            radius = rad,
-            style = Stroke(width = (2.8.dp.toPx() * (1f - rProg * 0.65f)).coerceAtLeast(1f))
           )
         }
       }
-
-      LiquidGlassSurface(
-        modifier = Modifier
-          .size(buttonSize)
-          .expressivePress(interaction, targetScale = 0.90f)
-          .clickable(
-            interactionSource = interaction,
-            indication = null
-          ) {
+      .graphicsLayer {
+        scaleX = scaleBoost
+        scaleY = scaleBoost
+      }
+      .expressivePress(interaction, targetScale = 0.88f)
+      .clip(CircleShape)
+      .combinedClickable(
+        enabled = canInteract,
+        interactionSource = interaction,
+        indication = LocalIndication.current,
+        onClick = {
+          if (portalController?.isSwitcherExpanded == true) {
+            RichHaptics.perform(HapticPattern.TICK)
+            portalController.dismissSwitcher()
+            return@combinedClickable
+          }
+          if (isPortalActive) {
             RichHaptics.perform(HapticPattern.CLICK)
-            controller.openPortal()
-          },
-        shape = CircleShape,
-        cornerRadius = buttonSize / 2f,
-        blurRadius = if (ultraMode) 3.8.dp else 5.2.dp,
-        contentAlignment = Alignment.Center
-      ) {
+            portalController?.openPortal()
+          } else if (attachmentEnabled) {
+            onAttachmentClick()
+          }
+        },
+        onLongClick = {
+          if (portalController != null) {
+            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+            backdrop?.pushMotionDelta(if (ultraMode) -44f else -26f)
+            portalController.toggleSwitcher()
+          }
+        }
+      ),
+    contentAlignment = Alignment.Center
+  ) {
+    if (rippleAnim.value > 0f) {
+      val rProg = rippleAnim.value
+      Canvas(modifier = Modifier.fillMaxSize()) {
+        val rad = (size.minDimension * 0.28f) + (size.minDimension * 0.22f * rProg)
+        drawCircle(
+          color = primary.copy(alpha = (1f - rProg) * 0.62f),
+          radius = rad,
+          style = Stroke(width = (2.4.dp.toPx() * (1f - rProg * 0.65f)).coerceAtLeast(1f))
+        )
+      }
+    }
+
+    AnimatedContent(
+      targetState = isPortalActive,
+      transitionSpec = {
+        (fadeIn(tween(180)) + scaleIn(
+          initialScale = 0.62f,
+          animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f)
+        )) togetherWith (fadeOut(tween(120)) + scaleOut(targetScale = 0.62f))
+      },
+      label = "PaperclipPortalMorph"
+    ) { showPortal ->
+      if (showPortal) {
         PortalLogoCanvas(
-          size = 36.dp,
+          size = 34.dp,
           pulseIntensity = pulseAnim.value
+        )
+      } else {
+        Icon(
+          painterResource(MR.images.ic_attach_file_filled_500),
+          contentDescription = stringResource(MR.strings.attach),
+          tint = if (attachmentEnabled) primary else secondary,
+          modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
         )
       }
     }
   }
 }
+
+// =====================================================================
+// ВЫЕЗЖАЮЩАЯ КНОПКА ПЕРЕКЛЮЧЕНИЯ (СКРЕПКА ⇄ PORTAL) В СТИЛЕ LIQUID GLASS
+// =====================================================================
+@Composable
+fun BoxScope.MessagePortalSwitcherOverlay(
+  controller: MessagePortalController
+) {
+  val expanded = controller.isSwitcherExpanded
+  val slideAnim = remember { Animatable(0f) }
+
+  // Фиксируем иконку выезжающей кнопки на момент открытия, чтобы она не мигала во время сворачивания
+  var emergingShowsPortal by remember { mutableStateOf(!controller.isPortalButtonActive) }
+
+  LaunchedEffect(expanded) {
+    if (expanded) {
+      emergingShowsPortal = !controller.isPortalButtonActive
+      slideAnim.animateTo(
+        targetValue = 1f,
+        animationSpec = spring(dampingRatio = 0.66f, stiffness = 380f)
+      )
+    } else {
+      slideAnim.animateTo(
+        targetValue = 0f,
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+      )
+    }
+  }
+
+  val progress = slideAnim.value
+  if (!expanded && progress <= 0.005f) return
+
+  if (appPlatform.isAndroid && expanded) {
+    BackHandler {
+      RichHaptics.perform(HapticPattern.TICK)
+      controller.dismissSwitcher()
+    }
+  }
+
+  val density = LocalDensity.current
+  val primary = MaterialTheme.colors.primary
+  val ultraMode = LiquidCapsuleConfig.ultraModeState.value
+  val backdrop = LocalChatBackdrop.current
+
+  val buttonSize = 48.dp
+  val halfBtnPx = with(density) { (buttonSize * 0.5f).toPx() }
+  val travelDistancePx = with(density) { 58.dp.toPx() }
+
+  var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
+  var overlaySize by remember { mutableStateOf(IntSize.Zero) }
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .onGloballyPositioned { coords ->
+        if (coords.isAttached) {
+          val pos = coords.positionInWindow()
+          if (overlayOrigin != pos) overlayOrigin = pos
+          if (overlaySize != coords.size) overlaySize = coords.size
+        }
+      }
+      .then(
+        if (expanded) {
+          Modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null
+          ) {
+            RichHaptics.perform(HapticPattern.TICK)
+            controller.dismissSwitcher()
+          }
+        } else {
+          Modifier
+        }
+      )
+  ) {
+    if (overlaySize.width > 0 && overlaySize.height > 0) {
+      val fallbackAnchor = Offset(
+        x = with(density) { 35.dp.toPx() },
+        y = overlaySize.height - with(density) { 44.dp.toPx() }
+      )
+      val anchorLocal = controller.paperclipCenterInWindow?.let { it - overlayOrigin } ?: fallbackAnchor
+      val currentCenterX = anchorLocal.x
+      val currentCenterY = anchorLocal.y - travelDistancePx * progress
+
+      val currentScale = (0.34f + 0.66f * progress).coerceAtLeast(0.05f)
+      val currentAlpha = (progress * 2.2f).coerceIn(0f, 1f)
+      val btnInteraction = remember { MutableInteractionSource() }
+
+      Box(
+        modifier = Modifier
+          .offset {
+            IntOffset(
+              (currentCenterX - halfBtnPx).roundToInt(),
+              (currentCenterY - halfBtnPx).roundToInt()
+            )
+          }
+          .size(buttonSize)
+          .graphicsLayer {
+            scaleX = currentScale
+            scaleY = currentScale
+            alpha = currentAlpha
+            rotationZ = (1f - progress) * -22f
+          },
+        contentAlignment = Alignment.Center
+      ) {
+        LiquidGlassSurface(
+          modifier = Modifier
+            .size(buttonSize)
+            .expressivePress(btnInteraction, targetScale = 0.88f)
+            .clickable(
+              enabled = expanded,
+              interactionSource = btnInteraction,
+              indication = null
+            ) {
+              RichHaptics.perform(HapticPattern.TOGGLE_ON)
+              backdrop?.pushMotionDelta(if (ultraMode) 42f else 26f)
+              controller.swapActiveButton()
+            },
+          shape = CircleShape,
+          cornerRadius = buttonSize / 2f,
+          blurRadius = if (ultraMode) 3.8.dp else 5.2.dp,
+          contentAlignment = Alignment.Center
+        ) {
+          if (emergingShowsPortal) {
+            PortalLogoCanvas(size = 34.dp)
+          } else {
+            Icon(
+              painterResource(MR.images.ic_attach_file_filled_500),
+              contentDescription = stringResource(MR.strings.attach),
+              tint = primary,
+              modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
 
 // =====================================================================
 // ОВЕРЛЕЙ ПЛАВНОГО ПОЛЁТА СООБЩЕНИЙ В КНОПКУ ПОРТАЛА
