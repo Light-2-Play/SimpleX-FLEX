@@ -181,9 +181,10 @@ class CameraActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
+   override fun onDestroy() {
         activeRecording?.stop()
+        activeRecording = null
+        super.onDestroy()
         cameraExecutor.shutdown()
     }
 
@@ -279,7 +280,7 @@ class CameraActivity : ComponentActivity() {
             mutableStateOf(if (saved == "1:1") "1:1" else "4:3")
         }
 
-        val persistentVideoCapture = remember {
+      val persistentVideoCapture = remember {
             val qualitySelector = QualitySelector.from(
                 Quality.HD,
                 FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
@@ -287,7 +288,6 @@ class CameraActivity : ComponentActivity() {
             val recorder = Recorder.Builder()
                 .setAspectRatio(AspectRatio.RATIO_4_3)
                 .setQualitySelector(qualitySelector)
-                .setExecutor(cameraExecutor)
                 .build()
             VideoCapture.Builder(recorder)
                 .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
@@ -558,7 +558,7 @@ class CameraActivity : ComponentActivity() {
                             } catch (e: IllegalArgumentException) {
                                 Log.w("CameraActivity", "4:3 video bind unsupported, falling back to 16:9 matched streams", e)
                                 cameraProvider.unbindAll()
-                                val fallbackRecorder = Recorder.Builder()
+                               val fallbackRecorder = Recorder.Builder()
                                     .setAspectRatio(AspectRatio.RATIO_16_9)
                                     .setQualitySelector(
                                         QualitySelector.from(
@@ -566,7 +566,6 @@ class CameraActivity : ComponentActivity() {
                                             FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
                                         )
                                     )
-                                    .setExecutor(cameraExecutor)
                                     .build()
                                 val fallbackVideoCapture = VideoCapture.Builder(fallbackRecorder)
                                     .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
@@ -623,8 +622,10 @@ class CameraActivity : ComponentActivity() {
                             stopVideoRecording()
                         }
                     }
-                    is VideoRecordEvent.Finalize -> {
-                        val wasCancelled = isCancellingRecording
+                   is VideoRecordEvent.Finalize -> {
+                        val activity = context as? Activity
+                        val isClosing = activity == null || activity.isFinishing || activity.isDestroyed
+                        val wasCancelled = isCancellingRecording || isClosing
                         isCancellingRecording = false
                         isRecordingVideo = false
                         isRecordingLocked = false
@@ -640,11 +641,11 @@ class CameraActivity : ComponentActivity() {
                                 putExtra("IS_VIDEO", true)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
-                            (context as? Activity)?.setResult(Activity.RESULT_OK, resultIntent)
-                            (context as? Activity)?.finish()
+                            activity.setResult(Activity.RESULT_OK, resultIntent)
+                            activity.finish()
                         } else {
                             videoFile.delete()
-                            if (currentImageCapture == null) {
+                            if (!isClosing && currentImageCapture == null) {
                                 cachedPreviewView?.let { bindCamera(it) }
                             }
                         }
@@ -815,11 +816,14 @@ class CameraActivity : ComponentActivity() {
                                 .align(Alignment.CenterStart)
                                 .size(46.dp)
                                 .expressivePress(closeInteraction, targetScale = 0.90f)
-                                .clickable(
+                               .clickable(
                                     interactionSource = closeInteraction,
                                     indication = LocalIndication.current
                                 ) {
                                     hapticTick()
+                                    if (activeRecording != null || isRecordingVideo) {
+                                        cancelVideoRecording()
+                                    }
                                     onClose()
                                 },
                             shape = CircleShape,
