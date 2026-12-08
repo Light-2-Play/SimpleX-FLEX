@@ -265,7 +265,7 @@ actual suspend fun prepareTemporaryVideoForUpload(
 
   // ВЕТКА 2: ДАУНСКЕЙЛ С СОХРАНЕНИЕМ HDR (HEVC 10-bit)
   if (keepHdrOutput) {
-    val hdrBitrate = computeTargetBitrateBps(effectiveShortSide, isHdrOutput = true, specs.bitrateBps, needsDownscale = true)
+   val hdrBitrate = computeTargetBitrateBps(effectiveShortSide, isHdrOutput = true, specs.bitrateBps, isDownscaling = true)
     val hdrResult = runMedia3Transform(
       inputFile = inputFile,
       targetSize = targetSize,
@@ -281,7 +281,7 @@ actual suspend fun prepareTemporaryVideoForUpload(
     }
 
     // Фолбэк: если устройство не поддерживает аппаратный HDR-энкодинг на этом разрешении — делаем даунскейл в SDR
-    val sdrBitrate = computeTargetBitrateBps(effectiveShortSide, isHdrOutput = false, specs.bitrateBps, needsDownscale = true)
+   val sdrBitrate = computeTargetBitrateBps(effectiveShortSide, isHdrOutput = false, specs.bitrateBps, isDownscaling = true)
     val fallbackMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
     } else {
@@ -307,7 +307,7 @@ actual suspend fun prepareTemporaryVideoForUpload(
   }
 
   // ВЕТКА 3: ОБЫЧНЫЙ SDR-ДАУНСКЕЙЛ
-  val sdrBitrate = computeTargetBitrateBps(effectiveShortSide, isHdrOutput = false, specs.bitrateBps, needsDownscale = true)
+ val sdrBitrate = computeTargetBitrateBps(effectiveShortSide, isHdrOutput = false, specs.bitrateBps, isDownscaling = true)
   val sdrDownscale = runMedia3Transform(
     inputFile = inputFile,
     targetSize = targetSize,
