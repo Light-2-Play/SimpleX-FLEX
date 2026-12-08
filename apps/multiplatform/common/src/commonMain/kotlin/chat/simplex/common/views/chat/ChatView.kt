@@ -1244,7 +1244,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
           }
         }
-        if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
+              if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
           MessagePortalSwitcherOverlay(controller = portalController)
           MessagePortalFlightOverlay(controller = portalController)
           MessagePortalScreenOverlay(
@@ -1259,8 +1259,11 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
           ModalManager.end.showInView()
         }
         LiquidMenuOverlay(liquidMenuHostState)
-
-
+      }
+      }
+    }
+  }
+}
 @Composable
 fun BoxScope.ChatInfoToolbar(
   chatsCtx: ChatModel.ChatsContext,
