@@ -126,7 +126,20 @@ expect class SettingsRimShaderHolder() {
   ): RenderEffect?
 }
 
+
 @Stable
+object BackdropCaptureLock {
+  var suspendCount by mutableIntStateOf(0)
+    private set
+
+  fun acquire() {
+    suspendCount++
+  }
+
+  fun release() {
+    if (suspendCount > 0) suspendCount--
+  }
+}
 class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow by mutableStateOf(Offset.Zero)
   var hasRecordedFrame by mutableStateOf(false)
@@ -310,7 +323,12 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
       }
     }
     .drawWithContent {
-      if (state.activeConsumers > 0 && size.width > 0f && size.height > 0f) {
+      if (
+        state.activeConsumers > 0 &&
+        BackdropCaptureLock.suspendCount == 0 &&
+        size.width > 0f &&
+        size.height > 0f
+      ) {
         state.layer.record {
           this@drawWithContent.drawContent()
         }
@@ -430,7 +448,7 @@ fun LiquidGlassSurface(
           .drawBehind {
             val recorded = backdropState.hasRecordedFrame
             val layer = backdropState.layer
-            if (recorded && layer.size.width > 0 && layer.size.height > 0) {
+            if (BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               drawRect(backdropBaseFill)
               val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
               val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
@@ -859,6 +877,7 @@ fun LiquidSettingsCard(
 fun LiquidSettingsRimOverlay(settingsState: LiquidSettingsState) {
   val supportsRim = remember { SettingsRimShaderHolder().supportsRimShader }
   if (!supportsRim) return
+  if (BackdropCaptureLock.suspendCount > 0) return
 
   val backdrop = settingsState.backdrop
   val hasCards = settingsState.cards.isNotEmpty()
