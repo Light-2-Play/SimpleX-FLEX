@@ -1,5 +1,6 @@
 package chat.simplex.common.platform
 
+import android.graphics.Matrix
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -10,8 +11,10 @@ import androidx.annotation.OptIn
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.effect.Presentation
+import androidx.media3.effect.MatrixTransformation
+import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -25,7 +28,12 @@ import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.*
 import java.io.File
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private const val RATIO_16_9 = 16f / 9f
+private const val RATIO_9_16 = 9f / 16f
+private const val ASPECT_TOLERANCE = 0.025f
 
 actual suspend fun inspectVideoSpecs(file: File): VideoSourceSpecs? = withContext(Dispatchers.IO) {
   if (!file.exists() || file.length() == 0L) return@withContext null
@@ -118,7 +126,6 @@ actual suspend fun inspectVideoSpecs(file: File): VideoSourceSpecs? = withContex
     try { extractor.release() } catch (_: Exception) {}
   }
 
-  // Камеры Android часто пишут HLG 10-bit как HEVCProfileMain10 без colorTransfer в контейнере (только в VUI)
   val explicitlySdr = colorTransfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO &&
     colorStandard != MediaFormat.COLOR_STANDARD_BT2020
   if (!isHdr && colorStandard == MediaFormat.COLOR_STANDARD_BT2020 && !explicitlySdr) {
@@ -141,7 +148,8 @@ actual suspend fun inspectVideoSpecs(file: File): VideoSourceSpecs? = withContex
     colorTransfer = colorTransfer,
     colorStandard = colorStandard,
     bitrateBps = bitrateBps,
-    mimeType = mimeType
+    mimeType = mimeType,
+    rotation = normalizedRot
   )
 }
 
@@ -187,12 +195,47 @@ private fun isTenBitCodecProfile(mime: String, profile: Int): Boolean {
 
 private fun alignEven(value: Int): Int = (value - (value % 2)).coerceAtLeast(2)
 
+/**
+ * Рассчитывает целевое display-разрешение строго в 16:9 (для горизонтальных и квадратных)
+ * или 9:16 (для вертикальных) в пределах выбранного пресета HD (720p) / FHD (1080p) / QHD (1440p)
+ * без апскейла.
+ */
+private fun computeStandardTargetSize(
+  specs: VideoSourceSpecs,
+  resolution: TemporaryVideoResolution
+): Pair<Int, Int> {
+  val presetShort = resolution.shortSidePx // 720, 1080, 1440
+  val presetLong = (presetShort * 16) / 9  // 1280, 1920, 2560
+
+  val maxW = minOf(specs.width, if (specs.isPortrait) presetShort else presetLong)
+  val maxH = minOf(specs.height, if (specs.isPortrait) presetLong else presetShort)
+
+  return if (specs.isPortrait) {
+    // Строго 9:16 внутри maxW x maxH
+    val hFromW = (maxW * 16) / 9
+    if (hFromW <= maxH) {
+      alignEven(maxW) to alignEven(hFromW)
+    } else {
+      val wFromH = (maxH * 9) / 16
+      alignEven(wFromH) to alignEven(maxH)
+    }
+  } else {
+    // Строго 16:9 внутри maxW x maxH
+    val hFromW = (maxW * 9) / 16
+    if (hFromW <= maxH) {
+      alignEven(maxW) to alignEven(hFromW)
+    } else {
+      val wFromH = (maxH * 16) / 9
+      alignEven(wFromH) to alignEven(maxH)
+    }
+  }
+}
+
 private fun computeTargetBitrateBps(
   targetShortSide: Int,
   sourceBitrateBps: Int,
   isDownscaling: Boolean
 ): Int {
-  // Оптимальные битрейты для аппаратного кодирования и стабильной отправки по XFTP
   val base = when {
     targetShortSide <= 720 -> 3_500_000
     targetShortSide <= 1080 -> 6_200_000
@@ -207,6 +250,54 @@ private fun computeTargetBitrateBps(
   }
 }
 
+/**
+ * Аппаратный GPU-эффект масштабирования и центральной обрезки (center-crop) строго до 16:9 / 9:16.
+ * В configure(inputWidth, inputHeight) адаптируется к фактической ориентации буфера из декодера Media3,
+ * поэтому видео с rotation=90/270 не переворачивается и не растягивается.
+ */
+@OptIn(UnstableApi::class)
+private class AspectLockedScaleEffect(
+  private val desiredDisplayWidth: Int,
+  private val desiredDisplayHeight: Int
+) : MatrixTransformation {
+  private val cropMatrix = Matrix()
+
+  override fun configure(inputWidth: Int, inputHeight: Int): Size {
+    val desiredPortrait = desiredDisplayHeight > desiredDisplayWidth
+    val inputPortrait = inputHeight > inputWidth
+    val inputSquare = inputWidth == inputHeight
+
+    // Если Media3 подал неповёрнутый буфер (например 3840x2160 для портретного видео с rotation=90),
+    // подстраиваем буферный размер под его ось, чтобы после применения rotation метаданных вышло точно desiredDisplayWidth x desiredDisplayHeight.
+    val swapToMatchBuffer = !inputSquare && (desiredPortrait != inputPortrait)
+    val outW = alignEven(if (swapToMatchBuffer) desiredDisplayHeight else desiredDisplayWidth)
+    val outH = alignEven(if (swapToMatchBuffer) desiredDisplayWidth else desiredDisplayHeight)
+
+    cropMatrix.reset()
+    val inputAspect = inputWidth.toFloat() / inputHeight.toFloat()
+    val outputAspect = outW.toFloat() / outH.toFloat()
+
+    if (abs(inputAspect - outputAspect) > 0.005f) {
+      if (inputAspect > outputAspect) {
+        // Вход шире цели -> центральный кроп по бокам (X)
+        cropMatrix.setScale(inputAspect / outputAspect, 1f)
+      } else {
+        // Вход выше цели -> центральный кроп сверху и снизу (Y)
+        cropMatrix.setScale(1f, outputAspect / inputAspect)
+      }
+    }
+
+    Log.d(
+      TAG,
+      "TempVideo Effect configure: input=${inputWidth}x${inputHeight} -> out=${outW}x${outH} " +
+        "(desired=${desiredDisplayWidth}x${desiredDisplayHeight}, swap=$swapToMatchBuffer)"
+    )
+    return Size(outW, outH)
+  }
+
+  override fun getMatrix(presentationTimeUs: Long): Matrix = cropMatrix
+}
+
 @OptIn(UnstableApi::class)
 actual suspend fun prepareTemporaryVideoForUpload(
   inputFile: File,
@@ -215,38 +306,82 @@ actual suspend fun prepareTemporaryVideoForUpload(
 ): File {
   val specs = inspectVideoSpecs(inputFile) ?: return inputFile
 
+  val targetRatio = if (specs.isPortrait) RATIO_9_16 else RATIO_16_9
+  val sourceRatio = specs.width.toFloat() / specs.height.toFloat()
+  val isStandardAspect = abs(sourceRatio - targetRatio) <= ASPECT_TOLERANCE
+
   val needsDownscale = specs.shortSidePx > options.resolution.shortSidePx
+  val needsAspectCrop = !isStandardAspect
   val isDolbyVision = specs.mimeType.equals("video/dolby-vision", ignoreCase = true)
   val needsToneMapToSdr = specs.isHdr && options.colorMode == TemporaryVideoColorMode.SDR
 
-  // Если даунскейл не нужен и конвертация HDR -> SDR не нужна — отдаём исходник 1-в-1 (0 задержки)
-  if (!needsDownscale && !needsToneMapToSdr) {
+  // Если соотношение уже 16:9 / 9:16, даунскейл не нужен и цвет менять не нужно — отдаём исходник 1-в-1
+  if (!needsDownscale && !needsAspectCrop && !needsToneMapToSdr) {
     onProgress(100)
     return inputFile
   }
 
-  val targetSize: Pair<Int, Int> = if (needsDownscale) {
-    val scale = options.resolution.shortSidePx.toFloat() / specs.shortSidePx.toFloat()
-    val targetW = alignEven((specs.width * scale).roundToInt())
-    val targetH = alignEven((specs.height * scale).roundToInt())
-    targetW to targetH
-  } else {
-    alignEven(specs.width) to alignEven(specs.height)
-  }
-
-  val effectiveShortSide = if (needsDownscale) options.resolution.shortSidePx else specs.shortSidePx
+  val targetSize = computeStandardTargetSize(specs, options.resolution)
+  val effectiveShortSide = minOf(targetSize.first, targetSize.second)
   val targetBitrate = computeTargetBitrateBps(effectiveShortSide, specs.bitrateBps, isDownscaling = needsDownscale)
   val keepHdrOutput = specs.isHdr && options.colorMode == TemporaryVideoColorMode.HDR
 
   Log.d(
     TAG,
-    "TempVideo start: src=${specs.width}x${specs.height} mime=${specs.mimeType} hdr=${specs.isHdr} " +
-      "transfer=${specs.colorTransfer} std=${specs.colorStandard} -> target=${targetSize.first}x${targetSize.second} " +
+    "TempVideo start: src=${specs.width}x${specs.height} rot=${specs.rotation} mime=${specs.mimeType} " +
+      "hdr=${specs.isHdr} transfer=${specs.colorTransfer} std=${specs.colorStandard} " +
+      "-> target=${targetSize.first}x${targetSize.second} (${if (specs.isPortrait) "9:16" else "16:9"}) " +
       "mode=${options.colorMode} bitrate=${targetBitrate / 1000}kbps"
   )
 
-  // ВЕТКА 1: ЛЮБОЙ ВЫВОД В SDR (HDR -> SDR и/или даунскейл в SDR)
-  // Всегда используем аппаратный GPU-пайплайн OpenGL ES 3.0 (HW Decode -> GPU ToneMap+Scale -> HW Encode)
+  suspend fun runChecked(
+    hdrMode: Int,
+    outputMime: String
+  ): File? {
+    val firstPass = runHardwareTransformWithAudioFallback(
+      inputFile = inputFile,
+      targetSize = targetSize,
+      extraRotationDegrees = 0f,
+      hdrMode = hdrMode,
+      outputMime = outputMime,
+      targetBitrateBps = targetBitrate,
+      onProgress = onProgress
+    ) ?: return null
+
+    // Проверяем итоговую display-ориентацию; если устройство/кодек потеряли rotation и перевернули кадр — чиним
+    val outSpecs = inspectVideoSpecs(firstPass)
+    if (outSpecs != null && outSpecs.isPortrait != specs.isPortrait) {
+      val fixRot = when (specs.rotation) {
+        90 -> 270f
+        270 -> 90f
+        else -> 90f
+      }
+      Log.e(
+        TAG,
+        "TempVideo orientation mismatch: expected portrait=${specs.isPortrait}, got ${outSpecs.width}x${outSpecs.height} rot=${outSpecs.rotation}. Retrying with rot=$fixRot"
+      )
+      val fixed = runHardwareTransformWithAudioFallback(
+        inputFile = inputFile,
+        targetSize = targetSize,
+        extraRotationDegrees = fixRot,
+        hdrMode = hdrMode,
+        outputMime = outputMime,
+        targetBitrateBps = targetBitrate,
+        onProgress = onProgress
+      )
+      if (fixed != null) {
+        val fixedSpecs = inspectVideoSpecs(fixed)
+        if (fixedSpecs == null || fixedSpecs.isPortrait == specs.isPortrait) {
+          firstPass.delete()
+          return fixed
+        }
+        fixed.delete()
+      }
+    }
+    return firstPass
+  }
+
+  // ВЕТКА 1: ЛЮБОЙ ВЫВОД В SDR (HDR -> SDR и/или даунскейл/кроп в SDR)
   if (options.colorMode == TemporaryVideoColorMode.SDR) {
     val preferredHdrMode = if (isDolbyVision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
@@ -259,104 +394,42 @@ actual suspend fun prepareTemporaryVideoForUpload(
       Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
     }
 
-    // 1а. Основной быстрый путь: H.264 8-bit SDR (remux аудио без перекодирования)
-    val primarySdr = runHardwareTransformWithAudioFallback(
-      inputFile = inputFile,
-      targetSize = targetSize,
-      hdrMode = preferredHdrMode,
-      outputMime = MimeTypes.VIDEO_H264,
-      targetBitrateBps = targetBitrate,
-      onProgress = onProgress
-    )
-    if (primarySdr != null) return primarySdr
+    runChecked(preferredHdrMode, MimeTypes.VIDEO_H264)?.let { return it }
 
-    // 1б. Если QHD (1440p) не взял аппаратный H.264 — пробуем аппаратный HEVC 8-bit SDR
     if (effectiveShortSide >= 1440) {
-      val hevcSdr = runHardwareTransformWithAudioFallback(
-        inputFile = inputFile,
-        targetSize = targetSize,
-        hdrMode = preferredHdrMode,
-        outputMime = MimeTypes.VIDEO_H265,
-        targetBitrateBps = targetBitrate,
-        onProgress = onProgress
-      )
-      if (hevcSdr != null) return hevcSdr
+      runChecked(preferredHdrMode, MimeTypes.VIDEO_H265)?.let { return it }
     }
 
-    // 1в. Резервный режим tone-mapping (MediaCodec / OpenGL)
     if (needsToneMapToSdr && (secondaryHdrMode != Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)) {
-      val altSdr = runHardwareTransformWithAudioFallback(
-        inputFile = inputFile,
-        targetSize = targetSize,
-        hdrMode = secondaryHdrMode,
-        outputMime = MimeTypes.VIDEO_H264,
-        targetBitrateBps = targetBitrate,
-        onProgress = onProgress
-      )
-      if (altSdr != null) return altSdr
+      runChecked(secondaryHdrMode, MimeTypes.VIDEO_H264)?.let { return it }
     }
 
     Log.e(TAG, "TempVideo SDR pipeline failed, returning original")
     return inputFile
   }
 
-  // ВЕТКА 2: ДАУНСКЕЙЛ С СОХРАНЕНИЕМ HDR (HW HEVC 10-bit Decode -> GPU 16-bit Scale -> HW HEVC 10-bit Encode)
+  // ВЕТКА 2: ДАУНСКЕЙЛ / КРОП С СОХРАНЕНИЕМ HDR (HEVC 10-bit)
   if (keepHdrOutput) {
-    val hdrResult = runHardwareTransformWithAudioFallback(
-      inputFile = inputFile,
-      targetSize = targetSize,
-      hdrMode = Composition.HDR_MODE_KEEP_HDR,
-      outputMime = MimeTypes.VIDEO_H265,
-      targetBitrateBps = targetBitrate,
-      onProgress = onProgress
-    )
-    if (hdrResult != null) return hdrResult
+    runChecked(Composition.HDR_MODE_KEEP_HDR, MimeTypes.VIDEO_H265)?.let { return it }
 
-    // Фолбэк: если аппаратный 10-bit HEVC энкодер не поддерживает это разрешение — делаем GPU даунскейл в SDR
-    val sdrFallback = runHardwareTransformWithAudioFallback(
-      inputFile = inputFile,
-      targetSize = targetSize,
-      hdrMode = Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
-      outputMime = MimeTypes.VIDEO_H264,
-      targetBitrateBps = targetBitrate,
-      onProgress = onProgress
-    )
-    if (sdrFallback != null) return sdrFallback
+    // Фолбэк в SDR, если 10-bit HEVC энкодер не принял это разрешение
+    runChecked(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL, MimeTypes.VIDEO_H264)?.let { return it }
     return inputFile
   }
 
-  // ВЕТКА 3: ДАУНСКЕЙЛ SDR-ВИДЕО ПРИ ВЫБРАННОМ РЕЖИМЕ HDR
-  val sdrDownscale = runHardwareTransformWithAudioFallback(
-    inputFile = inputFile,
-    targetSize = targetSize,
-    hdrMode = Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
-    outputMime = MimeTypes.VIDEO_H264,
-    targetBitrateBps = targetBitrate,
-    onProgress = onProgress
-  ) ?: if (effectiveShortSide >= 1440) {
-    runHardwareTransformWithAudioFallback(
-      inputFile = inputFile,
-      targetSize = targetSize,
-      hdrMode = Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL,
-      outputMime = MimeTypes.VIDEO_H265,
-      targetBitrateBps = targetBitrate,
-      onProgress = onProgress
-    )
-  } else {
-    null
+  // ВЕТКА 3: ДАУНСКЕЙЛ / КРОП ОБЫЧНОГО SDR-ВИДЕО ПРИ ВЫБРАННОМ РЕЖИМЕ HDR
+  runChecked(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL, MimeTypes.VIDEO_H264)?.let { return it }
+  if (effectiveShortSide >= 1440) {
+    runChecked(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL, MimeTypes.VIDEO_H265)?.let { return it }
   }
-
-  return sdrDownscale ?: inputFile
+  return inputFile
 }
 
-/**
- * Сначала пробует самый быстрый путь без перекодирования аудио (remux AAC напрямую),
- * и только если в файле нестандартный аудиокодек — перекодирует аудио в AAC.
- */
 @OptIn(UnstableApi::class)
 private suspend fun runHardwareTransformWithAudioFallback(
   inputFile: File,
   targetSize: Pair<Int, Int>,
+  extraRotationDegrees: Float,
   hdrMode: Int,
   outputMime: String,
   targetBitrateBps: Int,
@@ -365,6 +438,7 @@ private suspend fun runHardwareTransformWithAudioFallback(
   val remuxAudioResult = runMedia3Transform(
     inputFile = inputFile,
     targetSize = targetSize,
+    extraRotationDegrees = extraRotationDegrees,
     hdrMode = hdrMode,
     outputMime = outputMime,
     audioMime = null,
@@ -376,6 +450,7 @@ private suspend fun runHardwareTransformWithAudioFallback(
   return runMedia3Transform(
     inputFile = inputFile,
     targetSize = targetSize,
+    extraRotationDegrees = extraRotationDegrees,
     hdrMode = hdrMode,
     outputMime = outputMime,
     audioMime = MimeTypes.AUDIO_AAC,
@@ -388,6 +463,7 @@ private suspend fun runHardwareTransformWithAudioFallback(
 private suspend fun runMedia3Transform(
   inputFile: File,
   targetSize: Pair<Int, Int>,
+  extraRotationDegrees: Float,
   hdrMode: Int,
   outputMime: String,
   audioMime: String?,
@@ -403,11 +479,18 @@ private suspend fun runMedia3Transform(
 
     val succeeded = withTimeoutOrNull(90_000L) {
       suspendCancellableCoroutine<Boolean> { cont ->
-        val videoEffects = listOf<Effect>(
-          Presentation.createForWidthAndHeight(
-            targetSize.first,
-            targetSize.second,
-            Presentation.LAYOUT_SCALE_TO_FIT
+        val videoEffects = mutableListOf<Effect>()
+        if (extraRotationDegrees != 0f) {
+          videoEffects.add(
+            ScaleAndRotateTransformation.Builder()
+              .setRotationDegrees(extraRotationDegrees)
+              .build()
+          )
+        }
+        videoEffects.add(
+          AspectLockedScaleEffect(
+            desiredDisplayWidth = targetSize.first,
+            desiredDisplayHeight = targetSize.second
           )
         )
 
