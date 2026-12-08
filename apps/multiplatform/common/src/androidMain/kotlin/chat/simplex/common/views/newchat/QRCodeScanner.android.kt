@@ -30,13 +30,12 @@ import chat.simplex.common.views.helpers.*
 import chat.simplex.res.*
 import com.google.accompanist.permissions.PermissionStatus
 import com.google.accompanist.permissions.rememberPermissionState
-import com.google.common.util.concurrent.ListenableFuture
 import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.concurrent.*
-
-// Adapted from learntodroid - https://gist.github.com/learntodroid/8f839be0b29d0378f843af70607bd7f5
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 actual fun QRCodeScanner(
@@ -46,19 +45,8 @@ actual fun QRCodeScanner(
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
-  val preview = remember { mutableStateOf<Preview?>(null) }
-  val contactLink = remember { mutableStateOf("") }
-  val checkingLink = remember { mutableStateOf(false) }
-
-  val cameraProviderFuture by produceState<ListenableFuture<ProcessCameraProvider>?>(initialValue = null) {
-    value = ProcessCameraProvider.getInstance(context)
-  }
-
-  DisposableEffect(lifecycleOwner) {
-    onDispose {
-      cameraProviderFuture?.get()?.unbindAll()
-    }
-  }
+  val coroutineScope = rememberCoroutineScope()
+  val currentOnBarcode by rememberUpdatedState(onBarcode)
 
   Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
     val cameraPermissionState = rememberPermissionState(permission = Manifest.permission.CAMERA)
@@ -67,66 +55,14 @@ actual fun QRCodeScanner(
       .clipToBounds()
       .sizeIn(maxWidth = 400.dp, maxHeight = 400.dp)
       .aspectRatio(1f)
-    val showScanner = remember { showQRCodeScanner }
-    if (showScanner.value && cameraPermissionState.status == PermissionStatus.Granted) {
-      AndroidView(
-        factory = { AndroidViewContext ->
-          PreviewView(AndroidViewContext).apply {
-            this.scaleType = PreviewView.ScaleType.FILL_CENTER
-            layoutParams = ViewGroup.LayoutParams(
-              ViewGroup.LayoutParams.MATCH_PARENT,
-              ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-          }
-        },
-        modifier = modifier
-      ) { previewView ->
-        val cameraSelector: CameraSelector = CameraSelector.Builder()
-          .requireLensFacing(CameraSelector.LENS_FACING_BACK)
-          .build()
-        val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-        cameraProviderFuture?.addListener({
-          preview.value = Preview.Builder().build().also {
-            it.setSurfaceProvider(previewView.surfaceProvider)
-          }
-          val detector: QrCodeDetector<GrayU8> = FactoryFiducial.qrcode(null, GrayU8::class.java)
-          suspend fun getQR(imageProxy: ImageProxy) {
-            if (checkingLink.value) return
-            checkingLink.value = true
 
-            detector.process(imageProxyToGrayU8(imageProxy))
-            val found = detector.detections
-            val qr = found.firstOrNull()
-            if (qr != null) {
-              if (qr.message != contactLink.value) {
-                // Make sure link is new and not a repeat if that link was handled successfully
-                if (onBarcode(qr.message)) {
-                  contactLink.value = qr.message
-                }
-                // just some delay to not spam endlessly with alert in case the user scan something wrong, and it fails fast
-                // (for example, scan user's address while verifying contact code - it prevents alert spam)
-                delay(1000)
-              }
-            }
-            checkingLink.value = false
-            imageProxy.close()
-          }
-
-          val imageAnalyzer = ImageAnalysis.Analyzer { proxy -> withApi { getQR(proxy) } }
-          val imageAnalysis: ImageAnalysis = ImageAnalysis.Builder()
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setImageQueueDepth(1)
-            .build()
-            .also { it.setAnalyzer(cameraExecutor, imageAnalyzer) }
-          try {
-            cameraProviderFuture?.get()?.unbindAll()
-            cameraProviderFuture?.get()?.bindToLifecycle(lifecycleOwner, cameraSelector, preview.value, imageAnalysis)
-          } catch (e: Exception) {
-            Log.d(TAG, "CameraPreview: ${e.localizedMessage}")
-          }
-        }, ContextCompat.getMainExecutor(context))
-      }
+    if (showQRCodeScanner.value && cameraPermissionState.status == PermissionStatus.Granted) {
+      QRCodeCameraPreview(
+        lifecycleOwner = lifecycleOwner,
+        modifier = modifier,
+        onBarcode = { code -> currentOnBarcode(code) },
+        coroutineScope = coroutineScope
+      )
     } else {
       val buttonColors = ButtonDefaults.buttonColors(
         backgroundColor = MaterialTheme.colors.background.mixWith(MaterialTheme.colors.onBackground, 0.9f),
@@ -136,7 +72,12 @@ actual fun QRCodeScanner(
       )
       var permissionRequested by rememberSaveable { mutableStateOf(false) }
       when {
-        cameraPermissionState.status is PermissionStatus.Denied && !permissionRequested && showScanner.value -> {
+        !context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) -> {
+          Button({}, enabled = false, modifier = modifier, colors = buttonColors) {
+            Text(stringResource(MR.strings.camera_not_available))
+          }
+        }
+        cameraPermissionState.status is PermissionStatus.Denied && !permissionRequested && showQRCodeScanner.value -> {
           LaunchedEffect(Unit) {
             permissionRequested = true
             cameraPermissionState.launchPermissionRequest()
@@ -156,23 +97,151 @@ actual fun QRCodeScanner(
             Text(stringResource(MR.strings.tap_to_scan))
           }
         }
-        !LocalContext.current.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) -> {
-          Button({  }, enabled = false, modifier = modifier, colors = buttonColors) {
-            Text(stringResource(MR.strings.camera_not_available))
-          }
-        }
       }
     }
   }
 }
 
 @SuppressLint("UnsafeOptInUsageError")
-private fun imageProxyToGrayU8(img: ImageProxy) : GrayU8? {
-  val image = img.image
-  if (image != null) {
-    val outImg = GrayU8()
-    ConvertCameraImage.imageToBoof(image, ColorFormat.GRAY, outImg, null)
-    return outImg
+@Composable
+private fun QRCodeCameraPreview(
+  lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+  modifier: Modifier,
+  onBarcode: suspend (String) -> Boolean,
+  coroutineScope: kotlinx.coroutines.CoroutineScope
+) {
+  val context = LocalContext.current
+  val currentOnBarcode by rememberUpdatedState(onBarcode)
+  var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+
+  DisposableEffect(previewViewRef, lifecycleOwner) {
+    val previewView = previewViewRef ?: return@DisposableEffect onDispose {}
+
+    val appContext = context.applicationContext
+    val mainExecutor = ContextCompat.getMainExecutor(appContext)
+    val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    val checkingLink = AtomicBoolean(false)
+    @Volatile var lastHandledCode = ""
+    @Volatile var disposed = false
+
+    var boundProvider: ProcessCameraProvider? = null
+    var previewUseCase: Preview? = null
+    var analysisUseCase: ImageAnalysis? = null
+
+    val cameraProviderFuture = ProcessCameraProvider.getInstance(appContext)
+    cameraProviderFuture.addListener({
+      if (disposed) return@addListener
+      try {
+        val cameraProvider = cameraProviderFuture.get()
+        if (disposed) return@addListener
+        boundProvider = cameraProvider
+
+        val cameraSelector = when {
+          cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+          cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
+          else -> {
+            Log.e(TAG, "QRCodeScanner: no camera available")
+            return@addListener
+          }
+        }
+
+        val preview = Preview.Builder().build().also {
+          it.setSurfaceProvider(previewView.surfaceProvider)
+        }
+        previewUseCase = preview
+
+        val detector: QrCodeDetector<GrayU8> = FactoryFiducial.qrcode(null, GrayU8::class.java)
+        val grayBuffer = GrayU8()
+
+        val imageAnalysis = ImageAnalysis.Builder()
+          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+          .setImageQueueDepth(1)
+          .build()
+
+        imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+          val detectedCode: String? = try {
+            if (disposed || checkingLink.get()) {
+              null
+            } else {
+              val mediaImage = imageProxy.image
+              if (mediaImage != null) {
+                ConvertCameraImage.imageToBoof(mediaImage, ColorFormat.GRAY, grayBuffer, null)
+                detector.process(grayBuffer)
+                detector.detections.firstOrNull()?.message
+              } else {
+                null
+              }
+            }
+          } catch (e: Throwable) {
+            Log.e(TAG, "QRCodeScanner analyze error: ${e.message}")
+            null
+          } finally {
+            // Закрываем ImageProxy всегда, чтобы очередь CameraX никогда не зависала
+            imageProxy.close()
+          }
+
+          if (
+            !disposed &&
+            !detectedCode.isNullOrEmpty() &&
+            detectedCode != lastHandledCode &&
+            checkingLink.compareAndSet(false, true)
+          ) {
+            coroutineScope.launch {
+              try {
+                if (currentOnBarcode(detectedCode)) {
+                  lastHandledCode = detectedCode
+                }
+                delay(1000L)
+              } catch (e: Throwable) {
+                Log.e(TAG, "QRCodeScanner onBarcode error: ${e.message}")
+              } finally {
+                checkingLink.set(false)
+              }
+            }
+          }
+        }
+        analysisUseCase = imageAnalysis
+
+        cameraProvider.unbindAll()
+        cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageAnalysis)
+      } catch (e: Throwable) {
+        Log.e(TAG, "QRCodeScanner bind failed: ${e.message}", e)
+      }
+    }, mainExecutor)
+
+    onDispose {
+      disposed = true
+      try {
+        analysisUseCase?.clearAnalyzer()
+        val provider = boundProvider
+        val p = previewUseCase
+        val a = analysisUseCase
+        if (provider != null) {
+          if (p != null && a != null) {
+            provider.unbind(p, a)
+          } else {
+            provider.unbindAll()
+          }
+        }
+      } catch (e: Throwable) {
+        Log.e(TAG, "QRCodeScanner unbind error: ${e.message}")
+      }
+      cameraExecutor.shutdown()
+    }
   }
-  return null
+
+  AndroidView(
+    factory = { ctx ->
+      PreviewView(ctx).apply {
+        scaleType = PreviewView.ScaleType.FILL_CENTER
+        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        layoutParams = ViewGroup.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        previewViewRef = this
+      }
+    },
+    modifier = modifier
+  )
 }
