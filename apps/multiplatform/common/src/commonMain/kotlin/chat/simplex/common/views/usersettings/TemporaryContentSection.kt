@@ -65,6 +65,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.roundToInt
+import androidx.compose.material.icons.filled.Search
 
 val LocalStoryVideoPlayer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
 val LocalStoryImageViewer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
@@ -1855,6 +1856,12 @@ fun TemporaryContentStoryViewer(
   }
 
   var showReactionPicker by remember(currentItem.id) { mutableStateOf(false) }
+  var showFullEmojiPicker by remember(currentItem.id) { mutableStateOf(false) }
+  val recentEmojis by StoryEmojiCatalog.recent.collectAsState()
+  val quickBarEmojis = remember(recentEmojis) {
+    (recentEmojis + STORY_REACTION_EMOJIS).distinct().take(20)
+  }
+
   val now = System.currentTimeMillis()
   val primary = MaterialTheme.colors.primary
   val storyLiquidTint = Color(0xFF0A141C).copy(alpha = 0.42f)
@@ -1862,12 +1869,25 @@ fun TemporaryContentStoryViewer(
 
   fun onToggleReaction(emoji: String) {
     val added = TemporaryContentManager.toggleLocalReaction(currentItem.id, emoji) ?: return
+    if (added) {
+      StoryEmojiCatalog.recordRecent(emoji)
+    }
     RichHaptics.perform(if (added) HapticPattern.SELECTION_CHANGE else HapticPattern.TICK)
     StorySyncManager.sendStoryReaction(chatModel, currentItem, emoji, added)
   }
 
+  val mySelectedEmojis = remember(currentItem.reactions) {
+    currentItem.reactions.filter { it.senderContactId == null }.map { it.emoji }.toSet()
+  }
+
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = {
+      when {
+        showFullEmojiPicker -> showFullEmojiPicker = false
+        showReactionPicker -> showReactionPicker = false
+        else -> onDismiss()
+      }
+    },
     properties = DialogProperties(usePlatformDefaultWidth = false)
   ) {
     val storyBackdropState = rememberChatBackdropState()
@@ -1876,8 +1896,12 @@ fun TemporaryContentStoryViewer(
         modifier = Modifier
           .fillMaxSize()
           .background(Color.Black)
-          .pointerInput(safeIndex, items.size, showReactionPicker) {
+          .pointerInput(safeIndex, items.size, showReactionPicker, showFullEmojiPicker) {
             detectTapGestures { offset ->
+              if (showFullEmojiPicker) {
+                showFullEmojiPicker = false
+                return@detectTapGestures
+              }
               if (showReactionPicker) {
                 showReactionPicker = false
                 return@detectTapGestures
@@ -2105,7 +2129,7 @@ fun TemporaryContentStoryViewer(
             }
 
             AnimatedVisibility(
-              visible = showReactionPicker,
+              visible = showReactionPicker && !showFullEmojiPicker,
               enter = fadeIn(tween(180)) + expandVertically(expandFrom = Alignment.Bottom),
               exit = fadeOut(tween(150)) + shrinkVertically(shrinkTowards = Alignment.Bottom)
             ) {
@@ -2125,8 +2149,36 @@ fun TemporaryContentStoryViewer(
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
                   verticalAlignment = Alignment.CenterVertically
                 ) {
-                  items(STORY_REACTION_EMOJIS) { emoji ->
-                    val alreadySelected = groupedReactions.any { it.first == emoji && it.third }
+                  // Кнопка открытия полного каталога 240+ эмодзи с поиском
+                  item(key = "open_full_emoji_search") {
+                    val searchBtnInteraction = remember { MutableInteractionSource() }
+                    Box(
+                      modifier = Modifier
+                        .size(36.dp)
+                        .expressivePress(searchBtnInteraction, targetScale = 0.85f)
+                        .clip(CircleShape)
+                        .background(primary.copy(alpha = 0.82f))
+                        .clickable(
+                          interactionSource = searchBtnInteraction,
+                          indication = LocalIndication.current
+                        ) {
+                          RichHaptics.perform(HapticPattern.CLICK)
+                          showReactionPicker = false
+                          showFullEmojiPicker = true
+                        },
+                      contentAlignment = Alignment.Center
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Search all emojis",
+                        tint = MaterialTheme.colors.onPrimary,
+                        modifier = Modifier.size(18.dp)
+                      )
+                    }
+                  }
+
+                  items(quickBarEmojis, key = { it }) { emoji ->
+                    val alreadySelected = emoji in mySelectedEmojis
                     val emojiInteraction = remember { MutableInteractionSource() }
                     Box(
                       modifier = Modifier
@@ -2167,8 +2219,8 @@ fun TemporaryContentStoryViewer(
                 shape = RoundedCornerShape(percent = 50),
                 cornerRadius = 20.dp,
                 blurRadius = 5.5.dp,
-                tintColor = if (showReactionPicker) activeLiquidTint else storyLiquidTint,
-                contentColor = if (showReactionPicker) MaterialTheme.colors.onPrimary else Color.White,
+                tintColor = if (showReactionPicker || showFullEmojiPicker) activeLiquidTint else storyLiquidTint,
+                contentColor = if (showReactionPicker || showFullEmojiPicker) MaterialTheme.colors.onPrimary else Color.White,
                 modifier = Modifier
                   .expressivePress(pickerBtnInteraction, targetScale = 0.90f)
                   .clickable(
@@ -2176,7 +2228,11 @@ fun TemporaryContentStoryViewer(
                     indication = LocalIndication.current
                   ) {
                     RichHaptics.perform(HapticPattern.CLICK)
-                    showReactionPicker = !showReactionPicker
+                    if (showFullEmojiPicker) {
+                      showFullEmojiPicker = false
+                    } else {
+                      showReactionPicker = !showReactionPicker
+                    }
                   }
               ) {
                 Row(
@@ -2190,10 +2246,10 @@ fun TemporaryContentStoryViewer(
                   )
                   Icon(
                     painter = rememberVectorPainter(
-                      if (showReactionPicker) Icons.Default.Close else Icons.Default.Add
+                      if (showReactionPicker || showFullEmojiPicker) Icons.Default.Close else Icons.Default.Add
                     ),
                     contentDescription = "Add reaction",
-                    tint = if (showReactionPicker) MaterialTheme.colors.onPrimary else Color.White,
+                    tint = if (showReactionPicker || showFullEmojiPicker) MaterialTheme.colors.onPrimary else Color.White,
                     modifier = Modifier.size(14.dp)
                   )
                 }
@@ -2264,6 +2320,14 @@ fun TemporaryContentStoryViewer(
             }
           }
         }
+
+        // Полноценная шторка со всеми категориями и поиском эмодзи поверх сторис
+        StoryReactionEmojiPickerOverlay(
+          visible = showFullEmojiPicker && currentItem.allowReactions,
+          selectedEmojis = mySelectedEmojis,
+          onEmojiSelected = { emoji -> onToggleReaction(emoji) },
+          onDismiss = { showFullEmojiPicker = false }
+        )
       }
     }
   }
