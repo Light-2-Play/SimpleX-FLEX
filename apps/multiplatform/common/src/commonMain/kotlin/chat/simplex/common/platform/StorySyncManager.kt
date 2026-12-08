@@ -441,14 +441,31 @@ object StorySyncManager {
         // Отправленные нами сторис: удаляем из чата ТОЛЬКО после полного завершения XFTP (SndComplete)!
         if (item.chatDir.sent) {
           val ciFile = item.file
+          val ageMs = now - item.meta.createdAt.toEpochMilliseconds()
           when (ciFile?.fileStatus) {
-            is CIFileStatus.SndComplete,
+            is CIFileStatus.SndComplete -> {
+              val delayMs = if (ageMs in 0L..2499L) 2500L - ageMs else 0L
+              if (delayMs > 0L) {
+                chatHasPendingTransfer = true
+              } else {
+                markItemFinished(item.id)
+              }
+              removeStoryItemFromChat(chatModel, chat, item, delayDbDeleteMs = delayMs)
+            }
             is CIFileStatus.SndCancelled,
             is CIFileStatus.SndError,
-            is CIFileStatus.Invalid,
-            null -> {
+            is CIFileStatus.Invalid -> {
               markItemFinished(item.id)
               removeStoryItemFromChat(chatModel, chat, item)
+            }
+            null -> {
+              // Защита от гонки: если статус файла ещё не подгрузился — не удаляем первые 60 сек
+              if (ageMs > 60_000L) {
+                markItemFinished(item.id)
+                removeStoryItemFromChat(chatModel, chat, item)
+              } else {
+                chatHasPendingTransfer = true
+              }
             }
             else -> {
               chatHasPendingTransfer = true
@@ -814,12 +831,16 @@ object StorySyncManager {
     }
   }
 
-  suspend fun publishAndBroadcastStoryWithProgress(
+ suspend fun publishAndBroadcastStoryWithProgress(
     file: File,
     item: TemporaryContentItem,
     videoOptions: TemporaryVideoExportOptions = TemporaryVideoExportOptions(),
     onProgress: (Int, String) -> Unit
   ): Boolean = withContext(Dispatchers.IO) {
+    suspend fun report(pct: Int, status: String) = withContext(Dispatchers.Main) {
+      onProgress(pct, status)
+    }
+
     if (!file.exists() || file.length() == 0L) {
       Log.e(TAG, "Publish error: source file missing")
       return@withContext false
@@ -830,7 +851,7 @@ object StorySyncManager {
 
     var processedVideoFile: File? = null
     try {
-      onProgress(5, "Preparing media...")
+      report(5, "Preparing media...")
 
       if (item.audience == TemporaryAudience.PRIVATE_SHARE) {
         privateStoryIdsCache.add(item.id)
@@ -851,16 +872,11 @@ object StorySyncManager {
           TemporaryAudience.CONTACTS -> {}
         }
 
-        contact.active && contact.ready && contact.sndReady && !contact.chatDeleted && !ci.chatDeleted && ci.sendMsgEnabled
+        contact.active && contact.ready && !contact.chatDeleted && !ci.chatDeleted && ci.sendMsgEnabled
       }
 
-      if (recipients.isEmpty()) {
-        publishedStoryIds.add(item.id)
-        onProgress(100, "Saved locally")
-        return@withContext true
-      }
-
-     val uploadFile = if (item.mediaType == TemporaryMediaType.VIDEO) {
+      // Конвертируем видео всегда (даже если получателей 0, чтобы локальное "My Content" совпадало с выбранными настройками)
+      val uploadFile = if (item.mediaType == TemporaryMediaType.VIDEO) {
         val result = prepareTemporaryVideoForUpload(file, videoOptions) { pct ->
           val label = if (videoOptions.colorMode == TemporaryVideoColorMode.SDR) {
             "Processing ${videoOptions.resolution.label} SDR..."
@@ -871,11 +887,10 @@ object StorySyncManager {
         }
         if (result.absolutePath != file.absolutePath && result.exists() && result.length() > 1024L) {
           processedVideoFile = result
-          // Обновляем локальный файл Temporary Content, чтобы в «My Content» отображался результат конвертации
           try {
             result.copyTo(file, overwrite = true)
           } catch (e: Exception) {
-            Log.e(TAG, "Failed to replace local story file with processed video: ${e.message}")
+            Log.e(TAG, "Failed to update local story file with processed video: ${e.message}")
           }
         }
         if (file.exists() && file.length() > 1024L) file else result
@@ -885,11 +900,11 @@ object StorySyncManager {
 
       if (recipients.isEmpty()) {
         publishedStoryIds.add(item.id)
-        onProgress(100, "Saved locally")
+        report(100, "Saved locally")
         return@withContext true
       }
 
-      onProgress(42, "Generating metadata...")
+      report(42, "Generating metadata...")
       val (previewBase64, videoDurationSec) = generateSmallPreviewAndDuration(
         file = uploadFile,
         originalFile = file,
@@ -947,27 +962,28 @@ object StorySyncManager {
             (cInfo as? ChatInfo.Direct)?.contact?.contactId?.let { deliveredContactIds.add(it) }
             activeTransferChatIds.add(chat.id)
           } else {
+            Log.e(TAG, "Send story returned empty for chat ${chat.id} (file=${uploadFile.length() / 1024}KB)")
             removeFile(cryptoFile.filePath)
           }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
           Log.e(TAG, "Send story error to chat ${chat.id}: ${e.message}")
         }
 
         val pct = 45 + (((index + 1) * 50) / total.coerceAtLeast(1))
-        onProgress(pct.coerceIn(45, 95), "Uploading...")
+        report(pct.coerceIn(45, 95), "Uploading...")
       }
 
       if (deliveredContactIds.isNotEmpty()) {
         deliveredRecipientsCache[item.id] = deliveredContactIds.toSet()
         TemporaryContentManager.markStorySentTo(item.id, deliveredContactIds)
         publishedStoryIds.add(item.id)
-        onProgress(100, "Done!")
+        report(100, "Done!")
         true
       } else {
         Log.e(TAG, "Publish failed: 0/${recipients.size} recipients accepted message")
         false
       }
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       Log.e(TAG, "Publish error: ${e.message}")
       false
     } finally {
@@ -975,7 +991,7 @@ object StorySyncManager {
       try { processedVideoFile?.delete() } catch (_: Exception) {}
     }
   }
-
+ 
   private suspend fun generateSmallPreviewAndDuration(
     file: File,
     originalFile: File,
