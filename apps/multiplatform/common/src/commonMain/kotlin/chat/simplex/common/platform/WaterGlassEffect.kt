@@ -308,7 +308,7 @@ fun rememberChatBackdropState(): ChatBackdropState {
               0L
             }
 
-            if (minCommitGapNanos == 0L || (frameTimeNanos - lastCommitNanos) >= minCommitGapNanos) {
+           if (minCommitGapNanos == 0L || (frameTimeNanos - lastCommitNanos) >= minCommitGapNanos) {
               lastCommitNanos = frameTimeNanos
               wasIdle = isIdle
               state.sloshOffsetY = currentOffset
@@ -318,8 +318,9 @@ fun rememberChatBackdropState(): ChatBackdropState {
             }
           } // закрывает withFrameNanos
         } // закрывает while (state.activeConsumers > 0)
-      } // закрывает if (active) / snapshotFlow.collectLatest
-  } // закрывает LaunchedEffect(state)
+      } // закрывает while (true)
+    } // закрывает LaunchedEffect(state)
+  } // закрывает if (supportsFluid)
 
   return state
 } // закрывает rememberChatBackdropState()
