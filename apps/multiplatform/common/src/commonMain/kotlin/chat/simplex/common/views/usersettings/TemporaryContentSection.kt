@@ -1296,6 +1296,53 @@ private fun AddTemporaryContentOverlay(
                         )
                         onPublished()
                       } else {
+                        TemporaryContentManager.removeContent(newItem.id)
+                        RichHaptics.perform(HapticPattern.ERROR)
+                        uploadStatus = "Failed to upload"
+                        delay(1500L)
+                        isUploading = false
+                      }
+                    }
+                  }
+                    val rawPath = selectedFilePath ?: return@clickable
+                    RichHaptics.perform(HapticPattern.CLICK)
+
+                    val newItem = TemporaryContentManager.addContentFromFilePath(
+                      sourcePath = rawPath,
+                      mediaType = selectedMediaType,
+                      duration = selectedDuration,
+                      caption = caption.trim(),
+                      audience = selectedAudience,
+                      allowReactions = allowReactions,
+                      targetContactIds = selectedPrivateContactIds
+                    ) ?: return@clickable
+
+                    val exportOpts = TemporaryVideoExportOptions(
+                      resolution = selectedResolution,
+                      colorMode = selectedColorMode
+                    )
+
+                    isUploading = true
+                    coroutineScope.launch {
+                      val mediaFile = File(newItem.filePath)
+                      val success = StorySyncManager.publishAndBroadcastStoryWithProgress(
+                        file = mediaFile,
+                        item = newItem,
+                        videoOptions = exportOpts
+                      ) { pct, status ->
+                        uploadProgress = pct
+                        uploadStatus = status
+                      }
+
+                      if (success) {
+                        RichHaptics.perform(HapticPattern.SUCCESS)
+                        backdropState?.pushMotionDelta(180f)
+                        revealAnim.animateTo(
+                          targetValue = 0f,
+                          animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+                        )
+                        onPublished()
+                      } else {
                         RichHaptics.perform(HapticPattern.ERROR)
                         uploadStatus = "Failed to upload"
                         delay(1500L)
