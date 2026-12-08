@@ -1342,26 +1342,12 @@ fun ComposeView(
           && sendMsgEnabled.value
           && !isGroupAndProhibitedFiles
           && !nextSendGrpInv.value
-   IconButton(
-      attachmentClicked,
-      modifier = Modifier.onGloballyPositioned { coords ->
-        if (coords.isAttached) {
-          val pos = coords.positionInWindow()
-          portalController?.updatePaperclipCenterX(pos.x + coords.size.width * 0.5f)
-        }
-      },
-      enabled = attachmentEnabled
-    ) {
-      Icon(
-        painterResource(MR.images.ic_attach_file_filled_500),
-        contentDescription = stringResource(MR.strings.attach),
-        tint = if (attachmentEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
-        modifier = Modifier
-          .size(28.dp)
-          .clip(CircleShape)
-      )
-    }
-  }
+       PaperclipPortalSlotButton(
+      portalController = portalController,
+      attachmentEnabled = attachmentEnabled,
+      onAttachmentClick = attachmentClicked
+    )
+
 
   @Composable
   fun ComposeActionButtons() {
