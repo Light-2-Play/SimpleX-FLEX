@@ -2,6 +2,7 @@ package chat.simplex.common.views.usersettings
 
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,9 +39,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import chat.simplex.common.platform.*
-import chat.simplex.common.views.helpers.HapticPattern
-import chat.simplex.common.views.helpers.RichHaptics
-import chat.simplex.common.views.helpers.expressivePress
+import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,7 +64,10 @@ data class StoryEmojiItem(
 )
 
 object StoryEmojiCatalog {
-  val quickDefaults: List<String> = listOf("❤️", "🔥", "😂", "😮", "😢", "👏", "👍")
+  val quickDefaults: List<String> = listOf(
+    "❤️", "🔥", "😂", "😍", "😮", "😢", "👏", "👍",
+    "👎", "🎉", "💯", "🙏", "🤯", "🥳", "😎", "💔"
+  )
 
   val all: List<StoryEmojiItem> = listOf(
     // FACES
@@ -224,7 +226,6 @@ object StoryEmojiCatalog {
     StoryEmojiItem("💪", StoryEmojiCategory.GESTURES, "muscle strong gym сила мощь спорт бицепс"),
     StoryEmojiItem("👊", StoryEmojiCategory.GESTURES, "fist bump бро кулак"),
     StoryEmojiItem("✊", StoryEmojiCategory.GESTURES, "raised fist power кулак сила"),
-    StoryEmojiItem("🫡", StoryEmojiCategory.GESTURES, "salute respect честь уважение"),
     StoryEmojiItem("🤦", StoryEmojiCategory.GESTURES, "facepalm фейспалм рукалицо"),
     StoryEmojiItem("🤷", StoryEmojiCategory.GESTURES, "shrug idk dunno пожимаю плечами хз не знаю"),
     StoryEmojiItem("👀", StoryEmojiCategory.GESTURES, "eyes look watch глаза смотрю интересно"),
@@ -374,7 +375,7 @@ object StoryEmojiCatalog {
     return try {
       val f = recentFile()
       if (!f.exists()) return quickDefaults
-      val list = f.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+      val list = f.readLines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
       if (list.isEmpty()) quickDefaults else list
     } catch (_: Throwable) {
       quickDefaults
@@ -416,10 +417,6 @@ fun StoryReactionEmojiPickerOverlay(
   onEmojiSelected: (String) -> Unit,
   onDismiss: () -> Unit
 ) {
-  if (appPlatform.isAndroid && visible) {
-    BackHandler(onBack = onDismiss)
-  }
-
   AnimatedVisibility(
     visible = visible,
     enter = fadeIn(tween(180)) + slideInVertically(
@@ -429,12 +426,10 @@ fun StoryReactionEmojiPickerOverlay(
     modifier = Modifier.fillMaxSize()
   ) {
     val primary = MaterialTheme.colors.primary
-    val onSurface = MaterialTheme.colors.onSurface
-    val isLight = MaterialTheme.colors.isLight
     val ultraMode = LiquidCapsuleConfig.ultraModeState.value
 
     var searchQuery by remember { mutableStateOf("") }
-    var selectedCategory by remember { mutableStateOf<StoryEmojiCategory?>(null) } // null = All
+    var selectedCategory by remember { mutableStateOf<StoryEmojiCategory?>(null) }
     val recentEmojis by StoryEmojiCatalog.recent.collectAsState()
 
     val displayedEmojis = remember(searchQuery, selectedCategory, recentEmojis) {
@@ -444,24 +439,20 @@ fun StoryReactionEmojiPickerOverlay(
       } else {
         when (selectedCategory) {
           null -> (recentEmojis + StoryEmojiCatalog.all.map { it.emoji }).distinct()
-          StoryEmojiCategory.RECENT -> recentEmojis
-          else -> StoryEmojiCatalog.all.filter { it.category == selectedCategory }.map { it.emoji }
+          StoryEmojiCategory.RECENT -> recentEmojis.distinct()
+          else -> StoryEmojiCatalog.all.filter { it.category == selectedCategory }.map { it.emoji }.distinct()
         }
       }
     }
 
     val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-    val sheetTint = if (isLight) {
-      lerp(Color(0xFFF3FAFF), primary, 0.08f).copy(alpha = if (ultraMode) 0.72f else 0.88f)
-    } else {
-      lerp(Color(0xFF0A131C), primary, 0.14f).copy(alpha = if (ultraMode) 0.72f else 0.88f)
-    }
-    val glassBlur = if (ultraMode) 4.2.dp else 6.8.dp
+    val sheetTint = lerp(Color(0xFF0A141C), primary, 0.14f).copy(alpha = if (ultraMode) 0.72f else 0.86f)
+    val glassBlur = if (ultraMode) 4.2.dp else 7.0.dp
 
     Box(
       modifier = Modifier
         .fillMaxSize()
-        .background(Color.Black.copy(alpha = 0.44f))
+        .background(Color.Black.copy(alpha = 0.45f))
         .clickable(
           interactionSource = remember { MutableInteractionSource() },
           indication = null,
@@ -483,11 +474,12 @@ fun StoryReactionEmojiPickerOverlay(
         LiquidGlassSurface(
           modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 320.dp, max = 460.dp),
+            .heightIn(min = 330.dp, max = 460.dp),
           shape = sheetShape,
           cornerRadius = 28.dp,
           blurRadius = glassBlur,
-          tintColor = sheetTint
+          tintColor = sheetTint,
+          contentColor = Color.White
         ) {
           Column(
             modifier = Modifier
@@ -496,17 +488,16 @@ fun StoryReactionEmojiPickerOverlay(
               .padding(top = 10.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
-            // Индикатор шторки
             Box(
               modifier = Modifier
                 .align(Alignment.CenterHorizontally)
                 .width(38.dp)
                 .height(4.dp)
                 .clip(CircleShape)
-                .background(onSurface.copy(alpha = 0.24f))
+                .background(Color.White.copy(alpha = 0.28f))
             )
 
-            // Поле поиска эмодзи (RU + EN)
+            // Поиск эмодзи (RU + EN)
             Row(
               modifier = Modifier
                 .fillMaxWidth()
@@ -519,8 +510,8 @@ fun StoryReactionEmojiPickerOverlay(
                   .weight(1f)
                   .height(42.dp)
                   .clip(CircleShape)
-                  .background(onSurface.copy(alpha = if (isLight) 0.08f else 0.11f))
-                  .border(0.75.dp, onSurface.copy(alpha = 0.14f), CircleShape)
+                  .background(Color.White.copy(alpha = 0.11f))
+                  .border(0.75.dp, Color.White.copy(alpha = 0.18f), CircleShape)
                   .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -528,14 +519,14 @@ fun StoryReactionEmojiPickerOverlay(
                 Icon(
                   imageVector = Icons.Default.Search,
                   contentDescription = "Search emoji",
-                  tint = onSurface.copy(alpha = 0.58f),
+                  tint = Color.White.copy(alpha = 0.65f),
                   modifier = Modifier.size(19.dp)
                 )
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                   if (searchQuery.isEmpty()) {
                     Text(
                       text = "Search emoji (fire, огонь, love...)",
-                      color = onSurface.copy(alpha = 0.45f),
+                      color = Color.White.copy(alpha = 0.48f),
                       fontSize = 13.5.sp,
                       maxLines = 1
                     )
@@ -545,7 +536,7 @@ fun StoryReactionEmojiPickerOverlay(
                     onValueChange = { searchQuery = it },
                     singleLine = true,
                     textStyle = TextStyle(
-                      color = onSurface,
+                      color = Color.White,
                       fontSize = 14.sp
                     ),
                     cursorBrush = SolidColor(primary),
@@ -564,7 +555,7 @@ fun StoryReactionEmojiPickerOverlay(
                     Icon(
                       imageVector = Icons.Default.Close,
                       contentDescription = "Clear search",
-                      tint = onSurface.copy(alpha = 0.60f),
+                      tint = Color.White.copy(alpha = 0.70f),
                       modifier = Modifier.size(16.dp)
                     )
                   }
@@ -579,18 +570,18 @@ fun StoryReactionEmojiPickerOverlay(
                 modifier = Modifier
                   .size(38.dp)
                   .clip(CircleShape)
-                  .background(onSurface.copy(alpha = 0.08f))
+                  .background(Color.White.copy(alpha = 0.11f))
               ) {
                 Icon(
                   imageVector = Icons.Default.Close,
                   contentDescription = "Close",
-                  tint = onSurface.copy(alpha = 0.78f),
+                  tint = Color.White.copy(alpha = 0.85f),
                   modifier = Modifier.size(19.dp)
                 )
               }
             }
 
-            // Категории эмодзи (скрываются при активном поиске)
+            // Категории эмодзи
             if (searchQuery.isBlank()) {
               LazyRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -604,8 +595,8 @@ fun StoryReactionEmojiPickerOverlay(
                     modifier = Modifier
                       .expressivePress(inter, targetScale = 0.92f)
                       .clip(CircleShape)
-                      .background(if (isSel) primary.copy(alpha = 0.88f) else onSurface.copy(alpha = 0.08f))
-                      .clickable(interactionSource = inter, indication = null) {
+                      .background(if (isSel) primary.copy(alpha = 0.90f) else Color.White.copy(alpha = 0.10f))
+                      .clickable(interactionSource = inter, indication = LocalIndication.current) {
                         RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
                         selectedCategory = null
                       }
@@ -614,7 +605,7 @@ fun StoryReactionEmojiPickerOverlay(
                   ) {
                     Text(
                       text = "All",
-                      color = if (isSel) MaterialTheme.colors.onPrimary else onSurface.copy(alpha = 0.82f),
+                      color = if (isSel) MaterialTheme.colors.onPrimary else Color.White.copy(alpha = 0.86f),
                       fontSize = 12.sp,
                       fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
                     )
@@ -628,8 +619,8 @@ fun StoryReactionEmojiPickerOverlay(
                     modifier = Modifier
                       .expressivePress(inter, targetScale = 0.92f)
                       .clip(CircleShape)
-                      .background(if (isSel) primary.copy(alpha = 0.88f) else onSurface.copy(alpha = 0.08f))
-                      .clickable(interactionSource = inter, indication = null) {
+                      .background(if (isSel) primary.copy(alpha = 0.90f) else Color.White.copy(alpha = 0.10f))
+                      .clickable(interactionSource = inter, indication = LocalIndication.current) {
                         RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
                         selectedCategory = cat
                       }
@@ -662,7 +653,7 @@ fun StoryReactionEmojiPickerOverlay(
               ) {
                 Text(
                   text = "No emojis found for \"$searchQuery\"",
-                  color = onSurface.copy(alpha = 0.56f),
+                  color = Color.White.copy(alpha = 0.62f),
                   fontSize = 13.5.sp,
                   textAlign = TextAlign.Center
                 )
@@ -686,18 +677,16 @@ fun StoryReactionEmojiPickerOverlay(
                       .expressivePress(emojiInter, targetScale = 0.84f)
                       .clip(CircleShape)
                       .background(
-                        if (isSelected) primary.copy(alpha = if (isLight) 0.22f else 0.34f)
-                        else Color.Transparent
+                        if (isSelected) primary.copy(alpha = 0.36f) else Color.Transparent
                       )
                       .then(
                         if (isSelected) {
-                          Modifier.border(1.2.dp, primary.copy(alpha = 0.78f), CircleShape)
+                          Modifier.border(1.2.dp, primary.copy(alpha = 0.85f), CircleShape)
                         } else {
                           Modifier
                         }
                       )
-                      .clickable(interactionSource = emojiInter, indication = null) {
-                        RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                      .clickable(interactionSource = emojiInter, indication = LocalIndication.current) {
                         StoryEmojiCatalog.recordRecent(emoji)
                         onEmojiSelected(emoji)
                         onDismiss()
