@@ -66,6 +66,9 @@ import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.roundToInt
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.ui.draw.drawBehind
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 val LocalStoryVideoPlayer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
 val LocalStoryImageViewer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
@@ -448,8 +451,13 @@ private fun TemporaryStoryTile(
   }
 }
 
+private class OverlayBoundsHolder {
+  var origin: Offset = Offset.Zero
+  var size: IntSize = IntSize.Zero
+}
+
 // =====================================================================
-// 3. ОКНО СОЗДАНИЯ TEMPORARY CONTENT — LIQUID GLASS + ВЫПЛЫВАЮЩИЕ МЕНЮ
+// 3. ОКНО СОЗДАНИЯ TEMPORARY CONTENT — ОПТИМИЗИРОВАННЫЙ LIQUID CAPSULE / ULTRA
 // =====================================================================
 @Composable
 private fun AddTemporaryContentOverlay(
@@ -463,59 +471,80 @@ private fun AddTemporaryContentOverlay(
   var selectedPrivateContactIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
   var allowReactions by remember { mutableStateOf(true) }
   var selectedFilePath by remember { mutableStateOf<String?>(null) }
-  var caption by remember { mutableStateOf("") }
 
-  // Настройки отправки видео: Resolution (HD/FHD/QHD) и Color (HDR/SDR)
+  // Изолированные состояния: ввод текста и прогресс загрузки не пересобирают весь диалог и LiquidGlassSurface
+  val captionState = remember { mutableStateOf("") }
+  val uploadProgressState = remember { mutableIntStateOf(0) }
+  val uploadStatusState = remember { mutableStateOf("") }
+
   var selectedResolution by remember { mutableStateOf(TemporaryVideoResolution.FHD_1080) }
   var selectedColorMode by remember { mutableStateOf(TemporaryVideoColorMode.HDR) }
   var videoSpecs by remember { mutableStateOf<VideoSourceSpecs?>(null) }
 
-  // Выплывающие окна выбора
   var showResolutionPopup by remember { mutableStateOf(false) }
   var showColorModePopup by remember { mutableStateOf(false) }
   var showPrivateContactsPopup by remember { mutableStateOf(false) }
 
   var isUploading by remember { mutableStateOf(false) }
-  var uploadProgress by remember { mutableStateOf(0) }
-  var uploadStatus by remember { mutableStateOf("") }
   var isClosing by remember { mutableStateOf(false) }
   val coroutineScope = rememberCoroutineScope()
 
-  // Список активных контактов для Private Share
-  val availableContacts = remember(chatModel.chats.value) {
-    chatModel.chats.value
-      .mapNotNull { (it.chatInfo as? ChatInfo.Direct)?.contact }
-      .filter { it.active && it.ready && it.sndReady && !it.chatDeleted }
-      .distinctBy { it.contactId }
-      .sortedBy { it.displayName.lowercase() }
-  }
+  // Асинхронная загрузка миниатюры и размера файла на Dispatchers.IO (0 фризов на UI-потоке)
+  var previewBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+  var selectedFileKb by remember { mutableStateOf<Long?>(null) }
 
   LaunchedEffect(selectedFilePath, selectedMediaType) {
     val path = selectedFilePath
-    videoSpecs = if (selectedMediaType == TemporaryMediaType.VIDEO && path != null) {
-      inspectVideoSpecs(File(path))
+    if (path == null) {
+      previewBitmap = null
+      selectedFileKb = null
+      videoSpecs = null
     } else {
-      null
+      val (thumb, kb, specs) = withContext(Dispatchers.IO) {
+        val file = File(path)
+        val sizeKb = try { file.length() / 1024L } catch (_: Exception) { 0L }
+        val bmp = loadStoryThumbnailSafe(path)
+        val vSpecs = if (selectedMediaType == TemporaryMediaType.VIDEO) inspectVideoSpecs(file) else null
+        Triple(bmp, sizeKb, vSpecs)
+      }
+      previewBitmap = thumb
+      selectedFileKb = kb
+      videoSpecs = specs
     }
   }
 
   val backdropState = LocalChatBackdrop.current
   val hasLiveBackdrop = backdropState != null
+  val ultraMode = LiquidCapsuleConfig.ultraModeState.value
 
   val primary = MaterialTheme.colors.primary
   val isLight = MaterialTheme.colors.isLight
-  val dialogShape = RoundedCornerShape(32.dp)
 
-  val dialogTint = if (isLight) {
-    lerp(Color(0xFFF3FAFF), primary, 0.11f).copy(alpha = if (hasLiveBackdrop) 0.28f else 0.94f)
-  } else {
-    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.34f else 0.95f)
+  val dialogShape = remember { RoundedCornerShape(32.dp) }
+  val pickerShape = remember { RoundedCornerShape(22.dp) }
+  val toggleTrackShape = remember { RoundedCornerShape(20.dp) }
+  val toggleChipShape = remember { RoundedCornerShape(16.dp) }
+  val headerIconShape = remember { RoundedCornerShape(14.dp) }
+  val durationsRows = remember { TemporaryDuration.values().toList().chunked(3) }
+  val reactionOptions = remember { listOf(true to "Allows Reactions", false to "Restrict Reactions") }
+
+  val dialogBlur = if (ultraMode) 9.dp else 9.5.dp
+  val popupBlur = if (ultraMode) 8.dp else 9.dp
+
+  val dialogTint = remember(isLight, primary, hasLiveBackdrop) {
+    if (isLight) {
+      lerp(Color(0xFFF3FAFF), primary, 0.11f).copy(alpha = if (hasLiveBackdrop) 0.28f else 0.94f)
+    } else {
+      lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.34f else 0.95f)
+    }
   }
 
-  val popupTint = if (isLight) {
-    lerp(Color(0xFFF5FAFF), primary, 0.08f).copy(alpha = if (hasLiveBackdrop) 0.72f else 0.96f)
-  } else {
-    lerp(Color(0xFF0C1620), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.76f else 0.96f)
+  val popupTint = remember(isLight, primary, hasLiveBackdrop) {
+    if (isLight) {
+      lerp(Color(0xFFF5FAFF), primary, 0.08f).copy(alpha = if (hasLiveBackdrop) 0.72f else 0.96f)
+    } else {
+      lerp(Color(0xFF0C1620), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.76f else 0.96f)
+    }
   }
 
   val cardSheenBrush = remember(isLight, primary) {
@@ -536,10 +565,12 @@ private fun AddTemporaryContentOverlay(
     )
   }
 
-  val glassTrackBg = if (isLight) {
-    lerp(Color.White, primary, 0.08f).copy(alpha = 0.34f)
-  } else {
-    lerp(Color(0xFF0E1821), primary, 0.14f).copy(alpha = 0.38f)
+  val glassTrackBg = remember(isLight, primary) {
+    if (isLight) {
+      lerp(Color.White, primary, 0.08f).copy(alpha = 0.34f)
+    } else {
+      lerp(Color(0xFF0E1821), primary, 0.14f).copy(alpha = 0.38f)
+    }
   }
 
   val pillBorderBrush = remember(isLight, primary) {
@@ -560,16 +591,12 @@ private fun AddTemporaryContentOverlay(
     )
   }
 
-  val previewBitmap = remember(selectedFilePath) {
-    selectedFilePath?.let { loadStoryThumbnailSafe(it) }
-  }
-
-  var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
-  var overlaySize by remember { mutableStateOf(IntSize.Zero) }
+  val boundsHolder = remember { OverlayBoundsHolder() }
+  var hasMeasuredOverlay by remember { mutableStateOf(false) }
   val revealAnim = remember { Animatable(0f) }
 
-  LaunchedEffect(overlaySize.width > 0) {
-    if (overlaySize.width > 0 && revealAnim.value == 0f && !isClosing) {
+  LaunchedEffect(hasMeasuredOverlay) {
+    if (hasMeasuredOverlay && revealAnim.value == 0f && !isClosing) {
       backdropState?.pushMotionDelta(-220f)
       revealAnim.animateTo(
         targetValue = 1f,
@@ -617,17 +644,24 @@ private fun AddTemporaryContentOverlay(
     }
   }
 
-  val progress = revealAnim.value
-  val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.22f else 0.42f) * progress)
+  val scrimMaxAlpha = if (isLight) 0.22f else 0.42f
 
+  // Скрим и трансформация читают revealAnim.value строго в фазе отрисовки (0 рекомпозиций при анимации!)
   Box(
     modifier = Modifier
       .fillMaxSize()
-      .background(scrimColor)
+      .drawBehind {
+        val p = revealAnim.value
+        if (p > 0.001f) {
+          drawRect(Color.Black.copy(alpha = scrimMaxAlpha * p))
+        }
+      }
       .onGloballyPositioned { coords ->
-        val pos = coords.positionInWindow()
-        if (overlayOrigin != pos) overlayOrigin = pos
-        if (overlaySize != coords.size) overlaySize = coords.size
+        boundsHolder.origin = coords.positionInWindow()
+        boundsHolder.size = coords.size
+        if (!hasMeasuredOverlay && coords.size.width > 0) {
+          hasMeasuredOverlay = true
+        }
       }
       .clickable(
         interactionSource = remember { MutableInteractionSource() },
@@ -639,38 +673,33 @@ private fun AddTemporaryContentOverlay(
       .navigationBarsPadding(),
     contentAlignment = Alignment.Center
   ) {
-    val targetCenter = Offset(
-      overlayOrigin.x + overlaySize.width * 0.5f,
-      overlayOrigin.y + overlaySize.height * 0.5f
-    )
-    val deltaX = if (anchorInWindow != null && overlaySize.width > 0) {
-      anchorInWindow.x - targetCenter.x
-    } else {
-      0f
-    }
-    val deltaY = if (anchorInWindow != null && overlaySize.height > 0) {
-      anchorInWindow.y - targetCenter.y
-    } else {
-      72f
-    }
-
-    val currentScale = (0.14f + 0.86f * progress).coerceAtLeast(0.05f)
-    val currentAlpha = (progress * 2.5f).coerceIn(0f, 1f)
-
     Box(
       modifier = Modifier
         .fillMaxWidth()
         .padding(horizontal = 18.dp, vertical = 14.dp)
-        .offset {
-          IntOffset(
-            (deltaX * (1f - progress)).roundToInt(),
-            (deltaY * (1f - progress)).roundToInt()
-          )
-        }
         .graphicsLayer {
-          scaleX = currentScale
-          scaleY = currentScale
-          alpha = currentAlpha
+          val p = revealAnim.value
+          val oSize = boundsHolder.size
+          val oOrigin = boundsHolder.origin
+          val targetCenterX = oOrigin.x + oSize.width * 0.5f
+          val targetCenterY = oOrigin.y + oSize.height * 0.5f
+          val dX = if (anchorInWindow != null && oSize.width > 0) {
+            anchorInWindow.x - targetCenterX
+          } else {
+            0f
+          }
+          val dY = if (anchorInWindow != null && oSize.height > 0) {
+            anchorInWindow.y - targetCenterY
+          } else {
+            72f
+          }
+          val invP = 1f - p
+          translationX = dX * invP
+          translationY = dY * invP
+          val s = (0.14f + 0.86f * p).coerceAtLeast(0.05f)
+          scaleX = s
+          scaleY = s
+          alpha = (p * 2.5f).coerceIn(0f, 1f)
         }
         .shadow(elevation = 18.dp, shape = dialogShape, clip = false)
         .clickable(
@@ -680,12 +709,10 @@ private fun AddTemporaryContentOverlay(
         )
     ) {
       LiquidGlassSurface(
-        modifier = Modifier
-          .fillMaxWidth()
-          .expressiveContainerSize(),
+        modifier = Modifier.fillMaxWidth(),
         shape = dialogShape,
         cornerRadius = 32.dp,
-        blurRadius = 11.dp,
+        blurRadius = dialogBlur,
         tintColor = dialogTint,
         useBackdrop = hasLiveBackdrop
       ) {
@@ -710,9 +737,9 @@ private fun AddTemporaryContentOverlay(
               Box(
                 modifier = Modifier
                   .size(40.dp)
-                  .clip(RoundedCornerShape(14.dp))
+                  .clip(headerIconShape)
                   .background(primary.copy(alpha = if (isLight) 0.16f else 0.24f))
-                  .border(0.8.dp, pillBorderBrush, RoundedCornerShape(14.dp)),
+                  .border(0.8.dp, pillBorderBrush, headerIconShape),
                 contentAlignment = Alignment.Center
               ) {
                 Icon(
@@ -771,9 +798,9 @@ private fun AddTemporaryContentOverlay(
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .clip(RoundedCornerShape(20.dp))
+              .clip(toggleTrackShape)
               .background(glassTrackBg)
-              .border(0.8.dp, pillBorderBrush, RoundedCornerShape(20.dp))
+              .border(0.8.dp, pillBorderBrush, toggleTrackShape)
               .padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
@@ -784,17 +811,16 @@ private fun AddTemporaryContentOverlay(
                 targetValue = if (isSelected) primary.copy(alpha = 0.88f) else Color.Transparent,
                 animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f)
               )
-              val chipShape = RoundedCornerShape(16.dp)
 
               Box(
                 modifier = Modifier
                   .weight(1f)
                   .expressivePress(interactionSource, targetScale = 0.94f)
-                  .clip(chipShape)
+                  .clip(toggleChipShape)
                   .background(chipBg)
                   .then(
                     if (isSelected) {
-                      Modifier.border(0.75.dp, Color.White.copy(alpha = 0.48f), chipShape)
+                      Modifier.border(0.75.dp, Color.White.copy(alpha = 0.48f), toggleChipShape)
                     } else {
                       Modifier
                     }
@@ -804,11 +830,13 @@ private fun AddTemporaryContentOverlay(
                     indication = LocalIndication.current,
                     enabled = !isUploading
                   ) {
-                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                    backdropState?.pushMotionDelta(65f)
-                    selectedMediaType = type
-                    selectedFilePath = null
-                    videoSpecs = null
+                    if (selectedMediaType != type) {
+                      RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                      backdropState?.pushMotionDelta(65f)
+                      selectedMediaType = type
+                      selectedFilePath = null
+                      videoSpecs = null
+                    }
                   }
               ) {
                 Row(
@@ -842,7 +870,6 @@ private fun AddTemporaryContentOverlay(
 
           // Карточка выбора медиа
           val pickerInteraction = remember { MutableInteractionSource() }
-          val pickerShape = RoundedCornerShape(22.dp)
           Box(
             modifier = Modifier
               .fillMaxWidth()
@@ -872,9 +899,10 @@ private fun AddTemporaryContentOverlay(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.Center
             ) {
-              if (previewBitmap != null) {
+              val bmp = previewBitmap
+              if (bmp != null) {
                 Image(
-                  bitmap = previewBitmap,
+                  bitmap = bmp,
                   contentDescription = null,
                   contentScale = ContentScale.Crop,
                   modifier = Modifier
@@ -900,8 +928,8 @@ private fun AddTemporaryContentOverlay(
               }
               Text(
                 text = if (selectedFilePath != null) {
-                  val kb = try { File(selectedFilePath!!).length() / 1024 } catch (_: Exception) { 0 }
-                  "Media selected ($kb KB)"
+                  val kb = selectedFileKb
+                  if (kb != null) "Media selected ($kb KB)" else "Media selected"
                 } else {
                   "Tap to choose ${if (selectedMediaType == TemporaryMediaType.PHOTO) "Photo" else "Video"}"
                 },
@@ -915,8 +943,8 @@ private fun AddTemporaryContentOverlay(
           // НАСТРОЙКИ ВИДЕО: выплывающие меню Resolution (HD/FHD/QHD) и Color (SDR/HDR)
           AnimatedVisibility(
             visible = selectedMediaType == TemporaryMediaType.VIDEO,
-            enter = fadeIn(tween(180)) + expandVertically(),
-            exit = fadeOut(tween(140)) + shrinkVertically()
+            enter = fadeIn(tween(180)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(140)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing))
           ) {
             Column(modifier = Modifier.fillMaxWidth()) {
               Spacer(Modifier.height(14.dp))
@@ -1017,71 +1045,19 @@ private fun AddTemporaryContentOverlay(
 
           AnimatedVisibility(
             visible = selectedAudience == TemporaryAudience.PRIVATE_SHARE,
-            enter = fadeIn(tween(160)) + expandVertically(),
-            exit = fadeOut(tween(130)) + shrinkVertically()
+            enter = fadeIn(tween(160)) + expandVertically(tween(200)),
+            exit = fadeOut(tween(130)) + shrinkVertically(tween(160))
           ) {
-            val selectedNames = remember(availableContacts, selectedPrivateContactIds) {
-              availableContacts
-                .filter { it.contactId in selectedPrivateContactIds }
-                .map { it.displayName }
-            }
-            val editRecipientsInteraction = remember { MutableInteractionSource() }
-            val recipientsShape = RoundedCornerShape(16.dp)
-
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp)
-                .expressivePress(editRecipientsInteraction, targetScale = 0.97f)
-                .clip(recipientsShape)
-                .background(
-                  if (selectedNames.isNotEmpty()) primary.copy(alpha = if (isLight) 0.14f else 0.22f)
-                  else glassTrackBg
-                )
-                .border(0.8.dp, pillBorderBrush, recipientsShape)
-                .clickable(
-                  interactionSource = editRecipientsInteraction,
-                  indication = LocalIndication.current,
-                  enabled = !isUploading
-                ) {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  showPrivateContactsPopup = true
-                }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-              Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                Icon(
-                  painter = rememberVectorPainter(Icons.Default.Lock),
-                  contentDescription = null,
-                  tint = primary,
-                  modifier = Modifier.size(16.dp)
-                )
-                Text(
-                  text = when {
-                    selectedNames.isEmpty() -> "Tap to choose contacts..."
-                    selectedNames.size <= 2 -> "Selected: ${selectedNames.joinToString(", ")}"
-                    else -> "Selected: ${selectedNames.take(2).joinToString(", ")} +${selectedNames.size - 2}"
-                  },
-                  fontSize = 12.5.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = if (selectedNames.isEmpty()) MaterialTheme.colors.onSurface.copy(alpha = 0.70f) else primary,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
+            PrivateShareRecipientsSummaryBar(
+              selectedContactIds = selectedPrivateContactIds,
+              enabled = !isUploading,
+              glassTrackBg = glassTrackBg,
+              pillBorderBrush = pillBorderBrush,
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                showPrivateContactsPopup = true
               }
-              Text(
-                text = if (selectedNames.isEmpty()) "Choose" else "Edit (${selectedNames.size})",
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-                color = primary
-              )
-            }
+            )
           }
 
           Spacer(Modifier.height(14.dp))
@@ -1099,7 +1075,7 @@ private fun AddTemporaryContentOverlay(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
-            listOf(true to "Allows Reactions", false to "Restrict Reactions").forEach { (allowed, label) ->
+            reactionOptions.forEach { (allowed, label) ->
               LiquidChoiceChip(
                 text = label,
                 selected = allowReactions == allowed,
@@ -1128,9 +1104,8 @@ private fun AddTemporaryContentOverlay(
           )
           Spacer(Modifier.height(8.dp))
 
-          val durations = TemporaryDuration.values().toList()
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            durations.chunked(3).forEach { rowItems ->
+            durationsRows.forEach { rowItems ->
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1159,53 +1134,21 @@ private fun AddTemporaryContentOverlay(
 
           Spacer(Modifier.height(14.dp))
 
-          // Поле подписи
-          val captionShape = RoundedCornerShape(18.dp)
-          TextField(
-            value = caption,
-            onValueChange = { if (it.length <= 140) caption = it },
-            placeholder = { Text("Add a caption (optional)...", fontSize = 13.5.sp) },
-            singleLine = true,
+          // Изолированное поле подписи (ввод символов не пересобирает LiquidGlassSurface и чипы)
+          TemporaryCaptionInputField(
+            captionState = captionState,
             enabled = !isUploading,
-            colors = TextFieldDefaults.textFieldColors(
-              textColor = MaterialTheme.colors.onSurface,
-              placeholderColor = MaterialTheme.colors.onSurface.copy(alpha = 0.60f),
-              backgroundColor = glassTrackBg,
-              focusedIndicatorColor = Color.Transparent,
-              unfocusedIndicatorColor = Color.Transparent,
-              disabledIndicatorColor = Color.Transparent,
-              cursorColor = primary
-            ),
-            modifier = Modifier
-              .fillMaxWidth()
-              .clip(captionShape)
-              .border(0.85.dp, pillBorderBrush, captionShape)
+            glassTrackBg = glassTrackBg,
+            pillBorderBrush = pillBorderBrush
           )
 
           Spacer(Modifier.height(18.dp))
 
           if (isUploading) {
-            Column(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-              ExpressiveWavyRecordingBar(
-                isActive = true,
-                progress = (uploadProgress.toFloat() / 100f).coerceIn(0.06f, 1f),
-                color = primary,
-                trackColor = primary.copy(alpha = 0.24f),
-                wavelength = 22.dp,
-                amplitude = 3.5.dp,
-                strokeWidth = 3.4.dp
-              )
-              Spacer(Modifier.height(10.dp))
-              Text(
-                text = "$uploadStatus ($uploadProgress%)",
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Bold,
-                color = primary
-              )
-            }
+            TemporaryUploadProgressBlock(
+              progressState = uploadProgressState,
+              statusState = uploadStatusState
+            )
           } else {
             val cancelInteraction = remember { MutableInteractionSource() }
             val publishInteraction = remember { MutableInteractionSource() }
@@ -1265,7 +1208,7 @@ private fun AddTemporaryContentOverlay(
                       sourcePath = rawPath,
                       mediaType = selectedMediaType,
                       duration = selectedDuration,
-                      caption = caption.trim(),
+                      caption = captionState.value.trim(),
                       audience = selectedAudience,
                       allowReactions = allowReactions,
                       targetContactIds = selectedPrivateContactIds
@@ -1284,8 +1227,8 @@ private fun AddTemporaryContentOverlay(
                         item = newItem,
                         videoOptions = exportOpts
                       ) { pct, status ->
-                        uploadProgress = pct
-                        uploadStatus = status
+                        uploadProgressState.intValue = pct
+                        uploadStatusState.value = status
                       }
 
                       if (success) {
@@ -1299,7 +1242,7 @@ private fun AddTemporaryContentOverlay(
                       } else {
                         TemporaryContentManager.removeContent(newItem.id)
                         RichHaptics.perform(HapticPattern.ERROR)
-                        uploadStatus = "Failed to upload"
+                        uploadStatusState.value = "Failed to upload"
                         delay(1500L)
                         isUploading = false
                       }
@@ -1329,6 +1272,7 @@ private fun AddTemporaryContentOverlay(
       title = "Video Resolution",
       subtitle = "Downscales only if source video is higher",
       popupTint = popupTint,
+      blurRadius = popupBlur,
       borderBrush = pillBorderBrush,
       hasLiveBackdrop = hasLiveBackdrop,
       onDismiss = { showResolutionPopup = false }
@@ -1367,6 +1311,7 @@ private fun AddTemporaryContentOverlay(
         if (it.isHdr) "Detected HDR metadata in video" else "Source video is standard SDR"
       } ?: "Applies regardless of resolution",
       popupTint = popupTint,
+      blurRadius = popupBlur,
       borderBrush = pillBorderBrush,
       hasLiveBackdrop = hasLiveBackdrop,
       onDismiss = { showColorModePopup = false }
@@ -1411,152 +1356,325 @@ private fun AddTemporaryContentOverlay(
         "${selectedPrivateContactIds.size} contact(s) selected"
       },
       popupTint = popupTint,
+      blurRadius = popupBlur,
       borderBrush = pillBorderBrush,
       hasLiveBackdrop = hasLiveBackdrop,
       onDismiss = { showPrivateContactsPopup = false }
     ) {
-      Column(modifier = Modifier.fillMaxWidth()) {
-        if (availableContacts.isEmpty()) {
-          Box(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(vertical = 22.dp),
-            contentAlignment = Alignment.Center
-          ) {
-            Text(
-              text = "No active contacts available",
-              fontSize = 13.5.sp,
-              color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
-            )
+      PrivateShareContactsPickerContent(
+        selectedContactIds = selectedPrivateContactIds,
+        glassTrackBg = glassTrackBg,
+        pillBorderBrush = pillBorderBrush,
+        onToggleContact = { contactId ->
+          selectedPrivateContactIds = if (contactId in selectedPrivateContactIds) {
+            selectedPrivateContactIds - contactId
+          } else {
+            selectedPrivateContactIds + contactId
           }
-        } else {
-          LazyColumn(
+        },
+        onDone = { showPrivateContactsPopup = false }
+      )
+    }
+  }
+}
+
+@Composable
+private fun TemporaryCaptionInputField(
+  captionState: MutableState<String>,
+  enabled: Boolean,
+  glassTrackBg: Color,
+  pillBorderBrush: Brush
+) {
+  val primary = MaterialTheme.colors.primary
+  val captionShape = remember { RoundedCornerShape(18.dp) }
+  TextField(
+    value = captionState.value,
+    onValueChange = { if (it.length <= 140) captionState.value = it },
+    placeholder = { Text("Add a caption (optional)...", fontSize = 13.5.sp) },
+    singleLine = true,
+    enabled = enabled,
+    colors = TextFieldDefaults.textFieldColors(
+      textColor = MaterialTheme.colors.onSurface,
+      placeholderColor = MaterialTheme.colors.onSurface.copy(alpha = 0.60f),
+      backgroundColor = glassTrackBg,
+      focusedIndicatorColor = Color.Transparent,
+      unfocusedIndicatorColor = Color.Transparent,
+      disabledIndicatorColor = Color.Transparent,
+      cursorColor = primary
+    ),
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(captionShape)
+      .border(0.85.dp, pillBorderBrush, captionShape)
+  )
+}
+
+@Composable
+private fun TemporaryUploadProgressBlock(
+  progressState: State<Int>,
+  statusState: State<String>
+) {
+  val primary = MaterialTheme.colors.primary
+  val uploadProgress = progressState.value
+  val uploadStatus = statusState.value
+  Column(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalAlignment = Alignment.CenterHorizontally
+  ) {
+    ExpressiveWavyRecordingBar(
+      isActive = true,
+      progress = (uploadProgress.toFloat() / 100f).coerceIn(0.06f, 1f),
+      color = primary,
+      trackColor = primary.copy(alpha = 0.24f),
+      wavelength = 22.dp,
+      amplitude = 3.5.dp,
+      strokeWidth = 3.4.dp
+    )
+    Spacer(Modifier.height(10.dp))
+    Text(
+      text = "$uploadStatus ($uploadProgress%)",
+      fontSize = 13.5.sp,
+      fontWeight = FontWeight.Bold,
+      color = primary
+    )
+  }
+}
+
+@Composable
+private fun PrivateShareRecipientsSummaryBar(
+  selectedContactIds: Set<Long>,
+  enabled: Boolean,
+  glassTrackBg: Color,
+  pillBorderBrush: Brush,
+  onClick: () -> Unit
+) {
+  val primary = MaterialTheme.colors.primary
+  val isLight = MaterialTheme.colors.isLight
+  val chats = chatModel.chats.value
+  val selectedNames = remember(chats, selectedContactIds) {
+    if (selectedContactIds.isEmpty()) emptyList()
+    else chats
+      .mapNotNull { (it.chatInfo as? ChatInfo.Direct)?.contact }
+      .filter { it.contactId in selectedContactIds }
+      .distinctBy { it.contactId }
+      .map { it.displayName }
+      .sortedBy { it.lowercase() }
+  }
+  val editRecipientsInteraction = remember { MutableInteractionSource() }
+  val recipientsShape = remember { RoundedCornerShape(16.dp) }
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(top = 8.dp)
+      .expressivePress(editRecipientsInteraction, targetScale = 0.97f)
+      .clip(recipientsShape)
+      .background(
+        if (selectedNames.isNotEmpty()) primary.copy(alpha = if (isLight) 0.14f else 0.22f)
+        else glassTrackBg
+      )
+      .border(0.8.dp, pillBorderBrush, recipientsShape)
+      .clickable(
+        interactionSource = editRecipientsInteraction,
+        indication = LocalIndication.current,
+        enabled = enabled,
+        onClick = onClick
+      )
+      .padding(horizontal = 12.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween
+  ) {
+    Row(
+      modifier = Modifier.weight(1f),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      Icon(
+        painter = rememberVectorPainter(Icons.Default.Lock),
+        contentDescription = null,
+        tint = primary,
+        modifier = Modifier.size(16.dp)
+      )
+      Text(
+        text = when {
+          selectedNames.isEmpty() -> "Tap to choose contacts..."
+          selectedNames.size <= 2 -> "Selected: ${selectedNames.joinToString(", ")}"
+          else -> "Selected: ${selectedNames.take(2).joinToString(", ")} +${selectedNames.size - 2}"
+        },
+        fontSize = 12.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = if (selectedNames.isEmpty()) MaterialTheme.colors.onSurface.copy(alpha = 0.70f) else primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
+    Text(
+      text = if (selectedNames.isEmpty()) "Choose" else "Edit (${selectedNames.size})",
+      fontSize = 11.5.sp,
+      fontWeight = FontWeight.Bold,
+      color = primary
+    )
+  }
+}
+
+@Composable
+private fun PrivateShareContactsPickerContent(
+  selectedContactIds: Set<Long>,
+  glassTrackBg: Color,
+  pillBorderBrush: Brush,
+  onToggleContact: (Long) -> Unit,
+  onDone: () -> Unit
+) {
+  val primary = MaterialTheme.colors.primary
+  val isLight = MaterialTheme.colors.isLight
+  val chats = chatModel.chats.value
+  val availableContacts = remember(chats) {
+    chats
+      .mapNotNull { (it.chatInfo as? ChatInfo.Direct)?.contact }
+      .filter { it.active && it.ready && it.sndReady && !it.chatDeleted }
+      .distinctBy { it.contactId }
+      .sortedBy { it.displayName.lowercase() }
+  }
+  val pickedBorderBrush = remember(primary) {
+    Brush.linearGradient(listOf(primary, Color.White.copy(alpha = 0.5f)))
+  }
+  val rowShape = remember { RoundedCornerShape(18.dp) }
+
+  Column(modifier = Modifier.fillMaxWidth()) {
+    if (availableContacts.isEmpty()) {
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(vertical = 22.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        Text(
+          text = "No active contacts available",
+          fontSize = 13.5.sp,
+          color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
+        )
+      }
+    } else {
+      LazyColumn(
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(max = 280.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        items(availableContacts, key = { it.contactId }) { contact ->
+          val isPicked = contact.contactId in selectedContactIds
+          val rowInteraction = remember { MutableInteractionSource() }
+          val initial = contact.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+
+          Row(
             modifier = Modifier
               .fillMaxWidth()
-              .heightIn(max = 280.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            items(availableContacts, key = { it.contactId }) { contact ->
-              val isPicked = contact.contactId in selectedPrivateContactIds
-              val rowInteraction = remember { MutableInteractionSource() }
-              val rowShape = RoundedCornerShape(18.dp)
-              val initial = contact.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .expressivePress(rowInteraction, targetScale = 0.97f)
-                  .clip(rowShape)
-                  .background(
-                    if (isPicked) primary.copy(alpha = if (isLight) 0.16f else 0.28f)
-                    else glassTrackBg
-                  )
-                  .border(
-                    width = if (isPicked) 1.dp else 0.75.dp,
-                    brush = if (isPicked) Brush.linearGradient(listOf(primary, Color.White.copy(alpha = 0.5f))) else pillBorderBrush,
-                    shape = rowShape
-                  )
-                  .clickable(
-                    interactionSource = rowInteraction,
-                    indication = LocalIndication.current
-                  ) {
-                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                    selectedPrivateContactIds = if (isPicked) {
-                      selectedPrivateContactIds - contact.contactId
-                    } else {
-                      selectedPrivateContactIds + contact.contactId
-                    }
-                  }
-                  .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
+              .expressivePress(rowInteraction, targetScale = 0.97f)
+              .clip(rowShape)
+              .background(
+                if (isPicked) primary.copy(alpha = if (isLight) 0.16f else 0.28f)
+                else glassTrackBg
+              )
+              .border(
+                width = if (isPicked) 1.dp else 0.75.dp,
+                brush = if (isPicked) pickedBorderBrush else pillBorderBrush,
+                shape = rowShape
+              )
+              .clickable(
+                interactionSource = rowInteraction,
+                indication = LocalIndication.current
               ) {
-                Box(
-                  modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(primary.copy(alpha = if (isPicked) 0.85f else 0.18f)),
-                  contentAlignment = Alignment.Center
-                ) {
-                  Text(
-                    text = initial,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isPicked) MaterialTheme.colors.onPrimary else primary
-                  )
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                  Text(
-                    text = contact.displayName,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                  )
-                  if (contact.fullName.isNotBlank() && contact.fullName != contact.displayName) {
-                    Text(
-                      text = contact.fullName,
-                      fontSize = 11.5.sp,
-                      color = MaterialTheme.colors.onSurface.copy(alpha = 0.60f),
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
-                    )
-                  }
-                }
-                Box(
-                  modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(if (isPicked) primary else Color.Transparent)
-                    .border(
-                      width = 1.5.dp,
-                      color = if (isPicked) primary else MaterialTheme.colors.onSurface.copy(alpha = 0.35f),
-                      shape = CircleShape
-                    ),
-                  contentAlignment = Alignment.Center
-                ) {
-                  if (isPicked) {
-                    Icon(
-                      painter = rememberVectorPainter(Icons.Default.Check),
-                      contentDescription = null,
-                      tint = MaterialTheme.colors.onPrimary,
-                      modifier = Modifier.size(15.dp)
-                    )
-                  }
-                }
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                onToggleContact(contact.contactId)
+              }
+              .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Box(
+              modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(primary.copy(alpha = if (isPicked) 0.85f else 0.18f)),
+              contentAlignment = Alignment.Center
+            ) {
+              Text(
+                text = initial,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (isPicked) MaterialTheme.colors.onPrimary else primary
+              )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = contact.displayName,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+              if (contact.fullName.isNotBlank() && contact.fullName != contact.displayName) {
+                Text(
+                  text = contact.fullName,
+                  fontSize = 11.5.sp,
+                  color = MaterialTheme.colors.onSurface.copy(alpha = 0.60f),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+            }
+            Box(
+              modifier = Modifier
+                .size(24.dp)
+                .clip(CircleShape)
+                .background(if (isPicked) primary else Color.Transparent)
+                .border(
+                  width = 1.5.dp,
+                  color = if (isPicked) primary else MaterialTheme.colors.onSurface.copy(alpha = 0.35f),
+                  shape = CircleShape
+                ),
+              contentAlignment = Alignment.Center
+            ) {
+              if (isPicked) {
+                Icon(
+                  painter = rememberVectorPainter(Icons.Default.Check),
+                  contentDescription = null,
+                  tint = MaterialTheme.colors.onPrimary,
+                  modifier = Modifier.size(15.dp)
+                )
               }
             }
           }
         }
-
-        Spacer(Modifier.height(14.dp))
-
-        val doneInteraction = remember { MutableInteractionSource() }
-        Box(
-          modifier = Modifier
-            .fillMaxWidth()
-            .expressivePress(doneInteraction, targetScale = 0.96f)
-            .clip(CircleShape)
-            .background(primary.copy(alpha = 0.92f))
-            .clickable(
-              interactionSource = doneInteraction,
-              indication = LocalIndication.current
-            ) {
-              RichHaptics.perform(HapticPattern.CLICK)
-              showPrivateContactsPopup = false
-            }
-            .padding(vertical = 11.dp),
-          contentAlignment = Alignment.Center
-        ) {
-          Text(
-            text = "Done",
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colors.onPrimary
-          )
-        }
       }
+    }
+
+    Spacer(Modifier.height(14.dp))
+
+    val doneInteraction = remember { MutableInteractionSource() }
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .expressivePress(doneInteraction, targetScale = 0.96f)
+        .clip(CircleShape)
+        .background(primary.copy(alpha = 0.92f))
+        .clickable(
+          interactionSource = doneInteraction,
+          indication = LocalIndication.current
+        ) {
+          RichHaptics.perform(HapticPattern.CLICK)
+          onDone()
+        }
+        .padding(vertical = 11.dp),
+      contentAlignment = Alignment.Center
+    ) {
+      Text(
+        text = "Done",
+        fontSize = 14.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colors.onPrimary
+      )
     }
   }
 }
@@ -1573,7 +1691,7 @@ private fun LiquidDropdownTriggerButton(
 ) {
   val primary = MaterialTheme.colors.primary
   val interaction = remember { MutableInteractionSource() }
-  val shape = RoundedCornerShape(18.dp)
+  val shape = remember { RoundedCornerShape(18.dp) }
 
   Row(
     modifier = modifier
@@ -1623,6 +1741,7 @@ private fun BoxScope.LiquidFloatingSelectionPopup(
   title: String,
   subtitle: String,
   popupTint: Color,
+  blurRadius: androidx.compose.ui.unit.Dp,
   borderBrush: Brush,
   hasLiveBackdrop: Boolean,
   onDismiss: () -> Unit,
@@ -1637,7 +1756,7 @@ private fun BoxScope.LiquidFloatingSelectionPopup(
     exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.90f, animationSpec = tween(140)),
     modifier = Modifier.fillMaxSize()
   ) {
-    val popupShape = RoundedCornerShape(28.dp)
+    val popupShape = remember { RoundedCornerShape(28.dp) }
     Box(
       modifier = Modifier
         .fillMaxSize()
@@ -1664,7 +1783,7 @@ private fun BoxScope.LiquidFloatingSelectionPopup(
           modifier = Modifier.fillMaxWidth(),
           shape = popupShape,
           cornerRadius = 28.dp,
-          blurRadius = 10.dp,
+          blurRadius = blurRadius,
           tintColor = popupTint,
           useBackdrop = hasLiveBackdrop
         ) {
@@ -1725,7 +1844,10 @@ private fun LiquidPopupOptionRow(
   val primary = MaterialTheme.colors.primary
   val isLight = MaterialTheme.colors.isLight
   val interaction = remember { MutableInteractionSource() }
-  val shape = RoundedCornerShape(18.dp)
+  val shape = remember { RoundedCornerShape(18.dp) }
+  val selectedBorderBrush = remember(primary) {
+    Brush.linearGradient(listOf(primary, Color.White.copy(alpha = 0.45f)))
+  }
 
   Row(
     modifier = Modifier
@@ -1738,7 +1860,7 @@ private fun LiquidPopupOptionRow(
       )
       .border(
         width = if (selected) 1.dp else 0.75.dp,
-        brush = if (selected) Brush.linearGradient(listOf(primary, Color.White.copy(alpha = 0.45f))) else borderBrush,
+        brush = if (selected) selectedBorderBrush else borderBrush,
         shape = shape
       )
       .clickable(
@@ -1794,6 +1916,9 @@ private fun LiquidChoiceChip(
 ) {
   val primary = MaterialTheme.colors.primary
   val interactionSource = remember { MutableInteractionSource() }
+  val selectedBorderBrush = remember(primary) {
+    Brush.linearGradient(listOf(Color.White.copy(alpha = 0.52f), primary))
+  }
   val bgColor by animateColorAsState(
     targetValue = if (selected) primary.copy(alpha = 0.88f) else glassBg,
     animationSpec = spring(dampingRatio = 0.85f, stiffness = 450f)
@@ -1810,7 +1935,7 @@ private fun LiquidChoiceChip(
       .background(bgColor)
       .border(
         width = 0.75.dp,
-        brush = if (selected) Brush.linearGradient(listOf(Color.White.copy(alpha = 0.52f), primary)) else borderBrush,
+        brush = if (selected) selectedBorderBrush else borderBrush,
         shape = CircleShape
       )
       .clickable(
@@ -1833,7 +1958,6 @@ private fun LiquidChoiceChip(
     )
   }
 }
-
 // =====================================================================
 // 4. ПОЛНОЭКРАННЫЙ ПРОСМОТРЩИК TEMPORARY CONTENT (LIQUID GLASS + M3 EXPRESSIVE)
 // =====================================================================
@@ -2353,8 +2477,10 @@ fun AllStoriesFeedView(close: () -> Unit) {
     StorySyncManager.syncAllStoriesNow(chatModel)
     while (true) {
       delay(8_000L)
-      StorySyncManager.syncAllStoriesNow(chatModel)
-      nowMillis = System.currentTimeMillis()
+      if (!showAddDialog) {
+        StorySyncManager.syncAllStoriesNow(chatModel)
+        nowMillis = System.currentTimeMillis()
+      }
     }
   }
 
