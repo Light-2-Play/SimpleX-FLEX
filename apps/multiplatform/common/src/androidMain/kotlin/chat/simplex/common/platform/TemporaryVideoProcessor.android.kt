@@ -443,7 +443,7 @@ private suspend fun runMedia3Transform(
               Log.d(
                 TAG,
                 "TempVideo HW export OK: ${exportResult.width}x${exportResult.height} " +
-                  "dec=${exportResult.videoDecoderName} enc=${exportResult.videoEncoderName} " +
+                  "enc=${exportResult.videoEncoderName} " +
                   "color=${exportResult.colorInfo} size=${exportResult.fileSizeBytes / 1024}KB"
               )
               if (cont.isActive) cont.resume(true)
