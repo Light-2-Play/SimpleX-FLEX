@@ -625,10 +625,22 @@ data class ThemeModeOverride (
 fun canvasColorForCurrentTheme(): Color {
   val theme = CurrentColors.value
   val isDark = !theme.colors.isLight
+  val dynamic = FlexDynamicPaletteRegistry.get(isDark)
+  if (dynamic != null) {
+    return if (!isDark) {
+      when (dynamic.styleHint) {
+        DynamicColorStyleHint.NEUTRAL -> dynamic.surfaceContainer
+        DynamicColorStyleHint.SOFT -> lerp(dynamic.surfaceContainer, dynamic.primaryContainer, 0.14f)
+        DynamicColorStyleHint.BRIGHT -> lerp(dynamic.surfaceContainer, dynamic.primaryContainer, 0.22f)
+        DynamicColorStyleHint.BOLD -> lerp(dynamic.surfaceContainer, dynamic.primaryContainer, 0.26f)
+      }
+    } else {
+      dynamic.background
+    }
+  }
   val monet = getMonetPalette?.invoke(isDark)
   if (monet != null) {
     return if (!isDark) {
-      // Мягкий пастельный холст с легким оттенком primary (без серой примеси)
       lerp(monet.background, monet.primary, 0.045f)
     } else {
       lerp(monet.background, monet.primary, 0.03f)
@@ -645,13 +657,29 @@ fun canvasColorForCurrentTheme(): Color {
 fun sectionCardColor(): Color {
   val theme = CurrentColors.value
   val isDark = !theme.colors.isLight
+  val dynamic = FlexDynamicPaletteRegistry.get(isDark)
+  if (dynamic != null) {
+    return if (!isDark) {
+      when (dynamic.styleHint) {
+        DynamicColorStyleHint.NEUTRAL -> dynamic.surfaceContainerLowest
+        DynamicColorStyleHint.SOFT -> lerp(dynamic.surfaceContainerLowest, dynamic.primaryContainer, 0.04f)
+        DynamicColorStyleHint.BRIGHT -> lerp(dynamic.surfaceContainerLowest, dynamic.primaryContainer, 0.06f)
+        DynamicColorStyleHint.BOLD -> dynamic.surfaceContainerLowest
+      }
+    } else {
+      when (dynamic.styleHint) {
+        DynamicColorStyleHint.NEUTRAL -> dynamic.surfaceContainer
+        DynamicColorStyleHint.SOFT -> lerp(dynamic.surfaceContainer, dynamic.primary, 0.04f)
+        DynamicColorStyleHint.BRIGHT -> lerp(dynamic.surfaceContainer, dynamic.primary, 0.08f)
+        DynamicColorStyleHint.BOLD -> lerp(dynamic.surfaceContainer, dynamic.primary, 0.07f)
+      }
+    }
+  }
   val monet = getMonetPalette?.invoke(isDark)
   if (monet != null) {
     return if (!isDark) {
-      // Чистая светлая карточка с нежным тоном (Surface Container Lowest / Low)
       lerp(Color.White, monet.primary, 0.055f)
     } else {
-      // Приподнятая тонированная карточка в темной теме (Surface Container High)
       lerp(monet.surface, monet.primary, 0.14f)
     }
   }
@@ -820,27 +848,103 @@ fun reactOnDarkThemeChanges(isDark: Boolean) {
 /**
  * Формула мягких тональных цветов Material 3 Expressive без серого затухания
  */
+private fun buildDynamicMaterialColors(
+  baseColors: Colors,
+  dynamic: FlexDynamicPalette,
+  isDark: Boolean
+): Colors {
+  val expressiveBackground = if (!isDark) {
+    when (dynamic.styleHint) {
+      DynamicColorStyleHint.NEUTRAL -> dynamic.background
+      DynamicColorStyleHint.SOFT -> lerp(dynamic.background, dynamic.primaryContainer, 0.09f)
+      DynamicColorStyleHint.BRIGHT -> lerp(dynamic.background, dynamic.primaryContainer, 0.16f)
+      DynamicColorStyleHint.BOLD -> lerp(dynamic.background, dynamic.primaryContainer, 0.20f)
+    }
+  } else {
+    dynamic.background
+  }
+
+  val expressiveSurface = if (!isDark) {
+    dynamic.surfaceContainerLowest
+  } else {
+    dynamic.surfaceContainer
+  }
+
+  val expressiveSecondary = if (!isDark) {
+    lerp(dynamic.secondary, dynamic.onSurface, 0.18f)
+  } else {
+    lerp(dynamic.secondary, dynamic.onSurface, 0.14f)
+  }
+
+  return baseColors.copy(
+    primary = dynamic.primary,
+    primaryVariant = dynamic.primaryContainer,
+    secondary = expressiveSecondary,
+    secondaryVariant = dynamic.secondaryContainer,
+    background = expressiveBackground,
+    surface = expressiveSurface,
+    onPrimary = dynamic.onPrimary,
+    onBackground = dynamic.onSurface,
+    onSurface = dynamic.onSurface
+  )
+}
+
+private fun applyDynamicAppColors(
+  target: AppColors,
+  dynamic: FlexDynamicPalette,
+  isDark: Boolean
+) {
+  target.title = dynamic.primary
+  target.primaryVariant2 = dynamic.primaryContainer
+
+  if (!isDark) {
+    val sentBoost = when (dynamic.styleHint) {
+      DynamicColorStyleHint.NEUTRAL -> 0.55f
+      DynamicColorStyleHint.SOFT -> 0.72f
+      DynamicColorStyleHint.BRIGHT -> 0.85f
+      DynamicColorStyleHint.BOLD -> 0.90f
+    }
+    target.sentMessage = lerp(dynamic.surfaceContainerLowest, dynamic.primaryContainer, sentBoost)
+    target.sentQuote = lerp(dynamic.primaryContainer, dynamic.primary, 0.14f)
+    target.receivedMessage = dynamic.surfaceContainerLowest
+    target.receivedQuote = if (dynamic.hasContrastingTertiary) {
+      lerp(dynamic.surfaceContainer, dynamic.tertiaryContainer, 0.28f)
+    } else {
+      dynamic.surfaceContainerHigh
+    }
+  } else {
+    target.sentMessage = when (dynamic.styleHint) {
+      DynamicColorStyleHint.NEUTRAL -> lerp(dynamic.surfaceContainerHigh, dynamic.primaryContainer, 0.35f)
+      DynamicColorStyleHint.SOFT -> lerp(dynamic.surfaceContainer, dynamic.primaryContainer, 0.58f)
+      DynamicColorStyleHint.BRIGHT -> lerp(dynamic.surfaceContainer, dynamic.primaryContainer, 0.72f)
+      DynamicColorStyleHint.BOLD -> lerp(dynamic.surfaceContainer, dynamic.primaryContainer, 0.76f)
+    }
+    target.sentQuote = lerp(target.sentMessage, dynamic.primary, 0.22f)
+    target.receivedMessage = dynamic.surfaceContainer
+    target.receivedQuote = if (dynamic.hasContrastingTertiary) {
+      lerp(dynamic.surfaceContainerHigh, dynamic.tertiaryContainer, 0.24f)
+    } else {
+      dynamic.surfaceContainerHigh
+    }
+  }
+}
+
 private fun buildExpressiveMonetColors(baseColors: Colors, monet: MonetPalette, isDark: Boolean): Colors {
   val adjustedOnSurface = if (!isDark) {
     lerp(Color(0xFF191C1E), monet.primary, 0.08f)
   } else {
     lerp(Color(0xFFE6E1E5), monet.primary, 0.08f)
   }
-
-  // Вместо умножения на 0.90f (дающего серую грязь) тонируем чистую базу цветом primary
   val expressiveBackground = if (!isDark) {
     lerp(Color(0xFFFFFBFF), monet.primary, 0.035f)
   } else {
     lerp(monet.background, monet.primary, 0.03f)
   }
-
   val expressiveSurface = if (!isDark) {
     lerp(Color.White, monet.primary, 0.09f)
   } else {
     lerp(monet.surface, monet.primary, 0.14f)
   }
-
-  // Читаемый, мягкий тональный цвет для иконок и вторичного текста
   val expressiveSecondary = if (!isDark) {
     lerp(monet.primary, adjustedOnSurface, 0.32f)
   } else {
@@ -879,12 +983,13 @@ fun SimpleXTheme(darkTheme: Boolean? = null, content: @Composable () -> Unit) {
   }
 
   val isDark = darkTheme ?: systemDark.value
-  val monet = getMonetPalette?.invoke(isDark)
+  val dynamicPalette = rememberSystemDynamicPalette(isDark)
+  val monet = if (dynamicPalette == null) getMonetPalette?.invoke(isDark) else null
 
-  val appMaterialColors = if (monet != null) {
-    buildExpressiveMonetColors(theme.colors, monet, isDark)
-  } else {
-    theme.colors
+  val appMaterialColors = when {
+    dynamicPalette != null -> buildDynamicMaterialColors(theme.colors, dynamicPalette, isDark)
+    monet != null -> buildExpressiveMonetColors(theme.colors, monet, isDark)
+    else -> theme.colors
   }
 
   MaterialTheme(
@@ -896,13 +1001,16 @@ fun SimpleXTheme(darkTheme: Boolean? = null, content: @Composable () -> Unit) {
         theme.appColors.copy()
       }.apply {
         updateColorsFrom(theme.appColors)
-        monet?.let { m ->
-          title = m.primary
-          sentMessage = if (!isDark) lerp(Color.White, m.primary, 0.18f) else m.sentMessage
-          sentQuote = if (!isDark) lerp(Color.White, m.primary, 0.28f) else m.sentQuote
-          receivedMessage = if (!isDark) lerp(Color.White, m.primary, 0.06f) else m.receivedMessage
-          receivedQuote = if (!isDark) lerp(Color.White, m.primary, 0.12f) else m.receivedQuote
-          primaryVariant2 = m.primaryVariant2
+        when {
+          dynamicPalette != null -> applyDynamicAppColors(this, dynamicPalette, isDark)
+          monet != null -> {
+            title = monet.primary
+            sentMessage = if (!isDark) lerp(Color.White, monet.primary, 0.18f) else monet.sentMessage
+            sentQuote = if (!isDark) lerp(Color.White, monet.primary, 0.28f) else monet.sentQuote
+            receivedMessage = if (!isDark) lerp(Color.White, monet.primary, 0.06f) else monet.receivedMessage
+            receivedQuote = if (!isDark) lerp(Color.White, monet.primary, 0.12f) else monet.receivedQuote
+            primaryVariant2 = monet.primaryVariant2
+          }
         }
       }
 
@@ -914,6 +1022,7 @@ fun SimpleXTheme(darkTheme: Boolean? = null, content: @Composable () -> Unit) {
         LocalContentColor provides MaterialTheme.colors.onBackground,
         LocalAppColors provides rememberedAppColors,
         LocalAppWallpaper provides rememberedWallpaper,
+        LocalFlexDynamicPalette provides dynamicPalette,
         content = content
       )
     }
@@ -923,12 +1032,13 @@ fun SimpleXTheme(darkTheme: Boolean? = null, content: @Composable () -> Unit) {
 @Composable
 fun SimpleXThemeOverride(theme: ThemeManager.ActiveTheme, content: @Composable () -> Unit) {
   val isDark = !theme.colors.isLight
-  val monet = getMonetPalette?.invoke(isDark)
+  val dynamicPalette = rememberSystemDynamicPalette(isDark)
+  val monet = if (dynamicPalette == null) getMonetPalette?.invoke(isDark) else null
 
-  val appMaterialColors = if (monet != null) {
-    buildExpressiveMonetColors(theme.colors, monet, isDark)
-  } else {
-    theme.colors
+  val appMaterialColors = when {
+    dynamicPalette != null -> buildDynamicMaterialColors(theme.colors, dynamicPalette, isDark)
+    monet != null -> buildExpressiveMonetColors(theme.colors, monet, isDark)
+    else -> theme.colors
   }
 
   MaterialTheme(
@@ -940,13 +1050,16 @@ fun SimpleXThemeOverride(theme: ThemeManager.ActiveTheme, content: @Composable (
         theme.appColors.copy()
       }.apply {
         updateColorsFrom(theme.appColors)
-        monet?.let { m ->
-          title = m.primary
-          sentMessage = if (!isDark) lerp(Color.White, m.primary, 0.18f) else m.sentMessage
-          sentQuote = if (!isDark) lerp(Color.White, m.primary, 0.28f) else m.sentQuote
-          receivedMessage = if (!isDark) lerp(Color.White, m.primary, 0.06f) else m.receivedMessage
-          receivedQuote = if (!isDark) lerp(Color.White, m.primary, 0.12f) else m.receivedQuote
-          primaryVariant2 = m.primaryVariant2
+        when {
+          dynamicPalette != null -> applyDynamicAppColors(this, dynamicPalette, isDark)
+          monet != null -> {
+            title = monet.primary
+            sentMessage = if (!isDark) lerp(Color.White, monet.primary, 0.18f) else monet.sentMessage
+            sentQuote = if (!isDark) lerp(Color.White, monet.primary, 0.28f) else monet.sentQuote
+            receivedMessage = if (!isDark) lerp(Color.White, monet.primary, 0.06f) else monet.receivedMessage
+            receivedQuote = if (!isDark) lerp(Color.White, monet.primary, 0.12f) else monet.receivedQuote
+            primaryVariant2 = monet.primaryVariant2
+          }
         }
       }
 
@@ -958,6 +1071,7 @@ fun SimpleXThemeOverride(theme: ThemeManager.ActiveTheme, content: @Composable (
         LocalContentColor provides MaterialTheme.colors.onBackground,
         LocalAppColors provides rememberedAppColors,
         LocalAppWallpaper provides rememberedWallpaper,
+        LocalFlexDynamicPalette provides dynamicPalette,
         content = content
       )
     }
