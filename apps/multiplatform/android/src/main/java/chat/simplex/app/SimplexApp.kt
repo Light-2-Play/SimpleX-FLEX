@@ -50,7 +50,18 @@ class SimplexApp: Application(), LifecycleEventObserver {
   val chatController: ChatController = ChatController
 
   override fun onCreate() {
-    super.onCreate()
+  super.onCreate()
+
+  // Подключаем штатную остановку сервисов SimpleX (и SingBox, если активен)
+  UsbPanicAndroidCore.attachShutdownHook { ctx ->
+    runCatching { ctx.stopService(Intent(ctx, SimplexService::class.java)) }
+    // сюда же добавим остановку твоего ядра/ChatController из AppShutdownItem
+  }
+
+  // Если USB уже подключён — НЕ инициализируем ядро и БД вообще
+  if (UsbPanicAndroidCore.shouldBlockStartup(this)) {
+    return
+  }
     AppContextProvider.initialize(this)
     if (ProcessPhoenix.isPhoenixProcess(this)) {
       return
