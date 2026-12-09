@@ -134,6 +134,7 @@ import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import chat.simplex.common.platform.BluetoothMicAndroidCore
 
 class CameraActivity : ComponentActivity() {
 
@@ -181,9 +182,10 @@ class CameraActivity : ComponentActivity() {
         }
     }
 
-   override fun onDestroy() {
+  override fun onDestroy() {
         activeRecording?.stop()
         activeRecording = null
+        BluetoothMicAndroidCore.forceRelease(this)
         super.onDestroy()
         cameraExecutor.shutdown()
     }
@@ -280,7 +282,7 @@ class CameraActivity : ComponentActivity() {
             mutableStateOf(if (saved == "1:1") "1:1" else "4:3")
         }
 
-      val persistentVideoCapture = remember {
+     val persistentVideoCapture = remember {
             val qualitySelector = QualitySelector.from(
                 Quality.HD,
                 FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
@@ -288,6 +290,9 @@ class CameraActivity : ComponentActivity() {
             val recorder = Recorder.Builder()
                 .setAspectRatio(AspectRatio.RATIO_4_3)
                 .setQualitySelector(qualitySelector)
+                .apply {
+                    BluetoothMicAndroidCore.applyToCameraXRecorderBuilder(this, context)
+                }
                 .build()
             VideoCapture.Builder(recorder)
                 .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
@@ -558,7 +563,7 @@ class CameraActivity : ComponentActivity() {
                             } catch (e: IllegalArgumentException) {
                                 Log.w("CameraActivity", "4:3 video bind unsupported, falling back to 16:9 matched streams", e)
                                 cameraProvider.unbindAll()
-                               val fallbackRecorder = Recorder.Builder()
+                              val fallbackRecorder = Recorder.Builder()
                                     .setAspectRatio(AspectRatio.RATIO_16_9)
                                     .setQualitySelector(
                                         QualitySelector.from(
@@ -566,6 +571,9 @@ class CameraActivity : ComponentActivity() {
                                             FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
                                         )
                                     )
+                                    .apply {
+                                        BluetoothMicAndroidCore.applyToCameraXRecorderBuilder(this, context)
+                                    }
                                     .build()
                                 val fallbackVideoCapture = VideoCapture.Builder(fallbackRecorder)
                                     .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
@@ -602,53 +610,78 @@ class CameraActivity : ComponentActivity() {
             val videoFile = File(context.cacheDir, "VID_${System.currentTimeMillis()}.mp4")
             val outputOptions = FileOutputOptions.Builder(videoFile).build()
 
+            val hasAudioPermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val btMicAcquired = if (hasAudioPermission) {
+                BluetoothMicAndroidCore.acquireForRecording(context)
+            } else {
+                false
+            }
+
             var pending = videoCapture.output
                 .prepareRecording(context, outputOptions)
                 .asPersistentRecording()
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            if (hasAudioPermission) {
                 pending = pending.withAudioEnabled()
             }
 
-            activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
-                when (event) {
-                    is VideoRecordEvent.Start -> {
-                        isRecordingVideo = true
-                        hapticHeavy()
-                    }
-                    is VideoRecordEvent.Status -> {
-                        val durationSec = (event.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
-                        recordingTimeSeconds = durationSec
-                        if (durationSec >= 120) {
-                            stopVideoRecording()
+            try {
+                activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+                    when (event) {
+                        is VideoRecordEvent.Start -> {
+                            isRecordingVideo = true
+                            hapticHeavy()
                         }
-                    }
-                   is VideoRecordEvent.Finalize -> {
-                        val activity = context as? Activity
-                        val isClosing = activity == null || activity.isFinishing || activity.isDestroyed
-                        val wasCancelled = isCancellingRecording || isClosing
-                        isCancellingRecording = false
-                        isRecordingVideo = false
-                        isRecordingLocked = false
-                        lockDragOffsetY = 0f
-                        recordingTimeSeconds = 0
-                        if (!wasCancelled && !event.hasError()) {
-                            hapticSuccess()
-                            val authority = "${context.packageName}.provider"
-                            val videoUri = FileProvider.getUriForFile(context, authority, videoFile)
+                        is VideoRecordEvent.Status -> {
+                            val durationSec = (event.recordingStats.recordedDurationNanos / 1_000_000_000L).toInt()
+                            recordingTimeSeconds = durationSec
+                            if (durationSec >= 120) {
+                                stopVideoRecording()
+                            }
+                        }
+                        is VideoRecordEvent.Finalize -> {
+                            if (btMicAcquired) {
+                                BluetoothMicAndroidCore.release(context)
+                            }
+                            val activity = context as? Activity
+                            val isClosing = activity == null || activity.isFinishing || activity.isDestroyed
+                            val wasCancelled = isCancellingRecording || isClosing
+                            isCancellingRecording = false
+                            isRecordingVideo = false
+                            isRecordingLocked = false
+                            lockDragOffsetY = 0f
+                            recordingTimeSeconds = 0
+                            if (!wasCancelled && !event.hasError()) {
+                                hapticSuccess()
+                                val authority = "${context.packageName}.provider"
+                                val videoUri = FileProvider.getUriForFile(context, authority, videoFile)
 
-                            val resultIntent = Intent().apply {
-                                data = videoUri
-                                putExtra("IS_VIDEO", true)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            activity.setResult(Activity.RESULT_OK, resultIntent)
-                            activity.finish()
-                        } else {
-                            videoFile.delete()
-                            if (!isClosing && currentImageCapture == null) {
-                                cachedPreviewView?.let { bindCamera(it) }
+                                val resultIntent = Intent().apply {
+                                    data = videoUri
+                                    putExtra("IS_VIDEO", true)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                activity.setResult(Activity.RESULT_OK, resultIntent)
+                                activity.finish()
+                            } else {
+                                videoFile.delete()
+                                if (!isClosing && currentImageCapture == null) {
+                                    cachedPreviewView?.let { bindCamera(it) }
+                                }
                             }
                         }
+                    }
+                }
+            } catch (e: Throwable) {
+                if (btMicAcquired) {
+                    BluetoothMicAndroidCore.release(context)
+                }
+                videoFile.delete()
+                Log.e("CameraActivity", "Failed to start video recording", e)
+            }
+        }
                     }
                 }
             }
