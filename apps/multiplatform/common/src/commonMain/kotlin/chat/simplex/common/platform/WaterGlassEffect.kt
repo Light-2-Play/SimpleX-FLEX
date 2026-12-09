@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.flow.first
 import java.io.File
@@ -376,12 +377,23 @@ fun LiquidGlassSurface(
 ) {
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
+  val dynamic = LocalFlexDynamicPalette.current
 
   // Android 12 и ниже / Desktop: чистый Material 3 Expressive без стекла и GraphicsLayer
   if (!LiquidCapsuleConfig.isLiquidCapsuleSupported) {
     val surfaceColor = MaterialTheme.colors.surface
     val onSurface = MaterialTheme.colors.onSurface
     val expressiveBg = when {
+      tintColor == null && dynamic != null -> if (isLight) {
+        when (dynamic.styleHint) {
+          DynamicColorStyleHint.NEUTRAL -> dynamic.surfaceContainerLowest
+          DynamicColorStyleHint.SOFT -> lerp(dynamic.surfaceContainerLowest, dynamic.primaryContainer, 0.14f)
+          DynamicColorStyleHint.BRIGHT -> lerp(dynamic.surfaceContainerLowest, dynamic.primaryContainer, 0.22f)
+          DynamicColorStyleHint.BOLD -> dynamic.surfaceContainerLowest
+        }
+      } else {
+        dynamic.surfaceContainerHigh
+      }
       tintColor == null -> if (isLight) {
         lerp(surfaceColor, primary, 0.08f)
       } else {
@@ -395,10 +407,10 @@ fun LiquidGlassSurface(
         tintColor.copy(alpha = 0.98f)
       else -> tintColor
     }
-    val expressiveBorder = if (tintColor != null && tintColor.luminance() < 0.10f) {
-      Color.White.copy(alpha = 0.14f)
-    } else {
-      lerp(onSurface, primary, 0.25f).copy(alpha = if (isLight) 0.14f else 0.18f)
+    val expressiveBorder = when {
+      tintColor != null && tintColor.luminance() < 0.10f -> Color.White.copy(alpha = 0.14f)
+      dynamic != null -> dynamic.outlineVariant.copy(alpha = if (isLight) 0.55f else 0.45f)
+      else -> lerp(onSurface, primary, 0.25f).copy(alpha = if (isLight) 0.14f else 0.18f)
     }
 
     Box(
@@ -435,10 +447,21 @@ fun LiquidGlassSurface(
     }
   }
 
+  val tintStrength = when (dynamic?.styleHint) {
+    DynamicColorStyleHint.NEUTRAL -> 0.04f
+    DynamicColorStyleHint.SOFT -> 0.11f
+    DynamicColorStyleHint.BRIGHT -> 0.18f
+    DynamicColorStyleHint.BOLD -> 0.16f
+    null -> if (isLight) 0.12f else 0.16f
+  }
   val baseTint = tintColor ?: if (isLight) {
-    lerp(Color(0xFFF3FAFF), primary, 0.12f).copy(alpha = if (hasLiveBackdrop) 0.20f else 0.92f)
+    val base = dynamic?.surfaceContainerLowest ?: Color(0xFFF3FAFF)
+    lerp(base, dynamic?.primaryContainer ?: primary, tintStrength)
+      .copy(alpha = if (hasLiveBackdrop) 0.22f else 0.92f)
   } else {
-    lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.29f else 0.94f)
+    val base = dynamic?.surfaceContainer ?: Color(0xFF0A141C)
+    lerp(base, primary, tintStrength)
+      .copy(alpha = if (hasLiveBackdrop) 0.29f else 0.94f)
   }
   val resolvedTint = if (ultraMode && hasFluidShader && baseTint.alpha < 0.72f) {
     baseTint.copy(alpha = (baseTint.alpha * 0.72f).coerceAtLeast(0.12f))
@@ -451,20 +474,21 @@ fun LiquidGlassSurface(
     MaterialTheme.colors.background
   }
 
-  val meniscusBorderBrush = remember(isLight, primary, hasFluidShader) {
-    val alphaMult = if (hasFluidShader) 0.39f else 0.60f
+  val tertiaryAccent = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary ?: primary
+  val meniscusBorderBrush = remember(isLight, primary, tertiaryAccent, hasFluidShader) {
+    val alphaMult = if (hasFluidShader) 0.42f else 0.62f
     Brush.linearGradient(
       colors = if (isLight) {
         listOf(
-          Color.White.copy(alpha = 0.55f * alphaMult),
-          primary.copy(alpha = 0.18f * alphaMult),
-          Color.White.copy(alpha = 0.30f * alphaMult)
+          Color.White.copy(alpha = 0.58f * alphaMult),
+          primary.copy(alpha = 0.22f * alphaMult),
+          tertiaryAccent.copy(alpha = 0.28f * alphaMult)
         )
       } else {
         listOf(
           Color.White.copy(alpha = 0.28f * alphaMult),
-          primary.copy(alpha = 0.20f * alphaMult),
-          Color.White.copy(alpha = 0.10f * alphaMult)
+          primary.copy(alpha = 0.24f * alphaMult),
+          tertiaryAccent.copy(alpha = 0.26f * alphaMult)
         )
       }
     )
@@ -543,6 +567,7 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
+  val dynamic = LocalFlexDynamicPalette.current
 
   if (appPlatform.isAndroid) {
     BackHandler(onBack = { hostState.dismissCurrent() })
@@ -572,13 +597,23 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
 
   val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.22f else 0.36f) * animAlpha)
   val menuLiquidTint = if (LiquidCapsuleConfig.isLiquidCapsuleSupported) {
-    if (isLight) {
+    if (dynamic != null) {
+      val base = if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
+      val mix = when (dynamic.styleHint) {
+        DynamicColorStyleHint.NEUTRAL -> 0.04f
+        DynamicColorStyleHint.SOFT -> 0.09f
+        DynamicColorStyleHint.BRIGHT -> 0.16f
+        DynamicColorStyleHint.BOLD -> 0.14f
+      }
+      lerp(base, if (isLight) dynamic.primaryContainer else primary, mix)
+        .copy(alpha = if (isLight) 0.62f else 0.64f)
+    } else if (isLight) {
       lerp(Color(0xFFE6EFF7), primary, 0.09f).copy(alpha = 0.56f)
     } else {
       lerp(Color(0xFF050A0F), primary, 0.14f).copy(alpha = 0.58f)
     }
   } else {
-    if (isLight) {
+    dynamic?.surfaceContainerHigh ?: if (isLight) {
       lerp(MaterialTheme.colors.surface, primary, 0.06f)
     } else {
       lerp(MaterialTheme.colors.surface, primary, 0.13f)
@@ -708,6 +743,7 @@ fun LiquidGlassDropdownMenu(
   val density = LocalDensity.current
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
+  val dynamic = LocalFlexDynamicPalette.current
   val xOffsetPx = with(density) { offset.x.roundToPx() }
   val yOffsetPx = with(density) { offset.y.roundToPx() }
   val edgeMarginPx = with(density) { 12.dp.roundToPx() }
@@ -734,7 +770,9 @@ fun LiquidGlassDropdownMenu(
   }
 
   val shape = RoundedCornerShape(cornerRadius)
-  val popupTint = if (LiquidCapsuleConfig.isLiquidCapsuleSupported) {
+  val popupTint = if (dynamic != null) {
+    dynamic.surfaceContainerHigh.copy(alpha = if (LiquidCapsuleConfig.isLiquidCapsuleSupported) 0.95f else 1f)
+  } else if (LiquidCapsuleConfig.isLiquidCapsuleSupported) {
     if (isLight) {
       lerp(Color(0xFFE6EFF7), primary, 0.10f).copy(alpha = 0.94f)
     } else {
@@ -872,15 +910,19 @@ fun LiquidSettingsCard(
 ) {
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
+  val dynamic = LocalFlexDynamicPalette.current
   val shape = RoundedCornerShape(cornerRadius)
 
   if (!LiquidCapsuleConfig.isLiquidCapsuleSupported) {
-    val m3Surface = backgroundColor?.copy(alpha = 1f) ?: if (isLight) {
+    val m3Surface = backgroundColor?.copy(alpha = 1f) ?: if (dynamic != null) {
+      if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
+    } else if (isLight) {
       lerp(MaterialTheme.colors.surface, primary, 0.055f)
     } else {
       lerp(MaterialTheme.colors.surface, primary, 0.11f)
     }
-    val m3Border = MaterialTheme.colors.onSurface.copy(alpha = if (isLight) 0.08f else 0.10f)
+    val m3Border = dynamic?.outlineVariant?.copy(alpha = if (isLight) 0.45f else 0.35f)
+      ?: MaterialTheme.colors.onSurface.copy(alpha = if (isLight) 0.08f else 0.10f)
 
     Column(
       modifier = modifier
@@ -901,44 +943,51 @@ fun LiquidSettingsCard(
 
   val hasRimShader = remember { SettingsRimShaderHolder().supportsRimShader } && settingsState != null
 
-  val cardSurface = backgroundColor ?: if (isLight) {
+  val tertiaryAccent = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary ?: primary
+  val cardSurface = backgroundColor ?: if (dynamic != null) {
+    if (isLight) {
+      dynamic.surfaceContainerLowest.copy(alpha = 0.92f)
+    } else {
+      dynamic.surfaceContainer.copy(alpha = 0.90f)
+    }
+  } else if (isLight) {
     lerp(Color.White, primary, 0.045f).copy(alpha = 0.90f)
   } else {
     lerp(MaterialTheme.colors.surface, primary, 0.11f).copy(alpha = 0.88f)
   }
 
-  val innerSheenBrush = remember(isLight, primary) {
+  val innerSheenBrush = remember(isLight, primary, tertiaryAccent) {
     Brush.verticalGradient(
       colors = if (isLight) {
         listOf(
           Color.White.copy(alpha = 0.28f),
           Color.Transparent,
-          primary.copy(alpha = 0.04f)
+          tertiaryAccent.copy(alpha = 0.045f)
         )
       } else {
         listOf(
           Color.White.copy(alpha = 0.055f),
           Color.Transparent,
-          primary.copy(alpha = 0.07f)
+          tertiaryAccent.copy(alpha = 0.075f)
         )
       }
     )
   }
 
-  val fallbackBorderBrush = remember(isLight, primary, hasRimShader) {
+  val fallbackBorderBrush = remember(isLight, primary, tertiaryAccent, hasRimShader) {
     val alphaMult = if (hasRimShader) 0.36f else 0.80f
     Brush.verticalGradient(
       colors = if (isLight) {
         listOf(
           Color.White.copy(alpha = 0.85f * alphaMult),
           primary.copy(alpha = 0.16f * alphaMult),
-          primary.copy(alpha = 0.28f * alphaMult)
+          tertiaryAccent.copy(alpha = 0.30f * alphaMult)
         )
       } else {
         listOf(
           Color.White.copy(alpha = 0.24f * alphaMult),
           primary.copy(alpha = 0.14f * alphaMult),
-          primary.copy(alpha = 0.26f * alphaMult)
+          tertiaryAccent.copy(alpha = 0.28f * alphaMult)
         )
       }
     )
@@ -1122,6 +1171,8 @@ fun LiquidSwitch(
   val primary = MaterialTheme.colors.primary
   val onPrimary = MaterialTheme.colors.onPrimary
   val onSurface = MaterialTheme.colors.onSurface
+  val dynamic = LocalFlexDynamicPalette.current
+  val boldAccent = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary ?: primary
 
   val progress by animateFloatAsState(
     targetValue = if (checked) 1f else 0f,
@@ -1134,6 +1185,7 @@ fun LiquidSwitch(
     targetValue = when {
       !enabled -> onSurface.copy(alpha = 0.14f)
       checked -> if (isLiquidSupported) primary.copy(alpha = if (isLight) 0.88f else 0.84f) else primary
+      dynamic != null -> dynamic.surfaceContainerHigh.copy(alpha = if (isLiquidSupported) 0.82f else 1f)
       isLiquidSupported -> lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.14f else 0.20f)
         .copy(alpha = if (isLight) 0.78f else 0.72f)
       else -> lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.08f else 0.14f)
@@ -1226,12 +1278,12 @@ fun LiquidSwitch(
     )
   }
 
-  val thumbSheen = remember(checked, primary) {
+  val thumbSheen = remember(checked, primary, boldAccent) {
     Brush.verticalGradient(
       colors = listOf(
         Color.White.copy(alpha = if (checked) 0.65f else 0.42f),
         Color.Transparent,
-        primary.copy(alpha = if (checked) 0.16f else 0.12f)
+        (if (checked) boldAccent else primary).copy(alpha = if (checked) 0.20f else 0.12f)
       )
     )
   }
