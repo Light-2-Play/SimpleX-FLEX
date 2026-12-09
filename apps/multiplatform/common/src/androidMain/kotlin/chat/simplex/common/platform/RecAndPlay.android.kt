@@ -19,6 +19,8 @@ actual class RecorderNative: RecorderInterface {
   private var progressJob: Job? = null
   private var filePath: String? = null
   private var recStartedAt: Long? = null
+  private var btMicAcquired: Boolean = false
+
   private fun initRecorder() =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       MediaRecorder(androidAppContext)
@@ -26,28 +28,65 @@ actual class RecorderNative: RecorderInterface {
       MediaRecorder()
     }
 
+  private fun configureAndStartRecorder(path: String, useBtMic: Boolean): MediaRecorder {
+    val rec = initRecorder()
+    try {
+      val audioSource = BluetoothMicAndroidCore.resolveAudioSource(
+        defaultSource = MediaRecorder.AudioSource.MIC,
+        isBluetoothSessionActive = useBtMic
+      )
+      rec.setAudioSource(audioSource)
+      rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+      rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+      rec.setAudioChannels(1)
+      rec.setAudioSamplingRate(16000)
+      rec.setAudioEncodingBitRate(32000)
+      rec.setMaxDuration(MAX_VOICE_MILLIS_FOR_SENDING)
+      rec.setOutputFile(path)
+      if (useBtMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        BluetoothMicAndroidCore.findBluetoothInputDevice(androidAppContext)?.let { btInput ->
+          runCatching { rec.setPreferredDevice(btInput) }
+        }
+      }
+      rec.prepare()
+      rec.start()
+      return rec
+    } catch (e: Throwable) {
+      runCatching { rec.reset() }
+      runCatching { rec.release() }
+      throw e
+    }
+  }
+
   override fun start(onProgressUpdate: (position: Int?, finished: Boolean) -> Unit): String {
     VideoPlayerHolder.stopAll()
     AudioPlayer.stop()
-    val rec: MediaRecorder
-    recorder = initRecorder().also { rec = it }
-    rec.setAudioSource(MediaRecorder.AudioSource.MIC)
-    rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-    rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-    rec.setAudioChannels(1)
-    rec.setAudioSamplingRate(16000)
-    rec.setAudioEncodingBitRate(32000)
-    rec.setMaxDuration(MAX_VOICE_MILLIS_FOR_SENDING)
+
     val fileToSave = File.createTempFile(generateNewFileName("voice", "${RecorderInterface.extension}_", tmpDir), ".tmp", tmpDir)
     fileToSave.deleteOnExit()
     val path = fileToSave.absolutePath
+
+    val acquiredBt = BluetoothMicAndroidCore.acquireForRecording(androidAppContext)
+    btMicAcquired = acquiredBt
+
+    val rec: MediaRecorder = try {
+      configureAndStartRecorder(path, useBtMic = acquiredBt)
+    } catch (btErr: Throwable) {
+      if (acquiredBt) {
+        BluetoothMicAndroidCore.release(androidAppContext)
+        btMicAcquired = false
+        // Безопасный фолбэк на встроенный микрофон, если Bluetooth-гарнитура не отдала поток
+        configureAndStartRecorder(path, useBtMic = false)
+      } else {
+        throw btErr
+      }
+    }
+
+    recorder = rec
     filePath = path
-    rec.setOutputFile(path)
-    rec.prepare()
-    rec.start()
     recStartedAt = System.currentTimeMillis()
     progressJob = CoroutineScope(Dispatchers.Default).launch {
-      while(isActive) {
+      while (isActive) {
         keepScreenOn(true)
         onProgressUpdate(progress(), false)
         delay(50)
@@ -67,7 +106,14 @@ actual class RecorderNative: RecorderInterface {
   }
 
   override fun stop(): Int {
-    val path = filePath ?: return 0
+    val path = filePath
+    if (path == null) {
+      if (btMicAcquired) {
+        btMicAcquired = false
+        BluetoothMicAndroidCore.release(androidAppContext)
+      }
+      return 0
+    }
     RecorderInterface.stopRecording = null
     runCatching {
       recorder?.stop()
@@ -77,6 +123,10 @@ actual class RecorderNative: RecorderInterface {
     }
     runCatching {
       recorder?.release()
+    }
+    if (btMicAcquired) {
+      btMicAcquired = false
+      BluetoothMicAndroidCore.release(androidAppContext)
     }
     // Await coroutine finishes in order to send real duration to it's listener
     runBlocking {
@@ -92,9 +142,9 @@ actual class RecorderNative: RecorderInterface {
   private fun progress(): Int? = recStartedAt?.let { (System.currentTimeMillis() - it).toInt() }
 
   /**
-  * Return real duration from [AudioPlayer] if it's possible (should always be possible).
-  * As a fallback, return internally counted duration
-  * */
+   * Return real duration from [AudioPlayer] if it's possible (should always be possible).
+   * As a fallback, return internally counted duration
+   */
   private fun realDuration(path: String): Int? = duration(path) ?: progress()
 }
 
