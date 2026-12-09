@@ -698,7 +698,7 @@ object FlexLocalPrefs {
 fun FlexSettingsView() {
     val usbPanicEnabled = rememberSaveable { mutableStateOf(chat.simplex.common.platform.UsbPanicDetector.isEnabled()) }
     val advancedHapticsEnabled = rememberSaveable { mutableStateOf(chat.simplex.common.platform.RichHaptics.isEnabled()) }
-    val supportsUltra = remember { WaterGlassShaderHolder().supportsFluidShader }
+    val supportsLiquid = LiquidCapsuleConfig.isLiquidCapsuleSupported
     val ultraModeEnabled = LiquidCapsuleConfig.ultraModeState.value
     val backdropState = LocalChatBackdrop.current
 
@@ -713,7 +713,7 @@ fun FlexSettingsView() {
     }
 
     fun toggleLiquidCapsuleUltra(newVal: Boolean) {
-        if (!supportsUltra) return
+        if (!supportsLiquid) return
         LiquidCapsuleConfig.ultraMode = newVal
         backdropState?.pushMotionDelta(if (newVal) -160f else 160f)
     }
@@ -759,31 +759,29 @@ fun FlexSettingsView() {
                     )
                 }
 
-                SettingsActionItemWithContent(
-                    icon = painterResource(MR.images.ic_bolt),
-                    text = "Liquid Capsule Ultra",
-                    click = if (supportsUltra) {
-                        {
+                if (supportsLiquid) {
+                    SettingsActionItemWithContent(
+                        icon = painterResource(MR.images.ic_bolt),
+                        text = "Liquid Capsule Ultra",
+                        click = {
                             val next = !ultraModeEnabled
                             toggleLiquidCapsuleUltra(next)
                             runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
-                        }
-                    } else null,
-                    iconColor = if (ultraModeEnabled && supportsUltra) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
-                    disabled = !supportsUltra
-                ) {
-                    LiquidSwitch(
-                        checked = ultraModeEnabled && supportsUltra,
-                        onCheckedChange = { newVal -> toggleLiquidCapsuleUltra(newVal) },
-                        enabled = supportsUltra
-                    )
+                        },
+                        iconColor = if (ultraModeEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+                    ) {
+                        LiquidSwitch(
+                            checked = ultraModeEnabled,
+                            onCheckedChange = { newVal -> toggleLiquidCapsuleUltra(newVal) }
+                        )
+                    }
                 }
             }
             SectionTextFooter(
-                if (supportsUltra) {
+                if (supportsLiquid) {
                     "High-fidelity optical shaders for Liquid Capsule: 3D Snell refraction, 7-band spectral prism dispersion, caustics, and tilt-reactive highlights. Disabled by default due to higher GPU and battery usage."
                 } else {
-                    "Liquid Capsule Ultra requires Android 13 or newer with AGSL RuntimeShader support."
+                    "Material 3 Expressive design is active on this Android version. Liquid Capsule requires Android 13 or newer."
                 }
             )
 
