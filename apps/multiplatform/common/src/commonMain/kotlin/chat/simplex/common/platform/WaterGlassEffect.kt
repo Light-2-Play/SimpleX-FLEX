@@ -23,8 +23,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
@@ -55,6 +53,12 @@ import kotlin.math.sin
 object LiquidCapsuleConfig {
   var onUltraModeChanged: ((Boolean) -> Unit)? = null
 
+  // Полный Liquid Capsule доступен на Android 13+ (API 33+, поддержка AGSL RuntimeShader).
+  // На Android 12 и ниже используется Material 3 Expressive без захвата GraphicsLayer.
+  val isLiquidCapsuleSupported: Boolean by lazy {
+    WaterGlassShaderHolder().supportsFluidShader
+  }
+
   private fun getFile(): File {
     val dir = File(getAppFilePath("flex_settings_dir"))
     if (!dir.exists()) dir.mkdirs()
@@ -62,6 +66,7 @@ object LiquidCapsuleConfig {
   }
 
   private fun readPersisted(): Boolean {
+    if (!isLiquidCapsuleSupported) return false
     return try {
       getFile().readText().trim() == "true"
     } catch (_: Throwable) {
@@ -74,14 +79,15 @@ object LiquidCapsuleConfig {
   }
 
   var ultraMode: Boolean
-    get() = ultraModeState.value
+    get() = isLiquidCapsuleSupported && ultraModeState.value
     set(value) {
-      if (ultraModeState.value != value) {
-        ultraModeState.value = value
+      val effective = isLiquidCapsuleSupported && value
+      if (ultraModeState.value != effective) {
+        ultraModeState.value = effective
       }
-      onUltraModeChanged?.invoke(value)
+      onUltraModeChanged?.invoke(effective)
       try {
-        getFile().writeText(value.toString())
+        getFile().writeText(effective.toString())
       } catch (_: Throwable) {
       }
     }
@@ -126,7 +132,6 @@ expect class SettingsRimShaderHolder() {
   ): RenderEffect?
 }
 
-
 @Stable
 object BackdropCaptureLock {
   var suspendCount by mutableIntStateOf(0)
@@ -140,6 +145,8 @@ object BackdropCaptureLock {
     if (suspendCount > 0) suspendCount--
   }
 }
+
+@Stable
 class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow by mutableStateOf(Offset.Zero)
   var hasRecordedFrame by mutableStateOf(false)
@@ -253,7 +260,7 @@ fun rememberLiquidMenuHostState(): LiquidMenuHostState = remember { LiquidMenuHo
 fun rememberChatBackdropState(): ChatBackdropState {
   val layer = rememberGraphicsLayer()
   val state = remember(layer) { ChatBackdropState(layer) }
-  val supportsFluid = remember { WaterGlassShaderHolder().supportsFluidShader }
+  val supportsFluid = LiquidCapsuleConfig.isLiquidCapsuleSupported
 
   if (supportsFluid) {
     LaunchedEffect(state) {
@@ -267,7 +274,7 @@ fun rememberChatBackdropState(): ChatBackdropState {
         // Не крутим withFrameNanos, пока на экране нет ни одной активной стеклянной поверхности
         snapshotFlow { state.activeConsumers > 0 }.first { it }
 
-       var lastFrameNanos = 0L
+        var lastFrameNanos = 0L
         var lastCommitNanos = 0L
         var wasIdle = false
         while (state.activeConsumers > 0) {
@@ -308,7 +315,7 @@ fun rememberChatBackdropState(): ChatBackdropState {
               0L
             }
 
-           if (minCommitGapNanos == 0L || (frameTimeNanos - lastCommitNanos) >= minCommitGapNanos) {
+            if (minCommitGapNanos == 0L || (frameTimeNanos - lastCommitNanos) >= minCommitGapNanos) {
               lastCommitNanos = frameTimeNanos
               wasIdle = isIdle
               state.sloshOffsetY = currentOffset
@@ -316,17 +323,17 @@ fun rememberChatBackdropState(): ChatBackdropState {
               state.flowPhase = currentPhase
               state.fluidEnergy = currentEnergy
             }
-          } // закрывает withFrameNanos
-        } // закрывает while (state.activeConsumers > 0)
-      } // закрывает while (true)
-    } // закрывает LaunchedEffect(state)
-  } // закрывает if (supportsFluid)
+          }
+        }
+      }
+    }
+  }
 
   return state
-} // закрывает rememberChatBackdropState()
+}
 
 fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
-  if (state == null) return this
+  if (state == null || !LiquidCapsuleConfig.isLiquidCapsuleSupported) return this
   return this
     .nestedScroll(state.nestedScrollConnection)
     .onGloballyPositioned { coords ->
@@ -367,14 +374,53 @@ fun LiquidGlassSurface(
   useBackdrop: Boolean = true,
   content: @Composable BoxScope.() -> Unit
 ) {
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+
+  // Android 12 и ниже / Desktop: чистый Material 3 Expressive без стекла и GraphicsLayer
+  if (!LiquidCapsuleConfig.isLiquidCapsuleSupported) {
+    val surfaceColor = MaterialTheme.colors.surface
+    val onSurface = MaterialTheme.colors.onSurface
+    val expressiveBg = when {
+      tintColor == null -> if (isLight) {
+        lerp(surfaceColor, primary, 0.08f)
+      } else {
+        lerp(surfaceColor, primary, 0.14f)
+      }
+      // Тёмные кнопки поверх камеры/сторис оставляем контрастным тёмным M3-контейнером
+      tintColor.luminance() < 0.10f && tintColor.alpha in 0.36f..0.72f ->
+        tintColor.copy(alpha = 0.88f)
+      // Полупрозрачные стеклянные фоны панелей, диалогов и активных кнопок делаем плотными M3
+      tintColor.alpha < 0.96f ->
+        tintColor.copy(alpha = 0.98f)
+      else -> tintColor
+    }
+    val expressiveBorder = if (tintColor != null && tintColor.luminance() < 0.10f) {
+      Color.White.copy(alpha = 0.14f)
+    } else {
+      lerp(onSurface, primary, 0.25f).copy(alpha = if (isLight) 0.14f else 0.18f)
+    }
+
+    Box(
+      modifier = modifier
+        .clip(shape)
+        .background(expressiveBg)
+        .border(width = 1.dp, color = expressiveBorder, shape = shape),
+      contentAlignment = contentAlignment
+    ) {
+      CompositionLocalProvider(LocalContentColor provides contentColor) {
+        content()
+      }
+    }
+    return
+  }
+
   val backdropState = if (useBackdrop) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
   val density = LocalDensity.current
-  val isLight = MaterialTheme.colors.isLight
   val isDarkFloat = if (isLight) 0f else 1f
-  val primary = MaterialTheme.colors.primary
 
   val blurRadiusPx = with(density) { blurRadius.toPx() }
   val cornerRadiusPx = with(density) { cornerRadius.toPx() }
@@ -525,10 +571,18 @@ fun LiquidMenuOverlay(hostState: LiquidMenuHostState) {
   val yOffsetPx = with(density) { menu.offset.y.roundToPx() }
 
   val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.22f else 0.36f) * animAlpha)
-  val menuLiquidTint = if (isLight) {
-    lerp(Color(0xFFE6EFF7), primary, 0.09f).copy(alpha = 0.56f)
+  val menuLiquidTint = if (LiquidCapsuleConfig.isLiquidCapsuleSupported) {
+    if (isLight) {
+      lerp(Color(0xFFE6EFF7), primary, 0.09f).copy(alpha = 0.56f)
+    } else {
+      lerp(Color(0xFF050A0F), primary, 0.14f).copy(alpha = 0.58f)
+    }
   } else {
-    lerp(Color(0xFF050A0F), primary, 0.14f).copy(alpha = 0.58f)
+    if (isLight) {
+      lerp(MaterialTheme.colors.surface, primary, 0.06f)
+    } else {
+      lerp(MaterialTheme.colors.surface, primary, 0.13f)
+    }
   }
   val shape = RoundedCornerShape(menu.cornerRadius)
 
@@ -680,10 +734,18 @@ fun LiquidGlassDropdownMenu(
   }
 
   val shape = RoundedCornerShape(cornerRadius)
-  val popupTint = if (isLight) {
-    lerp(Color(0xFFE6EFF7), primary, 0.10f).copy(alpha = 0.94f)
+  val popupTint = if (LiquidCapsuleConfig.isLiquidCapsuleSupported) {
+    if (isLight) {
+      lerp(Color(0xFFE6EFF7), primary, 0.10f).copy(alpha = 0.94f)
+    } else {
+      lerp(Color(0xFF0A1219), primary, 0.14f).copy(alpha = 0.95f)
+    }
   } else {
-    lerp(Color(0xFF0A1219), primary, 0.14f).copy(alpha = 0.95f)
+    if (isLight) {
+      lerp(MaterialTheme.colors.surface, primary, 0.06f)
+    } else {
+      lerp(MaterialTheme.colors.surface, primary, 0.13f)
+    }
   }
 
   Popup(
@@ -791,7 +853,7 @@ fun LiquidSettingsHost(
           .captureChatBackdrop(settingsState.backdrop),
         content = content
       )
-     LiquidSettingsRimOverlay(
+      LiquidSettingsRimOverlay(
         settingsState = settingsState,
         paused = menuHostState.fullScreenOverlay != null
       )
@@ -808,15 +870,34 @@ fun LiquidSettingsCard(
   backgroundColor: Color? = null,
   content: @Composable ColumnScope.() -> Unit
 ) {
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+  val shape = RoundedCornerShape(cornerRadius)
+
+  if (!LiquidCapsuleConfig.isLiquidCapsuleSupported) {
+    val m3Surface = backgroundColor?.copy(alpha = 1f) ?: if (isLight) {
+      lerp(MaterialTheme.colors.surface, primary, 0.055f)
+    } else {
+      lerp(MaterialTheme.colors.surface, primary, 0.11f)
+    }
+    val m3Border = MaterialTheme.colors.onSurface.copy(alpha = if (isLight) 0.08f else 0.10f)
+
+    Column(
+      modifier = modifier
+        .clip(shape)
+        .background(m3Surface)
+        .border(width = 1.dp, color = m3Border, shape = shape),
+      content = content
+    )
+    return
+  }
+
   val settingsState = LocalLiquidSettings.current
   val cardId = remember { Any() }
   val density = LocalDensity.current
-  val isLight = MaterialTheme.colors.isLight
-  val primary = MaterialTheme.colors.primary
 
   val cornerRadiusPx = with(density) { cornerRadius.toPx() }
   val rimWidthPx = with(density) { rimWidth.toPx() }
-  val shape = RoundedCornerShape(cornerRadius)
 
   val hasRimShader = remember { SettingsRimShaderHolder().supportsRimShader } && settingsState != null
 
@@ -894,9 +975,9 @@ fun LiquidSettingsRimOverlay(
   settingsState: LiquidSettingsState,
   paused: Boolean = false
 ) {
+  if (!LiquidCapsuleConfig.isLiquidCapsuleSupported) return
   val supportsRim = remember { SettingsRimShaderHolder().supportsRimShader }
   if (!supportsRim || paused || BackdropCaptureLock.suspendCount > 0) return
-  if (BackdropCaptureLock.suspendCount > 0) return
 
   val backdrop = settingsState.backdrop
   val hasCards = settingsState.cards.isNotEmpty()
@@ -1027,7 +1108,7 @@ fun LiquidSettingsRimOverlay(
 }
 
 // =====================================================================
-// LIQUID SWITCH: ТУМБЛЕР В СТИЛЕ ВЯЗКОЙ ЖИДКОСТИ + MATERIAL YOU
+// LIQUID SWITCH: ВЯЗКАЯ ЖИДКОСТЬ (ANDROID 13+) / M3 EXPRESSIVE (ANDROID <= 12)
 // =====================================================================
 @Composable
 fun LiquidSwitch(
@@ -1036,6 +1117,7 @@ fun LiquidSwitch(
   modifier: Modifier = Modifier,
   enabled: Boolean = true
 ) {
+  val isLiquidSupported = LiquidCapsuleConfig.isLiquidCapsuleSupported
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
   val onPrimary = MaterialTheme.colors.onPrimary
@@ -1051,9 +1133,10 @@ fun LiquidSwitch(
   val trackColor by animateColorAsState(
     targetValue = when {
       !enabled -> onSurface.copy(alpha = 0.14f)
-      checked -> primary.copy(alpha = if (isLight) 0.88f else 0.84f)
-      else -> lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.14f else 0.20f)
+      checked -> if (isLiquidSupported) primary.copy(alpha = if (isLight) 0.88f else 0.84f) else primary
+      isLiquidSupported -> lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.14f else 0.20f)
         .copy(alpha = if (isLight) 0.78f else 0.72f)
+      else -> lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.08f else 0.14f)
     },
     animationSpec = tween(220),
     label = "LiquidSwitchTrackColor"
@@ -1062,8 +1145,9 @@ fun LiquidSwitch(
   val trackBorderColor by animateColorAsState(
     targetValue = when {
       !enabled -> onSurface.copy(alpha = 0.12f)
-      checked -> lerp(primary, Color.White, 0.35f).copy(alpha = 0.65f)
-      else -> primary.copy(alpha = if (isLight) 0.32f else 0.38f)
+      checked -> if (isLiquidSupported) lerp(primary, Color.White, 0.35f).copy(alpha = 0.65f) else primary
+      isLiquidSupported -> primary.copy(alpha = if (isLight) 0.32f else 0.38f)
+      else -> onSurface.copy(alpha = if (isLight) 0.38f else 0.44f)
     },
     animationSpec = tween(220),
     label = "LiquidSwitchBorderColor"
@@ -1072,14 +1156,15 @@ fun LiquidSwitch(
   val thumbBaseColor by animateColorAsState(
     targetValue = when {
       !enabled -> onSurface.copy(alpha = 0.38f)
-      checked -> lerp(onPrimary, Color.White, 0.4f)
-      else -> lerp(onSurface, primary, 0.28f).copy(alpha = if (isLight) 0.72f else 0.82f)
+      checked -> if (isLiquidSupported) lerp(onPrimary, Color.White, 0.4f) else onPrimary
+      isLiquidSupported -> lerp(onSurface, primary, 0.28f).copy(alpha = if (isLight) 0.72f else 0.82f)
+      else -> onSurface.copy(alpha = if (isLight) 0.56f else 0.68f)
     },
     animationSpec = tween(200),
     label = "LiquidSwitchThumbColor"
   )
 
-  val trackWidth = 54.dp
+  val trackWidth = if (isLiquidSupported) 54.dp else 52.dp
   val trackHeight = 32.dp
   val interactionSource = remember { MutableInteractionSource() }
 
@@ -1097,6 +1182,38 @@ fun LiquidSwitch(
     )
   } else {
     Modifier
+  }
+
+  val pillShape = RoundedCornerShape(percent = 50)
+
+  if (!isLiquidSupported) {
+    Box(
+      modifier = modifier
+        .size(width = trackWidth, height = trackHeight)
+        .clip(pillShape)
+        .then(toggleModifier)
+        .background(trackColor)
+        .then(
+          if (!checked) Modifier.border(width = 1.8.dp, color = trackBorderColor, shape = pillShape)
+          else Modifier
+        ),
+      contentAlignment = Alignment.CenterStart
+    ) {
+      val thumbHeight = 16.dp + (8.dp * progress) - (1.dp * midFlightStretch)
+      val thumbWidth = thumbHeight + (5.dp * midFlightStretch)
+      val horizontalPad = 8.dp - (4.dp * progress)
+      val maxOffset = (trackWidth - 8.dp - thumbWidth).coerceAtLeast(0.dp)
+      val thumbOffsetX = horizontalPad + (maxOffset - horizontalPad) * progress
+
+      Box(
+        modifier = Modifier
+          .offset(x = thumbOffsetX)
+          .size(width = thumbWidth, height = thumbHeight)
+          .clip(pillShape)
+          .background(thumbBaseColor)
+      )
+    }
+    return
   }
 
   val trackSheen = remember(isLight, primary) {
@@ -1118,8 +1235,6 @@ fun LiquidSwitch(
       )
     )
   }
-
-  val pillShape = RoundedCornerShape(percent = 50)
 
   Box(
     modifier = modifier
