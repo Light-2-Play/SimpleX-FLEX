@@ -151,6 +151,7 @@ object BackdropCaptureLock {
 class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow by mutableStateOf(Offset.Zero)
   var hasRecordedFrame by mutableStateOf(false)
+  internal var isRecording: Boolean = false
 
   // Счётчик активных стеклянных поверхностей: при 0 отключаются запись GraphicsLayer и цикл физики
   var activeConsumers by mutableIntStateOf(0)
@@ -350,8 +351,21 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         size.width > 0f &&
         size.height > 0f
       ) {
-        state.layer.record {
-          this@drawWithContent.drawContent()
+        .drawWithContent {
+      if (
+        state.activeConsumers > 0 &&
+        BackdropCaptureLock.suspendCount == 0 &&
+        !state.isRecording &&
+        size.width > 0f &&
+        size.height > 0f
+      ) {
+        state.isRecording = true
+        try {
+          state.layer.record {
+            this@drawWithContent.drawContent()
+          }
+        } finally {
+          state.isRecording = false
         }
         if (!state.hasRecordedFrame) {
           state.hasRecordedFrame = true
@@ -427,7 +441,8 @@ fun LiquidGlassSurface(
     return
   }
 
-  val backdropState = if (useBackdrop) LocalChatBackdrop.current else null
+val insideSettingsHost = LocalLiquidSettings.current != null
+val backdropState = if (useBackdrop && !insideSettingsHost) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
@@ -533,6 +548,7 @@ fun LiquidGlassSurface(
             val layer = backdropState.layer
             if (BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               drawRect(backdropBaseFill)
+              if (!backdropState.isRecording && BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
               val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
               translate(left = -dx, top = -dy) {
