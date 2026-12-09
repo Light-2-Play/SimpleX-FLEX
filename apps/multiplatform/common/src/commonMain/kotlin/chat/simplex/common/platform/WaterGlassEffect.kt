@@ -344,14 +344,7 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         state.rootOffsetInWindow = pos
       }
     }
-    .drawWithContent {
-      if (
-        state.activeConsumers > 0 &&
-        BackdropCaptureLock.suspendCount == 0 &&
-        size.width > 0f &&
-        size.height > 0f
-      ) {
-        .drawWithContent {
+   .drawWithContent {
       if (
         state.activeConsumers > 0 &&
         BackdropCaptureLock.suspendCount == 0 &&
