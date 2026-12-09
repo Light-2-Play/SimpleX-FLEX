@@ -164,15 +164,42 @@ object BluetoothMicAndroidCore {
    * CameraX Recorder по умолчанию использует AudioSource.CAMCORDER (внутренний микрофон).
    * Через безопасную рефлексию переключает его на VOICE_COMMUNICATION, когда активен BT-микрофон.
    */
-  fun applyToCameraXRecorderBuilder(
+ fun applyToCameraXRecorderBuilder(
     recorderBuilder: Any,
     context: Context = resolveContext()
   ): Boolean {
     if (!shouldUseBluetoothMic(context)) return false
-    return runCatching {
+
+    // 1. Прямой метод, если присутствует в текущей версии CameraX
+    val directOk = runCatching {
       val method = recorderBuilder.javaClass.getDeclaredMethod("setAudioSource", Int::class.javaPrimitiveType)
       method.isAccessible = true
       method.invoke(recorderBuilder, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+      true
+    }.getOrDefault(false)
+    if (directOk) return true
+
+    // 2. CameraX 1.3–1.5: переключаем AudioSpec внутри mMediaSpecBuilder с CAMCORDER на VOICE_COMMUNICATION
+    return runCatching {
+      val mediaSpecField = recorderBuilder.javaClass.declaredFields.firstOrNull { field ->
+        field.name == "mMediaSpecBuilder" || field.type.name.endsWith("MediaSpec\$Builder")
+      } ?: return@runCatching false
+      mediaSpecField.isAccessible = true
+      val mediaSpecBuilder = mediaSpecField.get(recorderBuilder) ?: return@runCatching false
+
+      val configureAudio = mediaSpecBuilder.javaClass.methods.firstOrNull { m ->
+        m.name == "configureAudio" && m.parameterTypes.size == 1
+      } ?: return@runCatching false
+
+      val consumer = androidx.core.util.Consumer<Any> { audioSpecBuilder ->
+        runCatching {
+          val setSource = audioSpecBuilder.javaClass.methods.firstOrNull { m ->
+            m.name == "setSource" && m.parameterTypes.size == 1 && m.parameterTypes[0] == Int::class.javaPrimitiveType
+          }
+          setSource?.invoke(audioSpecBuilder, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        }
+      }
+      configureAudio.invoke(mediaSpecBuilder, consumer)
       true
     }.getOrDefault(false)
   }
