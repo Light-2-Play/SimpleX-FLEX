@@ -49,19 +49,29 @@ class SimplexApp: Application(), LifecycleEventObserver {
 
   val chatController: ChatController = ChatController
 
-  override fun onCreate() {
-  super.onCreate()
+ override fun onCreate() {
+    super.onCreate()
 
-  // Подключаем штатную остановку сервисов SimpleX (и SingBox, если активен)
-  UsbPanicAndroidCore.attachShutdownHook { ctx ->
-    runCatching { ctx.stopService(Intent(ctx, SimplexService::class.java)) }
-    // сюда же добавим остановку твоего ядра/ChatController из AppShutdownItem
-  }
+    // Полный Shutdown по аналогии с AppShutdownItem (воркеры + все сервисы)
+    UsbPanicAndroidCore.attachShutdownHook { ctx ->
+      runCatching {
+        // Ждём до 250 мс, чтобы WorkManager реально удалил воркеры автоперезапуска из своей БД
+        WorkManager.getInstance(ctx).cancelAllWork().result.get(250L, TimeUnit.MILLISECONDS)
+      }
+      runCatching { SingBoxService.stop() }
+      runCatching { CallService.stopService() }
+      runCatching { SimplexService.safeStopService() }
+      runCatching { ctx.stopService(Intent(ctx, SimplexService::class.java)) }
+    }
 
-  // Если USB уже подключён — НЕ инициализируем ядро и БД вообще
-  if (UsbPanicAndroidCore.shouldBlockStartup(this)) {
-    return
-  }
+    // Если USB уже подключён — НЕ инициализируем ядро, БД и сервисы
+    if (UsbPanicAndroidCore.shouldBlockStartup(this)) {
+      runCatching {
+        WorkManager.getInstance(this).cancelAllWork().result.get(250L, TimeUnit.MILLISECONDS)
+      }
+      runCatching { stopService(Intent(this, SimplexService::class.java)) }
+      return
+    }
     AppContextProvider.initialize(this)
     if (ProcessPhoenix.isPhoenixProcess(this)) {
       return
@@ -100,6 +110,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
       initChatControllerOnStart()
     }
     ProcessLifecycleOwner.get().lifecycle.addObserver(this@SimplexApp)
+    UsbPanicAndroidCore.startMonitoring(this)
   }
 
   override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
