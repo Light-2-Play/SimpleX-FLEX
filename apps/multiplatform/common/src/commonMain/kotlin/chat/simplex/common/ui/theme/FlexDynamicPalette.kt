@@ -30,31 +30,37 @@ data class FlexDynamicPalette(
   val onTertiaryContainer: Color,
   val background: Color,
   val surface: Color,
+  val onSurface: Color,
+  val surfaceContainerLowest: Color,
   val surfaceContainer: Color,
   val surfaceContainerHigh: Color,
   val outlineVariant: Color
 ) {
-  /**
-   * Реальная насыщенность палитры (0..1): низкая в Neutral, средняя в Soft, высокая в Bright/Bold.
-   * Используется для адаптивной тонировки LiquidGlassSurface и карточек.
-   */
   val primaryChroma: Float get() = colorSaturation(primary)
   val tertiaryChroma: Float get() = colorSaturation(tertiary)
 
-  /**
-   * True в режиме Bold (и Expressive), когда tertiary заметно отличается по оттенку от primary
-   * (например, бирюзовый primary + розовый tertiary).
-   */
+  // True в Bold (и Expressive), когда tertiary контрастирует по оттенку с primary (например, бирюзовый + розовый)
   val hasContrastingTertiary: Boolean
-    get() = tertiaryChroma > 0.24f && hueDistanceDegrees(primary, tertiary) > 38f
+    get() = tertiaryChroma > 0.20f && hueDistanceDegrees(primary, tertiary) > 36f
 
   val styleHint: DynamicColorStyleHint
     get() = when {
       primaryChroma < 0.14f && tertiaryChroma < 0.14f -> DynamicColorStyleHint.NEUTRAL
       hasContrastingTertiary -> DynamicColorStyleHint.BOLD
-      primaryChroma > 0.48f -> DynamicColorStyleHint.BRIGHT
+      primaryChroma > 0.46f -> DynamicColorStyleHint.BRIGHT
       else -> DynamicColorStyleHint.SOFT
     }
+}
+
+object FlexDynamicPaletteRegistry {
+  @Volatile private var lightPalette: FlexDynamicPalette? = null
+  @Volatile private var darkPalette: FlexDynamicPalette? = null
+
+  fun update(isDark: Boolean, palette: FlexDynamicPalette?) {
+    if (isDark) darkPalette = palette else lightPalette = palette
+  }
+
+  fun get(isDark: Boolean): FlexDynamicPalette? = if (isDark) darkPalette else lightPalette
 }
 
 val LocalFlexDynamicPalette = staticCompositionLocalOf<FlexDynamicPalette?> { null }
