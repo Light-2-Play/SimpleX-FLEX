@@ -362,6 +362,11 @@ class MainActivity: FragmentActivity() {
 
     SimplexApp.context.schedulePeriodicServiceRestartWorker()
     SimplexApp.context.schedulePeriodicWakeUp()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      window.decorView.post {
+        LiquidShaderPool.prewarmAsync(includeUltra = LiquidCapsuleConfig.ultraMode)
+      }
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
