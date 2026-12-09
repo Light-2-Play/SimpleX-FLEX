@@ -513,8 +513,9 @@ private fun AddTemporaryContentOverlay(
     }
   }
 
-  val backdropState = LocalChatBackdrop.current
-  val hasLiveBackdrop = backdropState != null
+  val isLiquidSupported = LiquidCapsuleConfig.isLiquidCapsuleSupported
+val backdropState = if (isLiquidSupported) LocalChatBackdrop.current else null
+val hasLiveBackdrop = backdropState != null
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
 
   val primary = MaterialTheme.colors.primary
@@ -547,23 +548,27 @@ private fun AddTemporaryContentOverlay(
     }
   }
 
-  val cardSheenBrush = remember(isLight, primary) {
+ val cardSheenBrush = remember(isLight, primary, isLiquidSupported) {
+  if (!isLiquidSupported) {
+    Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+  } else if (isLight) {
     Brush.verticalGradient(
-      colors = if (isLight) {
-        listOf(
-          Color.White.copy(alpha = 0.36f),
-          Color.Transparent,
-          primary.copy(alpha = 0.06f)
-        )
-      } else {
-        listOf(
-          Color.White.copy(alpha = 0.10f),
-          Color.Transparent,
-          Color.Black.copy(alpha = 0.16f)
-        )
-      }
+      listOf(
+        Color.White.copy(alpha = 0.36f),
+        Color.Transparent,
+        primary.copy(alpha = 0.06f)
+      )
+    )
+  } else {
+    Brush.verticalGradient(
+      listOf(
+        Color.White.copy(alpha = 0.10f),
+        Color.Transparent,
+        Color.Black.copy(alpha = 0.16f)
+      )
     )
   }
+}
 
   val glassTrackBg = remember(isLight, primary) {
     if (isLight) {
