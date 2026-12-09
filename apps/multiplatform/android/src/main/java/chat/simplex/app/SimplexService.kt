@@ -45,6 +45,10 @@ class SimplexService: Service() {
   private var serviceNotification: Notification? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (UsbPanicAndroidCore.shouldBlockStartup(this)) {
+  stopSelf()
+  return START_NOT_STICKY
+}
     Log.d(TAG, "onStartCommand startId: $startId")
     isServiceStarting = false
     if (intent != null) {
