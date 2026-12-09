@@ -167,13 +167,12 @@ class MainActivity: FragmentActivity() {
     }
   }
 
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-
-    // FLEX SECURITY: Запускаем мониторинг USB Panic.
-    // Если кабель вставлен и функция включена, метод сам вызовет exitProcess(0)
-    UsbPanicDetector.startMonitoring()
-
+ override fun onCreate(savedInstanceState: Bundle?) {
+  super.onCreate(savedInstanceState)
+  if (UsbPanicAndroidCore.enforceInActivity(this)) {
+    return
+  }
+  UsbPanicAndroidCore.startMonitoring(this)
     mainActivity = WeakReference(this)
 
     StorySyncManager.startBackgroundObserver(chatModel)
@@ -258,18 +257,19 @@ class MainActivity: FragmentActivity() {
       )
     }
 
-    try {
+   try {
       android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
         try {
-          SingBoxService.start(this@MainActivity)
+          if (!isFinishing && !isDestroyed && !UsbPanicAndroidCore.shouldBlockStartup(this@MainActivity)) {
+            SingBoxService.start(this@MainActivity)
+          }
         } catch (e: Throwable) {
           android.util.Log.e("SimpleXMod", "SingBox Startup Error", e)
         }
       }, 1000)
     } catch (e: Throwable) {
       android.util.Log.e("SimpleXMod", "Handler Call failure", e)
-    }
-
+   }
     enableEdgeToEdge()
 
     setContent {
@@ -366,12 +366,18 @@ class MainActivity: FragmentActivity() {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    if (UsbPanicAndroidCore.enforceInActivity(this)) {
+      return
+    }
     processIntent(intent)
     processExternalIntent(intent)
   }
 
-  override fun onResume() {
+ override fun onResume() {
     super.onResume()
+    if (UsbPanicAndroidCore.enforceInActivity(this)) {
+      return
+    }
     AppLock.recheckAuthState()
     chat.simplex.common.views.chatlist.ByeDpiBridge.isRunning.value = SingBoxService.isRunning
   }
