@@ -69,6 +69,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.ui.draw.drawBehind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import chat.simplex.common.ui.theme.*
 
 val LocalStoryVideoPlayer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
 val LocalStoryImageViewer = compositionLocalOf<(@Composable (filePath: String, modifier: Modifier) -> Unit)?> { null }
@@ -108,9 +109,12 @@ fun TemporaryContentProfileSection() {
     }
   }
 
-  val isLight = MaterialTheme.colors.isLight
+val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
-  val cardBg = if (isLight) {
+  val dynamic = LocalFlexDynamicPalette.current
+  val cardBg = if (dynamic != null) {
+    if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
+  } else if (isLight) {
     lerp(Color.White, primary, 0.055f)
   } else {
     lerp(MaterialTheme.colors.surface, primary, 0.12f)
@@ -367,11 +371,13 @@ private fun TemporaryStoryTile(
   nowMillis: Long,
   onClick: () -> Unit
 ) {
-  val primary = MaterialTheme.colors.primary
+val primary = MaterialTheme.colors.primary
+  val dynamic = LocalFlexDynamicPalette.current
+  val ringAccent = dynamic?.tertiary ?: lerp(primary, Color(0xFFFF6D00), 0.38f)
   val interactionSource = remember { MutableInteractionSource() }
-  val ringBrush = remember(primary) {
+  val ringBrush = remember(primary, ringAccent) {
     Brush.linearGradient(
-      colors = listOf(primary, lerp(primary, Color(0xFFFF6D00), 0.38f), primary.copy(alpha = 0.75f))
+      colors = listOf(primary, ringAccent, primary.copy(alpha = 0.75f))
     )
   }
 
@@ -518,8 +524,10 @@ val backdropState = if (isLiquidSupported) LocalChatBackdrop.current else null
 val hasLiveBackdrop = backdropState != null
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
 
-  val primary = MaterialTheme.colors.primary
+val primary = MaterialTheme.colors.primary
   val isLight = MaterialTheme.colors.isLight
+  val dynamic = LocalFlexDynamicPalette.current
+  val tertiaryAccent = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary ?: primary
 
   val dialogShape = remember { RoundedCornerShape(32.dp) }
   val pickerShape = remember { RoundedCornerShape(22.dp) }
@@ -532,70 +540,97 @@ val hasLiveBackdrop = backdropState != null
   val dialogBlur = if (ultraMode) 9.dp else 9.5.dp
   val popupBlur = if (ultraMode) 8.dp else 9.dp
 
-  val dialogTint = remember(isLight, primary, hasLiveBackdrop) {
-    if (isLight) {
+  val dialogTint = remember(isLight, primary, hasLiveBackdrop, dynamic) {
+    if (dynamic != null) {
+      val base = if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
+      val mix = when (dynamic.styleHint) {
+        DynamicColorStyleHint.NEUTRAL -> 0.04f
+        DynamicColorStyleHint.SOFT -> 0.10f
+        DynamicColorStyleHint.BRIGHT -> 0.16f
+        DynamicColorStyleHint.BOLD -> 0.14f
+      }
+      lerp(base, if (isLight) dynamic.primaryContainer else primary, mix)
+        .copy(alpha = if (hasLiveBackdrop) (if (isLight) 0.30f else 0.36f) else 0.98f)
+    } else if (isLight) {
       lerp(Color(0xFFF3FAFF), primary, 0.11f).copy(alpha = if (hasLiveBackdrop) 0.28f else 0.94f)
     } else {
       lerp(Color(0xFF0A141C), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.34f else 0.95f)
     }
   }
 
-  val popupTint = remember(isLight, primary, hasLiveBackdrop) {
-    if (isLight) {
+  val popupTint = remember(isLight, primary, hasLiveBackdrop, dynamic) {
+    if (dynamic != null) {
+      dynamic.surfaceContainerHigh.copy(alpha = if (hasLiveBackdrop) 0.78f else 0.98f)
+    } else if (isLight) {
       lerp(Color(0xFFF5FAFF), primary, 0.08f).copy(alpha = if (hasLiveBackdrop) 0.72f else 0.96f)
     } else {
       lerp(Color(0xFF0C1620), primary, 0.16f).copy(alpha = if (hasLiveBackdrop) 0.76f else 0.96f)
     }
   }
 
- val cardSheenBrush = remember(isLight, primary, isLiquidSupported) {
-  if (!isLiquidSupported) {
-    Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
-  } else if (isLight) {
-    Brush.verticalGradient(
-      listOf(
-        Color.White.copy(alpha = 0.36f),
-        Color.Transparent,
-        primary.copy(alpha = 0.06f)
+  val cardSheenBrush = remember(isLight, primary, tertiaryAccent, isLiquidSupported) {
+    if (!isLiquidSupported) {
+      Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+    } else if (isLight) {
+      Brush.verticalGradient(
+        listOf(
+          Color.White.copy(alpha = 0.36f),
+          Color.Transparent,
+          tertiaryAccent.copy(alpha = 0.07f)
+        )
       )
-    )
-  } else {
-    Brush.verticalGradient(
-      listOf(
-        Color.White.copy(alpha = 0.10f),
-        Color.Transparent,
-        Color.Black.copy(alpha = 0.16f)
+    } else {
+      Brush.verticalGradient(
+        listOf(
+          Color.White.copy(alpha = 0.10f),
+          Color.Transparent,
+          Color.Black.copy(alpha = 0.16f)
+        )
       )
-    )
+    }
   }
-}
 
-  val glassTrackBg = remember(isLight, primary) {
-    if (isLight) {
+  val glassTrackBg = remember(isLight, primary, dynamic, hasLiveBackdrop) {
+    if (dynamic != null) {
+      dynamic.surfaceContainerHigh.copy(alpha = if (hasLiveBackdrop) 0.42f else 0.90f)
+    } else if (isLight) {
       lerp(Color.White, primary, 0.08f).copy(alpha = 0.34f)
     } else {
       lerp(Color(0xFF0E1821), primary, 0.14f).copy(alpha = 0.38f)
     }
   }
 
-  val pillBorderBrush = remember(isLight, primary) {
+  // В режиме Bold кнопки закрытия и отмены получают контрастный tertiaryContainer (как розовый × рядом с бирюзовым ✓)
+  val cancelBg = remember(dynamic, glassTrackBg, hasLiveBackdrop) {
+    if (dynamic != null && dynamic.hasContrastingTertiary) {
+      dynamic.tertiaryContainer.copy(alpha = if (hasLiveBackdrop) 0.80f else 1f)
+    } else {
+      glassTrackBg
+    }
+  }
+  val cancelContentColor = if (dynamic != null && dynamic.hasContrastingTertiary) {
+    dynamic.onTertiaryContainer
+  } else {
+    MaterialTheme.colors.onSurface
+  }
+
+  val pillBorderBrush = remember(isLight, primary, tertiaryAccent) {
     Brush.linearGradient(
       colors = if (isLight) {
         listOf(
           Color.White.copy(alpha = 0.88f),
           primary.copy(alpha = 0.28f),
-          Color.White.copy(alpha = 0.45f)
+          tertiaryAccent.copy(alpha = 0.36f)
         )
       } else {
         listOf(
           Color.White.copy(alpha = 0.32f),
           primary.copy(alpha = 0.34f),
-          Color.White.copy(alpha = 0.10f)
+          tertiaryAccent.copy(alpha = 0.22f)
         )
       }
     )
   }
-
   val boundsHolder = remember { OverlayBoundsHolder() }
   var hasMeasuredOverlay by remember { mutableStateOf(false) }
   val revealAnim = remember { Animatable(0f) }
@@ -772,13 +807,13 @@ val hasLiveBackdrop = backdropState != null
 
             Spacer(Modifier.width(8.dp))
 
-            val closeBtnInteraction = remember { MutableInteractionSource() }
+           val closeBtnInteraction = remember { MutableInteractionSource() }
             Box(
               modifier = Modifier
                 .size(36.dp)
                 .expressivePress(closeBtnInteraction, targetScale = 0.88f)
                 .clip(CircleShape)
-                .background(glassTrackBg)
+                .background(cancelBg)
                 .border(0.8.dp, pillBorderBrush, CircleShape)
                 .clickable(
                   interactionSource = closeBtnInteraction,
@@ -791,7 +826,7 @@ val hasLiveBackdrop = backdropState != null
               Icon(
                 painter = rememberVectorPainter(Icons.Default.Close),
                 contentDescription = "Close",
-                tint = MaterialTheme.colors.onSurface.copy(alpha = 0.85f),
+                tint = cancelContentColor.copy(alpha = 0.90f),
                 modifier = Modifier.size(17.dp)
               )
             }
@@ -1167,7 +1202,7 @@ val hasLiveBackdrop = backdropState != null
                   .weight(1f)
                   .expressivePress(cancelInteraction, targetScale = 0.94f)
                   .clip(CircleShape)
-                  .background(glassTrackBg)
+                  .background(cancelBg)
                   .border(0.8.dp, pillBorderBrush, CircleShape)
                   .clickable(
                     interactionSource = cancelInteraction,
@@ -1179,7 +1214,7 @@ val hasLiveBackdrop = backdropState != null
               ) {
                 Text(
                   text = "Cancel",
-                  color = MaterialTheme.colors.onSurface,
+                  color = cancelContentColor,
                   fontSize = 14.5.sp,
                   fontWeight = FontWeight.SemiBold
                 )
@@ -2497,15 +2532,18 @@ fun AllStoriesFeedView(close: () -> Unit) {
 
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
-  val cardBg = if (isLight) {
+  val dynamic = LocalFlexDynamicPalette.current
+  val ringAccent = dynamic?.tertiary ?: lerp(primary, Color(0xFFFF6D00), 0.38f)
+  val cardBg = if (dynamic != null) {
+    if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
+  } else if (isLight) {
     lerp(Color.White, primary, 0.055f)
   } else {
     lerp(MaterialTheme.colors.surface, primary, 0.12f)
   }
-  val activeRingBrush = remember(primary) {
-    Brush.linearGradient(listOf(primary, lerp(primary, Color(0xFFFF6D00), 0.38f)))
+  val activeRingBrush = remember(primary, ringAccent) {
+    Brush.linearGradient(listOf(primary, ringAccent))
   }
-
   val openAddFromAnchor: (Offset?) -> Unit = { anchor ->
     if (myStories.size >= 4) {
       RichHaptics.perform(HapticPattern.WARNING)
