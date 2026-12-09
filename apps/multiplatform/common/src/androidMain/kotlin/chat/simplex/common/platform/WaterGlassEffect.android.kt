@@ -1,21 +1,35 @@
 package chat.simplex.common.platform
 
 import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.graphics.HardwareRenderer
+import android.graphics.PixelFormat
 import android.graphics.RenderEffect as AndroidRenderEffect
+import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.hardware.HardwareBuffer
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver {
@@ -103,11 +117,10 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
 }
 
 /**
- * Единый пул скомпилированных AGSL-шейдеров:
- * - стандартные шейдеры компилируются 1 раз на весь процесс (а не на каждую карточку/капсулу);
- * - тяжёлые Ultra-шейдеры и гироскоп загружаются лениво и выгружаются при выключении Ultra.
+ * Единый пул скомпилированных AGSL-шейдеров + общий кэш blur RenderEffect
+ * и фоновый прогрев GPU-пайплайна (убирает стартовый фриз RenderThread).
  */
-private object LiquidShaderPool {
+object LiquidShaderPool {
   @Volatile private var stdFluidShader: RuntimeShader? = null
   @Volatile private var stdFluidAttempted = false
   @Volatile private var stdRimShader: RuntimeShader? = null
@@ -116,9 +129,16 @@ private object LiquidShaderPool {
   @Volatile private var ultraFluidShader: RuntimeShader? = null
   @Volatile private var ultraRimShader: RuntimeShader? = null
 
+  private val blurCache = ConcurrentHashMap<Int, AndroidRenderEffect>()
+  private val warmedNormal = AtomicBoolean(false)
+  private val warmedUltra = AtomicBoolean(false)
+  private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
   init {
     LiquidCapsuleConfig.onUltraModeChanged = { enabled ->
-      if (!enabled) {
+      if (enabled) {
+        prewarmAsync(includeUltra = true)
+      } else {
         releaseUltra()
       }
     }
@@ -131,6 +151,20 @@ private object LiquidShaderPool {
     ultraFluidShader = null
     ultraRimShader = null
     LiquidTiltTracker.setEnabled(false)
+  }
+
+  @RequiresApi(Build.VERSION_CODES.S)
+  fun getCachedBlur(radiusPx: Float): AndroidRenderEffect {
+    val clamped = radiusPx.coerceAtLeast(1.5f)
+    val key = (clamped * 2f).roundToInt()
+    blurCache[key]?.let { return it }
+    if (blurCache.size > 32) {
+      blurCache.clear()
+    }
+    return blurCache.computeIfAbsent(key) {
+      val r = key / 2f
+      AndroidRenderEffect.createBlurEffect(r, r, Shader.TileMode.MIRROR)
+    }
   }
 
   fun getStandardFluidShader(agslSource: String): RuntimeShader? {
@@ -196,6 +230,145 @@ private object LiquidShaderPool {
       }
     }
   }
+
+  /**
+   * Асинхронный прогрев AGSL-шейдеров и GPU-пайплайна в offscreen HardwareRenderer (16x16 px).
+   * Использует отдельные временные RuntimeShader без гонки с UI-потоком.
+   */
+  fun prewarmAsync(includeUltra: Boolean) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val needNormal = warmedNormal.compareAndSet(false, true)
+    val needUltra = includeUltra && warmedUltra.compareAndSet(false, true)
+    if (!needNormal && !needUltra) return
+
+    warmupScope.launch {
+      prewarmGpuPipelines(needNormal, needUltra)
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private fun prewarmGpuPipelines(needNormal: Boolean, needUltra: Boolean) {
+    if (needNormal) {
+      getStandardFluidShader(WaterGlassShaderHolder.VISCOUS_FLUID_AGSL)
+      getStandardRimShader(SettingsRimShaderHolder.SETTINGS_RIM_REFLECTION_AGSL)
+    }
+    if (needUltra && LiquidCapsuleConfig.ultraMode) {
+      getUltraFluidShader(true, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL)
+      getUltraRimShader(true, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL)
+    }
+
+    var reader: ImageReader? = null
+    var renderer: HardwareRenderer? = null
+    try {
+      reader = ImageReader.newInstance(
+        16,
+        16,
+        PixelFormat.RGBA_8888,
+        2,
+        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+      )
+      renderer = HardwareRenderer().apply {
+        setSurface(reader.surface)
+      }
+      val node = RenderNode("LiquidShaderWarmup").apply {
+        setPosition(0, 0, 16, 16)
+      }
+      renderer.setContentRoot(node)
+
+      val blur = getCachedBlur(4f)
+
+      if (needNormal) {
+        warmupFluidPass(renderer, reader, node, WaterGlassShaderHolder.VISCOUS_FLUID_AGSL, ultra = false, blur = blur)
+        warmupRimPass(renderer, reader, node, SettingsRimShaderHolder.SETTINGS_RIM_REFLECTION_AGSL, ultra = false)
+      }
+      if (needUltra) {
+        warmupFluidPass(renderer, reader, node, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL, ultra = true, blur = blur)
+        warmupRimPass(renderer, reader, node, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL, ultra = true)
+      }
+    } catch (_: Throwable) {
+      // На устройствах с ограниченным offscreen HardwareRenderer тихо пропускаем прогрев
+    } finally {
+      runCatching { renderer?.destroy() }
+      runCatching { reader?.close() }
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private fun warmupFluidPass(
+    renderer: HardwareRenderer,
+    reader: ImageReader,
+    node: RenderNode,
+    agslSource: String,
+    ultra: Boolean,
+    blur: AndroidRenderEffect
+  ) {
+    val shader = RuntimeShader(agslSource).apply {
+      setFloatUniform("resolution", 16f, 16f)
+      setFloatUniform("cornerRadius", 6f)
+      setFloatUniform("flowPhase", 1.2f)
+      setFloatUniform("inertia", 0.35f)
+      setFloatUniform("velocity", 0.2f)
+      setFloatUniform("energy", 0.6f)
+      setFloatUniform("isDark", 1f)
+      if (ultra) {
+        setFloatUniform("tilt", 0.15f, -0.1f)
+      }
+      setFloatUniform("halfVec1", -0.24f, -0.45f, 0.86f)
+      setFloatUniform("halfVec2", 0.32f, 0.50f, 0.80f)
+    }
+
+    val canvas = node.beginRecording(16, 16)
+    canvas.drawColor(AndroidColor.GRAY)
+    node.endRecording()
+
+    val shaderEffect = AndroidRenderEffect.createRuntimeShaderEffect(shader, "content")
+    node.setRenderEffect(AndroidRenderEffect.createChainEffect(shaderEffect, blur))
+
+    renderer.createRenderRequest()
+      .setWaitForPresent(true)
+      .syncAndDraw()
+    reader.acquireLatestImage()?.close()
+    node.setRenderEffect(null)
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private fun warmupRimPass(
+    renderer: HardwareRenderer,
+    reader: ImageReader,
+    node: RenderNode,
+    agslSource: String,
+    ultra: Boolean
+  ) {
+    val shader = RuntimeShader(agslSource).apply {
+      setFloatUniform("resolution", 16f, 16f)
+      setFloatUniform("cardSize", 12f, 12f)
+      setFloatUniform("bleed", 2f, 2f)
+      setFloatUniform("cornerRadius", 4f)
+      setFloatUniform("rimWidth", 4f)
+      setFloatUniform("flowPhase", 1.2f)
+      setFloatUniform("inertia", 0.35f)
+      setFloatUniform("energy", 0.6f)
+      setFloatUniform("primaryRgb", 0.25f, 0.60f, 0.95f)
+      setFloatUniform("isDark", 1f)
+      if (ultra) {
+        setFloatUniform("tilt", 0.15f, -0.1f)
+      }
+      setFloatUniform("halfVec1", -0.24f, -0.45f, 0.86f)
+      setFloatUniform("halfVec2", 0.32f, 0.50f, 0.80f)
+    }
+
+    val canvas = node.beginRecording(16, 16)
+    canvas.drawColor(AndroidColor.GRAY)
+    node.endRecording()
+
+    node.setRenderEffect(AndroidRenderEffect.createRuntimeShaderEffect(shader, "content"))
+
+    renderer.createRenderRequest()
+      .setWaitForPresent(true)
+      .syncAndDraw()
+    reader.acquireLatestImage()?.close()
+    node.setRenderEffect(null)
+  }
 }
 
 private inline fun computeLightHalfVec(
@@ -215,9 +388,6 @@ private inline fun computeLightHalfVec(
 }
 
 actual class WaterGlassShaderHolder {
-  private var cachedBlurRadiusPx: Float = -1f
-  private var cachedBlurEffect: AndroidRenderEffect? = null
-
   // Кэш последнего RenderEffect: пропускает повторную сборку, если кадр не менял параметры
   private var lastEffect: RenderEffect? = null
   private var lastW = -1f
@@ -283,14 +453,7 @@ actual class WaterGlassShaderHolder {
     }
 
     val effectiveRadius = (if (ultraMode) blurRadiusPx * 0.58f else blurRadiusPx).coerceAtLeast(1.5f)
-    val blurEffect = if (cachedBlurEffect != null && cachedBlurRadiusPx == effectiveRadius) {
-      cachedBlurEffect!!
-    } else {
-      AndroidRenderEffect.createBlurEffect(effectiveRadius, effectiveRadius, Shader.TileMode.MIRROR).also {
-        cachedBlurEffect = it
-        cachedBlurRadiusPx = effectiveRadius
-      }
-    }
+    val blurEffect = LiquidShaderPool.getCachedBlur(effectiveRadius)
 
     val built: RenderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val ultra = if (ultraMode) {
@@ -365,7 +528,7 @@ actual class WaterGlassShaderHolder {
   }
 
   companion object {
-    private const val VISCOUS_FLUID_AGSL = """
+    internal const val VISCOUS_FLUID_AGSL = """
       uniform shader content;
       uniform float2 resolution;
       uniform float cornerRadius;
@@ -527,7 +690,7 @@ actual class WaterGlassShaderHolder {
     // LIQUID CAPSULE ULTRA — ОПТИМИЗИРОВАННАЯ 3D-ЛИНЗА СНЕЛЛИУСА
     //                        + 7-ПОЛОСНАЯ ПРИЗМА + КАУСТИКИ + ГИРОСКОП
     // =====================================================================
-    private const val LIQUID_CAPSULE_ULTRA_AGSL = """
+    internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
       uniform float2 resolution;
       uniform float cornerRadius;
@@ -934,7 +1097,7 @@ actual class SettingsRimShaderHolder {
   }
 
   companion object {
-    private const val SETTINGS_RIM_REFLECTION_AGSL = """
+    internal const val SETTINGS_RIM_REFLECTION_AGSL = """
       uniform shader content;
       uniform float2 resolution;
       uniform float2 cardSize;
@@ -1058,7 +1221,7 @@ actual class SettingsRimShaderHolder {
     // =====================================================================
     // LIQUID CAPSULE ULTRA RIM — ОПТИМИЗИРОВАННАЯ ШИРОКАЯ ФАСКА + ПРИЗМА + TILT
     // =====================================================================
-    private const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
+    internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
       uniform float2 resolution;
       uniform float2 cardSize;
