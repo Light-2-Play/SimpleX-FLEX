@@ -40,7 +40,10 @@ enum class LiquidQRCodeMode {
 }
 
 @Immutable
-private data class LiquidQrPalette(
+data class LiquidQrPalette(
+  val frameBg: Color,
+  val frameBorderBrush: Brush,
+  val frameSheenBrush: Brush,
   val plateBg: Color,
   val plateBorder: Color,
   val moduleInk: Color,
@@ -48,80 +51,126 @@ private data class LiquidQrPalette(
   val finderInner: Color,
   val badgeBg: Color,
   val badgeInk: Color,
-  val frameTint: Color
+  val switcherBg: Color,
+  val switcherBorder: Color
 )
 
 @Composable
-private fun rememberLiquidQrPalette(
-  tintOverride: Color?,
-  mode: LiquidQRCodeMode
+fun rememberLiquidQrPalette(
+  tintOverride: Color? = null,
+  mode: LiquidQRCodeMode = LiquidQRCodeMode.SHARE
 ): LiquidQrPalette {
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
+  val surface = MaterialTheme.colors.surface
   val dynamic = LocalFlexDynamicPalette.current
-  val hasLiveBackdrop = LocalChatBackdrop.current != null && LiquidCapsuleConfig.isLiquidCapsuleSupported
+  val isLiquidSupported = LiquidCapsuleConfig.isLiquidCapsuleSupported
 
-  return remember(isLight, primary, dynamic, tintOverride, mode, hasLiveBackdrop) {
+  return remember(isLight, primary, surface, dynamic, tintOverride, mode, isLiquidSupported) {
     val style = dynamic?.styleHint
+    val rawPrimary = tintOverride ?: dynamic?.primary ?: primary
+    val rawTertiary = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary
+    val accentPair = rawTertiary ?: primary
 
-    // Подложка самого QR всегда светлая и высококонтрастная для мгновенного сканирования при любом освещении
+    // Светлая высококонтрастная M3 Expressive подложка самого QR — мгновенно сканируется при любом освещении
     val plateBg = when {
       dynamic == null -> Color.White
       style == DynamicColorStyleHint.NEUTRAL -> Color(0xFFFCFCFD)
-      style == DynamicColorStyleHint.SOFT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.14f else 0.08f)
-      style == DynamicColorStyleHint.BRIGHT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.18f else 0.10f)
+      style == DynamicColorStyleHint.SOFT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.14f else 0.07f)
+      style == DynamicColorStyleHint.BRIGHT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.18f else 0.09f)
       else -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.12f else 0.06f)
     }
 
-    val rawPrimary = tintOverride ?: dynamic?.primary ?: primary
-    val rawTertiary = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary
-
     val deepInk = when (style) {
       DynamicColorStyleHint.NEUTRAL -> Color(0xFF1A1C1E)
-      DynamicColorStyleHint.SOFT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.42f)
-      DynamicColorStyleHint.BRIGHT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.58f)
-      DynamicColorStyleHint.BOLD -> ensureQrInkContrast(rawPrimary, saturationBias = 0.62f)
+      DynamicColorStyleHint.SOFT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.44f)
+      DynamicColorStyleHint.BRIGHT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.60f)
+      DynamicColorStyleHint.BOLD -> ensureQrInkContrast(rawPrimary, saturationBias = 0.64f)
       null -> ensureQrInkContrast(rawPrimary, saturationBias = 0.50f)
     }
 
     val finderOuter = deepInk
     val finderInner = if (rawTertiary != null) {
-      // В режиме Bold внутренние «зрачки» маркеров подхватывают контрастный tertiary (например, розовый/ягодный в бирюзовой теме)
-      ensureQrInkContrast(rawTertiary, saturationBias = 0.68f)
+      ensureQrInkContrast(rawTertiary, saturationBias = 0.70f)
     } else {
       deepInk
     }
 
-    val plateBorder = if (rawTertiary != null) {
-      lerp(primary, rawTertiary, 0.35f).copy(alpha = 0.24f)
-    } else {
-      primary.copy(alpha = 0.16f)
+    // Внешняя капсула (Liquid Capsule + M3 Expressive Tonal Container)
+    val frameBase = when {
+      dynamic != null && isLight -> dynamic.surfaceContainer
+      dynamic != null -> dynamic.surfaceContainerHigh
+      isLight -> lerp(Color(0xFFF3FAFF), primary, 0.10f)
+      else -> lerp(surface, primary, 0.16f)
     }
-
-    val frameBase = if (dynamic != null) {
-      if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
-    } else {
-      if (isLight) Color(0xFFF3FAFF) else Color(0xFF0A141C)
-    }
-
     val frameMix = when (style) {
-      DynamicColorStyleHint.NEUTRAL -> 0.04f
-      DynamicColorStyleHint.SOFT -> 0.12f
-      DynamicColorStyleHint.BRIGHT -> 0.18f
-      DynamicColorStyleHint.BOLD -> 0.16f
-      null -> if (isLight) 0.10f else 0.16f
+      DynamicColorStyleHint.NEUTRAL -> 0.03f
+      DynamicColorStyleHint.SOFT -> 0.14f
+      DynamicColorStyleHint.BRIGHT -> 0.22f
+      DynamicColorStyleHint.BOLD -> 0.20f
+      null -> 0.12f
     }
-
     val frameAccent = if (mode == LiquidQRCodeMode.VERIFICATION && rawTertiary != null) {
-      lerp(primary, rawTertiary, 0.25f)
+      lerp(dynamic.primaryContainer, dynamic.tertiaryContainer, 0.35f)
     } else {
       dynamic?.primaryContainer ?: primary
     }
+    val frameBg = lerp(frameBase, if (isLight) frameAccent else primary, frameMix)
+      .copy(alpha = if (isLiquidSupported) (if (isLight) 0.88f else 0.84f) else 1f)
 
-    val frameTint = lerp(frameBase, if (isLight) frameAccent else primary, frameMix)
-      .copy(alpha = if (hasLiveBackdrop) (if (isLight) 0.30f else 0.36f) else 0.96f)
+    val frameBorderBrush = Brush.linearGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = if (isLiquidSupported) 0.90f else 0.55f),
+          primary.copy(alpha = 0.28f),
+          accentPair.copy(alpha = 0.36f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = if (isLiquidSupported) 0.34f else 0.16f),
+          primary.copy(alpha = 0.32f),
+          accentPair.copy(alpha = 0.34f)
+        )
+      }
+    )
+
+    val frameSheenBrush = if (isLiquidSupported) {
+      Brush.verticalGradient(
+        colors = if (isLight) {
+          listOf(
+            Color.White.copy(alpha = 0.42f),
+            Color.Transparent,
+            accentPair.copy(alpha = 0.10f)
+          )
+        } else {
+          listOf(
+            Color.White.copy(alpha = 0.12f),
+            Color.Transparent,
+            accentPair.copy(alpha = 0.12f)
+          )
+        }
+      )
+    } else {
+      Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+    }
+
+    val plateBorder = if (rawTertiary != null) {
+      lerp(primary, rawTertiary, 0.40f).copy(alpha = 0.26f)
+    } else {
+      primary.copy(alpha = 0.18f)
+    }
+
+    val switcherBg = when {
+      dynamic != null -> dynamic.surfaceContainerHigh.copy(alpha = if (isLiquidSupported) 0.86f else 1f)
+      isLight -> lerp(Color.White, primary, 0.10f)
+      else -> lerp(surface, primary, 0.16f)
+    }
+    val switcherBorder = (dynamic?.outlineVariant ?: primary).copy(alpha = if (isLight) 0.38f else 0.30f)
 
     LiquidQrPalette(
+      frameBg = frameBg,
+      frameBorderBrush = frameBorderBrush,
+      frameSheenBrush = frameSheenBrush,
       plateBg = plateBg,
       plateBorder = plateBorder,
       moduleInk = deepInk,
@@ -129,7 +178,8 @@ private fun rememberLiquidQrPalette(
       finderInner = finderInner,
       badgeBg = plateBg,
       badgeInk = finderInner,
-      frameTint = frameTint
+      switcherBg = switcherBg,
+      switcherBorder = switcherBorder
     )
   }
 }
@@ -137,7 +187,6 @@ private fun rememberLiquidQrPalette(
 private fun ensureQrInkContrast(color: Color, saturationBias: Float): Color {
   val darkAnchor = Color(0xFF0A1016)
   var candidate = lerp(darkAnchor, color, saturationBias.coerceIn(0.20f, 0.72f))
-  // Гарантируем яркость <= 0.13 (контрастность > 7.5:1 на светлой подложке)
   var steps = 0
   while (candidate.luminance() > 0.13f && steps < 6) {
     candidate = lerp(candidate, darkAnchor, 0.32f)
@@ -146,7 +195,7 @@ private fun ensureQrInkContrast(color: Color, saturationBias: Float): Color {
   return candidate.copy(alpha = 1f)
 }
 
-private class QrMatrixData(
+class QrMatrixData(
   val size: Int,
   val modules: BooleanArray
 ) {
@@ -156,7 +205,7 @@ private class QrMatrixData(
   }
 }
 
-private fun encodeQrMatrix(content: String, errorLevel: QrCode.ErrorLevel): QrMatrixData? {
+fun encodeQrMatrix(content: String, errorLevel: QrCode.ErrorLevel): QrMatrixData? {
   if (content.isEmpty()) return null
   return runCatching {
     val qrCode = QrCodeEncoder().addAutomatic(content).setError(errorLevel).fixate()
@@ -203,11 +252,11 @@ private fun DrawScope.drawLiquidFinderPattern(
     color = outerColor,
     topLeft = Offset(originX + halfStroke, originY + halfStroke),
     size = Size(outerSize - strokeWidth, outerSize - strokeWidth),
-    cornerRadius = CornerRadius(modulePx * 2.15f, modulePx * 2.15f),
+    cornerRadius = CornerRadius(modulePx * 2.2f, modulePx * 2.2f),
     style = Stroke(width = strokeWidth)
   )
 
-  // Внутренняя капсула-зрачок (3x3)
+  // Внутренняя выразительная капсула-зрачок (3x3)
   val innerSize = modulePx * 3f
   val innerOffset = modulePx * 2f
   drawRoundRect(
@@ -219,239 +268,192 @@ private fun DrawScope.drawLiquidFinderPattern(
 }
 
 @Composable
-fun LiquidQRCode(
-  content: String,
-  mode: LiquidQRCodeMode,
-  modifier: Modifier = Modifier,
-  size: Dp = 244.dp,
-  errorLevel: QrCode.ErrorLevel = if (mode == LiquidQRCodeMode.VERIFICATION || content.length >= 200) {
-    QrCode.ErrorLevel.L
-  } else {
-    QrCode.ErrorLevel.M
-  },
-  withCenterBadge: Boolean = mode == LiquidQRCodeMode.SHARE,
-  tintOverride: Color? = null,
-  showStyleToggle: Boolean = true,
-  classicFallbackBitmap: ImageBitmap? = null,
-  onClick: (() -> Unit)? = null
+fun LiquidExpressiveQrCanvas(
+  matrixSize: Int,
+  isDark: (col: Int, row: Int) -> Boolean,
+  palette: LiquidQrPalette,
+  showCenterBadge: Boolean,
+  modifier: Modifier = Modifier
 ) {
-  var qrStyle by rememberSaveable(mode) { mutableStateOf(QrDesignStyle.MODERN) }
-  val palette = rememberLiquidQrPalette(tintOverride = tintOverride, mode = mode)
-  val matrix = remember(content, errorLevel) { encodeQrMatrix(content, errorLevel) }
-  val fixedQRCode = LocalFixedQRCode.current
-  val canShowBadge = withCenterBadge &&
-    mode == LiquidQRCodeMode.SHARE &&
-    errorLevel != QrCode.ErrorLevel.L &&
-    (matrix?.size ?: 99) <= 37
+  Canvas(modifier = modifier) {
+    if (matrixSize <= 0) return@Canvas
+    val n = matrixSize
+    val canvasSide = minOf(size.width, size.height)
+    val modulePx = canvasSide / n.toFloat()
+    val offsetX = (size.width - canvasSide) * 0.5f
+    val offsetY = (size.height - canvasSide) * 0.5f
 
-  val classicBitmap = remember(content, errorLevel, palette.moduleInk, fixedQRCode, classicFallbackBitmap, withCenterBadge) {
-    classicFallbackBitmap ?: run {
-      val base = (fixedQRCode ?: qrCodeBitmap(content, 1024, errorLevel))
-        .replaceColor(Color.Black.toArgb(), palette.moduleInk.toArgb())
-      if (withCenterBadge && mode == LiquidQRCodeMode.SHARE) {
-        val logoSize = if (errorLevel == QrCode.ErrorLevel.M) 0.20f else 0.15f
-        base.addLogo(logoSize)
-      } else {
-        base
-      }
-    }
-  }
+    val centerModule = n * 0.5f
+    val badgeRadiusModules = if (showCenterBadge) n * 0.115f else 0f
 
-  val frameShape = remember { RoundedCornerShape(30.dp) }
-  val plateShape = remember { RoundedCornerShape(22.dp) }
-  val pressInteraction = remember { MutableInteractionSource() }
+    // 1. Жидкие модули данных: соседние точки плавно сливаются в капсулы, одиночные — круглые капли
+    val inset = modulePx * 0.08f
+    val pillSize = modulePx - inset * 2f
+    val pillRadius = CornerRadius(pillSize * 0.48f, pillSize * 0.48f)
 
-  Column(
-    modifier = modifier,
-    horizontalAlignment = Alignment.CenterHorizontally
-  ) {
-    LiquidGlassSurface(
-      modifier = Modifier
-        .size(size)
-        .then(
-          if (onClick != null) {
-            Modifier
-              .expressivePress(pressInteraction, targetScale = 0.965f)
-              .clickable(
-                interactionSource = pressInteraction,
-                indication = LocalIndication.current
-              ) {
-                RichHaptics.perform(HapticPattern.CLICK)
-                onClick()
-              }
-          } else {
-            Modifier
-          }
-        ),
-      shape = frameShape,
-      cornerRadius = 30.dp,
-      blurRadius = 7.dp,
-      tintColor = palette.frameTint,
-      contentAlignment = Alignment.Center
-    ) {
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .padding(10.dp)
-          .clip(plateShape)
-          .background(palette.plateBg)
-          .border(width = 1.dp, color = palette.plateBorder, shape = plateShape)
-          .padding(12.dp),
-        contentAlignment = Alignment.Center
-      ) {
-        if (qrStyle == QrDesignStyle.MODERN && fixedQRCode == null && matrix != null) {
-          Canvas(modifier = Modifier.fillMaxSize()) {
-            val n = matrix.size
-            val canvasSide = minOf(this.size.width, this.size.height)
-            val modulePx = canvasSide / n.toFloat()
-            val offsetX = (this.size.width - canvasSide) * 0.5f
-            val offsetY = (this.size.height - canvasSide) * 0.5f
+    for (row in 0 until n) {
+      for (col in 0 until n) {
+        if (!isDark(col, row)) continue
+        if (isInFinderPattern(col, row, n)) continue
+        if (showCenterBadge) {
+          val dx = (col + 0.5f) - centerModule
+          val dy = (row + 0.5f) - centerModule
+          if (dx * dx + dy * dy < badgeRadiusModules * badgeRadiusModules) continue
+        }
 
-            val centerModule = n * 0.5f
-            val badgeRadiusModules = if (canShowBadge) n * 0.115f else 0f
+        val left = offsetX + col * modulePx
+        val top = offsetY + row * modulePx
 
-            // 1. Жидкие модули данных: соседи плавно срастаются в капсулы, одиночные — кружки
-            val inset = modulePx * 0.08f
-            val pillSize = modulePx - inset * 2f
-            val pillRadius = CornerRadius(pillSize * 0.48f, pillSize * 0.48f)
+        drawRoundRect(
+          color = palette.moduleInk,
+          topLeft = Offset(left + inset, top + inset),
+          size = Size(pillSize, pillSize),
+          cornerRadius = pillRadius
+        )
 
-            for (row in 0 until n) {
-              for (col in 0 until n) {
-                if (!matrix.isDark(col, row)) continue
-                if (isInFinderPattern(col, row, n)) continue
-                if (canShowBadge) {
-                  val dx = (col + 0.5f) - centerModule
-                  val dy = (row + 0.5f) - centerModule
-                  if (dx * dx + dy * dy < badgeRadiusModules * badgeRadiusModules) continue
-                }
+        if (col + 1 < n && isDark(col + 1, row) && !isInFinderPattern(col + 1, row, n)) {
+          drawRect(
+            color = palette.moduleInk,
+            topLeft = Offset(left + modulePx * 0.5f, top + inset),
+            size = Size(modulePx, pillSize)
+          )
+        }
 
-                val left = offsetX + col * modulePx
-                val top = offsetY + row * modulePx
-
-                drawRoundRect(
-                  color = palette.moduleInk,
-                  topLeft = Offset(left + inset, top + inset),
-                  size = Size(pillSize, pillSize),
-                  cornerRadius = pillRadius
-                )
-
-                // Горизонтальный мост к правому соседу
-                if (col + 1 < n && matrix.isDark(col + 1, row) && !isInFinderPattern(col + 1, row, n)) {
-                  drawRect(
-                    color = palette.moduleInk,
-                    topLeft = Offset(left + modulePx * 0.5f, top + inset),
-                    size = Size(modulePx, pillSize)
-                  )
-                }
-
-                // Вертикальный мост к нижнему соседу
-                if (row + 1 < n && matrix.isDark(col, row + 1) && !isInFinderPattern(col, row + 1, n)) {
-                  drawRect(
-                    color = palette.moduleInk,
-                    topLeft = Offset(left + inset, top + modulePx * 0.5f),
-                    size = Size(pillSize, modulePx)
-                  )
-                }
-              }
-            }
-
-            // 2. Три угловых маркера в стиле Liquid Capsule (двухцветные в режиме Bold)
-            drawLiquidFinderPattern(offsetX, offsetY, modulePx, palette.finderOuter, palette.finderInner)
-            drawLiquidFinderPattern(offsetX + (n - 7) * modulePx, offsetY, modulePx, palette.finderOuter, palette.finderInner)
-            drawLiquidFinderPattern(offsetX, offsetY + (n - 7) * modulePx, modulePx, palette.finderOuter, palette.finderInner)
-
-            // 3. Минималистичный центральный знак (только для коротких Share QR)
-            if (canShowBadge) {
-              val badgePx = canvasSide * 0.19f
-              val bx = (this.size.width - badgePx) * 0.5f
-              val by = (this.size.height - badgePx) * 0.5f
-              val cr = badgePx * 0.34f
-              drawRoundRect(
-                color = palette.badgeBg,
-                topLeft = Offset(bx, by),
-                size = Size(badgePx, badgePx),
-                cornerRadius = CornerRadius(cr, cr)
-              )
-              drawRoundRect(
-                color = palette.finderOuter.copy(alpha = 0.22f),
-                topLeft = Offset(bx, by),
-                size = Size(badgePx, badgePx),
-                cornerRadius = CornerRadius(cr, cr),
-                style = Stroke(width = 1.25.dp.toPx())
-              )
-              // Лаконичный ромб/капсула SimpleX в центре
-              val cx = this.size.width * 0.5f
-              val cy = this.size.height * 0.5f
-              val r = badgePx * 0.23f
-              val stroke = badgePx * 0.13f
-              drawLine(
-                color = palette.finderOuter,
-                start = Offset(cx - r, cy - r),
-                end = Offset(cx + r, cy + r),
-                strokeWidth = stroke,
-                cap = StrokeCap.Round
-              )
-              drawLine(
-                color = palette.badgeInk,
-                start = Offset(cx + r, cy - r),
-                end = Offset(cx - r, cy + r),
-                strokeWidth = stroke,
-                cap = StrokeCap.Round
-              )
-            }
-          }
-        } else {
-          Image(
-            bitmap = classicBitmap,
-            contentDescription = null,
-            modifier = Modifier.fillMaxSize()
+        if (row + 1 < n && isDark(col, row + 1) && !isInFinderPattern(col, row + 1, n)) {
+          drawRect(
+            color = palette.moduleInk,
+            topLeft = Offset(left + inset, top + modulePx * 0.5f),
+            size = Size(pillSize, modulePx)
           )
         }
       }
     }
 
-    if (showStyleToggle) {
-      Spacer(Modifier.height(12.dp))
-      LiquidQrStyleSwitcher(
-        selectedStyle = qrStyle,
-        onSelectStyle = { next ->
-          if (qrStyle != next) {
-            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-            qrStyle = next
-          }
-        }
+    // 2. Три угловых маркера (в Bold — двухцветная пара primary + tertiary)
+    drawLiquidFinderPattern(offsetX, offsetY, modulePx, palette.finderOuter, palette.finderInner)
+    drawLiquidFinderPattern(offsetX + (n - 7) * modulePx, offsetY, modulePx, palette.finderOuter, palette.finderInner)
+    drawLiquidFinderPattern(offsetX, offsetY + (n - 7) * modulePx, modulePx, palette.finderOuter, palette.finderInner)
+
+    // 3. Аккуратный центральный знак (только для коротких Share QR с коррекцией M)
+    if (showCenterBadge) {
+      val badgePx = canvasSide * 0.19f
+      val bx = (size.width - badgePx) * 0.5f
+      val by = (size.height - badgePx) * 0.5f
+      val cr = badgePx * 0.34f
+      drawRoundRect(
+        color = palette.badgeBg,
+        topLeft = Offset(bx, by),
+        size = Size(badgePx, badgePx),
+        cornerRadius = CornerRadius(cr, cr)
+      )
+      drawRoundRect(
+        color = palette.finderOuter.copy(alpha = 0.24f),
+        topLeft = Offset(bx, by),
+        size = Size(badgePx, badgePx),
+        cornerRadius = CornerRadius(cr, cr),
+        style = Stroke(width = 1.25.dp.toPx())
+      )
+      val cx = size.width * 0.5f
+      val cy = size.height * 0.5f
+      val r = badgePx * 0.22f
+      val stroke = badgePx * 0.13f
+      drawLine(
+        color = palette.finderOuter,
+        start = Offset(cx - r, cy - r),
+        end = Offset(cx + r, cy + r),
+        strokeWidth = stroke,
+        cap = StrokeCap.Round
+      )
+      drawLine(
+        color = palette.badgeInk,
+        start = Offset(cx + r, cy - r),
+        end = Offset(cx - r, cy + r),
+        strokeWidth = stroke,
+        cap = StrokeCap.Round
       )
     }
   }
 }
 
 @Composable
-private fun LiquidQrStyleSwitcher(
-  selectedStyle: QrDesignStyle,
-  onSelectStyle: (QrDesignStyle) -> Unit
+fun LiquidQrFrameContainer(
+  size: Dp,
+  palette: LiquidQrPalette,
+  onClick: (() -> Unit)? = null,
+  content: @Composable BoxScope.() -> Unit
+) {
+  val frameShape = remember { RoundedCornerShape(32.dp) }
+  val plateShape = remember { RoundedCornerShape(22.dp) }
+  val pressInteraction = remember { MutableInteractionSource() }
+
+  // Безопасная оболочка без рекурсии GraphicsLayer (Liquid Capsule sheen + M3 Expressive tonal container)
+  Box(
+    modifier = Modifier
+      .size(size)
+      .then(
+        if (onClick != null) {
+          Modifier
+            .expressivePress(pressInteraction, targetScale = 0.96f)
+            .clip(frameShape)
+            .clickable(
+              interactionSource = pressInteraction,
+              indication = LocalIndication.current
+            ) {
+              RichHaptics.perform(HapticPattern.CLICK)
+              onClick()
+            }
+        } else {
+          Modifier.clip(frameShape)
+        }
+      )
+      .background(palette.frameBg)
+      .background(palette.frameSheenBrush)
+      .border(width = 1.dp, brush = palette.frameBorderBrush, shape = frameShape)
+      .padding(10.dp),
+    contentAlignment = Alignment.Center
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .clip(plateShape)
+        .background(palette.plateBg)
+        .border(width = 1.dp, color = palette.plateBorder, shape = plateShape)
+        .padding(12.dp),
+      contentAlignment = Alignment.Center,
+      content = content
+    )
+  }
+}
+
+@Composable
+fun LiquidQrStyleSwitcher(
+  isExpressive: Boolean,
+  palette: LiquidQrPalette,
+  onSelectExpressive: (Boolean) -> Unit
 ) {
   val pillShape = RoundedCornerShape(percent = 50)
-  val modernLabel = if (LiquidCapsuleConfig.isLiquidCapsuleSupported) "Liquid" else "Modern"
+  val modernLabel = if (LiquidCapsuleConfig.isLiquidCapsuleSupported) "Liquid" else "Expressive"
 
-  LiquidGlassSurface(
-    shape = pillShape,
-    cornerRadius = 20.dp,
-    blurRadius = 6.dp
+  Box(
+    modifier = Modifier
+      .clip(pillShape)
+      .background(palette.switcherBg)
+      .border(0.85.dp, palette.switcherBorder, pillShape)
+      .padding(4.dp)
   ) {
     Row(
-      modifier = Modifier.padding(4.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
       QrStyleChip(
         text = modernLabel,
-        selected = selectedStyle == QrDesignStyle.MODERN,
-        onClick = { onSelectStyle(QrDesignStyle.MODERN) }
+        selected = isExpressive,
+        onClick = { onSelectExpressive(true) }
       )
       QrStyleChip(
         text = "Classic",
-        selected = selectedStyle == QrDesignStyle.CLASSIC,
-        onClick = { onSelectStyle(QrDesignStyle.CLASSIC) }
+        selected = !isExpressive,
+        onClick = { onSelectExpressive(false) }
       )
     }
   }
@@ -498,6 +500,91 @@ private fun QrStyleChip(
       color = textColor,
       modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
     )
+  }
+}
+
+@Composable
+fun LiquidQRCode(
+  content: String,
+  mode: LiquidQRCodeMode,
+  modifier: Modifier = Modifier,
+  size: Dp = 246.dp,
+  errorLevel: QrCode.ErrorLevel = if (mode == LiquidQRCodeMode.VERIFICATION || content.length >= 200) {
+    QrCode.ErrorLevel.L
+  } else {
+    QrCode.ErrorLevel.M
+  },
+  withCenterBadge: Boolean = mode == LiquidQRCodeMode.SHARE,
+  tintOverride: Color? = null,
+  showStyleToggle: Boolean = true,
+  classicFallbackBitmap: ImageBitmap? = null,
+  onClick: (() -> Unit)? = null
+) {
+  var isExpressive by rememberSaveable(mode.name) { mutableStateOf(true) }
+  val palette = rememberLiquidQrPalette(tintOverride = tintOverride, mode = mode)
+  val matrix = remember(content, errorLevel) { encodeQrMatrix(content, errorLevel) }
+  val fixedQRCode = LocalFixedQRCode.current
+  val canShowBadge = withCenterBadge &&
+    mode == LiquidQRCodeMode.SHARE &&
+    errorLevel != QrCode.ErrorLevel.L &&
+    (matrix?.size ?: 99) <= 37
+
+  // Classic-битмап собираем лениво (только если пользователь переключил на Classic или передан готовый)
+  val classicBitmap = remember(isExpressive, content, errorLevel, palette.moduleInk, fixedQRCode, classicFallbackBitmap, withCenterBadge) {
+    if (isExpressive && fixedQRCode == null) return@remember null
+    classicFallbackBitmap ?: runCatching {
+      val base = (fixedQRCode ?: qrCodeBitmap(content, 1024, errorLevel))
+        .replaceColor(Color.Black.toArgb(), palette.moduleInk.toArgb())
+      if (withCenterBadge && mode == LiquidQRCodeMode.SHARE) {
+        val logoSize = if (errorLevel == QrCode.ErrorLevel.M) 0.20f else 0.15f
+        base.addLogo(logoSize)
+      } else {
+        base
+      }
+    }.getOrNull()
+  }
+
+  Column(
+    modifier = modifier,
+    horizontalAlignment = Alignment.CenterHorizontally
+  ) {
+    LiquidQrFrameContainer(
+      size = size,
+      palette = palette,
+      onClick = onClick
+    ) {
+      if (isExpressive && fixedQRCode == null && matrix != null) {
+        LiquidExpressiveQrCanvas(
+          matrixSize = matrix.size,
+          isDark = { c, r -> matrix.isDark(c, r) },
+          palette = palette,
+          showCenterBadge = canShowBadge,
+          modifier = Modifier.fillMaxSize()
+        )
+      } else if (classicBitmap != null) {
+        Image(
+          bitmap = classicBitmap,
+          contentDescription = null,
+          modifier = Modifier.fillMaxSize()
+        )
+      } else {
+        CircularProgressIndicator(color = MaterialTheme.colors.primary)
+      }
+    }
+
+    if (showStyleToggle) {
+      Spacer(Modifier.height(12.dp))
+      LiquidQrStyleSwitcher(
+        isExpressive = isExpressive,
+        palette = palette,
+        onSelectExpressive = { next ->
+          if (isExpressive != next) {
+            RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+            isExpressive = next
+          }
+        }
+      )
+    }
   }
 }
 
@@ -557,27 +644,27 @@ fun QRCode(
   onShare: (() -> Unit)? = null,
 ) {
   val scope = rememberCoroutineScope()
-  val qrSize = if (small) 224.dp else 264.dp
+  val qrSize = if (small) 228.dp else 266.dp
   val errorLevel = if (small) QrCode.ErrorLevel.M else QrCode.ErrorLevel.L
   val logoSize = if (small) 0.20f else 0.15f
 
-  // Если передан стандартный синий SimpleX — отдаём управление нашей динамической палитре (Neutral/Soft/Bright/Bold)
   val effectiveOverride = if (tintColor == DEFAULT_QR_TINT) null else tintColor
   val palette = rememberLiquidQrPalette(tintOverride = effectiveOverride, mode = LiquidQRCodeMode.SHARE)
-
   val fixedQRCode = LocalFixedQRCode.current
-  val shareBitmap = remember(connReq, errorLevel, palette.moduleInk, withLogo, fixedQRCode) {
-    (fixedQRCode ?: qrCodeBitmap(connReq, 1024, errorLevel))
-      .replaceColor(Color.Black.toArgb(), palette.moduleInk.toArgb())
-      .let { if (withLogo) it.addLogo(logoSize) else it }
-  }
 
   val shareAction: () -> Unit = {
     scope.launch {
-      val file = saveTempImageUncompressed(shareBitmap, true)
-      if (file != null) {
-        shareFile("", CryptoFile.plain(file.absolutePath))
-        onShare?.invoke()
+      val bitmapToShare = runCatching {
+        (fixedQRCode ?: qrCodeBitmap(connReq, 1024, errorLevel))
+          .replaceColor(Color.Black.toArgb(), palette.moduleInk.toArgb())
+          .let { if (withLogo) it.addLogo(logoSize) else it }
+      }.getOrNull()
+      if (bitmapToShare != null) {
+        val file = saveTempImageUncompressed(bitmapToShare, true)
+        if (file != null) {
+          shareFile("", CryptoFile.plain(file.absolutePath))
+          onShare?.invoke()
+        }
       }
     }
   }
@@ -597,7 +684,6 @@ fun QRCode(
       withCenterBadge = withLogo,
       tintOverride = effectiveOverride,
       showStyleToggle = true,
-      classicFallbackBitmap = shareBitmap,
       onClick = shareAction
     )
   }
