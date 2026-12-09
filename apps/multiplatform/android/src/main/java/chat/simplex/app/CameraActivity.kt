@@ -674,16 +674,12 @@ class CameraActivity : ComponentActivity() {
                         }
                     }
                 }
-            } catch (e: Throwable) {
+          } catch (e: Throwable) {
                 if (btMicAcquired) {
                     BluetoothMicAndroidCore.release(context)
                 }
                 videoFile.delete()
                 Log.e("CameraActivity", "Failed to start video recording", e)
-            }
-        }
-                    }
-                }
             }
         }
 
