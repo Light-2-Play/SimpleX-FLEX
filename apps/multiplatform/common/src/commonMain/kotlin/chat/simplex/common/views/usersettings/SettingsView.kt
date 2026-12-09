@@ -701,6 +701,12 @@ fun FlexSettingsView() {
     val supportsLiquid = LiquidCapsuleConfig.isLiquidCapsuleSupported
     val ultraModeEnabled = LiquidCapsuleConfig.ultraModeState.value
     val backdropState = LocalChatBackdrop.current
+  val btMicEnabled = rememberSaveable { mutableStateOf(BluetoothMicRouter.isEnabled()) }
+
+    fun toggleBluetoothMic(newVal: Boolean) {
+        btMicEnabled.value = newVal
+        runCatching { BluetoothMicRouter.setEnabled(newVal) }
+    }
 
     fun toggleUsbPanic(newVal: Boolean) {
         usbPanicEnabled.value = newVal
@@ -759,6 +765,22 @@ fun FlexSettingsView() {
                     )
                 }
 
+SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_mic),
+                    text = "Use Bluetooth Headphones Mic",
+                    click = {
+                        val next = !btMicEnabled.value
+                        toggleBluetoothMic(next)
+                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                    },
+                    iconColor = if (btMicEnabled.value) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+                ) {
+                    DefaultSwitch(
+                        checked = btMicEnabled.value,
+                        onCheckedChange = { newVal -> toggleBluetoothMic(newVal) }
+                    )
+                }
+                
                 if (supportsLiquid) {
                     SettingsActionItemWithContent(
                         icon = painterResource(MR.images.ic_bolt),
