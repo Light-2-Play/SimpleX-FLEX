@@ -114,7 +114,7 @@ class QRCodeScannerActivity : ComponentActivity() {
         }
     }
 
-   override fun onDestroy() {
+    override fun onDestroy() {
         super.onDestroy()
         analysisExecutor.shutdown()
     }
@@ -122,6 +122,13 @@ class QRCodeScannerActivity : ComponentActivity() {
     private fun deliverResult(code: String) {
         if (!resultDelivered.compareAndSet(false, true)) return
         runOnUiThread {
+            window.decorView.performHapticFeedback(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    HapticFeedbackConstants.CONFIRM
+                } else {
+                    HapticFeedbackConstants.LONG_PRESS
+                }
+            )
             val resultIntent = Intent().apply {
                 putExtra(QR_SCANNER_RESULT_KEY, code)
             }
@@ -266,7 +273,7 @@ class QRCodeScannerActivity : ComponentActivity() {
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
 
-                       imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                             if (firstFrameSeen.compareAndSet(false, true)) {
                                 hostView.post {
                                     if (!disposed.get()) hasAnalysisFrames = true
@@ -277,25 +284,7 @@ class QRCodeScannerActivity : ComponentActivity() {
                             } finally {
                                 imageProxy.close()
                             }
-                            if (!code.isNullOrEmpty() && !disposed.get() && resultDelivered.compareAndSet(false, true)) {
-                                hostView.post {
-                                    hostView.performHapticFeedback(
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                            HapticFeedbackConstants.CONFIRM
-                                        } else {
-                                            HapticFeedbackConstants.LONG_PRESS
-                                        }
-                                    )
-                                }
-                                runOnUiThread {
-                                    val resultIntent = Intent().apply {
-                                        putExtra(QR_SCANNER_RESULT_KEY, code)
-                                    }
-                                    setResult(Activity.RESULT_OK, resultIntent)
-                                    finish()
-                                }
-                            }
-                        }
+                            if (!code.isNullOrEmpty() && !disposed.get()) {
                                 onCodeScanned(code)
                             }
                         }
@@ -335,7 +324,7 @@ class QRCodeScannerActivity : ComponentActivity() {
                 }, mainExecutor)
             }
 
-           onDispose {
+            onDispose {
                 disposed.set(true)
                 previewView.previewStreamState.removeObserver(streamObserver)
                 if (!isFinishing && !isDestroyed) {
@@ -343,6 +332,7 @@ class QRCodeScannerActivity : ComponentActivity() {
                     runCatching { boundProvider?.unbindAll() }
                 }
             }
+        }
 
         val scannerColors = remember(monetAccent, monetOnAccent) {
             darkColors(
