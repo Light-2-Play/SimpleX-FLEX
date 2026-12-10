@@ -52,15 +52,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size as ComposeSize
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -75,9 +75,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Observer
 import chat.simplex.common.platform.LiquidGlassSurface
-import chat.simplex.common.platform.LocalChatBackdrop
-import chat.simplex.common.platform.captureChatBackdrop
-import chat.simplex.common.platform.rememberChatBackdropState
 import chat.simplex.common.views.helpers.expressivePress
 import chat.simplex.common.views.newchat.BoofQrFrameDecoder
 import chat.simplex.common.views.newchat.QR_SCANNER_RESULT_KEY
@@ -152,14 +149,26 @@ class QRCodeScannerActivity : ComponentActivity() {
         val lifecycleOwner = LocalLifecycleOwner.current
         val hostView = LocalView.current
 
-        var cachedPreviewView by remember { mutableStateOf<PreviewView?>(null) }
         var currentCamera by remember { mutableStateOf<Camera?>(null) }
         var streamState by remember { mutableStateOf(PreviewView.StreamState.IDLE) }
+        var hasAnalysisFrames by remember { mutableStateOf(false) }
         var bindError by remember { mutableStateOf<String?>(null) }
         var isTorchOn by remember { mutableStateOf(false) }
 
+        val isCameraLive = streamState == PreviewView.StreamState.STREAMING || hasAnalysisFrames
         val hasFlashUnit = remember(currentCamera) {
             currentCamera?.cameraInfo?.hasFlashUnit() == true
+        }
+
+        val previewView = remember(context) {
+            PreviewView(context).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+                implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            }
         }
 
         val monetAccent = remember(context) {
@@ -185,28 +194,33 @@ class QRCodeScannerActivity : ComponentActivity() {
         }
 
         val glassTint = remember(monetAccent) {
-            lerp(Color(0xFF0A1219), monetAccent, 0.14f).copy(alpha = 0.44f)
+            lerp(Color(0xFF0A1219), monetAccent, 0.14f).copy(alpha = 0.68f)
         }
         val activeGlassTint = remember(monetAccent) {
-            monetAccent.copy(alpha = 0.86f)
+            monetAccent.copy(alpha = 0.90f)
         }
 
-        DisposableEffect(cachedPreviewView, lifecycleOwner) {
-            val previewView = cachedPreviewView ?: return@DisposableEffect onDispose {}
+        DisposableEffect(previewView, lifecycleOwner) {
             val mainExecutor = ContextCompat.getMainExecutor(context)
             val decoder = BoofQrFrameDecoder()
+            val firstFrameSeen = AtomicBoolean(false)
+            val disposed = AtomicBoolean(false)
             var boundProvider: ProcessCameraProvider? = null
             var analysisUseCase: ImageAnalysis? = null
 
             val streamObserver = Observer<PreviewView.StreamState> { state ->
-                streamState = state
+                if (!disposed.get()) {
+                    streamState = state
+                }
             }
             previewView.previewStreamState.observe(lifecycleOwner, streamObserver)
 
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
             cameraProviderFuture.addListener({
+                if (disposed.get()) return@addListener
                 try {
                     val cameraProvider = cameraProviderFuture.get()
+                    if (disposed.get()) return@addListener
                     boundProvider = cameraProvider
 
                     val cameraSelector = when {
@@ -230,8 +244,8 @@ class QRCodeScannerActivity : ComponentActivity() {
                         .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                         .setResolutionStrategy(
                             ResolutionStrategy(
-                                Size(1280, 960),
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                Size(960, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                             )
                         )
                         .build()
@@ -249,12 +263,17 @@ class QRCodeScannerActivity : ComponentActivity() {
                         .build()
 
                     imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        if (firstFrameSeen.compareAndSet(false, true)) {
+                            hostView.post {
+                                if (!disposed.get()) hasAnalysisFrames = true
+                            }
+                        }
                         val code = try {
-                            if (resultDelivered.get()) null else decoder.decode(imageProxy)
+                            if (disposed.get() || resultDelivered.get()) null else decoder.decode(imageProxy)
                         } finally {
                             imageProxy.close()
                         }
-                        if (!code.isNullOrEmpty()) {
+                        if (!code.isNullOrEmpty() && !disposed.get()) {
                             hostView.post {
                                 hostView.performHapticFeedback(
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -285,13 +304,13 @@ class QRCodeScannerActivity : ComponentActivity() {
             }, mainExecutor)
 
             onDispose {
+                disposed.set(true)
                 previewView.previewStreamState.removeObserver(streamObserver)
                 runCatching { analysisUseCase?.clearAnalyzer() }
                 runCatching { boundProvider?.unbindAll() }
             }
         }
 
-        val scannerBackdropState = rememberChatBackdropState()
         val scannerColors = remember(monetAccent, monetOnAccent) {
             darkColors(
                 primary = monetAccent,
@@ -314,281 +333,266 @@ class QRCodeScannerActivity : ComponentActivity() {
             ),
             label = "QrScanBeamY"
         )
+        val maskPath = remember { Path().apply { fillType = PathFillType.EvenOdd } }
 
         MaterialTheme(colors = scannerColors) {
-            CompositionLocalProvider(LocalChatBackdrop provides scannerBackdropState) {
-                Box(
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                // 1. Нативный аппаратный PreviewView без GraphicsLayer-захвата (плавные 60 FPS)
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { previewView }
+                )
+
+                // 2. Затемнённая маска с чистым вырезом (EvenOdd) + тап-фокус + луч сканирования
+                Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black)
-                ) {
-                    // 1. Полноэкранный видоискатель CameraX (та же рабочая схема, что и в CameraActivity)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .captureChatBackdrop(scannerBackdropState)
-                            .pointerInput(cachedPreviewView, currentCamera) {
-                                detectTapGestures { tapOffset ->
-                                    val pv = cachedPreviewView ?: return@detectTapGestures
-                                    val cam = currentCamera ?: return@detectTapGestures
-                                    runCatching {
-                                        val point = pv.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
-                                        cam.cameraControl.startFocusAndMetering(
-                                            FocusMeteringAction.Builder(point).build()
-                                        )
-                                        hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    }
-                                }
-                            }
-                    ) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                PreviewView(ctx).apply {
-                                    layoutParams = ViewGroup.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
+                        .pointerInput(previewView, currentCamera) {
+                            detectTapGestures { tapOffset ->
+                                val cam = currentCamera ?: return@detectTapGestures
+                                runCatching {
+                                    val point = previewView.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
+                                    cam.cameraControl.startFocusAndMetering(
+                                        FocusMeteringAction.Builder(point).build()
                                     )
-                                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                                    cachedPreviewView = this
+                                    hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
                             }
+                        }
+                ) {
+                    val boxSize = (minOf(size.width, size.height) * 0.68f).coerceAtMost(310.dp.toPx())
+                    val left = (size.width - boxSize) * 0.5f
+                    val top = (size.height - boxSize) * 0.46f
+                    val corner = 28.dp.toPx()
+
+                    maskPath.reset()
+                    maskPath.addRect(Rect(0f, 0f, size.width, size.height))
+                    maskPath.addRoundRect(
+                        RoundRect(
+                            left = left,
+                            top = top,
+                            right = left + boxSize,
+                            bottom = top + boxSize,
+                            cornerRadius = CornerRadius(corner, corner)
                         )
+                    )
+                    drawPath(path = maskPath, color = Color.Black.copy(alpha = 0.50f))
 
-                        // Полупрозрачная маска с чистым окошком и уголками M3 Expressive
-                        Canvas(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                        ) {
-                            val boxSize = (minOf(size.width, size.height) * 0.68f).coerceAtMost(310.dp.toPx())
-                            val left = (size.width - boxSize) * 0.5f
-                            val top = (size.height - boxSize) * 0.46f
-                            val corner = 28.dp.toPx()
+                    // Мягкая обводка рамки
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.28f),
+                        topLeft = Offset(left, top),
+                        size = ComposeSize(boxSize, boxSize),
+                        cornerRadius = CornerRadius(corner, corner),
+                        style = Stroke(width = 1.25.dp.toPx())
+                    )
 
-                            drawRect(Color.Black.copy(alpha = 0.48f))
+                    // Четыре акцентных уголка в цвете Monet
+                    val strokePx = 4.dp.toPx()
+                    val arm = 26.dp.toPx()
+                    val arcDia = corner * 2f
 
-                            drawRoundRect(
-                                color = Color.Transparent,
-                                topLeft = Offset(left, top),
-                                size = ComposeSize(boxSize, boxSize),
-                                cornerRadius = CornerRadius(corner, corner),
-                                blendMode = BlendMode.Clear
-                            )
-
-                            // Мягкая обводка рамки
-                            drawRoundRect(
-                                color = Color.White.copy(alpha = 0.28f),
-                                topLeft = Offset(left, top),
-                                size = ComposeSize(boxSize, boxSize),
-                                cornerRadius = CornerRadius(corner, corner),
-                                style = Stroke(width = 1.25.dp.toPx())
-                            )
-
-                            // Четыре акцентных уголка в цвете Monet
-                            val strokePx = 4.dp.toPx()
-                            val arm = 26.dp.toPx()
-                            val arcDia = corner * 2f
-
-                            fun drawCornerBracket(arcLeft: Float, arcTop: Float, startAngle: Float) {
-                                drawArc(
-                                    color = monetAccent,
-                                    startAngle = startAngle,
-                                    sweepAngle = 90f,
-                                    useCenter = false,
-                                    topLeft = Offset(arcLeft, arcTop),
-                                    size = ComposeSize(arcDia, arcDia),
-                                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                                )
-                            }
-
-                            drawCornerBracket(left, top, 180f)
-                            drawCornerBracket(left + boxSize - arcDia, top, 270f)
-                            drawCornerBracket(left + boxSize - arcDia, top + boxSize - arcDia, 0f)
-                            drawCornerBracket(left, top + boxSize - arcDia, 90f)
-
-                            // Плавная линия сканирования внутри рамки
-                            if (streamState == PreviewView.StreamState.STREAMING) {
-                                val pad = 20.dp.toPx()
-                                val lineY = top + pad + (boxSize - pad * 2f) * beamProgress
-                                drawLine(
-                                    brush = Brush.horizontalGradient(
-                                        listOf(
-                                            Color.Transparent,
-                                            monetAccent.copy(alpha = 0.85f),
-                                            Color.Transparent
-                                        ),
-                                        startX = left + arm,
-                                        endX = left + boxSize - arm
-                                    ),
-                                    start = Offset(left + arm, lineY),
-                                    end = Offset(left + boxSize - arm, lineY),
-                                    strokeWidth = 2.5.dp.toPx(),
-                                    cap = StrokeCap.Round
-                                )
-                            }
-                        }
-                    }
-
-                    // Индикатор загрузки или ошибка камеры
-                    val err = bindError
-                    if (err != null) {
-                        LiquidGlassSurface(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 32.dp),
-                            shape = RoundedCornerShape(22.dp),
-                            cornerRadius = 22.dp,
-                            tintColor = glassTint
-                        ) {
-                            BasicText(
-                                text = err,
-                                style = TextStyle(
-                                    color = Color.White,
-                                    fontSize = 13.5.sp,
-                                    textAlign = TextAlign.Center
-                                ),
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
-                            )
-                        }
-                    } else if (streamState != PreviewView.StreamState.STREAMING) {
-                        CircularProgressIndicator(
+                    fun drawCornerBracket(arcLeft: Float, arcTop: Float, startAngle: Float) {
+                        drawArc(
                             color = monetAccent,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(32.dp)
+                            startAngle = startAngle,
+                            sweepAngle = 90f,
+                            useCenter = false,
+                            topLeft = Offset(arcLeft, arcTop),
+                            size = ComposeSize(arcDia, arcDia),
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
                         )
                     }
 
-                    // 2. Верхняя панель: [Закрыть] — [Scan QR Code] — [Фонарик]
-                    Box(
+                    drawCornerBracket(left, top, 180f)
+                    drawCornerBracket(left + boxSize - arcDia, top, 270f)
+                    drawCornerBracket(left + boxSize - arcDia, top + boxSize - arcDia, 0f)
+                    drawCornerBracket(left, top + boxSize - arcDia, 90f)
+
+                    // Плавная линия сканирования внутри рамки
+                    if (isCameraLive) {
+                        val pad = 20.dp.toPx()
+                        val lineY = top + pad + (boxSize - pad * 2f) * beamProgress
+                        drawLine(
+                            brush = Brush.horizontalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    monetAccent.copy(alpha = 0.85f),
+                                    Color.Transparent
+                                ),
+                                startX = left + arm,
+                                endX = left + boxSize - arm
+                            ),
+                            start = Offset(left + arm, lineY),
+                            end = Offset(left + boxSize - arm, lineY),
+                            strokeWidth = 2.5.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+
+                // 3. Индикатор загрузки или ошибка камеры
+                val err = bindError
+                if (err != null) {
+                    LiquidGlassSurface(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter)
-                            .statusBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .align(Alignment.Center)
+                            .padding(horizontal = 32.dp),
+                        shape = RoundedCornerShape(22.dp),
+                        cornerRadius = 22.dp,
+                        tintColor = glassTint,
+                        useBackdrop = false
                     ) {
-                        val closeInteraction = remember { MutableInteractionSource() }
+                        BasicText(
+                            text = err,
+                            style = TextStyle(
+                                color = Color.White,
+                                fontSize = 13.5.sp,
+                                textAlign = TextAlign.Center
+                            ),
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                        )
+                    }
+                } else if (!isCameraLive) {
+                    CircularProgressIndicator(
+                        color = monetAccent,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(32.dp)
+                    )
+                }
+
+                // 4. Верхняя панель: [Закрыть] — [Scan QR Code] — [Фонарик]
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    val closeInteraction = remember { MutableInteractionSource() }
+                    LiquidGlassSurface(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .size(46.dp)
+                            .expressivePress(closeInteraction, targetScale = 0.90f)
+                            .clickable(
+                                interactionSource = closeInteraction,
+                                indication = LocalIndication.current
+                            ) {
+                                hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                onClose()
+                            },
+                        shape = CircleShape,
+                        cornerRadius = 23.dp,
+                        tintColor = glassTint,
+                        contentColor = monetAccentSoft,
+                        contentAlignment = Alignment.Center,
+                        useBackdrop = false
+                    ) {
+                        Canvas(modifier = Modifier.size(15.dp)) {
+                            val stroke = 2.4.dp.toPx()
+                            drawLine(monetAccentSoft, Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
+                            drawLine(monetAccentSoft, Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
+                        }
+                    }
+
+                    LiquidGlassSurface(
+                        modifier = Modifier.align(Alignment.Center),
+                        shape = RoundedCornerShape(percent = 50),
+                        cornerRadius = 20.dp,
+                        tintColor = glassTint,
+                        contentColor = Color.White,
+                        useBackdrop = false
+                    ) {
+                        BasicText(
+                            text = "Scan QR Code",
+                            style = TextStyle(
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        )
+                    }
+
+                    if (hasFlashUnit) {
+                        val torchInteraction = remember { MutableInteractionSource() }
+                        val torchTint by animateColorAsState(
+                            targetValue = if (isTorchOn) activeGlassTint else glassTint,
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                            label = "QrTorchTint"
+                        )
+                        val torchIconColor by animateColorAsState(
+                            targetValue = if (isTorchOn) monetOnAccent else monetAccentSoft,
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                            label = "QrTorchIcon"
+                        )
+
                         LiquidGlassSurface(
                             modifier = Modifier
-                                .align(Alignment.CenterStart)
+                                .align(Alignment.CenterEnd)
                                 .size(46.dp)
-                                .expressivePress(closeInteraction, targetScale = 0.90f)
+                                .expressivePress(torchInteraction, targetScale = 0.90f)
                                 .clickable(
-                                    interactionSource = closeInteraction,
+                                    interactionSource = torchInteraction,
                                     indication = LocalIndication.current
                                 ) {
+                                    val next = !isTorchOn
+                                    currentCamera?.cameraControl?.enableTorch(next)
+                                    isTorchOn = next
                                     hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    onClose()
                                 },
                             shape = CircleShape,
                             cornerRadius = 23.dp,
-                            blurRadius = 6.dp,
-                            tintColor = glassTint,
-                            contentColor = monetAccentSoft,
-                            contentAlignment = Alignment.Center
+                            tintColor = torchTint,
+                            contentColor = torchIconColor,
+                            contentAlignment = Alignment.Center,
+                            useBackdrop = false
                         ) {
-                            Canvas(modifier = Modifier.size(15.dp)) {
-                                val stroke = 2.4.dp.toPx()
-                                drawLine(monetAccentSoft, Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
-                                drawLine(monetAccentSoft, Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
-                            }
-                        }
-
-                        LiquidGlassSurface(
-                            modifier = Modifier.align(Alignment.Center),
-                            shape = RoundedCornerShape(percent = 50),
-                            cornerRadius = 20.dp,
-                            blurRadius = 6.dp,
-                            tintColor = glassTint,
-                            contentColor = Color.White
-                        ) {
-                            BasicText(
-                                text = "Scan QR Code",
-                                style = TextStyle(
-                                    color = Color.White,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
-                            )
-                        }
-
-                        if (hasFlashUnit) {
-                            val torchInteraction = remember { MutableInteractionSource() }
-                            val torchTint by animateColorAsState(
-                                targetValue = if (isTorchOn) activeGlassTint else glassTint,
-                                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                label = "QrTorchTint"
-                            )
-                            val torchIconColor by animateColorAsState(
-                                targetValue = if (isTorchOn) monetOnAccent else monetAccentSoft,
-                                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                label = "QrTorchIcon"
-                            )
-
-                            LiquidGlassSurface(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .size(46.dp)
-                                    .expressivePress(torchInteraction, targetScale = 0.90f)
-                                    .clickable(
-                                        interactionSource = torchInteraction,
-                                        indication = LocalIndication.current
-                                    ) {
-                                        val next = !isTorchOn
-                                        currentCamera?.cameraControl?.enableTorch(next)
-                                        isTorchOn = next
-                                        hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    },
-                                shape = CircleShape,
-                                cornerRadius = 23.dp,
-                                blurRadius = 6.dp,
-                                tintColor = torchTint,
-                                contentColor = torchIconColor,
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Canvas(modifier = Modifier.size(18.dp)) {
-                                    val path = Path().apply {
-                                        moveTo(size.width * 0.58f, 0f)
-                                        lineTo(size.width * 0.18f, size.height * 0.56f)
-                                        lineTo(size.width * 0.48f, size.height * 0.56f)
-                                        lineTo(size.width * 0.42f, size.height)
-                                        lineTo(size.width * 0.82f, size.height * 0.44f)
-                                        lineTo(size.width * 0.52f, size.height * 0.44f)
-                                        close()
-                                    }
-                                    drawPath(path = path, color = torchIconColor)
+                            Canvas(modifier = Modifier.size(18.dp)) {
+                                val path = Path().apply {
+                                    moveTo(size.width * 0.58f, 0f)
+                                    lineTo(size.width * 0.18f, size.height * 0.56f)
+                                    lineTo(size.width * 0.48f, size.height * 0.56f)
+                                    lineTo(size.width * 0.42f, size.height)
+                                    lineTo(size.width * 0.82f, size.height * 0.44f)
+                                    lineTo(size.width * 0.52f, size.height * 0.44f)
+                                    close()
                                 }
+                                drawPath(path = path, color = torchIconColor)
                             }
                         }
                     }
+                }
 
-                    // 3. Нижняя подсказка
-                    LiquidGlassSurface(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(bottom = 28.dp, start = 24.dp, end = 24.dp),
-                        shape = RoundedCornerShape(percent = 50),
-                        cornerRadius = 22.dp,
-                        blurRadius = 6.5.dp,
-                        tintColor = glassTint,
-                        contentColor = monetAccentSoft
-                    ) {
-                        BasicText(
-                            text = "Point camera at QR code • Tap to focus",
-                            style = TextStyle(
-                                color = monetAccentSoft,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                textAlign = TextAlign.Center
-                            ),
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
-                        )
-                    }
+                // 5. Нижняя подсказка
+                LiquidGlassSurface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 28.dp, start = 24.dp, end = 24.dp),
+                    shape = RoundedCornerShape(percent = 50),
+                    cornerRadius = 22.dp,
+                    tintColor = glassTint,
+                    contentColor = monetAccentSoft,
+                    useBackdrop = false
+                ) {
+                    BasicText(
+                        text = "Point camera at QR code • Tap to focus",
+                        style = TextStyle(
+                            color = monetAccentSoft,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        ),
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    )
                 }
             }
         }
