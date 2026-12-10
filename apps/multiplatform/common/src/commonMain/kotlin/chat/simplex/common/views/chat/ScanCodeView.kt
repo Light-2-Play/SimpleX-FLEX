@@ -17,13 +17,15 @@ fun ScanCodeView(verifyCode: suspend (String?) -> Boolean, close: () -> Unit) {
   ColumnWithScrollBar {
     AppBarTitle(stringResource(MR.strings.scan_code))
     QRCodeScanner { text ->
-      val success  = verifyCode(text)
-      if (success) {
-        close()
-      } else {
-        AlertManager.shared.showAlertMsg(
-          title = generalGetString(MR.strings.incorrect_code)
-        )
+      val success = verifyCode(text)
+      withContext(Dispatchers.Main) {
+        if (success) {
+          close()
+        } else {
+          AlertManager.shared.showAlertMsg(
+            title = generalGetString(MR.strings.incorrect_code)
+          )
+        }
       }
       success
     }
