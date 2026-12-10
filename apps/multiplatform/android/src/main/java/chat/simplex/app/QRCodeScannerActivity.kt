@@ -78,7 +78,9 @@ import chat.simplex.common.platform.LiquidGlassSurface
 import chat.simplex.common.views.helpers.expressivePress
 import chat.simplex.common.views.newchat.BoofQrFrameDecoder
 import chat.simplex.common.views.newchat.QR_SCANNER_RESULT_KEY
+import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class QRCodeScannerActivity : ComponentActivity() {
@@ -149,26 +151,25 @@ class QRCodeScannerActivity : ComponentActivity() {
         val lifecycleOwner = LocalLifecycleOwner.current
         val hostView = LocalView.current
 
+        var cachedPreviewView by remember { mutableStateOf<PreviewView?>(null) }
         var currentCamera by remember { mutableStateOf<Camera?>(null) }
+        var isCameraBound by remember { mutableStateOf(false) }
         var streamState by remember { mutableStateOf(PreviewView.StreamState.IDLE) }
         var hasAnalysisFrames by remember { mutableStateOf(false) }
+        var forceHideSpinner by remember { mutableStateOf(false) }
         var bindError by remember { mutableStateOf<String?>(null) }
         var isTorchOn by remember { mutableStateOf(false) }
 
-        val isCameraLive = streamState == PreviewView.StreamState.STREAMING || hasAnalysisFrames
-        val hasFlashUnit = remember(currentCamera) {
-            currentCamera?.cameraInfo?.hasFlashUnit() == true
+        LaunchedEffect(isCameraBound) {
+            if (isCameraBound) {
+                delay(1200L)
+                forceHideSpinner = true
+            }
         }
 
-        val previewView = remember(context) {
-            PreviewView(context).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                scaleType = PreviewView.ScaleType.FILL_CENTER
-                implementationMode = PreviewView.ImplementationMode.PERFORMANCE
-            }
+        val isCameraLive = streamState == PreviewView.StreamState.STREAMING || hasAnalysisFrames || forceHideSpinner
+        val hasFlashUnit = remember(currentCamera) {
+            currentCamera?.cameraInfo?.hasFlashUnit() == true
         }
 
         val monetAccent = remember(context) {
@@ -200,7 +201,8 @@ class QRCodeScannerActivity : ComponentActivity() {
             monetAccent.copy(alpha = 0.90f)
         }
 
-        DisposableEffect(previewView, lifecycleOwner) {
+        DisposableEffect(cachedPreviewView, lifecycleOwner) {
+            val previewView = cachedPreviewView ?: return@DisposableEffect onDispose {}
             val mainExecutor = ContextCompat.getMainExecutor(context)
             val decoder = BoofQrFrameDecoder()
             val firstFrameSeen = AtomicBoolean(false)
@@ -215,93 +217,115 @@ class QRCodeScannerActivity : ComponentActivity() {
             }
             previewView.previewStreamState.observe(lifecycleOwner, streamObserver)
 
-            val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-            cameraProviderFuture.addListener({
-                if (disposed.get()) return@addListener
-                try {
-                    val cameraProvider = cameraProviderFuture.get()
+            previewView.post {
+                if (disposed.get()) return@post
+                val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+                cameraProviderFuture.addListener({
                     if (disposed.get()) return@addListener
-                    boundProvider = cameraProvider
+                    try {
+                        val cameraProvider = cameraProviderFuture.get()
+                        if (disposed.get()) return@addListener
+                        boundProvider = cameraProvider
 
-                    val cameraSelector = when {
-                        cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
-                        cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
-                        else -> {
-                            bindError = "No camera available"
-                            return@addListener
-                        }
-                    }
-
-                    val rotation = previewView.display?.rotation
-                        ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
-                        ?: Surface.ROTATION_0
-
-                    val previewSelector = ResolutionSelector.Builder()
-                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                        .build()
-
-                    val analysisSelector = ResolutionSelector.Builder()
-                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                        .setResolutionStrategy(
-                            ResolutionStrategy(
-                                Size(960, 720),
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-                            )
-                        )
-                        .build()
-
-                    val preview = Preview.Builder()
-                        .setResolutionSelector(previewSelector)
-                        .setTargetRotation(rotation)
-                        .build()
-                        .also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
-                    val imageAnalysis = ImageAnalysis.Builder()
-                        .setResolutionSelector(analysisSelector)
-                        .setTargetRotation(rotation)
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-
-                    imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                        if (firstFrameSeen.compareAndSet(false, true)) {
-                            hostView.post {
-                                if (!disposed.get()) hasAnalysisFrames = true
+                        val cameraSelector = when {
+                            cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+                            cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
+                            else -> {
+                                bindError = "No camera available"
+                                return@addListener
                             }
                         }
-                        val code = try {
-                            if (disposed.get() || resultDelivered.get()) null else decoder.decode(imageProxy)
-                        } finally {
-                            imageProxy.close()
-                        }
-                        if (!code.isNullOrEmpty() && !disposed.get()) {
-                            hostView.post {
-                                hostView.performHapticFeedback(
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                        HapticFeedbackConstants.CONFIRM
-                                    } else {
-                                        HapticFeedbackConstants.LONG_PRESS
-                                    }
+
+                        val rotation = previewView.display?.rotation
+                            ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
+                            ?: Surface.ROTATION_0
+
+                        val previewSelector = ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                            .build()
+
+                        val analysisSelector = ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(640, 480),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                                 )
-                            }
-                            onCodeScanned(code)
-                        }
-                    }
-                    analysisUseCase = imageAnalysis
+                            )
+                            .build()
 
-                    cameraProvider.unbindAll()
-                    val camera = cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        cameraSelector,
-                        preview,
-                        imageAnalysis
-                    )
-                    currentCamera = camera
-                    bindError = null
-                } catch (e: Throwable) {
-                    Log.e("QRCodeScannerActivity", "Failed to bind scanner camera", e)
-                    bindError = e.localizedMessage ?: "Camera error"
-                }
-            }, mainExecutor)
+                        val preview = Preview.Builder()
+                            .setResolutionSelector(previewSelector)
+                            .setTargetRotation(rotation)
+                            .build()
+                            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+                        val imageAnalysis = ImageAnalysis.Builder()
+                            .setResolutionSelector(analysisSelector)
+                            .setTargetRotation(rotation)
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+
+                        imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                            if (firstFrameSeen.compareAndSet(false, true)) {
+                                hostView.post {
+                                    if (!disposed.get()) hasAnalysisFrames = true
+                                }
+                            }
+                            val code = try {
+                                if (disposed.get() || resultDelivered.get()) null else decoder.decode(imageProxy)
+                            } finally {
+                                imageProxy.close()
+                            }
+                            if (!code.isNullOrEmpty() && !disposed.get()) {
+                                runCatching { imageAnalysis.clearAnalyzer() }
+                                hostView.post {
+                                    hostView.performHapticFeedback(
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                            HapticFeedbackConstants.CONFIRM
+                                        } else {
+                                            HapticFeedbackConstants.LONG_PRESS
+                                        }
+                                    )
+                                }
+                                onCodeScanned(code)
+                            }
+                        }
+                        analysisUseCase = imageAnalysis
+
+                        cameraProvider.unbindAll()
+                        val camera = cameraProvider.bindToLifecycle(
+                            lifecycleOwner,
+                            cameraSelector,
+                            preview,
+                            imageAnalysis
+                        )
+                        currentCamera = camera
+                        isCameraBound = true
+                        bindError = null
+
+                        // Начальный автофокус по центру рамки
+                        previewView.post {
+                            if (!disposed.get() && previewView.width > 0 && previewView.height > 0) {
+                                runCatching {
+                                    val center = previewView.meteringPointFactory.createPoint(
+                                        previewView.width * 0.5f,
+                                        previewView.height * 0.46f
+                                    )
+                                    camera.cameraControl.startFocusAndMetering(
+                                        FocusMeteringAction.Builder(center)
+                                            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                            .build()
+                                    )
+                                }
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        Log.e("QRCodeScannerActivity", "Failed to bind scanner camera", e)
+                        bindError = e.localizedMessage ?: "Camera error"
+                    }
+                }, mainExecutor)
+            }
 
             onDispose {
                 disposed.set(true)
@@ -323,117 +347,46 @@ class QRCodeScannerActivity : ComponentActivity() {
             )
         }
 
-        val beamTransition = rememberInfiniteTransition(label = "QrScanBeam")
-        val beamProgress by beamTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 2100, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "QrScanBeamY"
-        )
-        val maskPath = remember { Path().apply { fillType = PathFillType.EvenOdd } }
-
         MaterialTheme(colors = scannerColors) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black)
             ) {
-                // 1. Нативный аппаратный PreviewView без GraphicsLayer-захвата (плавные 60 FPS)
+                // 1. PreviewView в проверенном режиме COMPATIBLE (как в CameraActivity) и без рекомпозиций от анимаций
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
-                    factory = { previewView }
+                    factory = { ctx ->
+                        PreviewView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            scaleType = PreviewView.ScaleType.FILL_CENTER
+                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            cachedPreviewView = this
+                        }
+                    }
                 )
 
-                // 2. Затемнённая маска с чистым вырезом (EvenOdd) + тап-фокус + луч сканирования
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(previewView, currentCamera) {
-                            detectTapGestures { tapOffset ->
-                                val cam = currentCamera ?: return@detectTapGestures
-                                runCatching {
-                                    val point = previewView.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
-                                    cam.cameraControl.startFocusAndMetering(
-                                        FocusMeteringAction.Builder(point).build()
-                                    )
-                                    hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                }
-                            }
+                // 2. Изолированный слой рамки, луча и тап-фокуса (перерисовывается сам, не трогая AndroidView)
+                ScannerOverlay(
+                    monetAccent = monetAccent,
+                    isCameraLive = isCameraLive,
+                    onTapFocus = { tapOffset ->
+                        val pv = cachedPreviewView ?: return@ScannerOverlay
+                        val cam = currentCamera ?: return@ScannerOverlay
+                        runCatching {
+                            val point = pv.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
+                            cam.cameraControl.startFocusAndMetering(
+                                FocusMeteringAction.Builder(point)
+                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    .build()
+                            )
+                            hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
-                ) {
-                    val boxSize = (minOf(size.width, size.height) * 0.68f).coerceAtMost(310.dp.toPx())
-                    val left = (size.width - boxSize) * 0.5f
-                    val top = (size.height - boxSize) * 0.46f
-                    val corner = 28.dp.toPx()
-
-                    maskPath.reset()
-                    maskPath.addRect(Rect(0f, 0f, size.width, size.height))
-                    maskPath.addRoundRect(
-                        RoundRect(
-                            left = left,
-                            top = top,
-                            right = left + boxSize,
-                            bottom = top + boxSize,
-                            cornerRadius = CornerRadius(corner, corner)
-                        )
-                    )
-                    drawPath(path = maskPath, color = Color.Black.copy(alpha = 0.50f))
-
-                    // Мягкая обводка рамки
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = 0.28f),
-                        topLeft = Offset(left, top),
-                        size = ComposeSize(boxSize, boxSize),
-                        cornerRadius = CornerRadius(corner, corner),
-                        style = Stroke(width = 1.25.dp.toPx())
-                    )
-
-                    // Четыре акцентных уголка в цвете Monet
-                    val strokePx = 4.dp.toPx()
-                    val arm = 26.dp.toPx()
-                    val arcDia = corner * 2f
-
-                    fun drawCornerBracket(arcLeft: Float, arcTop: Float, startAngle: Float) {
-                        drawArc(
-                            color = monetAccent,
-                            startAngle = startAngle,
-                            sweepAngle = 90f,
-                            useCenter = false,
-                            topLeft = Offset(arcLeft, arcTop),
-                            size = ComposeSize(arcDia, arcDia),
-                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                        )
                     }
-
-                    drawCornerBracket(left, top, 180f)
-                    drawCornerBracket(left + boxSize - arcDia, top, 270f)
-                    drawCornerBracket(left + boxSize - arcDia, top + boxSize - arcDia, 0f)
-                    drawCornerBracket(left, top + boxSize - arcDia, 90f)
-
-                    // Плавная линия сканирования внутри рамки
-                    if (isCameraLive) {
-                        val pad = 20.dp.toPx()
-                        val lineY = top + pad + (boxSize - pad * 2f) * beamProgress
-                        drawLine(
-                            brush = Brush.horizontalGradient(
-                                listOf(
-                                    Color.Transparent,
-                                    monetAccent.copy(alpha = 0.85f),
-                                    Color.Transparent
-                                ),
-                                startX = left + arm,
-                                endX = left + boxSize - arm
-                            ),
-                            start = Offset(left + arm, lineY),
-                            end = Offset(left + boxSize - arm, lineY),
-                            strokeWidth = 2.5.dp.toPx(),
-                            cap = StrokeCap.Round
-                        )
-                    }
-                }
+                )
 
                 // 3. Индикатор загрузки или ошибка камеры
                 val err = bindError
@@ -594,6 +547,104 @@ class QRCodeScannerActivity : ComponentActivity() {
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
                     )
                 }
+            }
+        }
+    }
+
+    @Composable
+    private fun ScannerOverlay(
+        monetAccent: Color,
+        isCameraLive: Boolean,
+        onTapFocus: (Offset) -> Unit
+    ) {
+        val beamProgress = if (isCameraLive) {
+            val beamTransition = rememberInfiniteTransition(label = "QrScanBeam")
+            beamTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 2100, easing = LinearEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "QrScanBeamY"
+            ).value
+        } else {
+            0.5f
+        }
+        val maskPath = remember { Path().apply { fillType = PathFillType.EvenOdd } }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTapGestures { tapOffset -> onTapFocus(tapOffset) }
+                }
+        ) {
+            val boxSize = (minOf(size.width, size.height) * 0.68f).coerceAtMost(310.dp.toPx())
+            val left = (size.width - boxSize) * 0.5f
+            val top = (size.height - boxSize) * 0.46f
+            val corner = 28.dp.toPx()
+
+            maskPath.reset()
+            maskPath.addRect(Rect(0f, 0f, size.width, size.height))
+            maskPath.addRoundRect(
+                RoundRect(
+                    left = left,
+                    top = top,
+                    right = left + boxSize,
+                    bottom = top + boxSize,
+                    cornerRadius = CornerRadius(corner, corner)
+                )
+            )
+            drawPath(path = maskPath, color = Color.Black.copy(alpha = 0.50f))
+
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.28f),
+                topLeft = Offset(left, top),
+                size = ComposeSize(boxSize, boxSize),
+                cornerRadius = CornerRadius(corner, corner),
+                style = Stroke(width = 1.25.dp.toPx())
+            )
+
+            val strokePx = 4.dp.toPx()
+            val arm = 26.dp.toPx()
+            val arcDia = corner * 2f
+
+            fun drawCornerBracket(arcLeft: Float, arcTop: Float, startAngle: Float) {
+                drawArc(
+                    color = monetAccent,
+                    startAngle = startAngle,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(arcLeft, arcTop),
+                    size = ComposeSize(arcDia, arcDia),
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                )
+            }
+
+            drawCornerBracket(left, top, 180f)
+            drawCornerBracket(left + boxSize - arcDia, top, 270f)
+            drawCornerBracket(left + boxSize - arcDia, top + boxSize - arcDia, 0f)
+            drawCornerBracket(left, top + boxSize - arcDia, 90f)
+
+            if (isCameraLive) {
+                val pad = 20.dp.toPx()
+                val lineY = top + pad + (boxSize - pad * 2f) * beamProgress
+                drawLine(
+                    brush = Brush.horizontalGradient(
+                        listOf(
+                            Color.Transparent,
+                            monetAccent.copy(alpha = 0.85f),
+                            Color.Transparent
+                        ),
+                        startX = left + arm,
+                        endX = left + boxSize - arm
+                    ),
+                    start = Offset(left + arm, lineY),
+                    end = Offset(left + boxSize - arm, lineY),
+                    strokeWidth = 2.5.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
             }
         }
     }
