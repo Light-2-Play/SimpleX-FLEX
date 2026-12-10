@@ -97,10 +97,10 @@ private fun VerifyCodeLayout(
         verificationUri = connectionCode,
         safetyNumberShort = splitToParts(connectionCode, 18),
         isVerified = connectionVerified,
-        onScanOtherClick = if (appPlatform.isAndroid) {
+           onScanOtherClick = if (appPlatform.isAndroid) {
           {
-            ModalManager.end.showModal {
-              ScanCodeView(verifyCode) { }
+            ModalManager.end.showModalCloseable { close ->
+              ScanCodeView(verifyCode, close)
             }
           }
         } else null,
