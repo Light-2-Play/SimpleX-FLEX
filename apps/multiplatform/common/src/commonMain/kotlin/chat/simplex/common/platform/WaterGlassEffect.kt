@@ -433,8 +433,9 @@ fun LiquidGlassSurface(
     return
   }
 
-  val insideCapture = LocalInsideBackdropCapture.current
-  val backdropState = if (useBackdrop && !insideCapture) LocalChatBackdrop.current else null
+ val insideCapture = LocalInsideBackdropCapture.current
+  val backdropSuspended = BackdropCaptureLock.suspendCount > 0
+  val backdropState = if (useBackdrop && !insideCapture && !backdropSuspended) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
