@@ -110,7 +110,7 @@ fun rememberLiquidQrPalette(
       DynamicColorStyleHint.BOLD -> 0.20f
       null -> 0.12f
     }
-    val frameAccent = if (mode == LiquidQRCodeMode.VERIFICATION && rawTertiary != null) {
+    val frameAccent = if (mode == LiquidQRCodeMode.VERIFICATION && dynamic != null && rawTertiary != null) {
       lerp(dynamic.primaryContainer, dynamic.tertiaryContainer, 0.35f)
     } else {
       dynamic?.primaryContainer ?: primary
@@ -376,49 +376,95 @@ fun LiquidExpressiveQrCanvas(
 }
 
 @Composable
+fun ClassicQrCanvas(
+  matrixSize: Int,
+  isDark: (col: Int, row: Int) -> Boolean,
+  inkColor: Color = Color.Black,
+  modifier: Modifier = Modifier
+) {
+  Canvas(modifier = modifier) {
+    if (matrixSize <= 0) return@Canvas
+    val n = matrixSize
+    val canvasSide = minOf(size.width, size.height)
+    val modulePx = canvasSide / n.toFloat()
+    val offsetX = (size.width - canvasSide) * 0.5f
+    val offsetY = (size.height - canvasSide) * 0.5f
+    val drawSize = modulePx + 0.5f
+
+    for (row in 0 until n) {
+      val top = offsetY + row * modulePx
+      for (col in 0 until n) {
+        if (!isDark(col, row)) continue
+        drawRect(
+          color = inkColor,
+          topLeft = Offset(offsetX + col * modulePx, top),
+          size = Size(drawSize, drawSize)
+        )
+      }
+    }
+  }
+}
+
+@Composable
 fun LiquidQrFrameContainer(
   size: Dp,
   palette: LiquidQrPalette,
+  isExpressive: Boolean = true,
+  frameModifier: Modifier = Modifier,
   onClick: (() -> Unit)? = null,
   content: @Composable BoxScope.() -> Unit
 ) {
-  val frameShape = remember { RoundedCornerShape(32.dp) }
+  val frameShape = remember(isExpressive) { RoundedCornerShape(if (isExpressive) 32.dp else 20.dp) }
   val plateShape = remember { RoundedCornerShape(22.dp) }
   val pressInteraction = remember { MutableInteractionSource() }
 
-  // Безопасная оболочка без рекурсии GraphicsLayer (Liquid Capsule sheen + M3 Expressive tonal container)
-  Box(
-    modifier = Modifier
-      .size(size)
-      .then(
-        if (onClick != null) {
-          Modifier
-            .expressivePress(pressInteraction, targetScale = 0.96f)
-            .clip(frameShape)
-            .clickable(
-              interactionSource = pressInteraction,
-              indication = LocalIndication.current
-            ) {
-              RichHaptics.perform(HapticPattern.CLICK)
-              onClick()
-            }
-        } else {
-          Modifier.clip(frameShape)
-        }
-      )
-      .background(palette.frameBg)
-      .background(palette.frameSheenBrush)
-      .border(width = 1.dp, brush = palette.frameBorderBrush, shape = frameShape)
-      .padding(10.dp),
-    contentAlignment = Alignment.Center
-  ) {
+  val clickModifier = if (onClick != null) {
+    Modifier
+      .expressivePress(pressInteraction, targetScale = 0.96f)
+      .clip(frameShape)
+      .clickable(
+        interactionSource = pressInteraction,
+        indication = LocalIndication.current
+      ) {
+        RichHaptics.perform(HapticPattern.CLICK)
+        onClick()
+      }
+  } else {
+    Modifier.clip(frameShape)
+  }
+
+  if (isExpressive) {
+    // Liquid Capsule + M3 Expressive без рекурсии GraphicsLayer
     Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .clip(plateShape)
-        .background(palette.plateBg)
-        .border(width = 1.dp, color = palette.plateBorder, shape = plateShape)
-        .padding(12.dp),
+      modifier = frameModifier
+        .size(size)
+        .then(clickModifier)
+        .background(palette.frameBg)
+        .background(palette.frameSheenBrush)
+        .border(width = 1.dp, brush = palette.frameBorderBrush, shape = frameShape)
+        .padding(10.dp),
+      contentAlignment = Alignment.Center
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .clip(plateShape)
+          .background(palette.plateBg)
+          .border(width = 1.dp, color = palette.plateBorder, shape = plateShape)
+          .padding(12.dp),
+        contentAlignment = Alignment.Center,
+        content = content
+      )
+    }
+  } else {
+    // Классическая белая карточка с чётким чёрным QR
+    Box(
+      modifier = frameModifier
+        .size(size)
+        .then(clickModifier)
+        .background(Color.White)
+        .border(width = 1.dp, color = Color.Black.copy(alpha = 0.12f), shape = frameShape)
+        .padding(16.dp),
       contentAlignment = Alignment.Center,
       content = content
     )
@@ -467,38 +513,34 @@ private fun QrStyleChip(
 ) {
   val primaryColor = MaterialTheme.colors.primary
   val onSurfaceColor = MaterialTheme.colors.onSurface
-  val interaction = remember { MutableInteractionSource() }
 
   val bgColor by animateColorAsState(
     targetValue = if (selected) primaryColor else Color.Transparent,
     animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f)
   )
   val textColor by animateColorAsState(
-    targetValue = if (selected) MaterialTheme.colors.onPrimary else onSurfaceColor.copy(alpha = 0.72f),
+    targetValue = if (selected) MaterialTheme.colors.onPrimary else onSurfaceColor.copy(alpha = 0.78f),
     animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f)
   )
 
   Box(
     modifier = Modifier
-      .expressivePress(interaction, targetScale = 0.93f)
+      .heightIn(min = 34.dp)
       .clip(CircleShape)
       .background(bgColor)
       .then(
         if (selected) Modifier.border(0.75.dp, Color.White.copy(alpha = 0.35f), CircleShape)
         else Modifier
       )
-      .clickable(
-        interactionSource = interaction,
-        indication = LocalIndication.current,
-        onClick = onClick
-      )
+      .clickable(onClick = onClick)
+      .padding(horizontal = 18.dp, vertical = 7.dp),
+    contentAlignment = Alignment.Center
   ) {
     Text(
       text = text,
-      fontSize = 12.5.sp,
+      fontSize = 13.sp,
       fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-      color = textColor,
-      modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+      color = textColor
     )
   }
 }
@@ -517,7 +559,6 @@ fun LiquidQRCode(
   withCenterBadge: Boolean = mode == LiquidQRCodeMode.SHARE,
   tintOverride: Color? = null,
   showStyleToggle: Boolean = true,
-  classicFallbackBitmap: ImageBitmap? = null,
   onClick: (() -> Unit)? = null
 ) {
   var isExpressive by rememberSaveable(mode.name) { mutableStateOf(true) }
@@ -529,46 +570,44 @@ fun LiquidQRCode(
     errorLevel != QrCode.ErrorLevel.L &&
     (matrix?.size ?: 99) <= 37
 
-  // Classic-битмап собираем лениво (только если пользователь переключил на Classic или передан готовый)
-  val classicBitmap = remember(isExpressive, content, errorLevel, palette.moduleInk, fixedQRCode, classicFallbackBitmap, withCenterBadge) {
-    if (isExpressive && fixedQRCode == null) return@remember null
-    classicFallbackBitmap ?: runCatching {
-      val base = (fixedQRCode ?: qrCodeBitmap(content, 1024, errorLevel))
-        .replaceColor(Color.Black.toArgb(), palette.moduleInk.toArgb())
-      if (withCenterBadge && mode == LiquidQRCodeMode.SHARE) {
-        val logoSize = if (errorLevel == QrCode.ErrorLevel.M) 0.20f else 0.15f
-        base.addLogo(logoSize)
-      } else {
-        base
-      }
-    }.getOrNull()
-  }
-
   Column(
-    modifier = modifier,
     horizontalAlignment = Alignment.CenterHorizontally
   ) {
     LiquidQrFrameContainer(
       size = size,
       palette = palette,
+      isExpressive = isExpressive,
+      frameModifier = modifier,
       onClick = onClick
     ) {
-      if (isExpressive && fixedQRCode == null && matrix != null) {
-        LiquidExpressiveQrCanvas(
-          matrixSize = matrix.size,
-          isDark = { c, r -> matrix.isDark(c, r) },
-          palette = palette,
-          showCenterBadge = canShowBadge,
-          modifier = Modifier.fillMaxSize()
-        )
-      } else if (classicBitmap != null) {
-        Image(
-          bitmap = classicBitmap,
-          contentDescription = null,
-          modifier = Modifier.fillMaxSize()
-        )
-      } else {
-        CircularProgressIndicator(color = MaterialTheme.colors.primary)
+      when {
+        fixedQRCode != null -> {
+          Image(
+            bitmap = fixedQRCode,
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize()
+          )
+        }
+        matrix == null -> {
+          CircularProgressIndicator(color = MaterialTheme.colors.primary)
+        }
+        isExpressive -> {
+          LiquidExpressiveQrCanvas(
+            matrixSize = matrix.size,
+            isDark = { c, r -> matrix.isDark(c, r) },
+            palette = palette,
+            showCenterBadge = canShowBadge,
+            modifier = Modifier.fillMaxSize()
+          )
+        }
+        else -> {
+          ClassicQrCanvas(
+            matrixSize = matrix.size,
+            isDark = { c, r -> matrix.isDark(c, r) },
+            inkColor = Color.Black,
+            modifier = Modifier.fillMaxSize()
+          )
+        }
       }
     }
 
