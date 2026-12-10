@@ -50,12 +50,10 @@ private const val QR_SCANNER_ACTIVITY_CLASS = "chat.simplex.app.QRCodeScannerAct
 class BoofQrFrameDecoder {
   private var defaultDetector: QrCodeDetector<GrayU8>? = null
   private var otsuDetector: QrCodeDetector<GrayU8>? = null
-  private var localMeanDetector: QrCodeDetector<GrayU8>? = null
   private var detectorsInitialized = false
 
   private val fullGray = GrayU8()
   private val centerCropGray = GrayU8()
-  private val thickenedGray = GrayU8()
   private var frameCounter = 0
 
   private fun ensureDetectors() {
@@ -67,12 +65,6 @@ class BoofQrFrameDecoder {
     otsuDetector = runCatching {
       val cfg = ConfigQrCode().apply {
         threshold = ConfigThreshold.global(ThresholdType.GLOBAL_OTSU)
-      }
-      FactoryFiducial.qrcode(cfg, GrayU8::class.java)
-    }.getOrNull()
-    localMeanDetector = runCatching {
-      val cfg = ConfigQrCode().apply {
-        threshold = ConfigThreshold.local<ConfigThreshold>(ThresholdType.LOCAL_MEAN, 21)
       }
       FactoryFiducial.qrcode(cfg, GrayU8::class.java)
     }.getOrNull()
@@ -89,45 +81,25 @@ class BoofQrFrameDecoder {
   fun decode(imageProxy: ImageProxy): String? {
     return try {
       if (!copyYPlaneToGrayU8(imageProxy, fullGray)) return null
-      decodeGray(fullGray)
+      ensureDetectors()
+      val isEven = (frameCounter++ and 1) == 0
+      if (isEven) {
+        tryDetect(defaultDetector, fullGray)
+      } else {
+        buildContrastStretchedCenterCrop(fullGray, centerCropGray)
+        tryDetect(otsuDetector ?: defaultDetector, centerCropGray)
+      }
     } catch (e: Throwable) {
       Log.e(TAG, "BoofQrFrameDecoder error: ${e.message}")
       null
     }
   }
 
-  fun decodeGray(gray: GrayU8): String? {
-    ensureDetectors()
-
-    // Проход 1: быстрый стандартный BoofCV по всему кадру
-    tryDetect(defaultDetector, gray)?.let { return it }
-
-    // Проход 2: вырезаем центральную область 76% и растягиваем контраст (убирает блики экрана и цветную тонировку)
-    buildContrastStretchedCenterCrop(gray, centerCropGray)
-    val phase = frameCounter++ % 3
-    when (phase) {
-      0 -> {
-        // GLOBAL_OTSU отлично берёт стилизованные и скруглённые QR с экранов телефонов
-        tryDetect(otsuDetector, centerCropGray)?.let { return it }
-      }
-      1 -> {
-        // LOCAL_MEAN с широким окном пробивает неравномерное освещение и градиентные подложки
-        tryDetect(localMeanDetector, centerCropGray)?.let { return it }
-      }
-      else -> {
-        // Лёгкое уплотнение тёмных пикселей (2x2 min-filter) склеивает зазоры между капсулами и скруглённые углы
-        applyDarkReinforce2x2(centerCropGray, thickenedGray)
-        tryDetect(otsuDetector ?: defaultDetector, thickenedGray)?.let { return it }
-      }
-    }
-    return null
-  }
-
   private fun buildContrastStretchedCenterCrop(src: GrayU8, dst: GrayU8) {
     val srcW = src.width
     val srcH = src.height
-    val cropW = ((srcW * 0.76f).toInt()).coerceIn(64, srcW)
-    val cropH = ((srcH * 0.76f).toInt()).coerceIn(64, srcH)
+    val cropW = ((srcW * 0.74f).toInt()).coerceIn(64, srcW)
+    val cropH = ((srcH * 0.74f).toInt()).coerceIn(64, srcH)
     val startX = (srcW - cropW) / 2
     val startY = (srcH - cropH) / 2
 
@@ -135,7 +107,6 @@ class BoofQrFrameDecoder {
     val srcData = src.data
     val dstData = dst.data
 
-    // Считаем гистограмму по выборке (каждый 4-й пиксель) для устойчивого 2%..98% контраста
     val hist = IntArray(256)
     var totalSamples = 0
     var y = 0
@@ -181,28 +152,6 @@ class BoofQrFrameDecoder {
       val dstRow = row * cropW
       for (col in 0 until cropW) {
         dstData[dstRow + col] = lut[srcData[srcRow + col].toInt() and 0xFF]
-      }
-    }
-  }
-
-  private fun applyDarkReinforce2x2(src: GrayU8, dst: GrayU8) {
-    val w = src.width
-    val h = src.height
-    dst.reshape(w, h)
-    val s = src.data
-    val d = dst.data
-    for (row in 0 until h) {
-      val r0 = row * w
-      val r1 = (row + 1).coerceAtMost(h - 1) * w
-      for (col in 0 until w) {
-        val c1 = (col + 1).coerceAtMost(w - 1)
-        val p00 = s[r0 + col].toInt() and 0xFF
-        val p01 = s[r0 + c1].toInt() and 0xFF
-        val p10 = s[r1 + col].toInt() and 0xFF
-        val p11 = s[r1 + c1].toInt() and 0xFF
-        val minVal = minOf(minOf(p00, p01), minOf(p10, p11))
-        // Смешиваем 60% min + 40% исходный, чтобы уплотнить капсулы, не заливая белые промежутки
-        d[r0 + col] = ((minVal * 3 + p00 * 2) / 5).toByte()
       }
     }
   }
