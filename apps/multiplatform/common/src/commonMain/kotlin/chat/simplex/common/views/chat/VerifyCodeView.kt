@@ -243,10 +243,10 @@ private fun ExpressiveVerificationQRCodeCard(
       }
 
       // Универсальный Liquid Capsule QR Code для верификации
-      LiquidQRCode(
+     LiquidQRCode(
         content = verificationUri,
         mode = LiquidQRCodeMode.VERIFICATION,
-        size = 240.dp,
+        size = 248.dp,
         showStyleToggle = true,
         onClick = {
           clipboardManager.setText(AnnotatedString(verificationUri))
