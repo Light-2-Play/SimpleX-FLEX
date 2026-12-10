@@ -4,32 +4,35 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.util.Log
-import android.util.Rational
+import android.util.Size
 import android.view.Surface
-import android.view.View
 import android.view.ViewGroup
-import androidx.camera.core.*
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
 import boofcv.abst.fiducial.QrCodeDetector
-import boofcv.alg.color.ColorFormat
-import boofcv.android.ConvertCameraImage
 import boofcv.factory.fiducial.FactoryFiducial
 import boofcv.struct.image.GrayU8
 import chat.simplex.common.platform.BackdropCaptureLock
@@ -41,9 +44,11 @@ import com.google.accompanist.permissions.PermissionStatus
 import com.google.accompanist.permissions.rememberPermissionState
 import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.concurrent.*
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -60,52 +65,34 @@ actual fun QRCodeScanner(
 
   Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
     val cameraPermissionState = rememberPermissionState(permission = Manifest.permission.CAMERA)
+    val scannerShape = RoundedCornerShape(24.dp)
     val modifier = Modifier
       .padding(padding)
-      .clipToBounds()
+      .clip(scannerShape)
       .sizeIn(maxWidth = 400.dp, maxHeight = 400.dp)
       .aspectRatio(1f)
 
     if (showQRCodeScanner.value && cameraPermissionState.status == PermissionStatus.Granted) {
-      var usePerformanceFallback by remember { mutableStateOf(false) }
       var streamState by remember { mutableStateOf(PreviewView.StreamState.IDLE) }
       var bindError by remember { mutableStateOf<String?>(null) }
 
-      // Приостанавливаем GraphicsLayer-захват Liquid Glass на время показа камеры
+      // Полностью приостанавливаем GraphicsLayer и AGSL-шейдеры Liquid Glass на время работы камеры
       DisposableEffect(Unit) {
         BackdropCaptureLock.acquire()
         onDispose { BackdropCaptureLock.release() }
-      }
-
-      // Если TextureView (COMPATIBLE) не начал стримить за 2.2 сек — переключаемся на SurfaceView (PERFORMANCE)
-      LaunchedEffect(usePerformanceFallback, streamState, bindError) {
-        if (!usePerformanceFallback && streamState != PreviewView.StreamState.STREAMING && bindError == null) {
-          delay(2200L)
-          if (streamState != PreviewView.StreamState.STREAMING && bindError == null) {
-            Log.w(TAG, "QRCodeScanner: COMPATIBLE stream stayed IDLE, switching to PERFORMANCE mode")
-            usePerformanceFallback = true
-          }
-        }
       }
 
       Box(
         modifier = modifier.background(Color.Black),
         contentAlignment = Alignment.Center
       ) {
-        key(usePerformanceFallback) {
-          QRCodeCameraPreview(
-            lifecycleOwner = lifecycleOwner,
-            implementationMode = if (usePerformanceFallback) {
-              PreviewView.ImplementationMode.PERFORMANCE
-            } else {
-              PreviewView.ImplementationMode.COMPATIBLE
-            },
-            onBarcode = { code -> currentOnBarcode(code) },
-            onStreamStateChanged = { streamState = it },
-            onBindError = { bindError = it },
-            coroutineScope = coroutineScope
-          )
-        }
+        QRCodeCameraPreview(
+          lifecycleOwner = lifecycleOwner,
+          onBarcode = { code -> currentOnBarcode(code) },
+          onStreamStateChanged = { streamState = it },
+          onBindError = { bindError = it },
+          coroutineScope = coroutineScope
+        )
 
         val err = bindError
         if (err != null) {
@@ -163,31 +150,78 @@ actual fun QRCodeScanner(
   }
 }
 
+private fun copyYPlaneToGrayU8(imageProxy: ImageProxy, out: GrayU8): Boolean {
+  val plane = imageProxy.planes.firstOrNull() ?: return false
+  val width = imageProxy.width
+  val height = imageProxy.height
+  if (width <= 0 || height <= 0) return false
+
+  val buffer = plane.buffer.duplicate()
+  val limit = buffer.limit()
+  val rowStride = plane.rowStride
+  val pixelStride = plane.pixelStride
+
+  out.reshape(width, height)
+  val dst = out.data
+
+  if (pixelStride == 1 && rowStride == width && limit >= width * height) {
+    buffer.position(0)
+    buffer.get(dst, 0, width * height)
+    return true
+  }
+
+  var dstOffset = 0
+  for (row in 0 until height) {
+    val rowStart = row * rowStride
+    if (rowStart >= limit) break
+    if (pixelStride == 1) {
+      val count = minOf(width, limit - rowStart)
+      buffer.position(rowStart)
+      buffer.get(dst, dstOffset, count)
+      dstOffset += width
+    } else {
+      for (col in 0 until width) {
+        val idx = rowStart + col * pixelStride
+        if (idx >= limit) break
+        dst[dstOffset + col] = buffer.get(idx)
+      }
+      dstOffset += width
+    }
+  }
+  return true
+}
+
 @SuppressLint("UnsafeOptInUsageError")
 @Composable
 private fun QRCodeCameraPreview(
-  lifecycleOwner: androidx.lifecycle.LifecycleOwner,
-  implementationMode: PreviewView.ImplementationMode,
+  lifecycleOwner: LifecycleOwner,
   onBarcode: suspend (String) -> Boolean,
   onStreamStateChanged: (PreviewView.StreamState) -> Unit,
   onBindError: (String?) -> Unit,
-  coroutineScope: kotlinx.coroutines.CoroutineScope
+  coroutineScope: CoroutineScope
 ) {
   val context = LocalContext.current
   val currentOnBarcode by rememberUpdatedState(onBarcode)
   val currentOnStreamState by rememberUpdatedState(onStreamStateChanged)
   val currentOnBindError by rememberUpdatedState(onBindError)
-  var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
-  DisposableEffect(previewViewRef, lifecycleOwner, implementationMode) {
-    val previewView = previewViewRef ?: return@DisposableEffect onDispose {}
+  val previewView = remember(context) {
+    PreviewView(context).apply {
+      scaleType = PreviewView.ScaleType.FILL_CENTER
+      implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+      layoutParams = ViewGroup.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT
+      )
+    }
+  }
 
+  DisposableEffect(previewView, lifecycleOwner) {
     val mainExecutor = ContextCompat.getMainExecutor(context)
     val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     val checkingLink = AtomicBoolean(false)
     val lastHandledCode = AtomicReference("")
     val disposed = AtomicBoolean(false)
-    val started = AtomicBoolean(false)
 
     var boundProvider: ProcessCameraProvider? = null
     var previewUseCase: Preview? = null
@@ -200,8 +234,10 @@ private fun QRCodeCameraPreview(
     }
     previewView.previewStreamState.observe(lifecycleOwner, streamObserver)
 
-    fun startCamera() {
-      if (disposed.get() || !started.compareAndSet(false, true)) return
+    // Стартуем CameraX после завершения 250ms анимации открытия ModalView
+    val bindJob = coroutineScope.launch {
+      delay(280L)
+      if (disposed.get()) return@launch
       currentOnBindError(null)
 
       val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -226,27 +262,29 @@ private fun QRCodeCameraPreview(
           val preview = Preview.Builder()
             .setTargetRotation(rotation)
             .build()
-            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
           previewUseCase = preview
 
-          val detector: QrCodeDetector<GrayU8> = FactoryFiducial.qrcode(null, GrayU8::class.java)
-          val grayBuffer = GrayU8()
-
+          @Suppress("DEPRECATION")
           val imageAnalysis = ImageAnalysis.Builder()
             .setTargetRotation(rotation)
+            .setTargetResolution(Size(960, 720))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
+
+          var detector: QrCodeDetector<GrayU8>? = null
+          val grayBuffer = GrayU8()
 
           imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
             val detectedCode: String? = try {
               if (disposed.get() || checkingLink.get()) {
                 null
               } else {
-                val mediaImage = imageProxy.image
-                if (mediaImage != null) {
-                  ConvertCameraImage.imageToBoof(mediaImage, ColorFormat.GRAY, grayBuffer, null)
-                  detector.process(grayBuffer)
-                  detector.detections.firstOrNull()?.message
+                val qrDetector = detector ?: FactoryFiducial.qrcode(null, GrayU8::class.java).also {
+                  detector = it
+                }
+                if (copyYPlaneToGrayU8(imageProxy, grayBuffer)) {
+                  qrDetector.process(grayBuffer)
+                  qrDetector.detections.firstOrNull()?.message
                 } else {
                   null
                 }
@@ -281,20 +319,8 @@ private fun QRCodeCameraPreview(
           analysisUseCase = imageAnalysis
 
           cameraProvider.unbindAll()
-          try {
-            val viewPort = ViewPort.Builder(Rational(1, 1), rotation)
-              .setScaleType(ViewPort.FILL_CENTER)
-              .build()
-            val group = UseCaseGroup.Builder()
-              .setViewPort(viewPort)
-              .addUseCase(preview)
-              .addUseCase(imageAnalysis)
-              .build()
-            cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, group)
-          } catch (_: IllegalArgumentException) {
-            cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageAnalysis)
-          }
+          preview.setSurfaceProvider(previewView.surfaceProvider)
+          cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageAnalysis)
         } catch (e: Throwable) {
           Log.e(TAG, "QRCodeScanner bind failed: ${e.message}", e)
           currentOnBindError("Camera error: ${e.localizedMessage ?: e::class.simpleName}")
@@ -302,23 +328,9 @@ private fun QRCodeCameraPreview(
       }, mainExecutor)
     }
 
-    val attachListener = object : View.OnAttachStateChangeListener {
-      override fun onViewAttachedToWindow(v: View) {
-        v.post { startCamera() }
-      }
-
-      override fun onViewDetachedFromWindow(v: View) {}
-    }
-
-    if (previewView.isAttachedToWindow) {
-      previewView.post { startCamera() }
-    } else {
-      previewView.addOnAttachStateChangeListener(attachListener)
-    }
-
     onDispose {
       disposed.set(true)
-      previewView.removeOnAttachStateChangeListener(attachListener)
+      bindJob.cancel()
       previewView.previewStreamState.removeObserver(streamObserver)
       currentOnStreamState(PreviewView.StreamState.IDLE)
       try {
@@ -336,22 +348,12 @@ private fun QRCodeCameraPreview(
       } catch (e: Throwable) {
         Log.e(TAG, "QRCodeScanner unbind error: ${e.message}")
       }
-      cameraExecutor.shutdown()
+      cameraExecutor.shutdownNow()
     }
   }
 
   AndroidView(
-    factory = { ctx ->
-      PreviewView(ctx).apply {
-        scaleType = PreviewView.ScaleType.FILL_CENTER
-        this.implementationMode = implementationMode
-        layoutParams = ViewGroup.LayoutParams(
-          ViewGroup.LayoutParams.MATCH_PARENT,
-          ViewGroup.LayoutParams.MATCH_PARENT
-        )
-        previewViewRef = this
-      }
-    },
+    factory = { previewView },
     modifier = Modifier.fillMaxSize()
   )
 }
