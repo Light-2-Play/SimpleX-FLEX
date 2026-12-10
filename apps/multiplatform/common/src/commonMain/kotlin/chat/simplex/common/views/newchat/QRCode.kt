@@ -72,26 +72,26 @@ fun rememberLiquidQrPalette(
     val rawTertiary = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary
     val accentPair = rawTertiary ?: primary
 
-    // Светлая высококонтрастная M3 Expressive подложка самого QR — мгновенно сканируется при любом освещении
+    // Почти чистый белый фон внутри подложки — максимальный контраст в Y-канале камеры даже под бликами экрана
     val plateBg = when {
       dynamic == null -> Color.White
-      style == DynamicColorStyleHint.NEUTRAL -> Color(0xFFFCFCFD)
-      style == DynamicColorStyleHint.SOFT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.14f else 0.07f)
-      style == DynamicColorStyleHint.BRIGHT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.18f else 0.09f)
-      else -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.12f else 0.06f)
+      style == DynamicColorStyleHint.NEUTRAL -> Color(0xFFFEFEFF)
+      style == DynamicColorStyleHint.SOFT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.08f else 0.05f)
+      style == DynamicColorStyleHint.BRIGHT -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.10f else 0.06f)
+      else -> lerp(Color.White, dynamic.primaryContainer, if (isLight) 0.07f else 0.04f)
     }
 
     val deepInk = when (style) {
-      DynamicColorStyleHint.NEUTRAL -> Color(0xFF1A1C1E)
-      DynamicColorStyleHint.SOFT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.44f)
-      DynamicColorStyleHint.BRIGHT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.60f)
-      DynamicColorStyleHint.BOLD -> ensureQrInkContrast(rawPrimary, saturationBias = 0.64f)
-      null -> ensureQrInkContrast(rawPrimary, saturationBias = 0.50f)
+      DynamicColorStyleHint.NEUTRAL -> Color(0xFF101316)
+      DynamicColorStyleHint.SOFT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.36f)
+      DynamicColorStyleHint.BRIGHT -> ensureQrInkContrast(rawPrimary, saturationBias = 0.48f)
+      DynamicColorStyleHint.BOLD -> ensureQrInkContrast(rawPrimary, saturationBias = 0.50f)
+      null -> ensureQrInkContrast(rawPrimary, saturationBias = 0.42f)
     }
 
     val finderOuter = deepInk
     val finderInner = if (rawTertiary != null) {
-      ensureQrInkContrast(rawTertiary, saturationBias = 0.70f)
+      ensureQrInkContrast(rawTertiary, saturationBias = 0.56f)
     } else {
       deepInk
     }
@@ -154,10 +154,11 @@ fun rememberLiquidQrPalette(
       Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
     }
 
+    // Очень мягкая рамка вокруг Quiet Zone, чтобы детектор контуров не склеивал её с QR
     val plateBorder = if (rawTertiary != null) {
-      lerp(primary, rawTertiary, 0.40f).copy(alpha = 0.26f)
+      lerp(primary, rawTertiary, 0.40f).copy(alpha = 0.16f)
     } else {
-      primary.copy(alpha = 0.18f)
+      primary.copy(alpha = 0.12f)
     }
 
     val switcherBg = when {
@@ -185,11 +186,12 @@ fun rememberLiquidQrPalette(
 }
 
 private fun ensureQrInkContrast(color: Color, saturationBias: Float): Color {
-  val darkAnchor = Color(0xFF0A1016)
-  var candidate = lerp(darkAnchor, color, saturationBias.coerceIn(0.20f, 0.72f))
+  val darkAnchor = Color(0xFF070B0F)
+  var candidate = lerp(darkAnchor, color, saturationBias.coerceIn(0.18f, 0.58f))
+  // Линейная яркость <= 0.045 (~58/255 в sRGB Y-канале): цветной для глаз, но контрастный > 13:1 для камеры
   var steps = 0
-  while (candidate.luminance() > 0.13f && steps < 6) {
-    candidate = lerp(candidate, darkAnchor, 0.32f)
+  while (candidate.luminance() > 0.045f && steps < 8) {
+    candidate = lerp(candidate, darkAnchor, 0.30f)
     steps++
   }
   return candidate.copy(alpha = 1f)
@@ -247,23 +249,23 @@ private fun DrawScope.drawLiquidFinderPattern(
   val strokeWidth = modulePx
   val halfStroke = strokeWidth * 0.5f
 
-  // Внешний суперэллипс-ободок (7x7)
+  // Скруглённый квадрат M3 Expressive: >60% прямых граней сохранены, чтобы BoofCV и любые сканеры мгновенно ловили 4 угла
   drawRoundRect(
     color = outerColor,
     topLeft = Offset(originX + halfStroke, originY + halfStroke),
     size = Size(outerSize - strokeWidth, outerSize - strokeWidth),
-    cornerRadius = CornerRadius(modulePx * 2.2f, modulePx * 2.2f),
+    cornerRadius = CornerRadius(modulePx * 0.90f, modulePx * 0.90f),
     style = Stroke(width = strokeWidth)
   )
 
-  // Внутренняя выразительная капсула-зрачок (3x3)
+  // Внутренний выразительный зрачок (3x3) с согласованным скруглением
   val innerSize = modulePx * 3f
   val innerOffset = modulePx * 2f
   drawRoundRect(
     color = innerColor,
     topLeft = Offset(originX + innerOffset, originY + innerOffset),
     size = Size(innerSize, innerSize),
-    cornerRadius = CornerRadius(modulePx * 1.15f, modulePx * 1.15f)
+    cornerRadius = CornerRadius(modulePx * 0.55f, modulePx * 0.55f)
   )
 }
 
@@ -273,6 +275,7 @@ fun LiquidExpressiveQrCanvas(
   isDark: (col: Int, row: Int) -> Boolean,
   palette: LiquidQrPalette,
   showCenterBadge: Boolean,
+  denseMode: Boolean = false,
   modifier: Modifier = Modifier
 ) {
   Canvas(modifier = modifier) {
@@ -284,12 +287,15 @@ fun LiquidExpressiveQrCanvas(
     val offsetY = (size.height - canvasSide) * 0.5f
 
     val centerModule = n * 0.5f
-    val badgeRadiusModules = if (showCenterBadge) n * 0.115f else 0f
+    val badgeRadiusModules = if (showCenterBadge) n * 0.092f else 0f
 
-    // 1. Жидкие модули данных: соседние точки плавно сливаются в капсулы, одиночные — круглые капли
-    val inset = modulePx * 0.08f
+    // Плотные слитные «жидкие» модули: сохраняют мягкость, но чётко читаются даже с плотных экранов верификации
+    val inset = modulePx * (if (denseMode) 0.015f else 0.025f)
     val pillSize = modulePx - inset * 2f
-    val pillRadius = CornerRadius(pillSize * 0.48f, pillSize * 0.48f)
+    val pillRadius = CornerRadius(
+      pillSize * (if (denseMode) 0.34f else 0.42f),
+      pillSize * (if (denseMode) 0.34f else 0.42f)
+    )
 
     for (row in 0 until n) {
       for (col in 0 until n) {
@@ -315,7 +321,7 @@ fun LiquidExpressiveQrCanvas(
           drawRect(
             color = palette.moduleInk,
             topLeft = Offset(left + modulePx * 0.5f, top + inset),
-            size = Size(modulePx, pillSize)
+            size = Size(modulePx + 0.35f, pillSize)
           )
         }
 
@@ -323,23 +329,23 @@ fun LiquidExpressiveQrCanvas(
           drawRect(
             color = palette.moduleInk,
             topLeft = Offset(left + inset, top + modulePx * 0.5f),
-            size = Size(pillSize, modulePx)
+            size = Size(pillSize, modulePx + 0.35f)
           )
         }
       }
     }
 
-    // 2. Три угловых маркера (в Bold — двухцветная пара primary + tertiary)
+    // Три угловых маркера (в Bold — двухцветная пара primary + tertiary)
     drawLiquidFinderPattern(offsetX, offsetY, modulePx, palette.finderOuter, palette.finderInner)
     drawLiquidFinderPattern(offsetX + (n - 7) * modulePx, offsetY, modulePx, palette.finderOuter, palette.finderInner)
     drawLiquidFinderPattern(offsetX, offsetY + (n - 7) * modulePx, modulePx, palette.finderOuter, palette.finderInner)
 
-    // 3. Аккуратный центральный знак (только для коротких Share QR с коррекцией M)
+    // Компактный центральный знак (только для коротких Share QR с коррекцией Q/H)
     if (showCenterBadge) {
-      val badgePx = canvasSide * 0.19f
+      val badgePx = canvasSide * 0.16f
       val bx = (size.width - badgePx) * 0.5f
       val by = (size.height - badgePx) * 0.5f
-      val cr = badgePx * 0.34f
+      val cr = badgePx * 0.32f
       drawRoundRect(
         color = palette.badgeBg,
         topLeft = Offset(bx, by),
@@ -351,7 +357,7 @@ fun LiquidExpressiveQrCanvas(
         topLeft = Offset(bx, by),
         size = Size(badgePx, badgePx),
         cornerRadius = CornerRadius(cr, cr),
-        style = Stroke(width = 1.25.dp.toPx())
+        style = Stroke(width = 1.15.dp.toPx())
       )
       val cx = size.width * 0.5f
       val cy = size.height * 0.5f
@@ -434,7 +440,7 @@ fun LiquidQrFrameContainer(
   }
 
   if (isExpressive) {
-    // Liquid Capsule + M3 Expressive без рекурсии GraphicsLayer
+    // Liquid Capsule + M3 Expressive без рекурсии GraphicsLayer и с чистой Quiet Zone (14.dp)
     Box(
       modifier = frameModifier
         .size(size)
@@ -442,7 +448,7 @@ fun LiquidQrFrameContainer(
         .background(palette.frameBg)
         .background(palette.frameSheenBrush)
         .border(width = 1.dp, brush = palette.frameBorderBrush, shape = frameShape)
-        .padding(10.dp),
+        .padding(9.dp),
       contentAlignment = Alignment.Center
     ) {
       Box(
@@ -450,14 +456,14 @@ fun LiquidQrFrameContainer(
           .fillMaxSize()
           .clip(plateShape)
           .background(palette.plateBg)
-          .border(width = 1.dp, color = palette.plateBorder, shape = plateShape)
-          .padding(12.dp),
+          .border(width = 0.85.dp, color = palette.plateBorder, shape = plateShape)
+          .padding(14.dp),
         contentAlignment = Alignment.Center,
         content = content
       )
     }
   } else {
-    // Классическая белая карточка с чётким чёрным QR
+    // Классическая белая карточка со стандартной Quiet Zone и строгим чёрным QR
     Box(
       modifier = frameModifier
         .size(size)
@@ -551,23 +557,24 @@ fun LiquidQRCode(
   mode: LiquidQRCodeMode,
   modifier: Modifier = Modifier,
   size: Dp = 246.dp,
-  errorLevel: QrCode.ErrorLevel = if (mode == LiquidQRCodeMode.VERIFICATION || content.length >= 200) {
-    QrCode.ErrorLevel.L
-  } else {
-    QrCode.ErrorLevel.M
+  errorLevel: QrCode.ErrorLevel = when {
+    mode == LiquidQRCodeMode.VERIFICATION -> QrCode.ErrorLevel.L
+    content.length < 180 -> QrCode.ErrorLevel.Q
+    else -> QrCode.ErrorLevel.L
   },
   withCenterBadge: Boolean = mode == LiquidQRCodeMode.SHARE,
   tintOverride: Color? = null,
   showStyleToggle: Boolean = true,
   onClick: (() -> Unit)? = null
 ) {
+  // По умолчанию выбран новый Liquid/Expressive дизайн, но всегда можно переключить на Classic
   var isExpressive by rememberSaveable(mode.name) { mutableStateOf(true) }
   val palette = rememberLiquidQrPalette(tintOverride = tintOverride, mode = mode)
   val matrix = remember(content, errorLevel) { encodeQrMatrix(content, errorLevel) }
   val fixedQRCode = LocalFixedQRCode.current
   val canShowBadge = withCenterBadge &&
     mode == LiquidQRCodeMode.SHARE &&
-    errorLevel != QrCode.ErrorLevel.L &&
+    (errorLevel == QrCode.ErrorLevel.Q || errorLevel == QrCode.ErrorLevel.H) &&
     (matrix?.size ?: 99) <= 37
 
   Column(
@@ -597,6 +604,7 @@ fun LiquidQRCode(
             isDark = { c, r -> matrix.isDark(c, r) },
             palette = palette,
             showCenterBadge = canShowBadge,
+            denseMode = mode == LiquidQRCodeMode.VERIFICATION || matrix.size >= 37,
             modifier = Modifier.fillMaxSize()
           )
         }
@@ -683,9 +691,9 @@ fun QRCode(
   onShare: (() -> Unit)? = null,
 ) {
   val scope = rememberCoroutineScope()
-  val qrSize = if (small) 228.dp else 266.dp
-  val errorLevel = if (small) QrCode.ErrorLevel.M else QrCode.ErrorLevel.L
-  val logoSize = if (small) 0.20f else 0.15f
+  val qrSize = if (small) 232.dp else 268.dp
+  val errorLevel = if (small) QrCode.ErrorLevel.Q else QrCode.ErrorLevel.L
+  val logoSize = if (small) 0.18f else 0.14f
 
   val effectiveOverride = if (tintColor == DEFAULT_QR_TINT) null else tintColor
   val palette = rememberLiquidQrPalette(tintOverride = effectiveOverride, mode = LiquidQRCodeMode.SHARE)
@@ -696,7 +704,7 @@ fun QRCode(
       val bitmapToShare = runCatching {
         (fixedQRCode ?: qrCodeBitmap(connReq, 1024, errorLevel))
           .replaceColor(Color.Black.toArgb(), palette.moduleInk.toArgb())
-          .let { if (withLogo) it.addLogo(logoSize) else it }
+          .let { if (withLogo && small) it.addLogo(logoSize) else it }
       }.getOrNull()
       if (bitmapToShare != null) {
         val file = saveTempImageUncompressed(bitmapToShare, true)
@@ -720,7 +728,7 @@ fun QRCode(
       modifier = modifier,
       size = qrSize,
       errorLevel = errorLevel,
-      withCenterBadge = withLogo,
+      withCenterBadge = withLogo && small,
       tintOverride = effectiveOverride,
       showStyleToggle = true,
       onClick = shareAction
