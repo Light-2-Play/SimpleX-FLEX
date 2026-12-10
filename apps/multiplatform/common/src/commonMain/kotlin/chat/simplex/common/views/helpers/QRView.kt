@@ -16,6 +16,7 @@ import boofcv.alg.fiducial.qrcode.QrCode
 import chat.simplex.common.platform.HapticPattern
 import chat.simplex.common.platform.RichHaptics
 import chat.simplex.common.platform.base64ToBitmap
+import chat.simplex.common.views.newchat.ClassicQrCanvas
 import chat.simplex.common.views.newchat.LiquidExpressiveQrCanvas
 import chat.simplex.common.views.newchat.LiquidQRCode
 import chat.simplex.common.views.newchat.LiquidQRCodeMode
@@ -63,24 +64,37 @@ fun ToggleableQRCodeView(
   ) {
     LiquidQrFrameContainer(
       size = size,
-      palette = palette
+      palette = palette,
+      isExpressive = isExpressive
     ) {
-      if (isExpressive && matrix != null) {
-        LiquidExpressiveQrCanvas(
-          matrixSize = matrix.size,
-          isDark = { col, row -> matrix[row][col] },
-          palette = palette,
-          showCenterBadge = false,
-          modifier = Modifier.fillMaxSize()
-        )
-      } else if (!isExpressive && classicBitmap != null) {
-        Image(
-          bitmap = classicBitmap,
-          contentDescription = "Classic QR Code",
-          modifier = Modifier.fillMaxSize()
-        )
-      } else {
-        CircularProgressIndicator(color = MaterialTheme.colors.primary)
+      when {
+        isExpressive && matrix != null -> {
+          LiquidExpressiveQrCanvas(
+            matrixSize = matrix.size,
+            isDark = { col, row -> matrix[row][col] },
+            palette = palette,
+            showCenterBadge = false,
+            modifier = Modifier.fillMaxSize()
+          )
+        }
+        !isExpressive && matrix != null -> {
+          ClassicQrCanvas(
+            matrixSize = matrix.size,
+            isDark = { col, row -> matrix[row][col] },
+            inkColor = Color.Black,
+            modifier = Modifier.fillMaxSize()
+          )
+        }
+        !isExpressive && classicBitmap != null -> {
+          Image(
+            bitmap = classicBitmap,
+            contentDescription = "Classic QR Code",
+            modifier = Modifier.fillMaxSize()
+          )
+        }
+        else -> {
+          CircularProgressIndicator(color = MaterialTheme.colors.primary)
+        }
       }
     }
 
