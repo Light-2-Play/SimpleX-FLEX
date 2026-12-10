@@ -40,25 +40,170 @@ import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
 import kotlinx.coroutines.launch
+import boofcv.factory.fiducial.ConfigQrCode
+import boofcv.factory.filter.binary.ConfigThreshold
+import boofcv.factory.filter.binary.ThresholdType
 
 const val QR_SCANNER_RESULT_KEY = "QR_SCANNER_RESULT"
 private const val QR_SCANNER_ACTIVITY_CLASS = "chat.simplex.app.QRCodeScannerActivity"
 
 class BoofQrFrameDecoder {
-  private var detector: QrCodeDetector<GrayU8>? = null
-  private val grayBuffer = GrayU8()
+  private var defaultDetector: QrCodeDetector<GrayU8>? = null
+  private var otsuDetector: QrCodeDetector<GrayU8>? = null
+  private var localMeanDetector: QrCodeDetector<GrayU8>? = null
+  private var detectorsInitialized = false
+
+  private val fullGray = GrayU8()
+  private val centerCropGray = GrayU8()
+  private val thickenedGray = GrayU8()
+  private var frameCounter = 0
+
+  private fun ensureDetectors() {
+    if (detectorsInitialized) return
+    detectorsInitialized = true
+    defaultDetector = runCatching {
+      FactoryFiducial.qrcode(null, GrayU8::class.java)
+    }.getOrNull()
+    otsuDetector = runCatching {
+      val cfg = ConfigQrCode().apply {
+        threshold = ConfigThreshold.global(ThresholdType.GLOBAL_OTSU)
+      }
+      FactoryFiducial.qrcode(cfg, GrayU8::class.java)
+    }.getOrNull()
+    localMeanDetector = runCatching {
+      val cfg = ConfigQrCode().apply {
+        threshold = ConfigThreshold.local<ConfigThreshold>(ThresholdType.LOCAL_MEAN, 21)
+      }
+      FactoryFiducial.qrcode(cfg, GrayU8::class.java)
+    }.getOrNull()
+  }
+
+  private fun tryDetect(detector: QrCodeDetector<GrayU8>?, image: GrayU8): String? {
+    if (detector == null) return null
+    return runCatching {
+      detector.process(image)
+      detector.detections.firstOrNull()?.message?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
+  }
 
   fun decode(imageProxy: ImageProxy): String? {
     return try {
-      if (!copyYPlaneToGrayU8(imageProxy, grayBuffer)) return null
-      val qrDetector = detector ?: FactoryFiducial.qrcode(null, GrayU8::class.java).also {
-        detector = it
-      }
-      qrDetector.process(grayBuffer)
-      qrDetector.detections.firstOrNull()?.message
+      if (!copyYPlaneToGrayU8(imageProxy, fullGray)) return null
+      decodeGray(fullGray)
     } catch (e: Throwable) {
       Log.e(TAG, "BoofQrFrameDecoder error: ${e.message}")
       null
+    }
+  }
+
+  fun decodeGray(gray: GrayU8): String? {
+    ensureDetectors()
+
+    // Проход 1: быстрый стандартный BoofCV по всему кадру
+    tryDetect(defaultDetector, gray)?.let { return it }
+
+    // Проход 2: вырезаем центральную область 76% и растягиваем контраст (убирает блики экрана и цветную тонировку)
+    buildContrastStretchedCenterCrop(gray, centerCropGray)
+    val phase = frameCounter++ % 3
+    when (phase) {
+      0 -> {
+        // GLOBAL_OTSU отлично берёт стилизованные и скруглённые QR с экранов телефонов
+        tryDetect(otsuDetector, centerCropGray)?.let { return it }
+      }
+      1 -> {
+        // LOCAL_MEAN с широким окном пробивает неравномерное освещение и градиентные подложки
+        tryDetect(localMeanDetector, centerCropGray)?.let { return it }
+      }
+      else -> {
+        // Лёгкое уплотнение тёмных пикселей (2x2 min-filter) склеивает зазоры между капсулами и скруглённые углы
+        applyDarkReinforce2x2(centerCropGray, thickenedGray)
+        tryDetect(otsuDetector ?: defaultDetector, thickenedGray)?.let { return it }
+      }
+    }
+    return null
+  }
+
+  private fun buildContrastStretchedCenterCrop(src: GrayU8, dst: GrayU8) {
+    val srcW = src.width
+    val srcH = src.height
+    val cropW = ((srcW * 0.76f).toInt()).coerceIn(64, srcW)
+    val cropH = ((srcH * 0.76f).toInt()).coerceIn(64, srcH)
+    val startX = (srcW - cropW) / 2
+    val startY = (srcH - cropH) / 2
+
+    dst.reshape(cropW, cropH)
+    val srcData = src.data
+    val dstData = dst.data
+
+    // Считаем гистограмму по выборке (каждый 4-й пиксель) для устойчивого 2%..98% контраста
+    val hist = IntArray(256)
+    var totalSamples = 0
+    var y = 0
+    while (y < cropH) {
+      val srcRow = (startY + y) * srcW + startX
+      var x = 0
+      while (x < cropW) {
+        hist[srcData[srcRow + x].toInt() and 0xFF]++
+        totalSamples++
+        x += 4
+      }
+      y += 4
+    }
+
+    val lowTarget = (totalSamples * 0.02f).toInt()
+    val highTarget = (totalSamples * 0.98f).toInt()
+    var acc = 0
+    var lowVal = 0
+    var highVal = 255
+    for (i in 0..255) {
+      acc += hist[i]
+      if (acc >= lowTarget) {
+        lowVal = i
+        break
+      }
+    }
+    acc = 0
+    for (i in 0..255) {
+      acc += hist[i]
+      if (acc >= highTarget) {
+        highVal = i
+        break
+      }
+    }
+    val span = (highVal - lowVal).coerceAtLeast(16)
+    val lut = ByteArray(256) { v ->
+      val stretched = ((v - lowVal) * 255) / span
+      stretched.coerceIn(0, 255).toByte()
+    }
+
+    for (row in 0 until cropH) {
+      val srcRow = (startY + row) * srcW + startX
+      val dstRow = row * cropW
+      for (col in 0 until cropW) {
+        dstData[dstRow + col] = lut[srcData[srcRow + col].toInt() and 0xFF]
+      }
+    }
+  }
+
+  private fun applyDarkReinforce2x2(src: GrayU8, dst: GrayU8) {
+    val w = src.width
+    val h = src.height
+    dst.reshape(w, h)
+    val s = src.data
+    val d = dst.data
+    for (row in 0 until h) {
+      val r0 = row * w
+      val r1 = (row + 1).coerceAtMost(h - 1) * w
+      for (col in 0 until w) {
+        val c1 = (col + 1).coerceAtMost(w - 1)
+        val p00 = s[r0 + col].toInt() and 0xFF
+        val p01 = s[r0 + c1].toInt() and 0xFF
+        val p10 = s[r1 + col].toInt() and 0xFF
+        val p11 = s[r1 + c1].toInt() and 0xFF
+        val minVal = minOf(minOf(p00, p01), minOf(p10, p11))
+        // Смешиваем 60% min + 40% исходный, чтобы уплотнить капсулы, не заливая белые промежутки
+        d[r0 + col] = ((minVal * 3 + p00 * 2) / 5).toByte()
+      }
     }
   }
 
