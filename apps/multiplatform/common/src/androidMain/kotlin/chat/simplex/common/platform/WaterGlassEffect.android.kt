@@ -1,19 +1,13 @@
 package chat.simplex.common.platform
 
 import android.content.Context
-import android.graphics.Color as AndroidColor
-import android.graphics.HardwareRenderer
-import android.graphics.PixelFormat
 import android.graphics.RenderEffect as AndroidRenderEffect
-import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
-import android.hardware.HardwareBuffer
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -118,7 +112,7 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
 
 /**
  * Единый пул скомпилированных AGSL-шейдеров + общий кэш blur RenderEffect
- * и фоновый прогрев GPU-пайплайна (убирает стартовый фриз RenderThread).
+ * и безопасный фоновый прогрев парсинга шейдеров без создания второго HardwareRenderer.
  */
 object LiquidShaderPool {
   @Volatile private var stdFluidShader: RuntimeShader? = null
@@ -232,8 +226,7 @@ object LiquidShaderPool {
   }
 
   /**
-   * Асинхронный прогрев AGSL-шейдеров и GPU-пайплайна в offscreen HardwareRenderer (16x16 px).
-   * Использует отдельные временные RuntimeShader без гонки с UI-потоком.
+   * Безопасный фоновый прогрев парсинга AGSL и кэша blur без второго HardwareRenderer.
    */
   fun prewarmAsync(includeUltra: Boolean) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -248,126 +241,18 @@ object LiquidShaderPool {
 
   @RequiresApi(Build.VERSION_CODES.TIRAMISU)
   private fun prewarmGpuPipelines(needNormal: Boolean, needUltra: Boolean) {
-    if (needNormal) {
-      getStandardFluidShader(WaterGlassShaderHolder.VISCOUS_FLUID_AGSL)
-      getStandardRimShader(SettingsRimShaderHolder.SETTINGS_RIM_REFLECTION_AGSL)
-    }
-    if (needUltra && LiquidCapsuleConfig.ultraMode) {
-      getUltraFluidShader(true, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL)
-      getUltraRimShader(true, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL)
-    }
-
-    var reader: ImageReader? = null
-    var renderer: HardwareRenderer? = null
-    try {
-      reader = ImageReader.newInstance(
-        16,
-        16,
-        PixelFormat.RGBA_8888,
-        2,
-        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
-      )
-      renderer = HardwareRenderer().apply {
-        setSurface(reader.surface)
-      }
-      val node = RenderNode("LiquidShaderWarmup").apply {
-        setPosition(0, 0, 16, 16)
-      }
-      renderer.setContentRoot(node)
-
-      val blur = getCachedBlur(4f)
-
+    runCatching {
+      getCachedBlur(4f)
+      getCachedBlur(6f)
       if (needNormal) {
-        warmupFluidPass(renderer, reader, node, WaterGlassShaderHolder.VISCOUS_FLUID_AGSL, ultra = false, blur = blur)
-        warmupRimPass(renderer, reader, node, SettingsRimShaderHolder.SETTINGS_RIM_REFLECTION_AGSL, ultra = false)
+        getStandardFluidShader(WaterGlassShaderHolder.VISCOUS_FLUID_AGSL)
+        getStandardRimShader(SettingsRimShaderHolder.SETTINGS_RIM_REFLECTION_AGSL)
       }
-      if (needUltra) {
-        warmupFluidPass(renderer, reader, node, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL, ultra = true, blur = blur)
-        warmupRimPass(renderer, reader, node, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL, ultra = true)
+      if (needUltra && LiquidCapsuleConfig.ultraMode) {
+        getUltraFluidShader(true, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL)
+        getUltraRimShader(true, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL)
       }
-    } catch (_: Throwable) {
-      // На устройствах с ограниченным offscreen HardwareRenderer тихо пропускаем прогрев
-    } finally {
-      runCatching { renderer?.destroy() }
-      runCatching { reader?.close() }
     }
-  }
-
-  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-  private fun warmupFluidPass(
-    renderer: HardwareRenderer,
-    reader: ImageReader,
-    node: RenderNode,
-    agslSource: String,
-    ultra: Boolean,
-    blur: AndroidRenderEffect
-  ) {
-    val shader = RuntimeShader(agslSource).apply {
-      setFloatUniform("resolution", 16f, 16f)
-      setFloatUniform("cornerRadius", 6f)
-      setFloatUniform("flowPhase", 1.2f)
-      setFloatUniform("inertia", 0.35f)
-      setFloatUniform("velocity", 0.2f)
-      setFloatUniform("energy", 0.6f)
-      setFloatUniform("isDark", 1f)
-      if (ultra) {
-        setFloatUniform("tilt", 0.15f, -0.1f)
-      }
-      setFloatUniform("halfVec1", -0.24f, -0.45f, 0.86f)
-      setFloatUniform("halfVec2", 0.32f, 0.50f, 0.80f)
-    }
-
-    val canvas = node.beginRecording(16, 16)
-    canvas.drawColor(AndroidColor.GRAY)
-    node.endRecording()
-
-    val shaderEffect = AndroidRenderEffect.createRuntimeShaderEffect(shader, "content")
-    node.setRenderEffect(AndroidRenderEffect.createChainEffect(shaderEffect, blur))
-
-    renderer.createRenderRequest()
-      .setWaitForPresent(true)
-      .syncAndDraw()
-    reader.acquireLatestImage()?.close()
-    node.setRenderEffect(null)
-  }
-
-  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-  private fun warmupRimPass(
-    renderer: HardwareRenderer,
-    reader: ImageReader,
-    node: RenderNode,
-    agslSource: String,
-    ultra: Boolean
-  ) {
-    val shader = RuntimeShader(agslSource).apply {
-      setFloatUniform("resolution", 16f, 16f)
-      setFloatUniform("cardSize", 12f, 12f)
-      setFloatUniform("bleed", 2f, 2f)
-      setFloatUniform("cornerRadius", 4f)
-      setFloatUniform("rimWidth", 4f)
-      setFloatUniform("flowPhase", 1.2f)
-      setFloatUniform("inertia", 0.35f)
-      setFloatUniform("energy", 0.6f)
-      setFloatUniform("primaryRgb", 0.25f, 0.60f, 0.95f)
-      setFloatUniform("isDark", 1f)
-      if (ultra) {
-        setFloatUniform("tilt", 0.15f, -0.1f)
-      }
-      setFloatUniform("halfVec1", -0.24f, -0.45f, 0.86f)
-      setFloatUniform("halfVec2", 0.32f, 0.50f, 0.80f)
-    }
-
-    val canvas = node.beginRecording(16, 16)
-    canvas.drawColor(AndroidColor.GRAY)
-    node.endRecording()
-
-    node.setRenderEffect(AndroidRenderEffect.createRuntimeShaderEffect(shader, "content"))
-
-    renderer.createRenderRequest()
-      .setWaitForPresent(true)
-      .syncAndDraw()
-    reader.acquireLatestImage()?.close()
-    node.setRenderEffect(null)
   }
 }
 
