@@ -55,7 +55,7 @@ fun ModalView(
       LocalLiquidMenuHost provides (menuHostState ?: LocalLiquidMenuHost.current)
     ) {
       Box(Modifier.fillMaxSize()) {
-        // 1. Фон и прокручиваемый контент экрана (захватывается в буфер для отражения на ободках)
+       // 1. Фон и прокручиваемый контент экрана (захватывается в буфер для отражения на ободках)
         Box(
           Modifier
             .fillMaxSize()
@@ -66,8 +66,12 @@ fun ModalView(
               overrideColor = bgOverride
             )
         ) {
-          Box(modifier = modifier) {
-            content()
+          CompositionLocalProvider(
+            LocalInsideBackdropCapture provides (settingsState != null || LocalInsideBackdropCapture.current)
+          ) {
+            Box(modifier = modifier) {
+              content()
+            }
           }
         }
 
