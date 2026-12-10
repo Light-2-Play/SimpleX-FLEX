@@ -39,10 +39,13 @@ import chat.simplex.common.views.helpers.expressivePress
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
-import kotlinx.coroutines.launch
 import boofcv.factory.fiducial.ConfigQrCode
 import boofcv.factory.filter.binary.ConfigThreshold
 import boofcv.factory.filter.binary.ThresholdType
+import chat.simplex.common.views.helpers.withApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 const val QR_SCANNER_RESULT_KEY = "QR_SCANNER_RESULT"
 private const val QR_SCANNER_ACTIVITY_CLASS = "chat.simplex.app.QRCodeScannerActivity"
@@ -205,9 +208,9 @@ actual fun QRCodeScanner(
   onBarcode: suspend (String) -> Boolean
 ) {
   val context = LocalContext.current
-  val coroutineScope = rememberCoroutineScope()
-  val currentOnBarcode by rememberUpdatedState(onBarcode)
+val currentOnBarcode by rememberUpdatedState(onBarcode)
   var hasAutoLaunched by rememberSaveable { mutableStateOf(false) }
+  var isProcessing by remember { mutableStateOf(false) }
 
   val hasCamera = remember(context) {
     context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
@@ -219,11 +222,23 @@ actual fun QRCodeScanner(
     if (result.resultCode == Activity.RESULT_OK) {
       val code = result.data?.getStringExtra(QR_SCANNER_RESULT_KEY)
       if (!code.isNullOrEmpty()) {
-        coroutineScope.launch {
+        isProcessing = true
+        withApi {
           try {
-            currentOnBarcode(code)
+            // Ждём завершения onResume() у MainActivity перед переходом модалок/алертов
+            delay(80L)
+            val handled = currentOnBarcode(code)
+            withContext(Dispatchers.Main) {
+              isProcessing = false
+              if (handled) {
+                showQRCodeScanner.value = false
+              }
+            }
           } catch (e: Throwable) {
             Log.e(TAG, "QRCodeScanner onBarcode error: ${e.message}")
+            withContext(Dispatchers.Main) {
+              isProcessing = false
+            }
           }
         }
       }
@@ -278,10 +293,11 @@ actual fun QRCodeScanner(
             Modifier
               .expressivePress(interaction, targetScale = 0.97f)
               .clip(cardShape)
-              .clickable(
-                interactionSource = interaction,
-                indication = LocalIndication.current
-              ) {
+             .clickable(
+  enabled = !isProcessing,
+  interactionSource = interaction,
+  indication = LocalIndication.current
+) {
                 RichHaptics.perform(HapticPattern.CLICK)
                 showQRCodeScanner.value = true
                 launchScannerActivity()
@@ -318,14 +334,13 @@ actual fun QRCodeScanner(
           color = MaterialTheme.colors.onSurface.copy(alpha = 0.7f),
           textAlign = TextAlign.Center
         )
-      } else {
-        Text(
-          text = stringResource(MR.strings.tap_to_scan),
-          fontSize = 15.5.sp,
-          fontWeight = FontWeight.SemiBold,
-          color = MaterialTheme.colors.onSurface,
-          textAlign = TextAlign.Center
+      } else if (isProcessing) {
+        CircularProgressIndicator(
+          color = primary,
+          strokeWidth = 2.5.dp,
+          modifier = Modifier.size(28.dp)
         )
+      } else {
 
         Box(
           modifier = Modifier
