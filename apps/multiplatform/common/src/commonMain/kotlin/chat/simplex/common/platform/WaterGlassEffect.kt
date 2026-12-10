@@ -344,7 +344,7 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         state.rootOffsetInWindow = pos
       }
     }
-   .drawWithContent {
+    .drawWithContent {
       if (
         state.activeConsumers > 0 &&
         BackdropCaptureLock.suspendCount == 0 &&
@@ -406,10 +406,8 @@ fun LiquidGlassSurface(
       } else {
         lerp(surfaceColor, primary, 0.14f)
       }
-      // Тёмные кнопки поверх камеры/сторис оставляем контрастным тёмным M3-контейнером
       tintColor.luminance() < 0.10f && tintColor.alpha in 0.36f..0.72f ->
         tintColor.copy(alpha = 0.88f)
-      // Полупрозрачные стеклянные фоны панелей, диалогов и активных кнопок делаем плотными M3
       tintColor.alpha < 0.96f ->
         tintColor.copy(alpha = 0.98f)
       else -> tintColor
@@ -434,8 +432,8 @@ fun LiquidGlassSurface(
     return
   }
 
-val insideSettingsHost = LocalLiquidSettings.current != null
-val backdropState = if (useBackdrop && !insideSettingsHost) LocalChatBackdrop.current else null
+  val insideSettingsHost = LocalLiquidSettings.current != null
+  val backdropState = if (useBackdrop && !insideSettingsHost) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
@@ -539,9 +537,8 @@ val backdropState = if (useBackdrop && !insideSettingsHost) LocalChatBackdrop.cu
           .drawBehind {
             val recorded = backdropState.hasRecordedFrame
             val layer = backdropState.layer
-            if (BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
+            if (!backdropState.isRecording && BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               drawRect(backdropBaseFill)
-              if (!backdropState.isRecording && BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
               val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
               translate(left = -dx, top = -dy) {
@@ -1136,7 +1133,6 @@ fun LiquidSettingsRimOverlay(
               }
             }
             .drawBehind {
-              // Подписываемся ТОЛЬКО на scrollTick (не на flowPhase), чтобы не перезаписывать RenderNode в покое
               @Suppress("UNUSED_VARIABLE")
               val drawSync = backdrop.scrollTick
 
@@ -1151,7 +1147,7 @@ fun LiquidSettingsRimOverlay(
               if (relTop + cardH < -bleedYPx || relTop > oH + bleedYPx) return@drawBehind
 
               val layer = backdrop.layer
-              if (backdrop.hasRecordedFrame && layer.size.width > 0 && layer.size.height > 0) {
+              if (!backdrop.isRecording && backdrop.hasRecordedFrame && layer.size.width > 0 && layer.size.height > 0) {
                 val dx = (pos.x - bleedXPx) - backdrop.rootOffsetInWindow.x
                 val dy = (pos.y - bleedYPx) - backdrop.rootOffsetInWindow.y
                 translate(left = -dx, top = -dy) {
