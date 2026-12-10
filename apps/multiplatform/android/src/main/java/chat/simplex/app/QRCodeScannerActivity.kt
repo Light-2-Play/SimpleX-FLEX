@@ -114,9 +114,9 @@ class QRCodeScannerActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
+   override fun onDestroy() {
         super.onDestroy()
-        analysisExecutor.shutdownNow()
+        analysisExecutor.shutdown()
     }
 
     private fun deliverResult(code: String) {
@@ -266,7 +266,7 @@ class QRCodeScannerActivity : ComponentActivity() {
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
 
-                        imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                       imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                             if (firstFrameSeen.compareAndSet(false, true)) {
                                 hostView.post {
                                     if (!disposed.get()) hasAnalysisFrames = true
@@ -277,8 +277,7 @@ class QRCodeScannerActivity : ComponentActivity() {
                             } finally {
                                 imageProxy.close()
                             }
-                            if (!code.isNullOrEmpty() && !disposed.get()) {
-                                runCatching { imageAnalysis.clearAnalyzer() }
+                            if (!code.isNullOrEmpty() && !disposed.get() && resultDelivered.compareAndSet(false, true)) {
                                 hostView.post {
                                     hostView.performHapticFeedback(
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -288,6 +287,15 @@ class QRCodeScannerActivity : ComponentActivity() {
                                         }
                                     )
                                 }
+                                runOnUiThread {
+                                    val resultIntent = Intent().apply {
+                                        putExtra(QR_SCANNER_RESULT_KEY, code)
+                                    }
+                                    setResult(Activity.RESULT_OK, resultIntent)
+                                    finish()
+                                }
+                            }
+                        }
                                 onCodeScanned(code)
                             }
                         }
@@ -327,13 +335,14 @@ class QRCodeScannerActivity : ComponentActivity() {
                 }, mainExecutor)
             }
 
-            onDispose {
+           onDispose {
                 disposed.set(true)
                 previewView.previewStreamState.removeObserver(streamObserver)
-                runCatching { analysisUseCase?.clearAnalyzer() }
-                runCatching { boundProvider?.unbindAll() }
+                if (!isFinishing && !isDestroyed) {
+                    runCatching { analysisUseCase?.clearAnalyzer() }
+                    runCatching { boundProvider?.unbindAll() }
+                }
             }
-        }
 
         val scannerColors = remember(monetAccent, monetOnAccent) {
             darkColors(
