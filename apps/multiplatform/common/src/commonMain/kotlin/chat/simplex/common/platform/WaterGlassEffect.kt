@@ -214,6 +214,7 @@ class ChatBackdropState(val layer: GraphicsLayer) {
 }
 
 val LocalChatBackdrop = staticCompositionLocalOf<ChatBackdropState?> { null }
+internal val LocalInsideBackdropCapture = staticCompositionLocalOf { false }
 
 // =====================================================================
 // ОВЕРЛЕЙ-ХОСТ ДЛЯ ЖИДКИХ МЕНЮ ВНУТРИ ОДНОГО ОКНА
@@ -432,8 +433,8 @@ fun LiquidGlassSurface(
     return
   }
 
-  val insideSettingsHost = LocalLiquidSettings.current != null
-  val backdropState = if (useBackdrop && !insideSettingsHost) LocalChatBackdrop.current else null
+  val insideCapture = LocalInsideBackdropCapture.current
+  val backdropState = if (useBackdrop && !insideCapture) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
   var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
@@ -891,12 +892,14 @@ fun LiquidSettingsHost(
     LocalLiquidMenuHost provides menuHostState
   ) {
     Box(modifier = modifier.fillMaxSize()) {
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .captureChatBackdrop(settingsState.backdrop),
-        content = content
-      )
+      CompositionLocalProvider(LocalInsideBackdropCapture provides true) {
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
+            .captureChatBackdrop(settingsState.backdrop),
+          content = content
+        )
+      }
       LiquidSettingsRimOverlay(
         settingsState = settingsState,
         paused = menuHostState.fullScreenOverlay != null
