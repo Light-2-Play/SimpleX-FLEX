@@ -428,7 +428,8 @@ fun LiquidGlassSurface(
       modifier = modifier
         .clip(shape)
         .background(expressiveBg)
-        .border(width = 1.dp, color = expressiveBorder, shape = shape),
+        .border(width = 1.dp, color = expressiveBorder, shape = shape)
+        .frozenCapsuleOverlay(cornerRadius = cornerRadius),
       contentAlignment = contentAlignment
     ) {
       CompositionLocalProvider(LocalContentColor provides contentColor) {
@@ -523,6 +524,8 @@ fun LiquidGlassSurface(
         modifier = Modifier
           .matchParentSize()
           .graphicsLayer {
+            @Suppress("UNUSED_VARIABLE")
+            val frostSync = FrozenHolidayConfig.effectiveFrostLevel
             clip = true
             renderEffect = if (size.width > 1f && size.height > 1f) {
               shaderHolder.buildRenderEffect(
@@ -561,6 +564,7 @@ fun LiquidGlassSurface(
         .matchParentSize()
         .background(resolvedTint)
         .border(width = 0.75.dp, brush = meniscusBorderBrush, shape = shape)
+        .frozenCapsuleOverlay(cornerRadius = cornerRadius)
     )
 
     CompositionLocalProvider(LocalContentColor provides contentColor) {
@@ -943,7 +947,8 @@ fun LiquidSettingsCard(
       modifier = modifier
         .clip(shape)
         .background(m3Surface)
-        .border(width = 1.dp, color = m3Border, shape = shape),
+        .border(width = 1.dp, color = m3Border, shape = shape)
+        .frozenCapsuleOverlay(cornerRadius = cornerRadius),
       content = content
     )
     return
@@ -1029,7 +1034,8 @@ fun LiquidSettingsCard(
       }
       .background(cardSurface)
       .background(innerSheenBrush)
-      .border(width = 0.85.dp, brush = fallbackBorderBrush, shape = shape),
+      .border(width = 0.85.dp, brush = fallbackBorderBrush, shape = shape)
+      .frozenCapsuleOverlay(cornerRadius = cornerRadius),
     content = content
   )
 }
@@ -1094,6 +1100,8 @@ fun LiquidSettingsRimOverlay(
             .graphicsLayer {
               @Suppress("UNUSED_VARIABLE")
               val scrollSync = backdrop.scrollTick
+              @Suppress("UNUSED_VARIABLE")
+              val frostSync = FrozenHolidayConfig.effectiveFrostLevel
               val flowPhase = backdrop.flowPhase
 
               val c = entry.coordinates
