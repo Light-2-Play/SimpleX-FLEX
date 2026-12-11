@@ -312,8 +312,13 @@ fun rememberChatBackdropState(): ChatBackdropState {
             currentEnergy += (targetEnergy - currentEnergy) * (1f - exp(-energyRate * dt))
 
             val isIdle = abs(currentOffset) < 0.005f && abs(currentVel) < 0.005f && currentEnergy < 0.01f
+            if (isIdle) {
+              currentOffset = 0f
+              currentVel = 0f
+              currentEnergy = 0f
+            }
             val minCommitGapNanos = if (isIdle && wasIdle) {
-              if (LiquidCapsuleConfig.ultraMode) 20_000_000L else 33_000_000L
+              if (LiquidCapsuleConfig.ultraMode) 20_000_000L else 60_000_000L
             } else {
               0L
             }
@@ -433,7 +438,7 @@ fun LiquidGlassSurface(
     return
   }
 
- val insideCapture = LocalInsideBackdropCapture.current
+  val insideCapture = LocalInsideBackdropCapture.current
   val backdropSuspended = BackdropCaptureLock.suspendCount > 0
   val backdropState = if (useBackdrop && !insideCapture && !backdropSuspended) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
@@ -1053,8 +1058,8 @@ fun LiquidSettingsRimOverlay(
   val isDarkFloat = if (isLight) 0f else 1f
   val primary = MaterialTheme.colors.primary
 
-  val bleedXDp = 14.dp
-  val bleedYDp = 46.dp
+  val bleedXDp = if (ultraMode) 14.dp else 10.dp
+  val bleedYDp = if (ultraMode) 46.dp else 26.dp
   val bleedXPx = with(density) { bleedXDp.toPx() }
   val bleedYPx = with(density) { bleedYDp.toPx() }
 
