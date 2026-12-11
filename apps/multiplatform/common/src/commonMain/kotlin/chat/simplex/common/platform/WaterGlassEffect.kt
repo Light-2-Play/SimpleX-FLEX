@@ -53,6 +53,8 @@ import kotlin.math.sin
 
 object LiquidCapsuleConfig {
   var onUltraModeChanged: ((Boolean) -> Unit)? = null
+  @Volatile var tiltX: Float = 0f
+  @Volatile var tiltY: Float = 0f
 
   // Полный Liquid Capsule доступен на Android 13+ (API 33+, поддержка AGSL RuntimeShader).
   // На Android 12 и ниже используется Material 3 Expressive без захвата GraphicsLayer.
