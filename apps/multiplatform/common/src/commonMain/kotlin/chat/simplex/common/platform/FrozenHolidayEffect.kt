@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -30,6 +31,7 @@ import chat.simplex.common.ui.theme.LocalFlexDynamicPalette
 import java.io.File
 import java.util.Calendar
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -38,6 +40,7 @@ enum class FrozenWeatherType(
   val id: String,
   val displayName: String,
   val flakeCount: Int,
+  val ultraFlakeCount: Int,
   val fallSpeed: Float,
   val baseWind: Float,
   val gustStrength: Float,
@@ -50,6 +53,7 @@ enum class FrozenWeatherType(
     id = "light",
     displayName = "Лёгкий снегопад",
     flakeCount = 42,
+    ultraFlakeCount = 68,
     fallSpeed = 0.055f,
     baseWind = 0.014f,
     gustStrength = 0.012f,
@@ -62,6 +66,7 @@ enum class FrozenWeatherType(
     id = "regular",
     displayName = "Обычный снегопад",
     flakeCount = 86,
+    ultraFlakeCount = 128,
     fallSpeed = 0.105f,
     baseWind = 0.042f,
     gustStrength = 0.032f,
@@ -74,6 +79,7 @@ enum class FrozenWeatherType(
     id = "blizzard",
     displayName = "Метель",
     flakeCount = 150,
+    ultraFlakeCount = 210,
     fallSpeed = 0.225f,
     baseWind = 0.195f,
     gustStrength = 0.115f,
@@ -166,6 +172,9 @@ object FrozenHolidayConfig {
   val isFrozenThemeActive: Boolean
     get() = enabledState.value && (inHolidayWindowState.value || forcePreviewState.value)
 
+  val isFrozenUltraActive: Boolean
+    get() = isFrozenThemeActive && LiquidCapsuleConfig.ultraModeState.value
+
   val activeWeather: FrozenWeatherType?
     get() = if (isFrozenThemeActive) weatherState.value else null
 
@@ -177,61 +186,74 @@ object FrozenHolidayConfig {
 }
 
 // =====================================================================
-// 1. МНОГОСЛОЙНЫЙ РЕАЛИСТИЧНЫЙ СНЕГОПАД (0 АЛЛОКАЦИЙ НА КАДР)
+// 1. МНОГОСЛОЙНЫЙ СНЕГОПАД + ULTRA (БОКЕ, 3D-КРИСТАЛЛЫ, TILT-ПАРАЛЛАКС И BLOOM)
 // =====================================================================
 private class SnowParticle(
   var x: Float,
   var y: Float,
-  val depth: Float,      // 0.25 (дальний план) .. 1.0 (ближний план)
+  val depth: Float,         // 0.22 (дальний план) .. 1.18 (ближний боке-план)
   val radiusDp: Float,
   val speedMult: Float,
   val phase: Float,
   val swayFreq: Float,
+  val tumbleSpeed: Float,
+  val sparklePhase: Float,
   val alphaBase: Float,
-  val isCrystal: Boolean
+  val isCrystal: Boolean,
+  val isBokeh: Boolean
 )
 
 @Composable
 fun FrozenSnowfallOverlay(
   modifier: Modifier = Modifier
 ) {
-  // Обновляем проверку даты при входе на экран
   LaunchedEffect(Unit) {
     FrozenHolidayConfig.refreshDateWindow()
   }
 
   val weather = FrozenHolidayConfig.activeWeather ?: return
+  val isUltra = LiquidCapsuleConfig.ultraModeState.value
   val isLight = MaterialTheme.colors.isLight
 
   val particles = remember {
     val rng = Random(20251225)
-    Array(FrozenWeatherType.BLIZZARD.flakeCount) { i ->
+    Array(FrozenWeatherType.BLIZZARD.ultraFlakeCount) { i ->
+      val isBokeh = i % 13 == 0
       val depth = when {
-        i % 5 == 0 -> 0.78f + rng.nextFloat() * 0.22f // ближний план
-        i % 2 == 0 -> 0.48f + rng.nextFloat() * 0.30f // средний план
-        else -> 0.24f + rng.nextFloat() * 0.24f       // дальний план
+        isBokeh -> 1.02f + rng.nextFloat() * 0.18f        // ультра-ближний расфокусированный боке-слой
+        i % 5 == 0 -> 0.78f + rng.nextFloat() * 0.22f     // ближний план
+        i % 2 == 0 -> 0.48f + rng.nextFloat() * 0.30f     // средний план
+        else -> 0.22f + rng.nextFloat() * 0.24f           // дальний план
       }
       SnowParticle(
         x = rng.nextFloat(),
         y = rng.nextFloat(),
         depth = depth,
-        radiusDp = 1.05f + depth * 2.55f,
+        radiusDp = if (isBokeh) (4.4f + rng.nextFloat() * 2.8f) else (1.05f + depth * 2.55f),
         speedMult = 0.78f + rng.nextFloat() * 0.48f,
         phase = rng.nextFloat() * (2f * PI.toFloat()),
         swayFreq = 0.85f + rng.nextFloat() * 1.45f,
-        alphaBase = 0.36f + depth * 0.56f,
-        isCrystal = depth > 0.82f && (i % 3 == 0)
+        tumbleSpeed = 0.75f + rng.nextFloat() * 1.35f,
+        sparklePhase = rng.nextFloat() * (2f * PI.toFloat()),
+        alphaBase = if (isBokeh) (0.18f + rng.nextFloat() * 0.14f) else (0.36f + depth * 0.56f),
+        isCrystal = !isBokeh && depth > 0.74f && (i % 3 == 0),
+        isBokeh = isBokeh
       )
     }
   }
 
   var frameTick by remember { mutableLongStateOf(0L) }
   var windTime by remember { mutableFloatStateOf(0f) }
+  var smoothTiltX by remember { mutableFloatStateOf(0f) }
+  var smoothTiltY by remember { mutableFloatStateOf(0f) }
 
-  LaunchedEffect(weather) {
+  val activeCount = if (isUltra) weather.ultraFlakeCount else weather.flakeCount
+
+  LaunchedEffect(weather, isUltra) {
     var lastNanos = 0L
     var elapsed = windTime
-    val activeCount = weather.flakeCount
+    var curTx = smoothTiltX
+    var curTy = smoothTiltY
 
     while (true) {
       withFrameNanos { now ->
@@ -243,27 +265,41 @@ fun FrozenSnowfallOverlay(
         lastNanos = now
         elapsed += dt
 
+        val targetTx = if (isUltra) LiquidCapsuleConfig.tiltX else 0f
+        val targetTy = if (isUltra) LiquidCapsuleConfig.tiltY else 0f
+        curTx += (targetTx - curTx) * (dt * 7f).coerceAtMost(1f)
+        curTy += (targetTy - curTy) * (dt * 7f).coerceAtMost(1f)
+
         val gust = sin(elapsed * 0.72f) * weather.gustStrength +
           sin(elapsed * 1.68f + 1.3f) * (weather.gustStrength * 0.42f)
         val totalWind = weather.baseWind + gust
+        val tiltWindX = if (isUltra) curTx * 0.065f else 0f
+        val tiltSpeedBoost = if (isUltra) (1f + curTy * 0.18f).coerceIn(0.70f, 1.35f) else 1f
 
         for (i in 0 until activeCount) {
           val p = particles[i]
           val parallax = 0.45f + p.depth * 0.85f
           val sway = sin(elapsed * p.swayFreq + p.phase) * weather.swayStrength * parallax
+          val turb = if (isUltra) {
+            cos(elapsed * (p.swayFreq * 1.45f) + p.y * 5.2f + p.phase) * (weather.swayStrength * 0.42f) * parallax
+          } else {
+            0f
+          }
 
-          p.y += weather.fallSpeed * p.speedMult * parallax * dt
-          p.x += (totalWind * parallax + sway) * dt
+          p.y += weather.fallSpeed * p.speedMult * parallax * tiltSpeedBoost * dt
+          p.x += ((totalWind + tiltWindX) * parallax + sway + turb) * dt
 
-          if (p.y > 1.03f) {
-            p.y = -0.03f
+          if (p.y > 1.05f) {
+            p.y = -0.05f
             p.x = ((p.x * 1.37f + p.phase * 0.13f) % 1f + 1f) % 1f
           }
-          if (p.x > 1.04f) p.x -= 1.08f
-          if (p.x < -0.04f) p.x += 1.08f
+          if (p.x > 1.06f) p.x -= 1.12f
+          if (p.x < -0.06f) p.x += 1.12f
         }
 
         windTime = elapsed
+        smoothTiltX = curTx
+        smoothTiltY = curTy
         frameTick = now
       }
     }
@@ -271,7 +307,7 @@ fun FrozenSnowfallOverlay(
 
   val flakeCore = if (isLight) Color(0xFFFFFFFF) else Color(0xFFF3FAFF)
   val flakeHalo = if (isLight) Color(0xFF7CB6E6) else Color(0xFFBFE6FF)
-  val activeCount = weather.flakeCount
+  val ultraBloomTint = if (isLight) Color(0xFFCCE8FF) else Color(0xFFDFF3FF)
   val isBlizzard = weather == FrozenWeatherType.BLIZZARD
 
   Canvas(modifier = modifier.fillMaxSize()) {
@@ -282,18 +318,46 @@ fun FrozenSnowfallOverlay(
     if (w <= 1f || h <= 1f) return@Canvas
 
     val dpPx = density
-    val streakX = if (isBlizzard) 7.5f * dpPx else 0f
-    val streakY = if (isBlizzard) 4.2f * dpPx else 0f
+    val tx = smoothTiltX
+    val ty = smoothTiltY
+    val tiltEnergy = (abs(tx) + abs(ty)).coerceIn(0f, 1.4f)
+    val streakX = if (isBlizzard) (if (isUltra) 9.5f else 7.5f) * dpPx else 0f
+    val streakY = if (isBlizzard) (if (isUltra) 5.0f else 4.2f) * dpPx else 0f
 
     for (i in 0 until activeCount) {
       val p = particles[i]
-      val cx = p.x * w
-      val cy = p.y * h
+      // Параллакс-смещение слоёв снега при наклоне телефона (только Ultra)
+      val pShiftX = if (isUltra) tx * p.depth * p.depth * 22f * dpPx else 0f
+      val pShiftY = if (isUltra) ty * p.depth * p.depth * 14f * dpPx else 0f
+
+      val cx = p.x * w + pShiftX
+      val cy = p.y * h + pShiftY
       val r = p.radiusDp * dpPx
       val alpha = p.alphaBase * (if (isLight) 0.90f else 0.86f)
 
+      // Расфокусированный ближний боке-снег (только Ultra)
+      if (p.isBokeh) {
+        if (!isUltra) continue
+        val bokehAlpha = alpha * (if (isLight) 0.85f else 1.0f)
+        drawCircle(
+          color = ultraBloomTint.copy(alpha = bokehAlpha * 0.24f),
+          radius = r * 2.15f,
+          center = Offset(cx, cy)
+        )
+        drawCircle(
+          color = flakeHalo.copy(alpha = bokehAlpha * 0.42f),
+          radius = r * 1.35f,
+          center = Offset(cx, cy)
+        )
+        drawCircle(
+          color = flakeCore.copy(alpha = bokehAlpha * 0.65f),
+          radius = r * 0.72f,
+          center = Offset(cx, cy)
+        )
+        continue
+      }
+
       if (isBlizzard && p.depth > 0.55f) {
-        // Лёгкий ветровой шлейф в метель
         drawLine(
           color = flakeHalo.copy(alpha = alpha * 0.30f),
           start = Offset(cx - streakX * p.depth, cy - streakY * p.depth),
@@ -303,22 +367,26 @@ fun FrozenSnowfallOverlay(
         )
       }
 
-      // Мягкий ореол (особенно важен для видимости на светлой теме)
+      // Мягкий ореол
       drawCircle(
         color = flakeHalo.copy(alpha = alpha * (if (isLight) 0.34f else 0.24f)),
-        radius = r * 1.75f,
+        radius = r * (if (isUltra) 1.95f else 1.75f),
         center = Offset(cx, cy)
       )
 
-      if (p.isCrystal && !isBlizzard) {
-        // Тонкий 6-лучевой кристаллик на крупных ближних снежинках
-        val arm = r * 1.35f
-        val stroke = (r * 0.32f).coerceAtLeast(1f)
+      if (p.isCrystal && (!isBlizzard || isUltra)) {
+        val arm = r * (if (isUltra) 1.55f else 1.35f)
+        val stroke = (r * 0.30f).coerceAtLeast(1f)
         val col = flakeCore.copy(alpha = alpha)
+
+        // В Ultra — 3D-поворот кристалла (перспективное сжатие одной оси) + ветви + tilt-bloom вспышка
+        val tumble = if (isUltra) 0.46f + 0.54f * abs(cos(windTime * p.tumbleSpeed + p.phase)) else 1f
+        val spin = windTime * (if (isUltra) 0.55f else 0.45f) + p.phase
+
         for (a in 0 until 3) {
-          val rad = (a * PI / 3.0) + (windTime * 0.45 + p.phase)
+          val rad = (a * PI / 3.0) + spin
           val dx = (cos(rad) * arm).toFloat()
-          val dy = (sin(rad) * arm).toFloat()
+          val dy = (sin(rad) * arm * tumble).toFloat()
           drawLine(
             color = col,
             start = Offset(cx - dx, cy - dy),
@@ -326,6 +394,47 @@ fun FrozenSnowfallOverlay(
             strokeWidth = stroke,
             cap = StrokeCap.Round
           )
+
+          if (isUltra && r >= 2.2f * dpPx) {
+            val branchDist = 0.58f
+            val bLen = arm * 0.34f
+            val bAng1 = rad + 0.95
+            val bAng2 = rad - 0.95
+            val bx1 = (cos(bAng1) * bLen).toFloat()
+            val by1 = (sin(bAng1) * bLen * tumble).toFloat()
+            val bx2 = (cos(bAng2) * bLen).toFloat()
+            val by2 = (sin(bAng2) * bLen * tumble).toFloat()
+            val subCol = col.copy(alpha = alpha * 0.72f)
+            val subStroke = (stroke * 0.72f).coerceAtLeast(0.8f)
+
+            val pxPos = cx + dx * branchDist
+            val pyPos = cy + dy * branchDist
+            drawLine(subCol, Offset(pxPos, pyPos), Offset(pxPos + bx1, pyPos + by1), subStroke, StrokeCap.Round)
+            drawLine(subCol, Offset(pxPos, pyPos), Offset(pxPos + bx2, pyPos + by2), subStroke, StrokeCap.Round)
+
+            val pxNeg = cx - dx * branchDist
+            val pyNeg = cy - dy * branchDist
+            drawLine(subCol, Offset(pxNeg, pyNeg), Offset(pxNeg - bx1, pyNeg - by1), subStroke, StrokeCap.Round)
+            drawLine(subCol, Offset(pxNeg, pyNeg), Offset(pxNeg - bx2, pyNeg - by2), subStroke, StrokeCap.Round)
+          }
+        }
+
+        // Bloom-искра на грани снежинки при наклоне телефона (только Ultra)
+        if (isUltra) {
+          val glintWave = sin(windTime * 2.2f + p.sparklePhase + tx * 4.2f + ty * 3.1f)
+          if (glintWave > 0.72f) {
+            val glintPower = ((glintWave - 0.72f) / 0.28f) * (0.48f + tiltEnergy * 0.42f)
+            drawCircle(
+              color = ultraBloomTint.copy(alpha = (glintPower * 0.32f).coerceAtMost(0.42f)),
+              radius = arm * 1.65f,
+              center = Offset(cx, cy)
+            )
+            drawCircle(
+              color = Color.White.copy(alpha = (glintPower * 0.78f).coerceAtMost(0.90f)),
+              radius = r * 0.85f,
+              center = Offset(cx, cy)
+            )
+          }
         }
       } else {
         drawCircle(
@@ -339,7 +448,7 @@ fun FrozenSnowfallOverlay(
 }
 
 // =====================================================================
-// 2. ДЕКОРАТОР LIQUID CAPSULE: СНЕЖНЫЕ ШАПКИ + МОРОЗНЫЕ УЗОРЫ ПО УГЛАМ
+// 2. ДЕКОРАТОР LIQUID CAPSULE: СНЕЖНЫЕ ШАПКИ + МОРОЗНЫЕ УЗОРЫ (BASIC / ULTRA)
 // =====================================================================
 @Composable
 fun Modifier.frozenCapsuleOverlay(
@@ -347,9 +456,11 @@ fun Modifier.frozenCapsuleOverlay(
   showSnowCap: Boolean = true
 ): Modifier {
   val weather = FrozenHolidayConfig.activeWeather ?: return this
+  val isUltra = LiquidCapsuleConfig.ultraModeState.value
   val isLight = MaterialTheme.colors.isLight
   val snowPath = remember { Path() }
   val shadowPath = remember { Path() }
+  val ridgePath = remember { Path() }
 
   return this.drawWithContent {
     drawContent()
@@ -362,59 +473,66 @@ fun Modifier.frozenCapsuleOverlay(
     val snowCap = weather.snowCapIntensity
     val crPx = cornerRadius.toPx().coerceAtMost(minOf(w, h) * 0.5f)
 
-    // А. Морозные веточки инея в углах элемента (видны и поверх AGSL-инея, и на Android <= 12)
-    val crystalBase = minOf(w, h) * 0.28f * weather.cornerCrystalReach
-    val crystalLen = crystalBase.coerceIn(10.dp.toPx(), 34.dp.toPx())
+    // А. Морозные дендритные веточки в углах (в Ultra — 3 уровня детализации + ледяное сияние)
+    val ultraReachBoost = if (isUltra) 1.24f else 1.0f
+    val crystalBase = minOf(w, h) * 0.28f * weather.cornerCrystalReach * ultraReachBoost
+    val crystalLen = crystalBase.coerceIn(10.dp.toPx(), if (isUltra) 44.dp.toPx() else 34.dp.toPx())
     val crystalColor = if (isLight) {
-      Color(0xFFFFFFFF).copy(alpha = 0.52f + frost * 0.30f)
+      Color(0xFFFFFFFF).copy(alpha = (0.52f + frost * 0.30f).coerceAtMost(0.92f))
     } else {
-      Color(0xFFCDEEFF).copy(alpha = 0.28f + frost * 0.36f)
+      Color(0xFFD6F2FF).copy(alpha = (0.30f + frost * 0.38f).coerceAtMost(0.78f))
     }
     val edgeFrostColor = if (isLight) {
-      Color(0xFFE6F5FF).copy(alpha = 0.32f + frost * 0.28f)
+      Color(0xFFD8F0FF).copy(alpha = 0.34f + frost * 0.28f)
     } else {
-      Color(0xFF9AD4FF).copy(alpha = 0.14f + frost * 0.24f)
+      Color(0xFF8CD0FF).copy(alpha = 0.16f + frost * 0.26f)
     }
 
-    // Верхние углы промерзают сильнее, нижние — мягче
     drawFrostCornerCluster(
-      origin = Offset(crPx * 0.22f, crPx * 0.22f),
+      origin = Offset(crPx * 0.20f, crPx * 0.20f),
       baseAngleRad = (PI * 0.25).toFloat(),
       length = crystalLen,
       intensity = frost,
+      isUltra = isUltra,
       color = crystalColor,
       glowColor = edgeFrostColor
     )
     drawFrostCornerCluster(
-      origin = Offset(w - crPx * 0.22f, crPx * 0.22f),
+      origin = Offset(w - crPx * 0.20f, crPx * 0.20f),
       baseAngleRad = (PI * 0.75).toFloat(),
       length = crystalLen,
       intensity = frost,
+      isUltra = isUltra,
       color = crystalColor,
       glowColor = edgeFrostColor
     )
-    if (frost >= 0.55f && h >= 44.dp.toPx()) {
+    if ((frost >= 0.55f || isUltra) && h >= 44.dp.toPx()) {
+      val bottomScale = if (isUltra) 0.80f else 0.72f
+      val bottomIntensity = frost * (if (isUltra) 0.86f else 0.78f)
       drawFrostCornerCluster(
-        origin = Offset(crPx * 0.22f, h - crPx * 0.22f),
+        origin = Offset(crPx * 0.20f, h - crPx * 0.20f),
         baseAngleRad = (-PI * 0.25).toFloat(),
-        length = crystalLen * 0.72f,
-        intensity = frost * 0.78f,
-        color = crystalColor.copy(alpha = crystalColor.alpha * 0.75f),
-        glowColor = edgeFrostColor.copy(alpha = edgeFrostColor.alpha * 0.7f)
+        length = crystalLen * bottomScale,
+        intensity = bottomIntensity,
+        isUltra = isUltra,
+        color = crystalColor.copy(alpha = crystalColor.alpha * 0.78f),
+        glowColor = edgeFrostColor.copy(alpha = edgeFrostColor.alpha * 0.74f)
       )
       drawFrostCornerCluster(
-        origin = Offset(w - crPx * 0.22f, h - crPx * 0.22f),
+        origin = Offset(w - crPx * 0.20f, h - crPx * 0.20f),
         baseAngleRad = (-PI * 0.75).toFloat(),
-        length = crystalLen * 0.72f,
-        intensity = frost * 0.78f,
-        color = crystalColor.copy(alpha = crystalColor.alpha * 0.75f),
-        glowColor = edgeFrostColor.copy(alpha = edgeFrostColor.alpha * 0.7f)
+        length = crystalLen * bottomScale,
+        intensity = bottomIntensity,
+        isUltra = isUltra,
+        color = crystalColor.copy(alpha = crystalColor.alpha * 0.78f),
+        glowColor = edgeFrostColor.copy(alpha = edgeFrostColor.alpha * 0.74f)
       )
     }
 
-    // Б. Снежная шапка вдоль верхнего края элемента (толщина зависит от погоды)
+    // Б. Снежная шапка вдоль верхнего края (в Ultra — рельефный сугроб + морозный кант + искры)
     if (showSnowCap && w >= 42.dp.toPx()) {
-      val maxDepth = (2.6.dp.toPx() + snowCap * 5.2.dp.toPx()).coerceAtMost(h * 0.22f)
+      val maxDepth = (2.6.dp.toPx() + snowCap * (if (isUltra) 5.8.dp.toPx() else 5.2.dp.toPx()))
+        .coerceAtMost(h * 0.23f)
       val windShift = if (weather == FrozenWeatherType.BLIZZARD) 0.14f else 0.04f
 
       snowPath.reset()
@@ -422,7 +540,10 @@ fun Modifier.frozenCapsuleOverlay(
       snowPath.lineTo(w, 0f)
       snowPath.lineTo(w, maxDepth * 0.52f)
 
-      val steps = 8
+      ridgePath.reset()
+      ridgePath.moveTo(w, maxDepth * 0.52f)
+
+      val steps = if (isUltra) 10 else 8
       val stepW = w / steps
       for (s in steps - 1 downTo 0) {
         val x1 = (s + 1) * stepW
@@ -433,29 +554,59 @@ fun Modifier.frozenCapsuleOverlay(
         val yControl = maxDepth * drift.coerceIn(0.38f, 1.18f)
         val edgeNorm = (x0 / w)
         val yEnd = maxDepth * (0.58f + 0.32f * sin(edgeNorm * PI.toFloat() * 2.1f + 0.4f))
-        snowPath.quadraticTo(xm, yControl, x0, if (s == 0) maxDepth * 0.48f else yEnd)
+        val targetY = if (s == 0) maxDepth * 0.48f else yEnd
+        snowPath.quadraticTo(xm, yControl, x0, targetY)
+        if (isUltra) {
+          ridgePath.quadraticTo(xm, yControl, x0, targetY)
+        }
       }
       snowPath.close()
 
       // Холодная ледяная тень под снегом для объёма
       shadowPath.reset()
-      shadowPath.addPath(snowPath, Offset(0f, 1.35.dp.toPx()))
+      shadowPath.addPath(snowPath, Offset(0f, (if (isUltra) 1.6.dp.toPx() else 1.35.dp.toPx())))
       drawPath(
         path = shadowPath,
-        color = (if (isLight) Color(0xFF77B4DF) else Color(0xFF4F90C4))
-          .copy(alpha = (0.14f + snowCap * 0.16f))
+        color = (if (isLight) Color(0xFF72B1DF) else Color(0xFF478BC2))
+          .copy(alpha = (0.14f + snowCap * (if (isUltra) 0.20f else 0.16f)))
       )
 
       val snowBrush = Brush.verticalGradient(
         colors = listOf(
-          Color.White.copy(alpha = 0.78f + snowCap * 0.18f),
-          Color(0xFFEAF6FF).copy(alpha = 0.62f + snowCap * 0.24f),
-          Color(0xFFCDE9FF).copy(alpha = 0.24f + snowCap * 0.26f)
+          Color.White.copy(alpha = (0.80f + snowCap * 0.18f).coerceAtMost(0.98f)),
+          Color(0xFFEAF6FF).copy(alpha = (0.64f + snowCap * 0.24f).coerceAtMost(0.92f)),
+          Color(0xFFC5E6FF).copy(alpha = 0.26f + snowCap * 0.26f)
         ),
         startY = 0f,
         endY = maxDepth * 1.25f
       )
       drawPath(path = snowPath, brush = snowBrush)
+
+      if (isUltra) {
+        // Хрустальный блестящий край снежного наста + искорки на снегу
+        drawPath(
+          path = ridgePath,
+          color = Color.White.copy(alpha = 0.38f + snowCap * 0.34f),
+          style = Stroke(width = 1.05.dp.toPx(), cap = StrokeCap.Round)
+        )
+        val sparkleCount = (w / 44.dp.toPx()).toInt().coerceIn(2, 7)
+        val spR = 1.15.dp.toPx()
+        for (k in 0 until sparkleCount) {
+          val frac = (k + 0.5f) / sparkleCount
+          val sx = w * frac
+          val sy = maxDepth * (0.28f + 0.24f * abs(sin(frac * 9.4f)))
+          drawCircle(
+            color = Color(0xFFD6F1FF).copy(alpha = 0.34f * snowCap),
+            radius = spR * 2.2f,
+            center = Offset(sx, sy)
+          )
+          drawCircle(
+            color = Color.White.copy(alpha = 0.72f * snowCap),
+            radius = spR,
+            center = Offset(sx, sy)
+          )
+        }
+      }
     }
   }
 }
@@ -465,13 +616,24 @@ private fun DrawScope.drawFrostCornerCluster(
   baseAngleRad: Float,
   length: Float,
   intensity: Float,
+  isUltra: Boolean,
   color: Color,
   glowColor: Color
 ) {
-  val mainStroke = (1.05.dp.toPx() + intensity * 0.45.dp.toPx())
-  val subStroke = mainStroke * 0.68f
-  val rayAngles = floatArrayOf(-0.46f, 0f, 0.46f)
-  val rayScales = floatArrayOf(0.76f, 1.0f, 0.74f)
+  val mainStroke = (if (isUltra) 0.95.dp.toPx() else 1.05.dp.toPx()) + intensity * 0.42.dp.toPx()
+  val subStroke = mainStroke * 0.64f
+  val microStroke = subStroke * 0.68f
+
+  val rayAngles = if (isUltra) {
+    floatArrayOf(-0.62f, -0.30f, 0f, 0.30f, 0.62f)
+  } else {
+    floatArrayOf(-0.46f, 0f, 0.46f)
+  }
+  val rayScales = if (isUltra) {
+    floatArrayOf(0.56f, 0.84f, 1.0f, 0.82f, 0.54f)
+  } else {
+    floatArrayOf(0.76f, 1.0f, 0.74f)
+  }
 
   for (i in rayAngles.indices) {
     val ang = baseAngleRad + rayAngles[i]
@@ -484,7 +646,7 @@ private fun DrawScope.drawFrostCornerCluster(
       color = glowColor,
       start = origin,
       end = end,
-      strokeWidth = mainStroke * 2.3f,
+      strokeWidth = mainStroke * (if (isUltra) 2.8f else 2.3f),
       cap = StrokeCap.Round
     )
     drawLine(
@@ -495,36 +657,64 @@ private fun DrawScope.drawFrostCornerCluster(
       cap = StrokeCap.Round
     )
 
-    // Две пары хрустальных ответвлений на каждом луче (дендритный узор инея)
-    val branches = if (intensity > 0.6f) 2 else 1
+    val branches = when {
+      isUltra && intensity > 0.55f -> 3
+      isUltra || intensity > 0.60f -> 2
+      else -> 1
+    }
     for (b in 1..branches) {
-      val frac = if (b == 1) 0.46f else 0.74f
+      val frac = when (b) {
+        1 -> 0.38f
+        2 -> 0.64f
+        else -> 0.84f
+      }
       val bx = origin.x + dx * frac
       val by = origin.y + dy * frac
-      val twigLen = rayLen * (if (b == 1) 0.36f else 0.24f)
+      val twigLen = rayLen * when (b) {
+        1 -> 0.38f
+        2 -> 0.28f
+        else -> 0.18f
+      }
       val leftAng = ang - 0.92f
       val rightAng = ang + 0.92f
+      val lx = cos(leftAng) * twigLen
+      val ly = sin(leftAng) * twigLen
+      val rx = cos(rightAng) * twigLen
+      val ry = sin(rightAng) * twigLen
 
-      drawLine(
-        color = color.copy(alpha = color.alpha * 0.85f),
-        start = Offset(bx, by),
-        end = Offset(bx + cos(leftAng) * twigLen, by + sin(leftAng) * twigLen),
-        strokeWidth = subStroke,
-        cap = StrokeCap.Round
-      )
-      drawLine(
-        color = color.copy(alpha = color.alpha * 0.85f),
-        start = Offset(bx, by),
-        end = Offset(bx + cos(rightAng) * twigLen, by + sin(rightAng) * twigLen),
-        strokeWidth = subStroke,
-        cap = StrokeCap.Round
-      )
+      val branchCol = color.copy(alpha = color.alpha * 0.85f)
+      drawLine(branchCol, Offset(bx, by), Offset(bx + lx, by + ly), subStroke, StrokeCap.Round)
+      drawLine(branchCol, Offset(bx, by), Offset(bx + rx, by + ry), subStroke, StrokeCap.Round)
+
+      // Третичные кристаллические иголочки на ветвях (только Ultra)
+      if (isUltra && b <= 2) {
+        val subCol = color.copy(alpha = color.alpha * 0.62f)
+        val tLen = twigLen * 0.42f
+        val lmx = bx + lx * 0.58f
+        val lmy = by + ly * 0.58f
+        drawLine(
+          subCol,
+          Offset(lmx, lmy),
+          Offset(lmx + cos(leftAng - 0.78f) * tLen, lmy + sin(leftAng - 0.78f) * tLen),
+          microStroke,
+          StrokeCap.Round
+        )
+        val rmx = bx + rx * 0.58f
+        val rmy = by + ry * 0.58f
+        drawLine(
+          subCol,
+          Offset(rmx, rmy),
+          Offset(rmx + cos(rightAng + 0.78f) * tLen, rmy + sin(rightAng + 0.78f) * tLen),
+          microStroke,
+          StrokeCap.Round
+        )
+      }
     }
   }
 }
 
 // =====================================================================
-// 3. ГОТОВАЯ КАРТОЧКА НАСТРОЕК FROZEN HOLIDAY (25 ДЕК — 25 ЯНВ)
+// 3. КАРТОЧКА НАСТРОЕК FROZEN HOLIDAY (С АВТОМАТИЧЕСКИМ ИНДИКАТОРОМ ULTRA)
 // =====================================================================
 @Composable
 fun FrozenHolidaySettingsCard(
@@ -534,6 +724,7 @@ fun FrozenHolidaySettingsCard(
   val selectedWeather = FrozenHolidayConfig.weatherState.value
   val inWindow = FrozenHolidayConfig.inHolidayWindowState.value
   val forcePreview = FrozenHolidayConfig.forcePreviewState.value
+  val isUltra = LiquidCapsuleConfig.ultraModeState.value
   val primary = MaterialTheme.colors.primary
   val onSurface = MaterialTheme.colors.onSurface
   val dynamic = LocalFlexDynamicPalette.current
@@ -553,17 +744,39 @@ fun FrozenHolidaySettingsCard(
         verticalAlignment = Alignment.CenterVertically
       ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Text(
+              text = if (isUltra) "Frozen Holiday Ultra" else "Frozen Holiday",
+              fontSize = 15.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              color = onSurface
+            )
+            if (isUltra) {
+              Box(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(percent = 50))
+                  .background(primary.copy(alpha = 0.16f))
+                  .border(0.75.dp, primary.copy(alpha = 0.45f), RoundedCornerShape(percent = 50))
+                  .padding(horizontal = 8.dp, vertical = 2.dp)
+              ) {
+                Text(
+                  text = "ULTRA",
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = primary
+                )
+              }
+            }
+          }
           Text(
-            text = "Frozen Holiday",
-            fontSize = 15.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = onSurface
-          )
-          Text(
-            text = if (inWindow) {
-              "Сезонная тема активна (25 дек – 25 янв)"
-            } else {
-              "Автоматически с 25 декабря по 25 января"
+            text = when {
+              inWindow && isUltra -> "Активна (25 дек – 25 янв) • Боке-снег, 3D-параллакс и tilt-bloom"
+              inWindow -> "Сезонная тема активна (25 дек – 25 янв)"
+              isUltra -> "25 дек – 25 янв • С Ultra: боке-снег, параллакс инея и bloom"
+              else -> "Автоматически с 25 декабря по 25 января"
             },
             fontSize = 12.5.sp,
             color = onSurface.copy(alpha = 0.66f)
