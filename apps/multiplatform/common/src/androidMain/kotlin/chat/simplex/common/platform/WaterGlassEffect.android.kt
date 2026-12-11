@@ -150,13 +150,13 @@ object LiquidShaderPool {
   @RequiresApi(Build.VERSION_CODES.S)
   fun getCachedBlur(radiusPx: Float): AndroidRenderEffect {
     val clamped = radiusPx.coerceAtLeast(1.5f)
-    val key = (clamped * 2f).roundToInt()
+    val key = clamped.roundToInt()
     blurCache[key]?.let { return it }
     if (blurCache.size > 32) {
       blurCache.clear()
     }
     return blurCache.computeIfAbsent(key) {
-      val r = key / 2f
+      val r = key.toFloat().coerceAtLeast(1.5f)
       AndroidRenderEffect.createBlurEffect(r, r, Shader.TileMode.MIRROR)
     }
   }
@@ -273,20 +273,20 @@ private inline fun computeLightHalfVec(
 }
 
 actual class WaterGlassShaderHolder {
-  // Кэш последнего RenderEffect: пропускает повторную сборку, если кадр не менял параметры
+  // Квантованный кэш RenderEffect: пропускает повторную сборку при неизменных или микроскопически сдвинутых параметрах
   private var lastEffect: RenderEffect? = null
   private var lastW = -1f
   private var lastH = -1f
   private var lastBlur = -1f
   private var lastCorner = -1f
-  private var lastPhase = Float.NaN
-  private var lastInertia = Float.NaN
-  private var lastVelocity = Float.NaN
-  private var lastEnergy = Float.NaN
+  private var lastPhaseQ = Int.MIN_VALUE
+  private var lastInertiaQ = Int.MIN_VALUE
+  private var lastVelocityQ = Int.MIN_VALUE
+  private var lastEnergyQ = Int.MIN_VALUE
   private var lastDark = -1f
   private var lastUltra = false
-  private var lastTiltX = Float.NaN
-  private var lastTiltY = Float.NaN
+  private var lastTiltXQ = Int.MIN_VALUE
+  private var lastTiltYQ = Int.MIN_VALUE
 
   private val halfVecBuf = FloatArray(3)
 
@@ -319,20 +319,28 @@ actual class WaterGlassShaderHolder {
     val tx = if (ultraMode) LiquidTiltTracker.tiltX else 0f
     val ty = if (ultraMode) LiquidTiltTracker.tiltY else 0f
 
+    val phaseScale = if (ultraMode) 128f else 64f
+    val phaseQ = (flowPhase * phaseScale).roundToInt()
+    val inertiaQ = (inertia * 128f).roundToInt()
+    val velocityQ = (velocity * 128f).roundToInt()
+    val energyQ = (energy * 128f).roundToInt()
+    val tiltXQ = (tx * 128f).roundToInt()
+    val tiltYQ = (ty * 128f).roundToInt()
+
     if (
       lastEffect != null &&
       lastW == widthPx &&
       lastH == heightPx &&
       lastBlur == blurRadiusPx &&
       lastCorner == cornerRadiusPx &&
-      lastPhase == flowPhase &&
-      lastInertia == inertia &&
-      lastVelocity == velocity &&
-      lastEnergy == energy &&
+      lastPhaseQ == phaseQ &&
+      lastInertiaQ == inertiaQ &&
+      lastVelocityQ == velocityQ &&
+      lastEnergyQ == energyQ &&
       lastDark == isDark &&
       lastUltra == ultraMode &&
-      lastTiltX == tx &&
-      lastTiltY == ty
+      lastTiltXQ == tiltXQ &&
+      lastTiltYQ == tiltYQ
     ) {
       return lastEffect
     }
@@ -400,14 +408,14 @@ actual class WaterGlassShaderHolder {
     lastH = heightPx
     lastBlur = blurRadiusPx
     lastCorner = cornerRadiusPx
-    lastPhase = flowPhase
-    lastInertia = inertia
-    lastVelocity = velocity
-    lastEnergy = energy
+    lastPhaseQ = phaseQ
+    lastInertiaQ = inertiaQ
+    lastVelocityQ = velocityQ
+    lastEnergyQ = energyQ
     lastDark = isDark
     lastUltra = ultraMode
-    lastTiltX = tx
-    lastTiltY = ty
+    lastTiltXQ = tiltXQ
+    lastTiltYQ = tiltYQ
     lastEffect = built
     return built
   }
@@ -425,115 +433,114 @@ actual class WaterGlassShaderHolder {
       uniform float3 halfVec1;
       uniform float3 halfVec2;
 
-      float sdRoundedBox(float2 p, float2 b, float r) {
-        float2 q = abs(p) - b + r;
-        return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
-      }
-
-      float domeFromDist(float d, float invEdge) {
-        float t = clamp(-d * invEdge, 0.0, 1.0);
-        float u = 1.0 - t;
-        return 1.0 - u * u * u;
-      }
-
-      float evalViscous(
-        float dome,
-        float uvX, float uvY,
-        float cosX1, float cosX2,
-        float sinY1, float sinY2,
-        float normY, float sloshWave,
-        float warpAmp, float swellScale, float sloshSlope,
-        float p28, float p24
-      ) {
-        float wx = sinY1 + cosX1;
-        float wy = cosX2 + sinY2;
-        float warpedX = uvX + wx * warpAmp;
-        float warpedY = uvY + wy * warpAmp;
-
-        float swell = (sin(warpedX * 1.35 + warpedY * 0.75 + p28) * 0.55
-                     + cos(warpedX * 0.85 - warpedY * 1.45 - p24) * 0.45) * swellScale;
-        return dome * (1.22 + sloshSlope * normY) + swell * (0.32 + 0.68 * dome) + sloshWave * dome;
-      }
-
       half4 main(float2 fragCoord) {
         float2 halfSize = max(resolution * 0.5, float2(1.0));
         float r = min(cornerRadius, min(halfSize.x, halfSize.y));
         float2 pC = fragCoord - halfSize;
-        float dC = sdRoundedBox(pC, halfSize, r);
+
+        // 1. Один расчёт SDF + аналитический градиент купола (вместо 5 вызовов sdRoundedBox)
+        float2 ap = abs(pC);
+        float2 q = ap - halfSize + r;
+        float2 mq = max(q, float2(0.0));
+        float lenQ = length(mq);
+        float dC = min(max(q.x, q.y), 0.0) + lenQ - r;
 
         float edgeWidth = min(22.0, min(halfSize.x, halfSize.y) * 0.72);
         float invEdge = 1.0 / max(edgeWidth, 1.0);
-        float stepPx = 2.0;
 
-        float domeC, domeL, domeR, domeU, domeD;
-        if (-dC > edgeWidth + stepPx) {
-          domeC = 1.0; domeL = 1.0; domeR = 1.0; domeU = 1.0; domeD = 1.0;
-        } else {
-          domeC = domeFromDist(dC, invEdge);
-          domeL = domeFromDist(sdRoundedBox(pC - float2(stepPx, 0.0), halfSize, r), invEdge);
-          domeR = domeFromDist(sdRoundedBox(pC + float2(stepPx, 0.0), halfSize, r), invEdge);
-          domeU = domeFromDist(sdRoundedBox(pC - float2(0.0, stepPx), halfSize, r), invEdge);
-          domeD = domeFromDist(sdRoundedBox(pC + float2(0.0, stepPx), halfSize, r), invEdge);
+        float dome = 1.0;
+        float domeU = 0.0;
+        float2 gradDome = float2(0.0);
+        if (-dC < edgeWidth) {
+          float t = clamp(-dC * invEdge, 0.0, 1.0);
+          domeU = 1.0 - t;
+          float u2 = domeU * domeU;
+          dome = 1.0 - u2 * domeU;
+
+          float2 sgn = float2(pC.x < 0.0 ? -1.0 : 1.0, pC.y < 0.0 ? -1.0 : 1.0);
+          float2 edgeN;
+          if (q.x > 0.0 && q.y > 0.0) {
+            edgeN = (sgn * q) / max(lenQ, 0.0001);
+          } else if (q.x > q.y) {
+            edgeN = float2(sgn.x, 0.0);
+          } else {
+            edgeN = float2(0.0, sgn.y);
+          }
+          gradDome = edgeN * (-3.0 * u2 * invEdge);
         }
 
-        float p35 = flowPhase * 0.35;
-        float p25 = flowPhase * 0.25;
-        float p30 = flowPhase * 0.30;
-        float p20 = flowPhase * 0.20;
-        float p28 = flowPhase * 0.28;
-        float p24 = flowPhase * 0.24;
-        float p42 = flowPhase * 0.42;
-
+        // 2. Аналитические волны вязкой жидкости и их точный градиент
         float invYScale = 0.017 / (1.0 + energy * 0.35);
         float warpAmp = 0.42 + energy * 0.32;
         float swellScale = 0.34 + energy * 0.92;
         float invHalfY = 1.0 / max(halfSize.y, 1.0);
         float sloshSlope = (inertia * 0.85 + velocity * 0.14) * 0.38;
-        float waveAmp = energy * 0.34;
-        float inertiaWave = inertia * 1.7;
 
-        float uvXC = fragCoord.x * 0.017;
-        float uvXL = (fragCoord.x - stepPx) * 0.017;
-        float uvXR = (fragCoord.x + stepPx) * 0.017;
+        float uvX = fragCoord.x * 0.017;
+        float uvY = fragCoord.y * invYScale - flowPhase * 0.42;
 
-        float cosXC1 = cos(uvXC * 1.10 - p25); float cosXC2 = cos(uvXC * 1.35 - p30);
-        float cosXL1 = cos(uvXL * 1.10 - p25); float cosXL2 = cos(uvXL * 1.35 - p30);
-        float cosXR1 = cos(uvXR * 1.10 - p25); float cosXR2 = cos(uvXR * 1.35 - p30);
+        float2 xAng = float2(uvX * 1.10 - flowPhase * 0.25, uvX * 1.35 - flowPhase * 0.30);
+        float2 yAng = float2(uvY * 1.45 + flowPhase * 0.35, uvY * 1.10 + flowPhase * 0.20);
+        float2 cosX = cos(xAng);
+        float2 sinX = sin(xAng);
+        float2 sinY = sin(yAng);
+        float2 cosY = cos(yAng);
 
-        float uvYC = fragCoord.y * invYScale - p42;
-        float uvYU = (fragCoord.y - stepPx) * invYScale - p42;
-        float uvYD = (fragCoord.y + stepPx) * invYScale - p42;
+        float warpedX = uvX + (sinY.x + cosX.x) * warpAmp;
+        float warpedY = uvY + (cosX.y + sinY.y) * warpAmp;
 
-        float sinYC1 = sin(uvYC * 1.45 + p35); float sinYC2 = sin(uvYC * 1.10 + p20);
-        float sinYU1 = sin(uvYU * 1.45 + p35); float sinYU2 = sin(uvYU * 1.10 + p20);
-        float sinYD1 = sin(uvYD * 1.45 + p35); float sinYD2 = sin(uvYD * 1.10 + p20);
+        float2 waveAng = float2(
+          warpedX * 1.35 + warpedY * 0.75 + flowPhase * 0.28,
+          warpedX * 0.85 - warpedY * 1.45 - flowPhase * 0.24
+        );
+        float2 sinW = sin(waveAng);
+        float2 cosW = cos(waveAng);
+        float swell = (sinW.x * 0.55 + cosW.y * 0.45) * swellScale;
 
-        float normYC = pC.y * invHalfY;
-        float normYU = (pC.y - stepPx) * invHalfY;
-        float normYD = (pC.y + stepPx) * invHalfY;
+        float dwX_dx = (1.0 - 1.10 * sinX.x * warpAmp) * 0.017;
+        float dwY_dx = (-1.35 * sinX.y * warpAmp) * 0.017;
+        float dwX_dy = (1.45 * cosY.x * warpAmp) * invYScale;
+        float dwY_dy = (1.0 + 1.10 * cosY.y * warpAmp) * invYScale;
 
-        float swC = sin(normYC * 2.2 - inertiaWave) * waveAmp;
-        float swU = sin(normYU * 2.2 - inertiaWave) * waveAmp;
-        float swD = sin(normYD * 2.2 - inertiaWave) * waveAmp;
+        float da1_dx = 1.35 * dwX_dx + 0.75 * dwY_dx;
+        float da1_dy = 1.35 * dwX_dy + 0.75 * dwY_dy;
+        float da2_dx = 0.85 * dwX_dx - 1.45 * dwY_dx;
+        float da2_dy = 0.85 * dwX_dy - 1.45 * dwY_dy;
 
-        float hC = evalViscous(domeC, uvXC, uvYC, cosXC1, cosXC2, sinYC1, sinYC2, normYC, swC, warpAmp, swellScale, sloshSlope, p28, p24);
-        float hL = evalViscous(domeL, uvXL, uvYC, cosXL1, cosXL2, sinYC1, sinYC2, normYC, swC, warpAmp, swellScale, sloshSlope, p28, p24);
-        float hR = evalViscous(domeR, uvXR, uvYC, cosXR1, cosXR2, sinYC1, sinYC2, normYC, swC, warpAmp, swellScale, sloshSlope, p28, p24);
-        float hU = evalViscous(domeU, uvXC, uvYU, cosXC1, cosXC2, sinYU1, sinYU2, normYU, swU, warpAmp, swellScale, sloshSlope, p28, p24);
-        float hD = evalViscous(domeD, uvXC, uvYD, cosXC1, cosXC2, sinYD1, sinYD2, normYD, swD, warpAmp, swellScale, sloshSlope, p28, p24);
+        float dSwell_dx = (cosW.x * 0.55 * da1_dx - sinW.y * 0.45 * da2_dx) * swellScale;
+        float dSwell_dy = (cosW.x * 0.55 * da1_dy - sinW.y * 0.45 * da2_dy) * swellScale;
 
-        float2 grad = float2(hR - hL, hD - hU) * 0.25;
+        float normY = pC.y * invHalfY;
+        float sw = 0.0;
+        float dsw_dy = 0.0;
+        if (energy > 0.005) {
+          float swArg = normY * 2.2 - inertia * 1.7;
+          float waveAmp = energy * 0.34;
+          sw = sin(swArg) * waveAmp;
+          dsw_dy = cos(swArg) * (2.2 * waveAmp * invHalfY);
+        }
+
+        float domeWeight = 1.22 + sloshSlope * normY + sw + 0.68 * swell;
+        float swellWeight = 0.32 + 0.68 * dome;
+        float hC = dome * domeWeight + 0.32 * swell;
+
+        float2 grad = float2(
+          gradDome.x * domeWeight + dSwell_dx * swellWeight,
+          gradDome.y * domeWeight + dSwell_dy * swellWeight + dome * (sloshSlope * invHalfY + dsw_dy)
+        );
+
         float3 N = normalize(float3(-grad.x * 18.0, -grad.y * 18.0, 1.0));
         float Ry = 2.0 * N.z * N.y;
 
+        // 3. Преломление + адаптивная RGB-дисперсия (пропуск невидимого субпиксельного сдвига в центре)
         float slope = length(N.xy);
         float2 refractVec = -N.xy * (14.5 + energy * 10.5);
         float disp = slope * (1.25 + energy * 1.15);
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
-
         float2 baseCoord = fragCoord + refractVec;
+
         half3 refracted;
-        if (disp < 0.08) {
+        if (disp < 0.32) {
           refracted = content.eval(clamp(baseCoord, float2(0.0), maxCoord)).rgb;
         } else {
           float2 dispVec = N.xy * disp;
@@ -543,29 +550,41 @@ actual class WaterGlassShaderHolder {
           refracted = half3(rCh, gCh, bCh);
         }
 
-        float ndotv = clamp(N.z, 0.0, 1.0);
-        float fresnel = 0.04 + 0.96 * pow(max(1.0 - ndotv, 0.0001), 3.2);
+        // 4. Освещение, Френель и блики в FP16 без единого вызова pow()
+        half ndotv = half(clamp(N.z, 0.0, 1.0));
+        half oneMinusV = half(1.0) - ndotv;
+        half fresnel = half(0.04) + half(0.96) * (oneMinusV * oneMinusV * oneMinusV);
 
-        float envGrad = clamp(-Ry * 0.5 + 0.5, 0.0, 1.0);
-        half3 envColor = mix(half3(0.45, 0.58, 0.72), half3(1.0, 0.99, 0.98), half(envGrad));
+        half envGrad = half(clamp(-Ry * 0.5 + 0.5, 0.0, 1.0));
+        half3 envColor = mix(half3(0.45, 0.58, 0.72), half3(1.0, 0.99, 0.98), envGrad);
 
-        float ndoth1 = max(0.0001, dot(N, halfVec1));
-        float specSharp = pow(ndoth1, 42.0);
-        float specBroad = pow(ndoth1, 9.0);
-        float specRim = pow(max(0.0001, dot(N, halfVec2)), 20.0);
+        half h1 = half(max(0.0, dot(N, halfVec1)));
+        half h1_2 = h1 * h1;
+        half h1_4 = h1_2 * h1_2;
+        half h1_8 = h1_4 * h1_4;
+        half h1_16 = h1_8 * h1_8;
+        half specSharp = (h1_16 * h1_16) * h1_8 * h1_2;
+        half specBroad = h1_8 * h1;
 
-        float laplacian = hL + hR + hU + hD - 4.0 * hC;
-        float caustic = clamp(-laplacian * 2.4, 0.0, 1.0) * (0.35 + energy * 0.65);
-        float depthShade = 0.94 + 0.08 * clamp(hC * 0.5, 0.0, 1.0);
+        half h2 = half(max(0.0, dot(N, halfVec2)));
+        half h2_2 = h2 * h2;
+        half h2_4 = h2_2 * h2_2;
+        half h2_8 = h2_4 * h2_4;
+        half specRim = (h2_8 * h2_8) * h2_4;
 
-        float reflScale = mix(0.315, 0.21, isDark);
-        float specScale = mix(0.435, 0.33, isDark);
-        float causticScale = mix(0.112, 0.075, isDark);
+        float negLap = (24.0 * domeU * invEdge * invEdge) * domeWeight + swell * swellWeight * 0.018;
+        half caustic = half(clamp(negLap * 2.4, 0.0, 1.0) * (0.35 + energy * 0.65));
+        half depthShade = half(0.94 + 0.08 * clamp(hC * 0.5, 0.0, 1.0));
 
-        half3 color = refracted * half(depthShade);
-        color = mix(color, envColor, half(fresnel * reflScale));
-        color += half3(1.0, 0.99, 0.97) * half(specSharp * specScale + specBroad * 0.06);
-        color += half3(0.82, 0.92, 1.0) * half(specRim * specScale * 0.45 + caustic * causticScale);
+        half darkH = half(isDark);
+        half reflScale = mix(half(0.315), half(0.21), darkH);
+        half specScale = mix(half(0.435), half(0.33), darkH);
+        half causticScale = mix(half(0.112), half(0.075), darkH);
+
+        half3 color = refracted * depthShade;
+        color = mix(color, envColor, fresnel * reflScale);
+        color += half3(1.0, 0.99, 0.97) * (specSharp * specScale + specBroad * half(0.06));
+        color += half3(0.82, 0.92, 1.0) * (specRim * specScale * half(0.45) + caustic * causticScale);
 
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
@@ -845,16 +864,16 @@ actual class SettingsRimShaderHolder {
   private var lastTotalH = -1f
   private var lastCardW = -1f
   private var lastCardH = -1f
-  private var lastPhase = Float.NaN
-  private var lastInertia = Float.NaN
-  private var lastEnergy = Float.NaN
+  private var lastPhaseQ = Int.MIN_VALUE
+  private var lastInertiaQ = Int.MIN_VALUE
+  private var lastEnergyQ = Int.MIN_VALUE
   private var lastR = -1f
   private var lastG = -1f
   private var lastB = -1f
   private var lastDark = -1f
   private var lastUltra = false
-  private var lastTiltX = Float.NaN
-  private var lastTiltY = Float.NaN
+  private var lastTiltXQ = Int.MIN_VALUE
+  private var lastTiltYQ = Int.MIN_VALUE
 
   private val halfVecBuf = FloatArray(3)
 
@@ -890,22 +909,29 @@ actual class SettingsRimShaderHolder {
     val tx = if (ultraMode) LiquidTiltTracker.tiltX else 0f
     val ty = if (ultraMode) LiquidTiltTracker.tiltY else 0f
 
+    val phaseScale = if (ultraMode) 128f else 64f
+    val phaseQ = (flowPhase * phaseScale).roundToInt()
+    val inertiaQ = (inertia * 128f).roundToInt()
+    val energyQ = (energy * 128f).roundToInt()
+    val tiltXQ = (tx * 128f).roundToInt()
+    val tiltYQ = (ty * 128f).roundToInt()
+
     if (
       lastEffect != null &&
       lastTotalW == totalWidthPx &&
       lastTotalH == totalHeightPx &&
       lastCardW == cardWidthPx &&
       lastCardH == cardHeightPx &&
-      lastPhase == flowPhase &&
-      lastInertia == inertia &&
-      lastEnergy == energy &&
+      lastPhaseQ == phaseQ &&
+      lastInertiaQ == inertiaQ &&
+      lastEnergyQ == energyQ &&
       lastR == primaryR &&
       lastG == primaryG &&
       lastB == primaryB &&
       lastDark == isDark &&
       lastUltra == ultraMode &&
-      lastTiltX == tx &&
-      lastTiltY == ty
+      lastTiltXQ == tiltXQ &&
+      lastTiltYQ == tiltYQ
     ) {
       return lastEffect
     }
@@ -967,16 +993,16 @@ actual class SettingsRimShaderHolder {
     lastTotalH = totalHeightPx
     lastCardW = cardWidthPx
     lastCardH = cardHeightPx
-    lastPhase = flowPhase
-    lastInertia = inertia
-    lastEnergy = energy
+    lastPhaseQ = phaseQ
+    lastInertiaQ = inertiaQ
+    lastEnergyQ = energyQ
     lastR = primaryR
     lastG = primaryG
     lastB = primaryB
     lastDark = isDark
     lastUltra = ultraMode
-    lastTiltX = tx
-    lastTiltY = ty
+    lastTiltXQ = tiltXQ
+    lastTiltYQ = tiltYQ
     lastEffect = built
     return built
   }
@@ -1008,7 +1034,6 @@ actual class SettingsRimShaderHolder {
         float2 p = fragCoord - (bleed + halfCard);
         float2 ap = abs(p);
 
-        // Быстрое отсечение внешнего bleed без sqrt
         if (ap.x > halfCard.x + 1.0 || ap.y > halfCard.y + 1.0) {
           return half4(0.0);
         }
@@ -1016,12 +1041,13 @@ actual class SettingsRimShaderHolder {
         float r = min(cornerRadius, min(halfCard.x, halfCard.y));
         float2 q = ap - halfCard + r;
 
-        // Быстрое отсечение внутренней области карточки (безопасно для углов)
         if ((q.x <= 0.0 || q.y <= 0.0) && ap.x < halfCard.x - rimWidth - 1.0 && ap.y < halfCard.y - rimWidth - 1.0) {
           return half4(0.0);
         }
 
-        float d = min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
+        float2 mq = max(q, float2(0.0));
+        float lenQ = length(mq);
+        float d = min(max(q.x, q.y), 0.0) + lenQ - r;
 
         float outerMask = 1.0 - smoothstep(-0.75, 0.75, d);
         float innerMask = smoothstep(-rimWidth, -rimWidth * 0.08, d);
@@ -1031,11 +1057,11 @@ actual class SettingsRimShaderHolder {
           return half4(0.0);
         }
 
-        // Точный аналитический градиент sdRoundedBox (вместо 4 вызовов SDF)
+        // Переиспользуем lenQ — без второго sqrt
         float2 sgn = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
         float2 edgeN;
         if (q.x > 0.0 && q.y > 0.0) {
-          edgeN = normalize(sgn * q);
+          edgeN = (sgn * q) / max(lenQ, 0.0001);
         } else if (q.x > q.y) {
           edgeN = float2(sgn.x, 0.0);
         } else {
@@ -1056,18 +1082,20 @@ actual class SettingsRimShaderHolder {
         float2 sampleCenter = fragCoord + edgeN * (-d + reach) + viscousWarp;
 
         float2 maxCoord = max(resolution - float2(2.0), float2(1.0));
+        half darkH = half(isDark);
         half3 dynPrimary = half3(primaryRgb);
-        half3 fallbackCol = mix(half3(0.95, 0.93, 0.92), half3(0.10, 0.11, 0.14), half(isDark));
+        half3 fallbackCol = mix(half3(0.95, 0.93, 0.92), half3(0.10, 0.11, 0.14), darkH);
         fallbackCol = mix(fallbackCol, dynPrimary, half(0.18));
 
+        // 3 диагональных выборки вместо 5 (-40% нагрузки на память при той же мягкости отражения)
         float spread = 3.2 + (1.0 - rimT) * 4.2 + energy * 2.2;
         float2 tang = float2(-edgeN.y, edgeN.x);
+        float2 diag1 = tang * spread + edgeN * (spread * 0.48);
+        float2 diag2 = -tang * spread - edgeN * (spread * 0.36);
         half3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
-        half3 c1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
-        half3 c2 = sampleSafe(sampleCenter - tang * spread, maxCoord, fallbackCol);
-        half3 c3 = sampleSafe(sampleCenter + edgeN * (spread * 0.7), maxCoord, fallbackCol);
-        half3 c4 = sampleSafe(sampleCenter - edgeN * (spread * 0.55), maxCoord, fallbackCol);
-        half3 reflected = c0 * half(0.32) + (c1 + c2) * half(0.20) + (c3 + c4) * half(0.14);
+        half3 c1 = sampleSafe(sampleCenter + diag1, maxCoord, fallbackCol);
+        half3 c2 = sampleSafe(sampleCenter + diag2, maxCoord, fallbackCol);
+        half3 reflected = c0 * half(0.44) + (c1 + c2) * half(0.28);
 
         half luma = dot(reflected, half3(0.299, 0.587, 0.114));
         reflected = clamp(mix(half3(luma), reflected, half(1.32)), half3(0.0), half3(1.0));
@@ -1077,29 +1105,42 @@ actual class SettingsRimShaderHolder {
           edgeN.y * (0.48 + rimT * 0.52) + wave2 * 0.12,
           1.0 - rimT * 0.52
         ));
-        float specTop = pow(max(0.0001, dot(surfN, halfVec1)), 24.0);
-        float specBottom = pow(max(0.0001, dot(surfN, halfVec2)), 18.0);
 
-        float fresnel = pow(max(rimT, 0.0001), 1.45);
-        float hairline = smoothstep(-2.4, -0.35, d) * outerMask;
+        // Блики и Френель в FP16 без pow()
+        half t1 = half(max(0.0, dot(surfN, halfVec1)));
+        half t2 = t1 * t1;
+        half t4 = t2 * t2;
+        half t8 = t4 * t4;
+        half specTop = (t8 * t8) * t8;
 
-        half3 tintedRefl = mix(reflected, dynPrimary, half(0.16 + 0.08 * (1.0 - rimT)));
+        half b1 = half(max(0.0, dot(surfN, halfVec2)));
+        half b2 = b1 * b1;
+        half b4 = b2 * b2;
+        half b8 = b4 * b4;
+        half specBottom = (b8 * b8) * b2;
+
+        half rimTH = half(rimT);
+        half fresnel = rimTH * half(sqrt(max(rimT, 0.0001)));
+        half hairline = half(smoothstep(-2.4, -0.35, d) * outerMask);
+        half rimMaskH = half(rimMask);
+
+        half3 tintedRefl = mix(reflected, dynPrimary, half(0.16) + half(0.08) * (half(1.0) - rimTH));
         half3 specColor = mix(half3(1.0, 0.99, 0.98), dynPrimary, half(0.22));
-        half specPower = half(mix(0.41, 0.315, isDark));
+        half specPower = mix(half(0.41), half(0.315), darkH);
 
         half3 finalRgb = tintedRefl
-          + specColor * half(specTop * specPower + specBottom * specPower * 0.55)
-          + mix(half3(1.0), dynPrimary, half(0.32)) * half(hairline * mix(0.225, 0.165, isDark));
+          + specColor * (specTop * specPower + specBottom * specPower * half(0.55))
+          + mix(half3(1.0), dynPrimary, half(0.32)) * (hairline * mix(half(0.225), half(0.165), darkH));
 
-        float baseAlpha = mix(0.68, 0.76, isDark);
-        float finalAlpha = clamp(
-          rimMask * (0.18 + fresnel * baseAlpha) + hairline * 0.21 + (specTop + specBottom * 0.5) * rimMask * 0.19,
-          0.0,
-          0.92
+        half baseAlpha = mix(half(0.68), half(0.76), darkH);
+        half finalAlpha = clamp(
+          rimMaskH * (half(0.18) + fresnel * baseAlpha) + hairline * half(0.21) + (specTop + specBottom * half(0.5)) * rimMaskH * half(0.19),
+          half(0.0),
+          half(0.92)
         );
 
         finalRgb = clamp(finalRgb, half3(0.0), half3(1.0));
-        return half4(finalRgb * half(finalAlpha), half(finalAlpha));
+        return half4(finalRgb * finalAlpha, finalAlpha);
       }
     """
 
