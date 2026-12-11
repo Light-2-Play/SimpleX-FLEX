@@ -21,8 +21,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -111,8 +111,224 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
 }
 
 /**
- * Единый пул скомпилированных AGSL-шейдеров + общий кэш blur RenderEffect
- * и безопасный фоновый прогрев парсинга шейдеров без создания второго HardwareRenderer.
+ * Геометрически-индексированный кэш готовых Ultra Fluid RenderEffect (16 слотов, 0 аллокаций и 0 боксинга).
+ * Одинаковые по размеру элементы на одном кадре делят один RenderEffect без повторных JNI-вызовов.
+ */
+private class UltraFluidEffectCache {
+  private val mask = 15
+  private val size = 16
+
+  private val w = FloatArray(size)
+  private val h = FloatArray(size)
+  private val corner = FloatArray(size)
+  private val blurKey = IntArray(size)
+  private val phaseQ = IntArray(size) { Int.MIN_VALUE }
+  private val inertiaQ = IntArray(size)
+  private val velocityQ = IntArray(size)
+  private val energyQ = IntArray(size)
+  private val darkBit = IntArray(size)
+  private val tiltXQ = IntArray(size)
+  private val tiltYQ = IntArray(size)
+  private val effects = arrayOfNulls<RenderEffect>(size)
+
+  private fun slotOf(widthPx: Float, heightPx: Float, cornerPx: Float, blurK: Int, darkB: Int): Int {
+    var hash = widthPx.toBits() * 31 + heightPx.toBits()
+    hash = hash * 31 + cornerPx.toBits()
+    hash = hash * 31 + blurK * 17 + darkB
+    return (hash xor (hash ushr 16)) and mask
+  }
+
+  fun get(
+    widthPx: Float,
+    heightPx: Float,
+    cornerPx: Float,
+    blurK: Int,
+    pQ: Int,
+    iQ: Int,
+    vQ: Int,
+    eQ: Int,
+    darkB: Int,
+    txQ: Int,
+    tyQ: Int
+  ): RenderEffect? {
+    val idx = slotOf(widthPx, heightPx, cornerPx, blurK, darkB)
+    val cached = effects[idx] ?: return null
+    if (
+      w[idx] == widthPx &&
+      h[idx] == heightPx &&
+      corner[idx] == cornerPx &&
+      blurKey[idx] == blurK &&
+      phaseQ[idx] == pQ &&
+      inertiaQ[idx] == iQ &&
+      velocityQ[idx] == vQ &&
+      energyQ[idx] == eQ &&
+      darkBit[idx] == darkB &&
+      tiltXQ[idx] == txQ &&
+      tiltYQ[idx] == tyQ
+    ) {
+      return cached
+    }
+    return null
+  }
+
+  fun put(
+    widthPx: Float,
+    heightPx: Float,
+    cornerPx: Float,
+    blurK: Int,
+    pQ: Int,
+    iQ: Int,
+    vQ: Int,
+    eQ: Int,
+    darkB: Int,
+    txQ: Int,
+    tyQ: Int,
+    effect: RenderEffect
+  ) {
+    val idx = slotOf(widthPx, heightPx, cornerPx, blurK, darkB)
+    w[idx] = widthPx
+    h[idx] = heightPx
+    corner[idx] = cornerPx
+    blurKey[idx] = blurK
+    phaseQ[idx] = pQ
+    inertiaQ[idx] = iQ
+    velocityQ[idx] = vQ
+    energyQ[idx] = eQ
+    darkBit[idx] = darkB
+    tiltXQ[idx] = txQ
+    tiltYQ[idx] = tyQ
+    effects[idx] = effect
+  }
+
+  fun clear() {
+    for (i in 0 until size) {
+      phaseQ[i] = Int.MIN_VALUE
+      effects[i] = null
+    }
+  }
+}
+
+/**
+ * Геометрически-индексированный кэш готовых Ultra Rim RenderEffect (16 слотов, 0 аллокаций и 0 боксинга).
+ */
+private class UltraRimEffectCache {
+  private val mask = 15
+  private val size = 16
+
+  private val totalW = FloatArray(size)
+  private val totalH = FloatArray(size)
+  private val cardW = FloatArray(size)
+  private val cardH = FloatArray(size)
+  private val bleedX = FloatArray(size)
+  private val bleedY = FloatArray(size)
+  private val corner = FloatArray(size)
+  private val rimW = FloatArray(size)
+  private val phaseQ = IntArray(size) { Int.MIN_VALUE }
+  private val inertiaQ = IntArray(size)
+  private val energyQ = IntArray(size)
+  private val rgbPacked = IntArray(size)
+  private val darkBit = IntArray(size)
+  private val tiltXQ = IntArray(size)
+  private val tiltYQ = IntArray(size)
+  private val effects = arrayOfNulls<RenderEffect>(size)
+
+  private fun slotOf(tW: Float, tH: Float, cW: Float, cH: Float, cornerPx: Float, darkB: Int): Int {
+    var hash = tW.toBits() * 31 + tH.toBits()
+    hash = hash * 31 + cW.toBits()
+    hash = hash * 31 + cH.toBits()
+    hash = hash * 31 + cornerPx.toBits() + darkB
+    return (hash xor (hash ushr 16)) and mask
+  }
+
+  fun get(
+    tW: Float,
+    tH: Float,
+    cW: Float,
+    cH: Float,
+    bX: Float,
+    bY: Float,
+    cornerPx: Float,
+    rimPx: Float,
+    pQ: Int,
+    iQ: Int,
+    eQ: Int,
+    rgb: Int,
+    darkB: Int,
+    txQ: Int,
+    tyQ: Int
+  ): RenderEffect? {
+    val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
+    val cached = effects[idx] ?: return null
+    if (
+      totalW[idx] == tW &&
+      totalH[idx] == tH &&
+      cardW[idx] == cW &&
+      cardH[idx] == cH &&
+      bleedX[idx] == bX &&
+      bleedY[idx] == bY &&
+      corner[idx] == cornerPx &&
+      rimW[idx] == rimPx &&
+      phaseQ[idx] == pQ &&
+      inertiaQ[idx] == iQ &&
+      energyQ[idx] == eQ &&
+      rgbPacked[idx] == rgb &&
+      darkBit[idx] == darkB &&
+      tiltXQ[idx] == txQ &&
+      tiltYQ[idx] == tyQ
+    ) {
+      return cached
+    }
+    return null
+  }
+
+  fun put(
+    tW: Float,
+    tH: Float,
+    cW: Float,
+    cH: Float,
+    bX: Float,
+    bY: Float,
+    cornerPx: Float,
+    rimPx: Float,
+    pQ: Int,
+    iQ: Int,
+    eQ: Int,
+    rgb: Int,
+    darkB: Int,
+    txQ: Int,
+    tyQ: Int,
+    effect: RenderEffect
+  ) {
+    val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
+    totalW[idx] = tW
+    totalH[idx] = tH
+    cardW[idx] = cW
+    cardH[idx] = cH
+    bleedX[idx] = bX
+    bleedY[idx] = bY
+    corner[idx] = cornerPx
+    rimW[idx] = rimPx
+    phaseQ[idx] = pQ
+    inertiaQ[idx] = iQ
+    energyQ[idx] = eQ
+    rgbPacked[idx] = rgb
+    darkBit[idx] = darkB
+    tiltXQ[idx] = txQ
+    tiltYQ[idx] = tyQ
+    effects[idx] = effect
+  }
+
+  fun clear() {
+    for (i in 0 until size) {
+      phaseQ[i] = Int.MIN_VALUE
+      effects[i] = null
+    }
+  }
+}
+
+/**
+ * Единый пул скомпилированных AGSL-шейдеров + lock-free кэш blur RenderEffect (0 боксинга)
+ * + общий геометрический кэш готовых Ultra RenderEffect.
  */
 object LiquidShaderPool {
   @Volatile private var stdFluidShader: RuntimeShader? = null
@@ -122,8 +338,13 @@ object LiquidShaderPool {
 
   @Volatile private var ultraFluidShader: RuntimeShader? = null
   @Volatile private var ultraRimShader: RuntimeShader? = null
+  @Volatile private var ultraActive = false
 
-  private val blurCache = ConcurrentHashMap<Int, AndroidRenderEffect>()
+  // Lock-free кэш blur-эффектов с шагом 0.5 px (индексы 3..128 -> радиус 1.5..64.0 px)
+  private val blurCache = AtomicReferenceArray<AndroidRenderEffect?>(129)
+  private val ultraFluidEffectCache = UltraFluidEffectCache()
+  private val ultraRimEffectCache = UltraRimEffectCache()
+
   private val warmedNormal = AtomicBoolean(false)
   private val warmedUltra = AtomicBoolean(false)
   private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -139,27 +360,43 @@ object LiquidShaderPool {
   }
 
   val isUltraLoaded: Boolean
-    get() = ultraFluidShader != null || ultraRimShader != null
+    get() = ultraActive || ultraFluidShader != null || ultraRimShader != null
+
+  private fun markUltraActive() {
+    if (!ultraActive) {
+      ultraActive = true
+      LiquidTiltTracker.setEnabled(true)
+    }
+  }
 
   fun releaseUltra() {
+    ultraActive = false
     ultraFluidShader = null
     ultraRimShader = null
+    ultraFluidEffectCache.clear()
+    ultraRimEffectCache.clear()
     LiquidTiltTracker.setEnabled(false)
   }
 
-@RequiresApi(Build.VERSION_CODES.S)
-  fun getCachedBlur(radiusPx: Float): AndroidRenderEffect {
-    val clamped = radiusPx.coerceAtLeast(1.5f)
-    val key = (clamped * 2f).roundToInt()
-    blurCache[key]?.let { return it }
-    if (blurCache.size > 32) {
-      blurCache.clear()
-    }
-    return blurCache.computeIfAbsent(key) {
-      val r = (key / 2f).coerceAtLeast(1.5f)
-      AndroidRenderEffect.createBlurEffect(r, r, Shader.TileMode.MIRROR)
+  fun blurKeyFor(radiusPx: Float): Int =
+    (radiusPx.coerceIn(1.5f, 64f) * 2f).roundToInt().coerceIn(3, 128)
+
+  @RequiresApi(Build.VERSION_CODES.S)
+  fun getCachedBlurByKey(key: Int): AndroidRenderEffect {
+    val clampedKey = key.coerceIn(3, 128)
+    blurCache.get(clampedKey)?.let { return it }
+    val r = clampedKey * 0.5f
+    val created = AndroidRenderEffect.createBlurEffect(r, r, Shader.TileMode.MIRROR)
+    return if (blurCache.compareAndSet(clampedKey, null, created)) {
+      created
+    } else {
+      blurCache.get(clampedKey) ?: created
     }
   }
+
+  @RequiresApi(Build.VERSION_CODES.S)
+  fun getCachedBlur(radiusPx: Float): AndroidRenderEffect =
+    getCachedBlurByKey(blurKeyFor(radiusPx))
 
   fun getStandardFluidShader(agslSource: String): RuntimeShader? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
@@ -198,7 +435,7 @@ object LiquidShaderPool {
       if (isUltraLoaded) releaseUltra()
       return null
     }
-    LiquidTiltTracker.setEnabled(true)
+    markUltraActive()
     ultraFluidShader?.let { return it }
     return synchronized(this) {
       ultraFluidShader ?: try {
@@ -214,7 +451,7 @@ object LiquidShaderPool {
       if (isUltraLoaded) releaseUltra()
       return null
     }
-    LiquidTiltTracker.setEnabled(true)
+    markUltraActive()
     ultraRimShader?.let { return it }
     return synchronized(this) {
       ultraRimShader ?: try {
@@ -225,8 +462,116 @@ object LiquidShaderPool {
     }
   }
 
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  fun getOrBuildUltraFluidEffect(
+    widthPx: Float,
+    heightPx: Float,
+    cornerRadiusPx: Float,
+    blurKey: Int,
+    flowPhase: Float,
+    inertia: Float,
+    velocity: Float,
+    energy: Float,
+    isDark: Float,
+    tx: Float,
+    ty: Float,
+    phaseQ: Int,
+    inertiaQ: Int,
+    velocityQ: Int,
+    energyQ: Int,
+    tiltXQ: Int,
+    tiltYQ: Int
+  ): RenderEffect? {
+    val darkBit = if (isDark > 0.5f) 1 else 0
+    ultraFluidEffectCache.get(
+      widthPx, heightPx, cornerRadiusPx, blurKey,
+      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ
+    )?.let { return it }
+
+    val ultra = getUltraFluidShader(true, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL) ?: return null
+    val blurEffect = getCachedBlurByKey(blurKey)
+    val built = try {
+      // Всего 3 JNI-вызова: все векторы света и 3D-оптика считаются напрямую на GPU
+      ultra.setFloatUniform("uGeom", widthPx, heightPx, cornerRadiusPx, isDark)
+      ultra.setFloatUniform("uFluid", flowPhase, inertia, velocity, energy)
+      ultra.setFloatUniform("uTilt", tx, ty)
+
+      val refractionEffect = AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content")
+      AndroidRenderEffect.createChainEffect(refractionEffect, blurEffect).asComposeRenderEffect()
+    } catch (_: Throwable) {
+      blurEffect.asComposeRenderEffect()
+    }
+
+    ultraFluidEffectCache.put(
+      widthPx, heightPx, cornerRadiusPx, blurKey,
+      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ,
+      built
+    )
+    return built
+  }
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  fun getOrBuildUltraRimEffect(
+    totalWidthPx: Float,
+    totalHeightPx: Float,
+    cardWidthPx: Float,
+    cardHeightPx: Float,
+    bleedXPx: Float,
+    bleedYPx: Float,
+    cornerRadiusPx: Float,
+    rimWidthPx: Float,
+    flowPhase: Float,
+    inertia: Float,
+    energy: Float,
+    primaryR: Float,
+    primaryG: Float,
+    primaryB: Float,
+    isDark: Float,
+    tx: Float,
+    ty: Float,
+    phaseQ: Int,
+    inertiaQ: Int,
+    energyQ: Int,
+    tiltXQ: Int,
+    tiltYQ: Int
+  ): RenderEffect? {
+    val darkBit = if (isDark > 0.5f) 1 else 0
+    val rgbPacked = ((primaryR * 255f).roundToInt().coerceIn(0, 255) shl 16) or
+      ((primaryG * 255f).roundToInt().coerceIn(0, 255) shl 8) or
+      (primaryB * 255f).roundToInt().coerceIn(0, 255)
+
+    ultraRimEffectCache.get(
+      totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
+      bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
+      phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ
+    )?.let { return it }
+
+    val ultra = getUltraRimShader(true, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL) ?: return null
+    val built = try {
+      // 5 упакованных JNI-вызовов вместо 13: свет и нормали считаются только на GPU
+      ultra.setFloatUniform("uBounds", totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx)
+      ultra.setFloatUniform("uShape", bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
+      ultra.setFloatUniform("uFluid", flowPhase, inertia, energy, isDark)
+      ultra.setFloatUniform("uPrimary", primaryR, primaryG, primaryB)
+      ultra.setFloatUniform("uTilt", tx, ty)
+      AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content").asComposeRenderEffect()
+    } catch (_: Throwable) {
+      null
+    }
+
+    if (built != null) {
+      ultraRimEffectCache.put(
+        totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
+        bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
+        phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ,
+        built
+      )
+    }
+    return built
+  }
+
   /**
-   * Безопасный фоновый прогрев парсинга AGSL и кэша blur без второго HardwareRenderer.
+   * Безопасный фоновый прогрев парсинга AGSL и lock-free кэша blur без второго HardwareRenderer.
    */
   fun prewarmAsync(includeUltra: Boolean) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -242,8 +587,10 @@ object LiquidShaderPool {
   @RequiresApi(Build.VERSION_CODES.TIRAMISU)
   private fun prewarmGpuPipelines(needNormal: Boolean, needUltra: Boolean) {
     runCatching {
+      getCachedBlur(3f)
       getCachedBlur(4f)
       getCachedBlur(6f)
+      getCachedBlur(8.5f)
       if (needNormal) {
         getStandardFluidShader(WaterGlassShaderHolder.VISCOUS_FLUID_AGSL)
         getStandardRimShader(SettingsRimShaderHolder.SETTINGS_RIM_REFLECTION_AGSL)
@@ -273,11 +620,11 @@ private inline fun computeLightHalfVec(
 }
 
 actual class WaterGlassShaderHolder {
-  // Квантованный кэш RenderEffect: пропускает повторную сборку при неизменных или микроскопически сдвинутых параметрах
+  // Локальный 1-слотовый быстрый кэш (поверх общего 16-слотового пула в LiquidShaderPool)
   private var lastEffect: RenderEffect? = null
   private var lastW = -1f
   private var lastH = -1f
-  private var lastBlur = -1f
+  private var lastBlurKey = -1
   private var lastCorner = -1f
   private var lastPhaseQ = Int.MIN_VALUE
   private var lastInertiaQ = Int.MIN_VALUE
@@ -319,6 +666,9 @@ actual class WaterGlassShaderHolder {
     val tx = if (ultraMode) LiquidTiltTracker.tiltX else 0f
     val ty = if (ultraMode) LiquidTiltTracker.tiltY else 0f
 
+    val effectiveRadius = (if (ultraMode) blurRadiusPx * 0.63f else blurRadiusPx).coerceAtLeast(1.5f)
+    val blurKey = LiquidShaderPool.blurKeyFor(effectiveRadius)
+
     val phaseScale = if (ultraMode) 128f else 64f
     val phaseQ = (flowPhase * phaseScale).roundToInt()
     val inertiaQ = (inertia * 128f).roundToInt()
@@ -331,7 +681,7 @@ actual class WaterGlassShaderHolder {
       lastEffect != null &&
       lastW == widthPx &&
       lastH == heightPx &&
-      lastBlur == blurRadiusPx &&
+      lastBlurKey == blurKey &&
       lastCorner == cornerRadiusPx &&
       lastPhaseQ == phaseQ &&
       lastInertiaQ == inertiaQ &&
@@ -345,37 +695,29 @@ actual class WaterGlassShaderHolder {
       return lastEffect
     }
 
- val effectiveRadius = (if (ultraMode) blurRadiusPx * 0.63f else blurRadiusPx).coerceAtLeast(1.5f)
-    val blurEffect = LiquidShaderPool.getCachedBlur(effectiveRadius)
-
     val built: RenderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      val ultra = if (ultraMode) {
-        LiquidShaderPool.getUltraFluidShader(true, LIQUID_CAPSULE_ULTRA_AGSL)
+      if (ultraMode) {
+        LiquidShaderPool.getOrBuildUltraFluidEffect(
+          widthPx = widthPx,
+          heightPx = heightPx,
+          cornerRadiusPx = cornerRadiusPx,
+          blurKey = blurKey,
+          flowPhase = flowPhase,
+          inertia = inertia,
+          velocity = velocity,
+          energy = energy,
+          isDark = isDark,
+          tx = tx,
+          ty = ty,
+          phaseQ = phaseQ,
+          inertiaQ = inertiaQ,
+          velocityQ = velocityQ,
+          energyQ = energyQ,
+          tiltXQ = tiltXQ,
+          tiltYQ = tiltYQ
+        ) ?: LiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
       } else {
-        null
-      }
-
-      if (ultra != null) {
-        try {
-          ultra.setFloatUniform("resolution", widthPx, heightPx)
-          ultra.setFloatUniform("cornerRadius", cornerRadiusPx)
-          ultra.setFloatUniform("flowPhase", flowPhase)
-          ultra.setFloatUniform("inertia", inertia)
-          ultra.setFloatUniform("velocity", velocity)
-          ultra.setFloatUniform("energy", energy)
-          ultra.setFloatUniform("isDark", isDark)
-          ultra.setFloatUniform("tilt", tx, ty)
-          computeLightHalfVec(-0.36f + tx * 0.85f, -0.68f + inertia * 0.28f + ty * 0.72f, 0.78f, halfVecBuf)
-          ultra.setFloatUniform("halfVec1", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
-          computeLightHalfVec(0.48f - tx * 0.72f, 0.70f - inertia * 0.24f - ty * 0.62f, 0.64f, halfVecBuf)
-          ultra.setFloatUniform("halfVec2", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
-
-          val refractionEffect = AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content")
-          AndroidRenderEffect.createChainEffect(refractionEffect, blurEffect).asComposeRenderEffect()
-        } catch (_: Throwable) {
-          blurEffect.asComposeRenderEffect()
-        }
-      } else {
+        val blurEffect = LiquidShaderPool.getCachedBlurByKey(blurKey)
         val fluid = LiquidShaderPool.getStandardFluidShader(VISCOUS_FLUID_AGSL)
         if (fluid != null) {
           try {
@@ -401,12 +743,12 @@ actual class WaterGlassShaderHolder {
         }
       }
     } else {
-      blurEffect.asComposeRenderEffect()
+      LiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
     }
 
     lastW = widthPx
     lastH = heightPx
-    lastBlur = blurRadiusPx
+    lastBlurKey = blurKey
     lastCorner = cornerRadiusPx
     lastPhaseQ = phaseQ
     lastInertiaQ = inertiaQ
@@ -590,22 +932,15 @@ actual class WaterGlassShaderHolder {
       }
     """
 
-  // =====================================================================
-    // LIQUID CAPSULE ULTRA — 3-ОКТАВНАЯ ВЯЗКАЯ ЖИДКОСТЬ + СНЕЛЛИУС + 3D-ЛИНЗА
-    //                        + 7-ПОЛОСНАЯ ПРИЗМА + КАУСТИКИ + ОПТИМИЗАЦИЯ FP16 (TENSOR G2+)
+    // =====================================================================
+    // LIQUID CAPSULE ULTRA — 100% GPU: 3-ОКТАВНАЯ ВЯЗКАЯ ЖИДКОСТЬ + СНЕЛЛИУС
+    //                        + 3D-ЛИНЗА + 7-ПОЛОСНАЯ ПРИЗМА + КАУСТИКИ + FP16 (TENSOR G2+)
     // =====================================================================
     internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
-      uniform float2 resolution;
-      uniform float cornerRadius;
-      uniform float flowPhase;
-      uniform float inertia;
-      uniform float velocity;
-      uniform float energy;
-      uniform float isDark;
-      uniform float2 tilt;
-      uniform float3 halfVec1;
-      uniform float3 halfVec2;
+      uniform float4 uGeom;  // (widthPx, heightPx, cornerRadiusPx, isDark)
+      uniform float4 uFluid; // (flowPhase, inertia, velocity, energy)
+      uniform float2 uTilt;  // (tiltX, tiltY)
 
       float sdRoundedBox(float2 p, float2 b, float r) {
         float2 q = abs(p) - b + r;
@@ -635,7 +970,7 @@ actual class WaterGlassShaderHolder {
         float w2x = w1x * 2.25 + pW2.x;
         float w2y = w1y * 2.25 + pW2.y;
 
-        // Векторный SIMD sin(float4): математически 1:1 с оригиналом (cos(x) == sin(x + pi/2))
+        // Векторный SIMD sin(float4): 1:1 с оригиналом (cos(x) == sin(x + pi/2))
         float4 waves = sin(float4(
           w1x * 1.38 + w1y * 0.82 + p34,
           w1x * 0.90 - w1y * 1.54 - p28 + 1.5707963,
@@ -659,6 +994,22 @@ actual class WaterGlassShaderHolder {
       }
 
       half4 main(float2 fragCoord) {
+        float2 resolution = uGeom.xy;
+        float cornerRadius = uGeom.z;
+        float isDark = uGeom.w;
+
+        float flowPhase = uFluid.x;
+        float inertia = uFluid.y;
+        float velocity = uFluid.z;
+        float energy = uFluid.w;
+        float2 tilt = uTilt;
+
+        // Расчёт полувекторов света полностью на GPU (выносится драйвером в uniform-регистры)
+        float3 l1 = normalize(float3(-0.36 + tilt.x * 0.85, -0.68 + inertia * 0.28 + tilt.y * 0.72, 0.78));
+        float3 halfVec1 = normalize(l1 + float3(0.0, 0.0, 1.0));
+        float3 l2 = normalize(float3(0.48 - tilt.x * 0.72, 0.70 - inertia * 0.24 - tilt.y * 0.62, 0.64));
+        float3 halfVec2 = normalize(l2 + float3(0.0, 0.0, 1.0));
+
         float2 halfSize = max(resolution * 0.5, float2(1.0));
         float r = min(cornerRadius, min(halfSize.x, halfSize.y));
         float2 p = fragCoord - halfSize;
@@ -736,7 +1087,7 @@ actual class WaterGlassShaderHolder {
         float edgeMask = 1.0 - smoothstep(-44.0, -2.0, d);
         float edgeRim = 1.0 - edgeMask;
 
-        // Лёгкая 3D-кривизна линзы внутри элемента (добавляет объём сообщениям под стеклом, не ломая жидкость)
+        // Лёгкая 3D-кривизна линзы внутри элемента
         float2 inner3D = float2(normXC, normY3.x) * (0.24 * (0.45 + 0.55 * edgeMask));
         float innerDomeZ = max(0.0, 1.0 - 0.35 * (normXC * normXC + normY3.x * normY3.x));
 
@@ -761,7 +1112,7 @@ actual class WaterGlassShaderHolder {
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
         float2 baseCoord = fragCoord + refractShift;
 
-        // 3-уровневая призма: 1 выборка в штиле, 3-канальная RGB при малом сдвиге, полная 7-полосная на краях и волнах
+        // 3-уровневая адаптивная призма (1 / 3 / 7 полос)
         half3 s0, s2, s3, s4, s6, spectral;
         if (dispPx < 0.22) {
           s3 = content.eval(clamp(baseCoord, float2(0.0), maxCoord)).rgb;
@@ -955,31 +1306,30 @@ actual class SettingsRimShaderHolder {
     }
 
     val built: RenderEffect? = if (ultraMode) {
-      val ultra = LiquidShaderPool.getUltraRimShader(true, LIQUID_CAPSULE_ULTRA_RIM_AGSL)
-      if (ultra != null) {
-        try {
-          ultra.setFloatUniform("resolution", totalWidthPx, totalHeightPx)
-          ultra.setFloatUniform("cardSize", cardWidthPx, cardHeightPx)
-          ultra.setFloatUniform("bleed", bleedXPx, bleedYPx)
-          ultra.setFloatUniform("cornerRadius", cornerRadiusPx)
-          ultra.setFloatUniform("rimWidth", rimWidthPx)
-          ultra.setFloatUniform("flowPhase", flowPhase)
-          ultra.setFloatUniform("inertia", inertia)
-          ultra.setFloatUniform("energy", energy)
-          ultra.setFloatUniform("primaryRgb", primaryR, primaryG, primaryB)
-          ultra.setFloatUniform("isDark", isDark)
-          ultra.setFloatUniform("tilt", tx, ty)
-          computeLightHalfVec(-0.34f + tx * 0.85f, -0.74f + inertia * 0.30f + ty * 0.72f, 0.80f, halfVecBuf)
-          ultra.setFloatUniform("halfVec1", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
-          computeLightHalfVec(0.38f - tx * 0.72f, 0.76f - inertia * 0.25f - ty * 0.62f, 0.68f, halfVecBuf)
-          ultra.setFloatUniform("halfVec2", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
-          AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content").asComposeRenderEffect()
-        } catch (_: Throwable) {
-          null
-        }
-      } else {
-        null
-      }
+      LiquidShaderPool.getOrBuildUltraRimEffect(
+        totalWidthPx = totalWidthPx,
+        totalHeightPx = totalHeightPx,
+        cardWidthPx = cardWidthPx,
+        cardHeightPx = cardHeightPx,
+        bleedXPx = bleedXPx,
+        bleedYPx = bleedYPx,
+        cornerRadiusPx = cornerRadiusPx,
+        rimWidthPx = rimWidthPx,
+        flowPhase = flowPhase,
+        inertia = inertia,
+        energy = energy,
+        primaryR = primaryR,
+        primaryG = primaryG,
+        primaryB = primaryB,
+        isDark = isDark,
+        tx = tx,
+        ty = ty,
+        phaseQ = phaseQ,
+        inertiaQ = inertiaQ,
+        energyQ = energyQ,
+        tiltXQ = tiltXQ,
+        tiltYQ = tiltYQ
+      )
     } else {
       val shader = LiquidShaderPool.getStandardRimShader(SETTINGS_RIM_REFLECTION_AGSL)
       if (shader != null) {
@@ -1162,24 +1512,16 @@ actual class SettingsRimShaderHolder {
       }
     """
 
-   // =====================================================================
-    // LIQUID CAPSULE ULTRA RIM — ШИРОКАЯ ФАСКА + ПРИЗМА + TILT (FP16, БЕЗ pow())
+    // =====================================================================
+    // LIQUID CAPSULE ULTRA RIM — 100% GPU: ШИРОКАЯ ФАСКА + ПРИЗМА + TILT (FP16, БЕЗ pow())
     // =====================================================================
     internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
-      uniform float2 resolution;
-      uniform float2 cardSize;
-      uniform float2 bleed;
-      uniform float cornerRadius;
-      uniform float rimWidth;
-      uniform float flowPhase;
-      uniform float inertia;
-      uniform float energy;
-      uniform float3 primaryRgb;
-      uniform float isDark;
-      uniform float2 tilt;
-      uniform float3 halfVec1;
-      uniform float3 halfVec2;
+      uniform float4 uBounds;  // (totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx)
+      uniform float4 uShape;   // (bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
+      uniform float4 uFluid;   // (flowPhase, inertia, energy, isDark)
+      uniform float3 uPrimary; // (primaryR, primaryG, primaryB)
+      uniform float2 uTilt;    // (tiltX, tiltY)
 
       half3 sampleSafe(float2 coord, float2 maxCoord, half3 fallbackCol) {
         half4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
@@ -1188,6 +1530,12 @@ actual class SettingsRimShaderHolder {
       }
 
       half4 main(float2 fragCoord) {
+        float2 resolution = uBounds.xy;
+        float2 cardSize = uBounds.zw;
+        float2 bleed = uShape.xy;
+        float cornerRadius = uShape.z;
+        float rimWidth = uShape.w;
+
         float2 halfCard = max(cardSize * 0.5, float2(1.0));
         float2 p = fragCoord - (bleed + halfCard);
         float2 ap = abs(p);
@@ -1215,6 +1563,18 @@ actual class SettingsRimShaderHolder {
         if (rimMask <= 0.002) {
           return half4(0.0);
         }
+
+        float flowPhase = uFluid.x;
+        float inertia = uFluid.y;
+        float energy = uFluid.z;
+        float isDark = uFluid.w;
+        float2 tilt = uTilt;
+
+        // Векторы света считаются на GPU только для активных пикселей ободка
+        float3 l1 = normalize(float3(-0.34 + tilt.x * 0.85, -0.74 + inertia * 0.30 + tilt.y * 0.72, 0.80));
+        float3 halfVec1 = normalize(l1 + float3(0.0, 0.0, 1.0));
+        float3 l2 = normalize(float3(0.38 - tilt.x * 0.72, 0.76 - inertia * 0.25 - tilt.y * 0.62, 0.68));
+        float3 halfVec2 = normalize(l2 + float3(0.0, 0.0, 1.0));
 
         float2 sgn = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
         float2 edgeN;
@@ -1249,7 +1609,7 @@ actual class SettingsRimShaderHolder {
 
         float2 maxCoord = max(resolution - float2(2.0), float2(1.0));
         half darkH = half(isDark);
-        half3 dynPrimary = half3(primaryRgb);
+        half3 dynPrimary = half3(uPrimary);
         half3 fallbackCol = mix(half3(0.95, 0.94, 0.93), half3(0.09, 0.11, 0.14), darkH);
         fallbackCol = mix(fallbackCol, dynPrimary, half(0.22));
 
