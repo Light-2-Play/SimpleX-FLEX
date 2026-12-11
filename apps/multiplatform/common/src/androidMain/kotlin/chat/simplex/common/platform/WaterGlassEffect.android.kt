@@ -129,6 +129,7 @@ private class UltraFluidEffectCache {
   private val darkBit = IntArray(size)
   private val tiltXQ = IntArray(size)
   private val tiltYQ = IntArray(size)
+  private val frostQ = IntArray(size)
   private val effects = arrayOfNulls<RenderEffect>(size)
 
   private fun slotOf(widthPx: Float, heightPx: Float, cornerPx: Float, blurK: Int, darkB: Int): Int {
@@ -149,7 +150,8 @@ private class UltraFluidEffectCache {
     eQ: Int,
     darkB: Int,
     txQ: Int,
-    tyQ: Int
+    tyQ: Int,
+    fQ: Int
   ): RenderEffect? {
     val idx = slotOf(widthPx, heightPx, cornerPx, blurK, darkB)
     val cached = effects[idx] ?: return null
@@ -164,7 +166,8 @@ private class UltraFluidEffectCache {
       energyQ[idx] == eQ &&
       darkBit[idx] == darkB &&
       tiltXQ[idx] == txQ &&
-      tiltYQ[idx] == tyQ
+      tiltYQ[idx] == tyQ &&
+      frostQ[idx] == fQ
     ) {
       return cached
     }
@@ -183,6 +186,7 @@ private class UltraFluidEffectCache {
     darkB: Int,
     txQ: Int,
     tyQ: Int,
+    fQ: Int,
     effect: RenderEffect
   ) {
     val idx = slotOf(widthPx, heightPx, cornerPx, blurK, darkB)
@@ -197,6 +201,7 @@ private class UltraFluidEffectCache {
     darkBit[idx] = darkB
     tiltXQ[idx] = txQ
     tiltYQ[idx] = tyQ
+    frostQ[idx] = fQ
     effects[idx] = effect
   }
 
@@ -230,6 +235,7 @@ private class UltraRimEffectCache {
   private val darkBit = IntArray(size)
   private val tiltXQ = IntArray(size)
   private val tiltYQ = IntArray(size)
+  private val frostQ = IntArray(size)
   private val effects = arrayOfNulls<RenderEffect>(size)
 
   private fun slotOf(tW: Float, tH: Float, cW: Float, cH: Float, cornerPx: Float, darkB: Int): Int {
@@ -255,7 +261,8 @@ private class UltraRimEffectCache {
     rgb: Int,
     darkB: Int,
     txQ: Int,
-    tyQ: Int
+    tyQ: Int,
+    fQ: Int
   ): RenderEffect? {
     val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
     val cached = effects[idx] ?: return null
@@ -274,7 +281,8 @@ private class UltraRimEffectCache {
       rgbPacked[idx] == rgb &&
       darkBit[idx] == darkB &&
       tiltXQ[idx] == txQ &&
-      tiltYQ[idx] == tyQ
+      tiltYQ[idx] == tyQ &&
+      frostQ[idx] == fQ
     ) {
       return cached
     }
@@ -297,6 +305,7 @@ private class UltraRimEffectCache {
     darkB: Int,
     txQ: Int,
     tyQ: Int,
+    fQ: Int,
     effect: RenderEffect
   ) {
     val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
@@ -315,6 +324,7 @@ private class UltraRimEffectCache {
     darkBit[idx] = darkB
     tiltXQ[idx] = txQ
     tiltYQ[idx] = tyQ
+    frostQ[idx] = fQ
     effects[idx] = effect
   }
 
@@ -475,26 +485,28 @@ object LiquidShaderPool {
     isDark: Float,
     tx: Float,
     ty: Float,
+    frost: Float,
     phaseQ: Int,
     inertiaQ: Int,
     velocityQ: Int,
     energyQ: Int,
     tiltXQ: Int,
-    tiltYQ: Int
+    tiltYQ: Int,
+    frostQ: Int
   ): RenderEffect? {
     val darkBit = if (isDark > 0.5f) 1 else 0
     ultraFluidEffectCache.get(
       widthPx, heightPx, cornerRadiusPx, blurKey,
-      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ
+      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ
     )?.let { return it }
 
     val ultra = getUltraFluidShader(true, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL) ?: return null
     val blurEffect = getCachedBlurByKey(blurKey)
     val built = try {
-      // Всего 3 JNI-вызова: все векторы света и 3D-оптика считаются напрямую на GPU
+      // Всего 3 JNI-вызова: все векторы света, 3D-оптика и иней считаются напрямую на GPU
       ultra.setFloatUniform("uGeom", widthPx, heightPx, cornerRadiusPx, isDark)
       ultra.setFloatUniform("uFluid", flowPhase, inertia, velocity, energy)
-      ultra.setFloatUniform("uTilt", tx, ty)
+      ultra.setFloatUniform("uTilt", tx, ty, frost)
 
       val refractionEffect = AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content")
       AndroidRenderEffect.createChainEffect(refractionEffect, blurEffect).asComposeRenderEffect()
@@ -504,7 +516,7 @@ object LiquidShaderPool {
 
     ultraFluidEffectCache.put(
       widthPx, heightPx, cornerRadiusPx, blurKey,
-      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ,
+      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ,
       built
     )
     return built
@@ -529,11 +541,13 @@ object LiquidShaderPool {
     isDark: Float,
     tx: Float,
     ty: Float,
+    frost: Float,
     phaseQ: Int,
     inertiaQ: Int,
     energyQ: Int,
     tiltXQ: Int,
-    tiltYQ: Int
+    tiltYQ: Int,
+    frostQ: Int
   ): RenderEffect? {
     val darkBit = if (isDark > 0.5f) 1 else 0
     val rgbPacked = ((primaryR * 255f).roundToInt().coerceIn(0, 255) shl 16) or
@@ -543,17 +557,17 @@ object LiquidShaderPool {
     ultraRimEffectCache.get(
       totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
       bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
-      phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ
+      phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ
     )?.let { return it }
 
     val ultra = getUltraRimShader(true, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL) ?: return null
     val built = try {
-      // 5 упакованных JNI-вызовов вместо 13: свет и нормали считаются только на GPU
+      // 5 упакованных JNI-вызовов: свет, нормали и ледяной узор считаются только на GPU
       ultra.setFloatUniform("uBounds", totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx)
       ultra.setFloatUniform("uShape", bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
       ultra.setFloatUniform("uFluid", flowPhase, inertia, energy, isDark)
       ultra.setFloatUniform("uPrimary", primaryR, primaryG, primaryB)
-      ultra.setFloatUniform("uTilt", tx, ty)
+      ultra.setFloatUniform("uTilt", tx, ty, frost)
       AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content").asComposeRenderEffect()
     } catch (_: Throwable) {
       null
@@ -563,7 +577,7 @@ object LiquidShaderPool {
       ultraRimEffectCache.put(
         totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
         bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
-        phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ,
+        phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ,
         built
       )
     }
@@ -634,6 +648,7 @@ actual class WaterGlassShaderHolder {
   private var lastUltra = false
   private var lastTiltXQ = Int.MIN_VALUE
   private var lastTiltYQ = Int.MIN_VALUE
+  private var lastFrostQ = Int.MIN_VALUE
 
   private val halfVecBuf = FloatArray(3)
 
@@ -665,6 +680,7 @@ actual class WaterGlassShaderHolder {
 
     val tx = if (ultraMode) LiquidTiltTracker.tiltX else 0f
     val ty = if (ultraMode) LiquidTiltTracker.tiltY else 0f
+    val frost = FrozenHolidayConfig.effectiveFrostLevel
 
     val effectiveRadius = (if (ultraMode) blurRadiusPx * 0.63f else blurRadiusPx).coerceAtLeast(1.5f)
     val blurKey = LiquidShaderPool.blurKeyFor(effectiveRadius)
@@ -676,6 +692,7 @@ actual class WaterGlassShaderHolder {
     val energyQ = (energy * 128f).roundToInt()
     val tiltXQ = (tx * 128f).roundToInt()
     val tiltYQ = (ty * 128f).roundToInt()
+    val frostQ = (frost * 64f).roundToInt()
 
     if (
       lastEffect != null &&
@@ -690,7 +707,8 @@ actual class WaterGlassShaderHolder {
       lastDark == isDark &&
       lastUltra == ultraMode &&
       lastTiltXQ == tiltXQ &&
-      lastTiltYQ == tiltYQ
+      lastTiltYQ == tiltYQ &&
+      lastFrostQ == frostQ
     ) {
       return lastEffect
     }
@@ -709,12 +727,14 @@ actual class WaterGlassShaderHolder {
           isDark = isDark,
           tx = tx,
           ty = ty,
+          frost = frost,
           phaseQ = phaseQ,
           inertiaQ = inertiaQ,
           velocityQ = velocityQ,
           energyQ = energyQ,
           tiltXQ = tiltXQ,
-          tiltYQ = tiltYQ
+          tiltYQ = tiltYQ,
+          frostQ = frostQ
         ) ?: LiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
       } else {
         val blurEffect = LiquidShaderPool.getCachedBlurByKey(blurKey)
@@ -728,6 +748,7 @@ actual class WaterGlassShaderHolder {
             fluid.setFloatUniform("velocity", velocity)
             fluid.setFloatUniform("energy", energy)
             fluid.setFloatUniform("isDark", isDark)
+            fluid.setFloatUniform("frost", frost)
             computeLightHalfVec(-0.35f, -0.68f + inertia * 0.20f, 0.85f, halfVecBuf)
             fluid.setFloatUniform("halfVec1", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
             computeLightHalfVec(0.45f, 0.72f - inertia * 0.16f, 0.65f, halfVecBuf)
@@ -758,6 +779,7 @@ actual class WaterGlassShaderHolder {
     lastUltra = ultraMode
     lastTiltXQ = tiltXQ
     lastTiltYQ = tiltYQ
+    lastFrostQ = frostQ
     lastEffect = built
     return built
   }
@@ -774,6 +796,22 @@ actual class WaterGlassShaderHolder {
       uniform float isDark;
       uniform float3 halfVec1;
       uniform float3 halfVec2;
+      uniform float frost;
+
+      float2 evalFrostPattern(float2 coord) {
+        float2 p = coord * 0.085;
+        float w1 = sin(p.x + cos(p.y * 1.15));
+        float w2 = sin(p.x * 0.5 + p.y * 0.866025 + cos(p.x * 0.866025 - p.y * 0.5));
+        float w3 = sin(-p.x * 0.5 + p.y * 0.866025 + sin(p.x * 0.866025 + p.y * 0.5));
+        float macro = (abs(w1) + abs(w2) + abs(w3)) * 0.3333;
+
+        float2 qf = coord * 0.24 + float2(w2, w3) * 1.35;
+        float f1 = abs(sin(qf.x * 1.1 + qf.y * 0.65));
+        float f2 = abs(cos(qf.x * 0.55 - qf.y * 1.25));
+        float f3 = abs(sin(qf.x * 0.85 - qf.y * 0.85 + w1));
+        float crystal = 1.0 - min(min(f1, f2), f3);
+        return float2(clamp(macro * 0.55 + crystal * 0.62, 0.0, 1.0), (f1 - f2) * 0.5);
+      }
 
       half4 main(float2 fragCoord) {
         float2 halfSize = max(resolution * 0.5, float2(1.0));
@@ -871,6 +909,19 @@ actual class WaterGlassShaderHolder {
           gradDome.y * domeWeight + dSwell_dy * swellWeight + dome * (sloshSlope * invHalfY + dsw_dy)
         );
 
+        float frostMask = 0.0;
+        float frostVein = 0.0;
+        if (frost > 0.001) {
+          float frostReach = mix(18.0, 58.0, frost);
+          float edgeProx = clamp(1.0 + dC / frostReach, 0.0, 1.0);
+          float cornerBoost = (q.x > 0.0 && q.y > 0.0) ? 0.24 : 0.0;
+          float2 fp = evalFrostPattern(fragCoord);
+          frostMask = smoothstep(0.62 - frost * 0.36, 0.94, edgeProx + fp.x * 0.44 + cornerBoost)
+                    * smoothstep(0.0, 0.12, edgeProx);
+          frostVein = smoothstep(0.58, 0.95, fp.x) * frostMask;
+          grad += float2(fp.y, fp.x - 0.5) * (0.045 * frostMask * (0.55 + 0.45 * frost));
+        }
+
         float3 N = normalize(float3(-grad.x * 18.0, -grad.y * 18.0, 1.0));
         float Ry = 2.0 * N.z * N.y;
 
@@ -928,19 +979,30 @@ actual class WaterGlassShaderHolder {
         color += half3(1.0, 0.99, 0.97) * (specSharp * specScale + specBroad * half(0.06));
         color += half3(0.82, 0.92, 1.0) * (specRim * specScale * half(0.45) + caustic * causticScale);
 
+        if (frost > 0.001) {
+          half fm = half(frostMask);
+          half fv = half(frostVein);
+          half fLvl = half(frost);
+          half3 iceCol = mix(half3(0.88, 0.95, 1.0), half3(0.66, 0.84, 0.98), darkH);
+          half3 crystalCol = mix(half3(0.97, 0.99, 1.0), half3(0.86, 0.95, 1.0), darkH);
+          half globalChill = fLvl * mix(half(0.06), half(0.09), darkH);
+          color = mix(color, iceCol, globalChill + fm * mix(half(0.42), half(0.36), darkH));
+          color += crystalCol * (fv * (half(0.28) + specSharp * half(0.45) + specBroad * half(0.18)));
+        }
+
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
     """
 
     // =====================================================================
     // LIQUID CAPSULE ULTRA — 100% GPU: 3-ОКТАВНАЯ ВЯЗКАЯ ЖИДКОСТЬ + СНЕЛЛИУС
-    //                        + 3D-ЛИНЗА + 7-ПОЛОСНАЯ ПРИЗМА + КАУСТИКИ + FP16 (TENSOR G2+)
+    //                        + 3D-ЛИНЗА + 7-ПОЛОСНАЯ ПРИЗМА + КАУСТИКИ + FROZEN + FP16
     // =====================================================================
     internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
       uniform float4 uGeom;  // (widthPx, heightPx, cornerRadiusPx, isDark)
       uniform float4 uFluid; // (flowPhase, inertia, velocity, energy)
-      uniform float2 uTilt;  // (tiltX, tiltY)
+      uniform float3 uTilt;  // (tiltX, tiltY, frost)
 
       float sdRoundedBox(float2 p, float2 b, float r) {
         float2 q = abs(p) - b + r;
@@ -952,6 +1014,21 @@ actual class WaterGlassShaderHolder {
         float u = 1.0 - t;
         float dome = sqrt(max(1.0 - u * u, 0.0));
         return mix(dome, t * t * (3.0 - 2.0 * t), 0.14);
+      }
+
+      float2 evalFrostPattern(float2 coord) {
+        float2 p = coord * 0.085;
+        float w1 = sin(p.x + cos(p.y * 1.15));
+        float w2 = sin(p.x * 0.5 + p.y * 0.866025 + cos(p.x * 0.866025 - p.y * 0.5));
+        float w3 = sin(-p.x * 0.5 + p.y * 0.866025 + sin(p.x * 0.866025 + p.y * 0.5));
+        float macro = (abs(w1) + abs(w2) + abs(w3)) * 0.3333;
+
+        float2 qf = coord * 0.24 + float2(w2, w3) * 1.35;
+        float f1 = abs(sin(qf.x * 1.1 + qf.y * 0.65));
+        float f2 = abs(cos(qf.x * 0.55 - qf.y * 1.25));
+        float f3 = abs(sin(qf.x * 0.85 - qf.y * 0.85 + w1));
+        float crystal = 1.0 - min(min(f1, f2), f3);
+        return float2(clamp(macro * 0.55 + crystal * 0.62, 0.0, 1.0), (f1 - f2) * 0.5);
       }
 
       float evalUltra(
@@ -1002,7 +1079,8 @@ actual class WaterGlassShaderHolder {
         float inertia = uFluid.y;
         float velocity = uFluid.z;
         float energy = uFluid.w;
-        float2 tilt = uTilt;
+        float2 tilt = uTilt.xy;
+        float frost = uTilt.z;
 
         // Расчёт полувекторов света полностью на GPU (выносится драйвером в uniform-регистры)
         float3 l1 = normalize(float3(-0.36 + tilt.x * 0.85, -0.68 + inertia * 0.28 + tilt.y * 0.72, 0.78));
@@ -1092,6 +1170,21 @@ actual class WaterGlassShaderHolder {
         float innerDomeZ = max(0.0, 1.0 - 0.35 * (normXC * normXC + normY3.x * normY3.x));
 
         float2 grad = float2(hR - hL, hD - hU) * (1.0 / 3.5);
+
+        float frostMask = 0.0;
+        float frostVein = 0.0;
+        if (frost > 0.001) {
+          float2 qCorner = abs(p) - halfSize + r;
+          float frostReach = mix(20.0, 66.0, frost);
+          float edgeProx = clamp(1.0 + d / frostReach, 0.0, 1.0);
+          float cornerBoost = (qCorner.x > 0.0 && qCorner.y > 0.0) ? 0.26 : 0.0;
+          float2 fp = evalFrostPattern(fragCoord + tilt * 6.0);
+          frostMask = smoothstep(0.60 - frost * 0.36, 0.93, edgeProx + fp.x * 0.46 + cornerBoost)
+                    * smoothstep(0.0, 0.12, edgeProx);
+          frostVein = smoothstep(0.56, 0.94, fp.x) * frostMask;
+          grad += float2(fp.y, fp.x - 0.5) * (0.032 * frostMask * (0.55 + 0.45 * frost));
+        }
+
         float3 N = normalize(float3(-grad.x * 32.0 + inner3D.x, -grad.y * 32.0 + inner3D.y, 1.0));
 
         // Точный закон Снеллиуса для I = (0,0,-1), eta = 1/1.54
@@ -1221,6 +1314,18 @@ actual class WaterGlassShaderHolder {
         color += half3(0.76, 0.92, 1.0) * (specBack * specScale * half(0.62) + caustic * causticScale);
         color += mix(half3(1.0), irid, half(0.21)) * (outerSpecularEdge * mix(half(0.356), half(0.270), darkH));
 
+        if (frost > 0.001) {
+          half fm = half(frostMask);
+          half fv = half(frostVein);
+          half fLvl = half(frost);
+          half3 iceCol = mix(half3(0.87, 0.95, 1.0), half3(0.64, 0.84, 1.0), darkH);
+          half3 crystalCol = mix(half3(0.98, 0.995, 1.0), half3(0.88, 0.96, 1.0), darkH);
+          half globalChill = fLvl * mix(half(0.07), half(0.10), darkH);
+          color = mix(color, iceCol, globalChill + fm * mix(half(0.46), half(0.40), darkH));
+          color += crystalCol * (fv * (half(0.32) + specPinpoint * half(0.55) + specMid * half(0.22)));
+          color += irid * (fv * half(0.14));
+        }
+
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
       }
     """
@@ -1243,6 +1348,7 @@ actual class SettingsRimShaderHolder {
   private var lastUltra = false
   private var lastTiltXQ = Int.MIN_VALUE
   private var lastTiltYQ = Int.MIN_VALUE
+  private var lastFrostQ = Int.MIN_VALUE
 
   private val halfVecBuf = FloatArray(3)
 
@@ -1277,6 +1383,7 @@ actual class SettingsRimShaderHolder {
 
     val tx = if (ultraMode) LiquidTiltTracker.tiltX else 0f
     val ty = if (ultraMode) LiquidTiltTracker.tiltY else 0f
+    val frost = FrozenHolidayConfig.effectiveFrostLevel
 
     val phaseScale = if (ultraMode) 128f else 64f
     val phaseQ = (flowPhase * phaseScale).roundToInt()
@@ -1284,6 +1391,7 @@ actual class SettingsRimShaderHolder {
     val energyQ = (energy * 128f).roundToInt()
     val tiltXQ = (tx * 128f).roundToInt()
     val tiltYQ = (ty * 128f).roundToInt()
+    val frostQ = (frost * 64f).roundToInt()
 
     if (
       lastEffect != null &&
@@ -1300,7 +1408,8 @@ actual class SettingsRimShaderHolder {
       lastDark == isDark &&
       lastUltra == ultraMode &&
       lastTiltXQ == tiltXQ &&
-      lastTiltYQ == tiltYQ
+      lastTiltYQ == tiltYQ &&
+      lastFrostQ == frostQ
     ) {
       return lastEffect
     }
@@ -1324,11 +1433,13 @@ actual class SettingsRimShaderHolder {
         isDark = isDark,
         tx = tx,
         ty = ty,
+        frost = frost,
         phaseQ = phaseQ,
         inertiaQ = inertiaQ,
         energyQ = energyQ,
         tiltXQ = tiltXQ,
-        tiltYQ = tiltYQ
+        tiltYQ = tiltYQ,
+        frostQ = frostQ
       )
     } else {
       val shader = LiquidShaderPool.getStandardRimShader(SETTINGS_RIM_REFLECTION_AGSL)
@@ -1344,6 +1455,7 @@ actual class SettingsRimShaderHolder {
           shader.setFloatUniform("energy", energy)
           shader.setFloatUniform("primaryRgb", primaryR, primaryG, primaryB)
           shader.setFloatUniform("isDark", isDark)
+          shader.setFloatUniform("frost", frost)
           computeLightHalfVec(-0.32f, -0.74f + inertia * 0.22f, 0.85f, halfVecBuf)
           shader.setFloatUniform("halfVec1", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
           computeLightHalfVec(0.36f, 0.76f - inertia * 0.20f, 0.72f, halfVecBuf)
@@ -1371,6 +1483,7 @@ actual class SettingsRimShaderHolder {
     lastUltra = ultraMode
     lastTiltXQ = tiltXQ
     lastTiltYQ = tiltYQ
+    lastFrostQ = frostQ
     lastEffect = built
     return built
   }
@@ -1390,6 +1503,7 @@ actual class SettingsRimShaderHolder {
       uniform float isDark;
       uniform float3 halfVec1;
       uniform float3 halfVec2;
+      uniform float frost;
 
       half3 sampleSafe(float2 coord, float2 maxCoord, half3 fallbackCol) {
         half4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
@@ -1507,13 +1621,25 @@ actual class SettingsRimShaderHolder {
           half(0.92)
         );
 
+        if (frost > 0.001) {
+          float2 fp = fragCoord * 0.14;
+          float c1 = abs(sin(fp.x + cos(fp.y * 1.2)));
+          float c2 = abs(sin(fp.x * 0.5 + fp.y * 0.866 - sin(fp.x * 0.866 - fp.y * 0.5)));
+          half iceGrain = half(clamp(1.0 - min(c1, c2), 0.0, 1.0));
+          half fLvl = half(frost);
+          half3 rimIce = mix(half3(0.90, 0.96, 1.0), half3(0.72, 0.88, 1.0), darkH);
+          finalRgb = mix(finalRgb, rimIce, fLvl * (half(0.24) + iceGrain * half(0.34)));
+          finalRgb += half3(0.95, 0.99, 1.0) * (hairline * iceGrain * fLvl * half(0.42));
+          finalAlpha = clamp(finalAlpha + rimMaskH * iceGrain * fLvl * half(0.16), half(0.0), half(0.96));
+        }
+
         finalRgb = clamp(finalRgb, half3(0.0), half3(1.0));
         return half4(finalRgb * finalAlpha, finalAlpha);
       }
     """
 
     // =====================================================================
-    // LIQUID CAPSULE ULTRA RIM — 100% GPU: ШИРОКАЯ ФАСКА + ПРИЗМА + TILT (FP16, БЕЗ pow())
+    // LIQUID CAPSULE ULTRA RIM — 100% GPU: ШИРОКАЯ ФАСКА + ПРИЗМА + TILT + FROZEN (FP16)
     // =====================================================================
     internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
@@ -1521,7 +1647,7 @@ actual class SettingsRimShaderHolder {
       uniform float4 uShape;   // (bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
       uniform float4 uFluid;   // (flowPhase, inertia, energy, isDark)
       uniform float3 uPrimary; // (primaryR, primaryG, primaryB)
-      uniform float2 uTilt;    // (tiltX, tiltY)
+      uniform float3 uTilt;    // (tiltX, tiltY, frost)
 
       half3 sampleSafe(float2 coord, float2 maxCoord, half3 fallbackCol) {
         half4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
@@ -1568,7 +1694,8 @@ actual class SettingsRimShaderHolder {
         float inertia = uFluid.y;
         float energy = uFluid.z;
         float isDark = uFluid.w;
-        float2 tilt = uTilt;
+        float2 tilt = uTilt.xy;
+        float frost = uTilt.z;
 
         // Векторы света считаются на GPU только для активных пикселей ободка
         float3 l1 = normalize(float3(-0.34 + tilt.x * 0.85, -0.74 + inertia * 0.30 + tilt.y * 0.72, 0.80));
@@ -1686,6 +1813,18 @@ actual class SettingsRimShaderHolder {
           half(0.0),
           half(0.96)
         );
+
+        if (frost > 0.001) {
+          float2 fp = fragCoord * 0.14;
+          float c1 = abs(sin(fp.x + cos(fp.y * 1.2)));
+          float c2 = abs(sin(fp.x * 0.5 + fp.y * 0.866 - sin(fp.x * 0.866 - fp.y * 0.5)));
+          half iceGrain = half(clamp(1.0 - min(c1, c2), 0.0, 1.0));
+          half fLvl = half(frost);
+          half3 rimIce = mix(half3(0.90, 0.96, 1.0), half3(0.72, 0.88, 1.0), darkH);
+          finalRgb = mix(finalRgb, rimIce, fLvl * (half(0.24) + iceGrain * half(0.34)));
+          finalRgb += half3(0.95, 0.99, 1.0) * (hairline * iceGrain * fLvl * half(0.42));
+          finalAlpha = clamp(finalAlpha + rimMaskH * iceGrain * fLvl * half(0.16), half(0.0), half(0.96));
+        }
 
         finalRgb = clamp(finalRgb, half3(0.0), half3(1.0));
         return half4(finalRgb * finalAlpha, finalAlpha);
