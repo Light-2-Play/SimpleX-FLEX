@@ -70,15 +70,19 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
       } else {
         sm.unregisterListener(this)
         sensorRegistered = false
-        if (!desiredEnabled) {
+       if (!desiredEnabled) {
           tiltX = 0f
           tiltY = 0f
+          LiquidCapsuleConfig.tiltX = 0f
+          LiquidCapsuleConfig.tiltY = 0f
         }
       }
     } catch (_: Throwable) {
       sensorRegistered = false
       tiltX = 0f
       tiltY = 0f
+      LiquidCapsuleConfig.tiltX = 0f
+      LiquidCapsuleConfig.tiltY = 0f
     }
   }
 
@@ -99,12 +103,14 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
     syncRegistration()
   }
 
-  override fun onSensorChanged(event: SensorEvent) {
+ override fun onSensorChanged(event: SensorEvent) {
     if (!sensorRegistered || event.values.size < 2) return
     val targetX = (event.values[0] / 5.4f).coerceIn(-1.25f, 1.25f)
     val targetY = ((event.values[1] - 4.8f) / 5.4f).coerceIn(-1.25f, 1.25f)
     tiltX += (targetX - tiltX) * 0.22f
     tiltY += (targetY - tiltY) * 0.22f
+    LiquidCapsuleConfig.tiltX = tiltX
+    LiquidCapsuleConfig.tiltY = tiltY
   }
 
   override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -994,9 +1000,9 @@ actual class WaterGlassShaderHolder {
       }
     """
 
-    // =====================================================================
+   // =====================================================================
     // LIQUID CAPSULE ULTRA — 100% GPU: 3-ОКТАВНАЯ ВЯЗКАЯ ЖИДКОСТЬ + СНЕЛЛИУС
-    //                        + 3D-ЛИНЗА + 7-ПОЛОСНАЯ ПРИЗМА + КАУСТИКИ + FROZEN + FP16
+    //                        + 3D-ЛИНЗА + 7-ПОЛОСНАЯ ПРИЗМА + FROZEN ULTRA (ПАРАЛЛАКС + TILT-BLOOM)
     // =====================================================================
     internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
@@ -1016,19 +1022,41 @@ actual class WaterGlassShaderHolder {
         return mix(dome, t * t * (3.0 - 2.0 * t), 0.14);
       }
 
-      float2 evalFrostPattern(float2 coord) {
-        float2 p = coord * 0.085;
-        float w1 = sin(p.x + cos(p.y * 1.15));
-        float w2 = sin(p.x * 0.5 + p.y * 0.866025 + cos(p.x * 0.866025 - p.y * 0.5));
-        float w3 = sin(-p.x * 0.5 + p.y * 0.866025 + sin(p.x * 0.866025 + p.y * 0.5));
-        float macro = (abs(w1) + abs(w2) + abs(w3)) * 0.3333;
+      // Высокодетализированный дендритный узор льда (гексагональная решётка + острые кристаллы + нормаль граней)
+      // Возвращает float4(плотность_узора, facetGradX, facetGradY, острый_гребень_кристалла)
+      float4 evalUltraFrost(float2 coord) {
+        float2 p = coord * 0.072;
+        float4 h = sin(float4(
+          p.x + cos(p.y * 1.18),
+          p.x * 0.5 + p.y * 0.866025 + cos(p.x * 0.866025 - p.y * 0.5),
+          -p.x * 0.5 + p.y * 0.866025 + sin(p.x * 0.866025 + p.y * 0.5),
+          (p.x - p.y) * 0.75 + sin((p.x + p.y) * 0.65)
+        ));
+        float macro = (abs(h.x) + abs(h.y) + abs(h.z)) * 0.3333;
 
-        float2 qf = coord * 0.24 + float2(w2, w3) * 1.35;
-        float f1 = abs(sin(qf.x * 1.1 + qf.y * 0.65));
-        float f2 = abs(cos(qf.x * 0.55 - qf.y * 1.25));
-        float f3 = abs(sin(qf.x * 0.85 - qf.y * 0.85 + w1));
-        float crystal = 1.0 - min(min(f1, f2), f3);
-        return float2(clamp(macro * 0.55 + crystal * 0.62, 0.0, 1.0), (f1 - f2) * 0.5);
+        // Вторая октава: ветвистые морозные «папоротники»
+        float2 qf = coord * 0.21 + float2(h.y - h.w * 0.5, h.z + h.x * 0.5) * 1.65;
+        float4 c = sin(float4(
+          qf.x * 1.12 + qf.y * 0.64,
+          qf.x * 0.56 - qf.y * 1.24 + 1.5707963,
+          qf.x * 0.88 - qf.y * 0.88 + h.x,
+          qf.x * 1.45 + qf.y * 1.32 - h.w
+        ));
+        float f1 = abs(c.x);
+        float f2 = abs(c.y);
+        float f3 = abs(c.z);
+        float dendrite = 1.0 - min(min(f1, f2), f3);
+
+        // Третья октава: тонкие ледяные иглы и микрограни для преломления и искр
+        float2 mf = coord * 0.54 + float2(c.z, c.w) * 0.95;
+        float m1 = abs(sin(mf.x * 1.15 - mf.y * 0.72));
+        float m2 = abs(cos(mf.x * 0.68 + mf.y * 1.28));
+        float microNeedle = 1.0 - min(m1, m2);
+
+        float ridge = clamp(dendrite * 0.68 + microNeedle * 0.44, 0.0, 1.0);
+        float density = clamp(macro * 0.40 + dendrite * 0.46 + microNeedle * 0.28, 0.0, 1.0);
+        float2 facetGrad = float2((f1 - f2) + (m1 - m2) * 0.55, (f3 - f1) + (m2 - c.w * 0.5) * 0.55);
+        return float4(density, facetGrad.x, facetGrad.y, ridge);
       }
 
       float evalUltra(
@@ -1047,7 +1075,6 @@ actual class WaterGlassShaderHolder {
         float w2x = w1x * 2.25 + pW2.x;
         float w2y = w1y * 2.25 + pW2.y;
 
-        // Векторный SIMD sin(float4): 1:1 с оригиналом (cos(x) == sin(x + pi/2))
         float4 waves = sin(float4(
           w1x * 1.38 + w1y * 0.82 + p34,
           w1x * 0.90 - w1y * 1.54 - p28 + 1.5707963,
@@ -1082,7 +1109,7 @@ actual class WaterGlassShaderHolder {
         float2 tilt = uTilt.xy;
         float frost = uTilt.z;
 
-        // Расчёт полувекторов света полностью на GPU (выносится драйвером в uniform-регистры)
+        // Расчёт полувекторов света полностью на GPU
         float3 l1 = normalize(float3(-0.36 + tilt.x * 0.85, -0.68 + inertia * 0.28 + tilt.y * 0.72, 0.78));
         float3 halfVec1 = normalize(l1 + float3(0.0, 0.0, 1.0));
         float3 l2 = normalize(float3(0.48 - tilt.x * 0.72, 0.70 - inertia * 0.24 - tilt.y * 0.62, 0.64));
@@ -1171,18 +1198,32 @@ actual class WaterGlassShaderHolder {
 
         float2 grad = float2(hR - hL, hD - hU) * (1.0 / 3.5);
 
+        // Двухслойный ледяной узор с параллаксом и преломлением граней кристаллов (Frozen Ultra)
         float frostMask = 0.0;
+        float frostDeepMask = 0.0;
         float frostVein = 0.0;
+        float2 frostFacetGrad = float2(0.0);
         if (frost > 0.001) {
           float2 qCorner = abs(p) - halfSize + r;
-          float frostReach = mix(20.0, 66.0, frost);
+          float frostReach = mix(24.0, 74.0, frost);
           float edgeProx = clamp(1.0 + d / frostReach, 0.0, 1.0);
-          float cornerBoost = (qCorner.x > 0.0 && qCorner.y > 0.0) ? 0.26 : 0.0;
-          float2 fp = evalFrostPattern(fragCoord + tilt * 6.0);
-          frostMask = smoothstep(0.60 - frost * 0.36, 0.93, edgeProx + fp.x * 0.46 + cornerBoost)
-                    * smoothstep(0.0, 0.12, edgeProx);
-          frostVein = smoothstep(0.56, 0.94, fp.x) * frostMask;
-          grad += float2(fp.y, fp.x - 0.5) * (0.032 * frostMask * (0.55 + 0.45 * frost));
+          float cornerBoost = (qCorner.x > 0.0 && qCorner.y > 0.0) ? 0.28 : 0.0;
+
+          // Слой 1: верхняя кристаллическая корка (слабый параллакс)
+          float4 fTop = evalUltraFrost(fragCoord + tilt * 3.5);
+          // Слой 2: глубокий подповерхностный лёд (сильный параллакс по гироскопу и углу взгляда)
+          float2 deepParallax = tilt * 17.5 + float2(normXC, normY3.x) * 10.5;
+          float4 fDeep = evalUltraFrost(fragCoord * 0.88 + deepParallax);
+
+          float thresh = 0.58 - frost * 0.36;
+          float edgeFade = smoothstep(0.0, 0.11, edgeProx);
+          frostMask = smoothstep(thresh, 0.92, edgeProx + fTop.x * 0.48 + cornerBoost) * edgeFade;
+          frostDeepMask = smoothstep(thresh + 0.06, 0.95, edgeProx + fDeep.x * 0.44 + cornerBoost * 0.85) * edgeFade;
+          frostVein = smoothstep(0.50, 0.92, fTop.w) * frostMask;
+
+          // Смешиваем градиенты верхнего и глубинного слоёв льда в нормаль — закон Снеллиуса преломляет фон через кристаллы
+          frostFacetGrad = fTop.yz * (0.72 * frostMask) + fDeep.yz * (0.34 * frostDeepMask);
+          grad += frostFacetGrad * (0.044 * (0.55 + 0.45 * frost));
         }
 
         float3 N = normalize(float3(-grad.x * 32.0 + inner3D.x, -grad.y * 32.0 + inner3D.y, 1.0));
@@ -1195,12 +1236,20 @@ actual class WaterGlassShaderHolder {
 
         float slabDepth = 34.0 + 28.0 * edgeRim + 8.0 * innerDomeZ + 16.0 * clamp(hC * 0.5, 0.0, 1.2) + energy * 24.0;
         float2 refractShift = (Txy / max(negTz, 0.24)) * slabDepth + tilt * (8.0 * edgeRim + 4.0 * innerDomeZ + 2.0);
+        if (frost > 0.001) {
+          // Дополнительное микропреломление фона сквозь грани ледяных жилок
+          refractShift += frostFacetGrad * (7.5 * (0.45 + 0.55 * frost));
+        }
 
         float slope = length(N.xy);
         float2 dispDir = N.xy / max(slope, 0.001);
         float clampedSlope = clamp(slope, 0.0, 1.0);
         float prismStrength = sqrt(clampedSlope * sqrt(max(clampedSlope, 0.0001)));
         float dispPx = prismStrength * (6.8 + energy * 6.2) * (0.42 + 1.38 * edgeRim);
+        if (frost > 0.001) {
+          // Усиленная призматическая дисперсия света в гранях льда
+          dispPx += (frostVein * 2.5 + frostDeepMask * 0.85) * (0.45 + 0.55 * frost);
+        }
 
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
         float2 baseCoord = fragCoord + refractShift;
@@ -1262,7 +1311,7 @@ actual class WaterGlassShaderHolder {
         half bloomLuma = dot(bloomAvg, half3(0.299, 0.587, 0.114));
         half bloomMask = smoothstep(half(0.54), half(0.95), bloomLuma);
 
-        // Освещение, Френель, блики и каустики в FP16 без единого вызова pow()
+        // Освещение, Френель, блики и каустики в FP16 без pow()
         float Ry = 2.0 * N.z * N.y;
         float ndotv = clamp(N.z, 0.0, 1.0);
         float omvF = max(1.0 - ndotv, 0.0001);
@@ -1314,16 +1363,52 @@ actual class WaterGlassShaderHolder {
         color += half3(0.76, 0.92, 1.0) * (specBack * specScale * half(0.62) + caustic * causticScale);
         color += mix(half3(1.0), irid, half(0.21)) * (outerSpecularEdge * mix(half(0.356), half(0.270), darkH));
 
+        // Frozen Holiday Ultra: 2-слойный параллакс-лёд + кристаллическое преломление + tilt-reactive bloom
         if (frost > 0.001) {
           half fm = half(frostMask);
+          half fdm = half(frostDeepMask);
           half fv = half(frostVein);
           half fLvl = half(frost);
-          half3 iceCol = mix(half3(0.87, 0.95, 1.0), half3(0.64, 0.84, 1.0), darkH);
-          half3 crystalCol = mix(half3(0.98, 0.995, 1.0), half3(0.88, 0.96, 1.0), darkH);
-          half globalChill = fLvl * mix(half(0.07), half(0.10), darkH);
-          color = mix(color, iceCol, globalChill + fm * mix(half(0.46), half(0.40), darkH));
-          color += crystalCol * (fv * (half(0.32) + specPinpoint * half(0.55) + specMid * half(0.22)));
-          color += irid * (fv * half(0.14));
+
+          // Нормаль граней льда для острых искр и мягкого bloom при наклоне
+          float3 iceN = normalize(float3(
+            N.x + frostFacetGrad.x * 1.45,
+            N.y + frostFacetGrad.y * 1.45,
+            max(N.z, 0.22)
+          ));
+          half ih1 = half(max(0.0, dot(iceN, halfVec1)));
+          half ih2 = ih1 * ih1;
+          half ih4 = ih2 * ih2;
+          half ih8 = ih4 * ih4;
+          half ih16 = ih8 * ih8;
+
+          half ib1 = half(max(0.0, dot(iceN, halfVec2)));
+          half ib2 = ib1 * ib1;
+          half ib4 = ib2 * ib2;
+          half ib8 = ib4 * ib4;
+
+          float tiltMag = clamp(length(tilt), 0.0, 1.35);
+          float sweepCoord = normXC * tilt.x + normY3.x * tilt.y;
+          half tiltSweep = half(exp2(-abs(sweepCoord - 0.14) * 3.8) * clamp(tiltMag * 1.25, 0.0, 1.0));
+          half tiltBoost = half(0.55) + half(tiltMag) * half(0.75);
+
+          half3 deepIceCol = mix(half3(0.76, 0.90, 0.99), half3(0.44, 0.68, 0.92), darkH);
+          half3 topIceCol = mix(half3(0.90, 0.96, 1.0), half3(0.68, 0.87, 1.0), darkH);
+          half3 crystalCol = mix(half3(0.98, 0.995, 1.0), half3(0.90, 0.97, 1.0), darkH);
+          half3 bloomCol = mix(half3(0.84, 0.95, 1.0), half3(0.78, 0.93, 1.0), darkH);
+
+          // Подповерхностный параллакс-слой -> верхняя корка -> острые жилки
+          half globalChill = fLvl * mix(half(0.06), half(0.09), darkH);
+          color = mix(color, deepIceCol, globalChill + fdm * mix(half(0.26), half(0.24), darkH));
+          color = mix(color, topIceCol, fm * mix(half(0.36), half(0.32), darkH));
+
+          // Острые преломляющие искры на кристаллах + широкое bloom-свечение от наклона телефона
+          half crystalGlint = (ih16 * half(0.95) + ib8 * half(0.48)) * tiltBoost;
+          half tiltBloom = (ih4 * half(0.26) + tiltSweep * half(0.58) + bloomMask * half(0.24)) * (fv + fdm * half(0.45));
+
+          color += crystalCol * (fv * (half(0.28) + specPinpoint * half(0.45) + crystalGlint * half(0.85)));
+          color += (bloomCol + bloomAvg * half(0.35)) * (tiltBloom * mix(half(0.48), half(0.42), darkH));
+          color += irid * ((fv * half(0.18) + tiltSweep * fm * half(0.16)) * tiltBoost);
         }
 
         return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
@@ -1814,16 +1899,31 @@ actual class SettingsRimShaderHolder {
           half(0.96)
         );
 
-        if (frost > 0.001) {
-          float2 fp = fragCoord * 0.14;
-          float c1 = abs(sin(fp.x + cos(fp.y * 1.2)));
-          float c2 = abs(sin(fp.x * 0.5 + fp.y * 0.866 - sin(fp.x * 0.866 - fp.y * 0.5)));
-          half iceGrain = half(clamp(1.0 - min(c1, c2), 0.0, 1.0));
+       if (frost > 0.001) {
+          // Слой 1: поверхностный кристаллический узор фаски
+          float2 fpTop = fragCoord * 0.145 + tilt * 2.2;
+          float c1 = abs(sin(fpTop.x + cos(fpTop.y * 1.2)));
+          float c2 = abs(sin(fpTop.x * 0.5 + fpTop.y * 0.866 - sin(fpTop.x * 0.866 - fpTop.y * 0.5)));
+          half iceTop = half(clamp(1.0 - min(c1, c2), 0.0, 1.0));
+
+          // Слой 2: глубокий параллакс-слой льда внутри фаски
+          float2 fpDeep = (fragCoord + tilt * 14.0 + edgeN * 6.0) * 0.11;
+          float d1 = abs(cos(fpDeep.x * 1.1 - fpDeep.y * 0.85));
+          float d2 = abs(sin(fpDeep.x * 0.72 + fpDeep.y * 1.15));
+          half iceDeep = half(clamp(1.0 - min(d1, d2), 0.0, 1.0));
+
           half fLvl = half(frost);
-          half3 rimIce = mix(half3(0.90, 0.96, 1.0), half3(0.72, 0.88, 1.0), darkH);
-          finalRgb = mix(finalRgb, rimIce, fLvl * (half(0.24) + iceGrain * half(0.34)));
-          finalRgb += half3(0.95, 0.99, 1.0) * (hairline * iceGrain * fLvl * half(0.42));
-          finalAlpha = clamp(finalAlpha + rimMaskH * iceGrain * fLvl * half(0.16), half(0.0), half(0.96));
+          half tiltMagH = half(clamp(length(tilt), 0.0, 1.35));
+          half rimTiltBloom = (specSharp * half(0.55) + specBroad * half(0.42) + hairline * half(0.48))
+            * (half(0.45) + tiltMagH * half(0.85));
+
+          half3 rimIceDeep = mix(half3(0.76, 0.90, 0.99), half3(0.48, 0.72, 0.95), darkH);
+          half3 rimIceTop = mix(half3(0.92, 0.97, 1.0), half3(0.74, 0.90, 1.0), darkH);
+
+          finalRgb = mix(finalRgb, rimIceDeep, fLvl * iceDeep * half(0.28));
+          finalRgb = mix(finalRgb, rimIceTop, fLvl * (half(0.18) + iceTop * half(0.32)));
+          finalRgb += mix(half3(0.94, 0.99, 1.0), rimIrid, half(0.24)) * (rimTiltBloom * (iceTop + iceDeep * half(0.35)) * fLvl);
+          finalAlpha = clamp(finalAlpha + rimMaskH * (iceTop * half(0.16) + rimTiltBloom * half(0.10)) * fLvl, half(0.0), half(0.98));
         }
 
         finalRgb = clamp(finalRgb, half3(0.0), half3(1.0));
