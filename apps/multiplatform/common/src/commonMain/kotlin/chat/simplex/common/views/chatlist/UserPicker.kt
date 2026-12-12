@@ -40,6 +40,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
 private val USER_PICKER_SECTION_SPACING = 20.dp
+private val USER_PICKER_SHEET_SHAPE = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
 
 // Spec: spec/client/chat-list.md#UserPicker
 @Composable
@@ -49,6 +50,7 @@ fun UserPicker(
   setPerformLA: (Boolean) -> Unit,
 ) {
   var newChat by remember { mutableStateOf(userPickerState.value) }
+  val isSheetActive = newChat != AnimatedViewState.GONE
   if (newChat.isVisible()) {
     BackHandler {
       userPickerState.value = AnimatedViewState.HIDING
@@ -141,39 +143,46 @@ fun UserPicker(
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val iconColor = MaterialTheme.colors.secondaryVariant
   val isLight = MaterialTheme.colors.isLight
-  val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
-  val sheetLiquidTint = if (isLight) {
-    androidx.compose.ui.graphics.lerp(Color(0xFFF3FAFF), MaterialTheme.colors.primary, 0.10f).copy(alpha = 0.24f)
-  } else {
-    androidx.compose.ui.graphics.lerp(Color(0xFF0A141C), MaterialTheme.colors.primary, 0.14f).copy(alpha = 0.30f)
+  val primary = MaterialTheme.colors.primary
+  val sheetLiquidTint = remember(isLight, primary) {
+    if (isLight) {
+      lerp(Color(0xFFF3FAFF), primary, 0.10f).copy(alpha = 0.24f)
+    } else {
+      lerp(Color(0xFF0A141C), primary, 0.14f).copy(alpha = 0.30f)
+    }
   }
-  
+
+  // Убран лишний .height(IntrinsicSize.Min) на всей шторке — он вызывал двойной проход
+  // измерения всех элементов в портрете; перенесён строго на альбомный Row с VerticalDivider.
   PlatformUserPicker(
     modifier = Modifier
-      .height(IntrinsicSize.Min)
       .fillMaxWidth()
-      .then(if (newChat.isVisible()) Modifier.shadow(14.dp, shape = sheetShape, clip = false) else Modifier),
+      .then(if (newChat.isVisible()) Modifier.shadow(14.dp, shape = USER_PICKER_SHEET_SHAPE, clip = false) else Modifier),
     pickerState = userPickerState
   ) {
-    val showCustomModal: (@Composable() (ModalData.(ChatModel, () -> Unit) -> Unit)) -> () -> Unit = { modalView ->
-      {
-        ModalManager.start.showCustomModal { close -> modalView(chatModel, close) }
+    val showCustomModal: (@Composable (ModalData.(ChatModel, () -> Unit) -> Unit)) -> () -> Unit = remember(chatModel) {
+      { modalView ->
+        {
+          ModalManager.start.showCustomModal { close -> modalView(chatModel, close) }
+        }
       }
     }
     val stopped = remember { chatModel.chatRunning }.value == false
-    val onUserClicked: (user: User) -> Unit = { user ->
-      if (!user.activeUser) {
-        userPickerState.value = AnimatedViewState.HIDING
-        withBGApi {
-          controller.showProgressIfNeeded {
-            ModalManager.closeAllModalsEverywhere()
-            chatModel.controller.changeActiveUser(user.remoteHostId, user.userId, null)
+    val onUserClicked: (user: User) -> Unit = remember(chatModel, userPickerState, showCustomModal) {
+      { user ->
+        if (!user.activeUser) {
+          userPickerState.value = AnimatedViewState.HIDING
+          withBGApi {
+            controller.showProgressIfNeeded {
+              ModalManager.closeAllModalsEverywhere()
+              chatModel.controller.changeActiveUser(user.remoteHostId, user.userId, null)
+            }
           }
-        }
-      } else {
-        showCustomModal { chatModel, close -> UserProfileView(chatModel, close) }()
-        withBGApi {
-          closePicker(userPickerState)
+        } else {
+          showCustomModal { chatModel, close -> UserProfileView(chatModel, close) }()
+          withBGApi {
+            closePicker(userPickerState)
+          }
         }
       }
     }
@@ -190,7 +199,7 @@ fun UserPicker(
           Box(
             modifier = Modifier
               .size(width = 36.dp, height = 4.dp)
-              .clip(RoundedCornerShape(percent = 50))
+              .clip(CircleShape)
               .background(MaterialTheme.colors.onSurface.copy(alpha = 0.2f))
           )
         }
@@ -274,7 +283,7 @@ fun UserPicker(
       if (appPlatform.isDesktop) {
         if (!chatModel.desktopNoUserNoRemote) Divider(Modifier.padding(DEFAULT_PADDING))
 
-        val inactiveUsers = users.filter { !it.user.activeUser }
+        val inactiveUsers = remember(users) { users.filter { !it.user.activeUser } }
 
         if (inactiveUsers.isNotEmpty()) {
           Column(modifier = Modifier.padding(vertical = DEFAULT_MIN_SECTION_ITEM_PADDING_VERTICAL)) {
@@ -345,13 +354,13 @@ fun UserPicker(
       }
     }
 
-   LiquidGlassSurface(
+    LiquidGlassSurface(
       modifier = Modifier.fillMaxWidth(),
-      shape = sheetShape,
+      shape = USER_PICKER_SHEET_SHAPE,
       cornerRadius = 32.dp,
       blurRadius = 11.dp,
       tintColor = sheetLiquidTint,
-      useBackdrop = true
+      useBackdrop = isSheetActive
     ) {
       val contentModifier = Modifier
         .fillMaxWidth()
@@ -371,7 +380,7 @@ fun UserPicker(
       } else {
         Column(modifier = contentModifier) {
           FirstSection()
-          Row {
+          Row(Modifier.height(IntrinsicSize.Min)) {
             Box(Modifier.weight(1f)) {
               Column {
                 SecondSection()
@@ -408,12 +417,6 @@ private fun GlobalSettingsSection(
   setPerformLA: (Boolean) -> Unit,
 ) {
   val stopped = remember { chatModel.chatRunning }.value == false
-  val isLight = MaterialTheme.colors.isLight
-  val cardColor = androidx.compose.ui.graphics.lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.06f else 0.09f
-  )
 
   if (appPlatform.isAndroid) {
     val text = generalGetString(MR.strings.settings_section_title_use_from_desktop).lowercase().capitalize(Locale.current)
@@ -485,7 +488,7 @@ fun UserProfilePickerItem(
   openSettings: () -> Unit = {},
   onClick: () -> Unit
 ) {
- UserPickerLiquidPill(
+  UserPickerLiquidPill(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = 10.dp, vertical = 3.dp),
@@ -608,25 +611,28 @@ private fun UserPickerLiquidPill(
 ) {
   val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
+  val surface = MaterialTheme.colors.surface
   val inLiquidBackdrop = LocalChatBackdrop.current != null
-  val shape = RoundedCornerShape(cornerRadius)
+  val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
 
-  val fillColor = when {
-    highlighted -> androidx.compose.ui.graphics.lerp(
-      MaterialTheme.colors.surface,
-      primary,
-      if (isLight) 0.16f else 0.24f
-    ).copy(alpha = if (inLiquidBackdrop) 0.56f else 0.94f)
-    isLight -> androidx.compose.ui.graphics.lerp(
-      Color.White,
-      primary,
-      0.07f
-    ).copy(alpha = if (inLiquidBackdrop) 0.44f else 0.92f)
-    else -> androidx.compose.ui.graphics.lerp(
-      MaterialTheme.colors.surface,
-      primary,
-      0.12f
-    ).copy(alpha = if (inLiquidBackdrop) 0.40f else 0.92f)
+  val fillColor = remember(isLight, primary, surface, inLiquidBackdrop, highlighted) {
+    when {
+      highlighted -> lerp(
+        surface,
+        primary,
+        if (isLight) 0.16f else 0.24f
+      ).copy(alpha = if (inLiquidBackdrop) 0.56f else 0.94f)
+      isLight -> lerp(
+        Color.White,
+        primary,
+        0.07f
+      ).copy(alpha = if (inLiquidBackdrop) 0.44f else 0.92f)
+      else -> lerp(
+        surface,
+        primary,
+        0.12f
+      ).copy(alpha = if (inLiquidBackdrop) 0.40f else 0.92f)
+    }
   }
 
   val sheenBrush = remember(isLight, primary) {
@@ -665,11 +671,14 @@ private fun UserPickerLiquidPill(
     )
   }
 
+  // Один drawBehind вместо двух .background() узлов на каждую капсулу
   Box(
     modifier = modifier
       .clip(shape)
-      .background(fillColor)
-      .background(sheenBrush)
+      .drawBehind {
+        drawRect(fillColor)
+        drawRect(sheenBrush)
+      }
       .border(width = 0.75.dp, brush = rimBrush, shape = shape),
     content = content
   )
@@ -759,7 +768,7 @@ fun DevicePill(
 ) {
   val isLight = MaterialTheme.colors.isLight
   val pillBg = if (active) {
-    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.16f else 0.22f)
+    lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.16f else 0.22f)
   } else {
     Color.Transparent
   }
@@ -767,10 +776,10 @@ fun DevicePill(
 
   Row(
     Modifier
-      .clip(RoundedCornerShape(percent = 50))
+      .clip(CircleShape)
       .border(
         BorderStroke(1.dp, borderColor),
-        shape = RoundedCornerShape(percent = 50)
+        shape = CircleShape
       )
       .background(pillBg)
       .clickable(
