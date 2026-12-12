@@ -42,6 +42,7 @@ import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import androidx.compose.ui.zIndex
 
 // Spec: spec/client/navigation.md#AppScreen
 @Composable
@@ -49,8 +50,6 @@ fun AppScreen() {
   AppBarHandler.appBarMaxHeightPx = with(LocalDensity.current) { AppBarHeight.roundToPx() }
   SimpleXTheme {
     Surface(color = MaterialTheme.colors.background, contentColor = LocalContentColor.current) {
-      // This padding applies to landscape view only taking care of navigation bar and holes in screen in status bar area
-      // (because nav bar and holes located on vertical sides of screen in landscape view)
       val direction = LocalLayoutDirection.current
       val safePadding = WindowInsets.safeDrawing.asPaddingValues()
       val cutout = WindowInsets.displayCutout.asPaddingValues()
@@ -61,19 +60,25 @@ fun AppScreen() {
       val paddingStart = paddingStartUntouched - cutoutStart
       val paddingEndUntouched = safePadding.calculateEndPadding(direction)
       val paddingEnd = paddingEndUntouched - cutoutEnd
-      // Such a strange layout is needed because the main content should be covered by solid color in order to hide overflow
-      // of some elements that may have negative offset (so, can't use Row {}).
-      // To check: go to developer settings of Android, choose Display cutout -> Punch hole, and rotate the phone to landscape, open any chat
-      Box {
+
+      Box(Modifier.fillMaxSize()) {
         val fullscreenGallery = remember { chatModel.fullscreenGalleryVisible }
         Box(Modifier.padding(start = paddingStart + cutoutMax, end = paddingEnd + cutoutMax).consumeWindowInsets(PaddingValues(start = paddingStartUntouched, end = paddingEndUntouched))) {
           Box(Modifier.drawBehind {
             if (fullscreenGallery.value) {
-              drawRect(Color.Black,  topLeft = Offset(-(paddingStart + cutoutMax).toPx(), 0f), Size(size.width + (paddingStart + cutoutMax).toPx() + (paddingEnd + cutoutMax).toPx(), size.height))
+              drawRect(Color.Black, topLeft = Offset(-(paddingStart + cutoutMax).toPx(), 0f), Size(size.width + (paddingStart + cutoutMax).toPx() + (paddingEnd + cutoutMax).toPx(), size.height))
             }
           }) {
             MainScreen()
           }
+        }
+
+        if (!fullscreenGallery.value) {
+          FrozenSnowfallOverlay(
+            modifier = Modifier
+              .fillMaxSize()
+              .zIndex(99f)
+          )
         }
       }
     }
