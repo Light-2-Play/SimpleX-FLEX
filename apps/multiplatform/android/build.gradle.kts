@@ -29,7 +29,7 @@ android {
         // !!!
         // skip version code after release to F-Droid, as it uses two version codes
         versionCode = (extra["android.version_code"] as String).toInt()
-        versionName = "7.1.4 Caramel Donut"
+        versionName = "7.1.4 Ice Soda"
 
         testInstrumentationRunner = "android.support.test.runner.AndroidJUnitRunner"
         vectorDrawables {
