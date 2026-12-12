@@ -36,6 +36,36 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
 
+/**
+ * Реестр сезонных тем приложения.
+ * Чтобы добавить новую сезонную тему в будущем — достаточно добавить элемент в этот enum
+ * со своим окном дат в isActiveOnDate().
+ */
+enum class SeasonalTheme(
+  val id: String,
+  val displayName: String,
+  val dateRangeLabel: String
+) {
+  FROZEN_HOLIDAY(
+    id = "frozen_holiday",
+    displayName = "Frozen Holiday",
+    dateRangeLabel = "25 дек – 25 янв"
+  );
+
+  fun isActiveOnDate(month: Int, day: Int): Boolean = when (this) {
+    FROZEN_HOLIDAY -> (month == Calendar.DECEMBER && day >= 25) || (month == Calendar.JANUARY && day <= 25)
+  }
+
+  companion object {
+    fun resolveForToday(): SeasonalTheme? {
+      val cal = Calendar.getInstance()
+      val month = cal.get(Calendar.MONTH)
+      val day = cal.get(Calendar.DAY_OF_MONTH)
+      return entries.firstOrNull { it.isActiveOnDate(month, day) }
+    }
+  }
+}
+
 enum class FrozenWeatherType(
   val id: String,
   val displayName: String,
@@ -95,46 +125,36 @@ enum class FrozenWeatherType(
   }
 }
 
-object FrozenHolidayConfig {
+/**
+ * Общий конфиг раздела "Themes" (включён по умолчанию).
+ */
+object SeasonalThemesConfig {
   private fun getDir(): File {
     val dir = File(getAppFilePath("flex_settings_dir"))
     if (!dir.exists()) dir.mkdirs()
     return dir
   }
 
-  private fun readText(name: String, default: String): String = try {
+  internal fun readText(name: String, default: String): String = try {
     File(getDir(), name).readText().trim().ifEmpty { default }
   } catch (_: Throwable) {
     default
   }
 
-  private fun writeText(name: String, value: String) {
+  internal fun writeText(name: String, value: String) {
     try {
       File(getDir(), name).writeText(value)
     } catch (_: Throwable) {
     }
   }
 
-  /**
-   * Праздничное окно: строго с 25 декабря по 25 января включительно.
-   */
-  fun computeIsHolidayDateWindow(): Boolean {
-    val cal = Calendar.getInstance()
-    val month = cal.get(Calendar.MONTH)
-    val day = cal.get(Calendar.DAY_OF_MONTH)
-    return (month == Calendar.DECEMBER && day >= 25) || (month == Calendar.JANUARY && day <= 25)
-  }
-
-  val inHolidayWindowState: MutableState<Boolean> by lazy {
-    mutableStateOf(computeIsHolidayDateWindow())
-  }
-
+  // По умолчанию сезонные темы (Themes) включены
   val enabledState: MutableState<Boolean> by lazy {
-    mutableStateOf(readText("frozen_holiday_enabled.txt", "true") == "true")
+    mutableStateOf(readText("seasonal_themes_enabled.txt", "true") != "false")
   }
 
-  val weatherState: MutableState<FrozenWeatherType> by lazy {
-    mutableStateOf(FrozenWeatherType.fromId(readText("frozen_holiday_weather.txt", FrozenWeatherType.REGULAR_SNOW.id)))
+  val scheduledThemeState: MutableState<SeasonalTheme?> by lazy {
+    mutableStateOf(SeasonalTheme.resolveForToday())
   }
 
   val forcePreviewState: MutableState<Boolean> by lazy {
@@ -142,9 +162,9 @@ object FrozenHolidayConfig {
   }
 
   fun refreshDateWindow() {
-    val current = computeIsHolidayDateWindow()
-    if (inHolidayWindowState.value != current) {
-      inHolidayWindowState.value = current
+    val current = SeasonalTheme.resolveForToday()
+    if (scheduledThemeState.value != current) {
+      scheduledThemeState.value = current
     }
   }
 
@@ -152,14 +172,7 @@ object FrozenHolidayConfig {
     get() = enabledState.value
     set(value) {
       if (enabledState.value != value) enabledState.value = value
-      writeText("frozen_holiday_enabled.txt", value.toString())
-    }
-
-  var weather: FrozenWeatherType
-    get() = weatherState.value
-    set(value) {
-      if (weatherState.value != value) weatherState.value = value
-      writeText("frozen_holiday_weather.txt", value.id)
+      writeText("seasonal_themes_enabled.txt", value.toString())
     }
 
   var forcePreview: Boolean
@@ -169,8 +182,59 @@ object FrozenHolidayConfig {
       writeText("frozen_holiday_preview.txt", value.toString())
     }
 
+  val activeTheme: SeasonalTheme?
+    get() {
+      if (!enabledState.value) return null
+      return scheduledThemeState.value ?: if (forcePreviewState.value) SeasonalTheme.FROZEN_HOLIDAY else null
+    }
+}
+
+object FrozenHolidayConfig {
+  val inHolidayWindowState: State<Boolean>
+    get() = derivedStateOf { SeasonalThemesConfig.scheduledThemeState.value == SeasonalTheme.FROZEN_HOLIDAY }
+
+  val enabledState: MutableState<Boolean>
+    get() = SeasonalThemesConfig.enabledState
+
+  val weatherState: MutableState<FrozenWeatherType> by lazy {
+    mutableStateOf(
+      FrozenWeatherType.fromId(
+        SeasonalThemesConfig.readText("frozen_holiday_weather.txt", FrozenWeatherType.REGULAR_SNOW.id)
+      )
+    )
+  }
+
+  val forcePreviewState: MutableState<Boolean>
+    get() = SeasonalThemesConfig.forcePreviewState
+
+  fun computeIsHolidayDateWindow(): Boolean =
+    SeasonalTheme.resolveForToday() == SeasonalTheme.FROZEN_HOLIDAY
+
+  fun refreshDateWindow() {
+    SeasonalThemesConfig.refreshDateWindow()
+  }
+
+  var enabled: Boolean
+    get() = SeasonalThemesConfig.enabled
+    set(value) {
+      SeasonalThemesConfig.enabled = value
+    }
+
+  var weather: FrozenWeatherType
+    get() = weatherState.value
+    set(value) {
+      if (weatherState.value != value) weatherState.value = value
+      SeasonalThemesConfig.writeText("frozen_holiday_weather.txt", value.id)
+    }
+
+  var forcePreview: Boolean
+    get() = SeasonalThemesConfig.forcePreview
+    set(value) {
+      SeasonalThemesConfig.forcePreview = value
+    }
+
   val isFrozenThemeActive: Boolean
-    get() = enabledState.value && (inHolidayWindowState.value || forcePreviewState.value)
+    get() = SeasonalThemesConfig.activeTheme == SeasonalTheme.FROZEN_HOLIDAY
 
   val isFrozenUltraActive: Boolean
     get() = isFrozenThemeActive && LiquidCapsuleConfig.ultraModeState.value
@@ -208,7 +272,7 @@ fun FrozenSnowfallOverlay(
   modifier: Modifier = Modifier
 ) {
   LaunchedEffect(Unit) {
-    FrozenHolidayConfig.refreshDateWindow()
+    SeasonalThemesConfig.refreshDateWindow()
   }
 
   val weather = FrozenHolidayConfig.activeWeather ?: return
@@ -326,7 +390,6 @@ fun FrozenSnowfallOverlay(
 
     for (i in 0 until activeCount) {
       val p = particles[i]
-      // Параллакс-смещение слоёв снега при наклоне телефона (только Ultra)
       val pShiftX = if (isUltra) tx * p.depth * p.depth * 22f * dpPx else 0f
       val pShiftY = if (isUltra) ty * p.depth * p.depth * 14f * dpPx else 0f
 
@@ -335,7 +398,6 @@ fun FrozenSnowfallOverlay(
       val r = p.radiusDp * dpPx
       val alpha = p.alphaBase * (if (isLight) 0.90f else 0.86f)
 
-      // Расфокусированный ближний боке-снег (только Ultra)
       if (p.isBokeh) {
         if (!isUltra) continue
         val bokehAlpha = alpha * (if (isLight) 0.85f else 1.0f)
@@ -367,7 +429,6 @@ fun FrozenSnowfallOverlay(
         )
       }
 
-      // Мягкий ореол
       drawCircle(
         color = flakeHalo.copy(alpha = alpha * (if (isLight) 0.34f else 0.24f)),
         radius = r * (if (isUltra) 1.95f else 1.75f),
@@ -379,7 +440,6 @@ fun FrozenSnowfallOverlay(
         val stroke = (r * 0.30f).coerceAtLeast(1f)
         val col = flakeCore.copy(alpha = alpha)
 
-        // В Ultra — 3D-поворот кристалла (перспективное сжатие одной оси) + ветви + tilt-bloom вспышка
         val tumble = if (isUltra) 0.46f + 0.54f * abs(cos(windTime * p.tumbleSpeed + p.phase)) else 1f
         val spin = windTime * (if (isUltra) 0.55f else 0.45f) + p.phase
 
@@ -419,7 +479,6 @@ fun FrozenSnowfallOverlay(
           }
         }
 
-        // Bloom-искра на грани снежинки при наклоне телефона (только Ultra)
         if (isUltra) {
           val glintWave = sin(windTime * 2.2f + p.sparklePhase + tx * 4.2f + ty * 3.1f)
           if (glintWave > 0.72f) {
@@ -473,7 +532,6 @@ fun Modifier.frozenCapsuleOverlay(
     val snowCap = weather.snowCapIntensity
     val crPx = cornerRadius.toPx().coerceAtMost(minOf(w, h) * 0.5f)
 
-    // А. Морозные дендритные веточки в углах (в Ultra — 3 уровня детализации + ледяное сияние)
     val ultraReachBoost = if (isUltra) 1.24f else 1.0f
     val crystalBase = minOf(w, h) * 0.28f * weather.cornerCrystalReach * ultraReachBoost
     val crystalLen = crystalBase.coerceIn(10.dp.toPx(), if (isUltra) 44.dp.toPx() else 34.dp.toPx())
@@ -529,7 +587,6 @@ fun Modifier.frozenCapsuleOverlay(
       )
     }
 
-    // Б. Снежная шапка вдоль верхнего края (в Ultra — рельефный сугроб + морозный кант + искры)
     if (showSnowCap && w >= 42.dp.toPx()) {
       val maxDepth = (2.6.dp.toPx() + snowCap * (if (isUltra) 5.8.dp.toPx() else 5.2.dp.toPx()))
         .coerceAtMost(h * 0.23f)
@@ -562,7 +619,6 @@ fun Modifier.frozenCapsuleOverlay(
       }
       snowPath.close()
 
-      // Холодная ледяная тень под снегом для объёма
       shadowPath.reset()
       shadowPath.addPath(snowPath, Offset(0f, (if (isUltra) 1.6.dp.toPx() else 1.35.dp.toPx())))
       drawPath(
@@ -583,7 +639,6 @@ fun Modifier.frozenCapsuleOverlay(
       drawPath(path = snowPath, brush = snowBrush)
 
       if (isUltra) {
-        // Хрустальный блестящий край снежного наста + искорки на снегу
         drawPath(
           path = ridgePath,
           color = Color.White.copy(alpha = 0.38f + snowCap * 0.34f),
@@ -686,7 +741,6 @@ private fun DrawScope.drawFrostCornerCluster(
       drawLine(branchCol, Offset(bx, by), Offset(bx + lx, by + ly), subStroke, StrokeCap.Round)
       drawLine(branchCol, Offset(bx, by), Offset(bx + rx, by + ry), subStroke, StrokeCap.Round)
 
-      // Третичные кристаллические иголочки на ветвях (только Ultra)
       if (isUltra && b <= 2) {
         val subCol = color.copy(alpha = color.alpha * 0.62f)
         val tLen = twigLen * 0.42f
@@ -714,16 +768,16 @@ private fun DrawScope.drawFrostCornerCluster(
 }
 
 // =====================================================================
-// 3. КАРТОЧКА НАСТРОЕК FROZEN HOLIDAY (С АВТОМАТИЧЕСКИМ ИНДИКАТОРОМ ULTRA)
+// 3. КАРТОЧКА НАСТРОЕК "THEMES" (РАСШИРЯЕМЫЕ СЕЗОННЫЕ ТЕМЫ, ВКЛ. ПО УМОЛЧАНИЮ)
 // =====================================================================
 @Composable
-fun FrozenHolidaySettingsCard(
+fun ThemesSettingsCard(
   modifier: Modifier = Modifier
 ) {
-  val enabled = FrozenHolidayConfig.enabledState.value
+  val enabled = SeasonalThemesConfig.enabledState.value
+  val scheduledTheme = SeasonalThemesConfig.scheduledThemeState.value
+  val forcePreview = SeasonalThemesConfig.forcePreviewState.value
   val selectedWeather = FrozenHolidayConfig.weatherState.value
-  val inWindow = FrozenHolidayConfig.inHolidayWindowState.value
-  val forcePreview = FrozenHolidayConfig.forcePreviewState.value
   val isUltra = LiquidCapsuleConfig.ultraModeState.value
   val primary = MaterialTheme.colors.primary
   val onSurface = MaterialTheme.colors.onSurface
@@ -749,7 +803,7 @@ fun FrozenHolidaySettingsCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             Text(
-              text = if (isUltra) "Frozen Holiday Ultra" else "Frozen Holiday",
+              text = "Themes",
               fontSize = 15.5.sp,
               fontWeight = FontWeight.SemiBold,
               color = onSurface
@@ -773,10 +827,12 @@ fun FrozenHolidaySettingsCard(
           }
           Text(
             text = when {
-              inWindow && isUltra -> "Активна (25 дек – 25 янв) • Боке-снег, 3D-параллакс и tilt-bloom"
-              inWindow -> "Сезонная тема активна (25 дек – 25 янв)"
-              isUltra -> "25 дек – 25 янв • С Ultra: боке-снег, параллакс инея и bloom"
-              else -> "Автоматически с 25 декабря по 25 января"
+              !enabled -> "Сезонные темы отключены"
+              scheduledTheme != null && isUltra -> "Активна: ${scheduledTheme.displayName} Ultra (${scheduledTheme.dateRangeLabel})"
+              scheduledTheme != null -> "Активна: ${scheduledTheme.displayName} (${scheduledTheme.dateRangeLabel})"
+              forcePreview && isUltra -> "Предпросмотр: Frozen Holiday Ultra"
+              forcePreview -> "Предпросмотр: Frozen Holiday"
+              else -> "Сезонные темы по календарю (Frozen Holiday: 25 дек – 25 янв)"
             },
             fontSize = 12.5.sp,
             color = onSurface.copy(alpha = 0.66f)
@@ -784,13 +840,13 @@ fun FrozenHolidaySettingsCard(
         }
         LiquidSwitch(
           checked = enabled,
-          onCheckedChange = { FrozenHolidayConfig.enabled = it }
+          onCheckedChange = { SeasonalThemesConfig.enabled = it }
         )
       }
 
       if (enabled) {
         Text(
-          text = "Вид погоды",
+          text = "Frozen Holiday • Вид погоды",
           fontSize = 12.5.sp,
           fontWeight = FontWeight.Medium,
           color = onSurface.copy(alpha = 0.72f)
@@ -850,7 +906,7 @@ fun FrozenHolidaySettingsCard(
           }
         }
 
-        if (!inWindow) {
+        if (scheduledTheme != SeasonalTheme.FROZEN_HOLIDAY) {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -864,18 +920,25 @@ fun FrozenHolidaySettingsCard(
                 color = onSurface
               )
               Text(
-                text = "Показать снег и иней до 25 декабря",
+                text = "Показать Frozen Holiday до 25 декабря",
                 fontSize = 12.sp,
                 color = onSurface.copy(alpha = 0.62f)
               )
             }
             LiquidSwitch(
               checked = forcePreview,
-              onCheckedChange = { FrozenHolidayConfig.forcePreview = it }
+              onCheckedChange = { SeasonalThemesConfig.forcePreview = it }
             )
           }
         }
       }
     }
   }
+}
+
+@Composable
+fun FrozenHolidaySettingsCard(
+  modifier: Modifier = Modifier
+) {
+  ThemesSettingsCard(modifier = modifier)
 }
