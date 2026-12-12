@@ -897,13 +897,19 @@ actual class WaterGlassShaderHolder {
     val effectiveRadius = (if (ultraMode) blurRadiusPx * 0.63f else blurRadiusPx).coerceAtLeast(1.5f)
     val blurKey = LiquidShaderPool.blurKeyFor(effectiveRadius)
 
-    val phaseScale = if (ultraMode) 128f else 64f
+   val isLargeSurface = widthPx * heightPx > 350_000f
+    val phaseScale = when {
+      isLargeSurface && effEnergy < 0.01f -> 20f
+      ultraMode -> 128f
+      else -> 64f
+    }
+    val tiltScale = if (isLargeSurface && effEnergy < 0.01f) 48f else 128f
     val phaseQ = (effPhase * phaseScale).roundToInt()
     val inertiaQ = (effInertia * 128f).roundToInt()
     val velocityQ = (effVelocity * 128f).roundToInt()
     val energyQ = (effEnergy * 128f).roundToInt()
-    val tiltXQ = (tx * 128f).roundToInt()
-    val tiltYQ = (ty * 128f).roundToInt()
+    val tiltXQ = (tx * tiltScale).roundToInt()
+    val tiltYQ = (ty * tiltScale).roundToInt()
     val frostQ = (frost * 64f).roundToInt()
     val crackQ = (crack * 64f).roundToInt()
     val crackSeedQ = (crackSeed * 100f).roundToInt()
