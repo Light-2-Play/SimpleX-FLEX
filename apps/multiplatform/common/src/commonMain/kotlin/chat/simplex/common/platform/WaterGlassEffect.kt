@@ -165,6 +165,17 @@ class ChatBackdropState(val layer: GraphicsLayer) {
   // Пауза фоновой анимации (например, пока поверх открыта модальная шторка):
   // стекло остаётся полностью видимым, но не дёргает перерисовку 50 раз в секунду
   var paused by mutableStateOf(false)
+
+  internal var recordedWidthPx: Int = 0
+  internal var recordedHeightPx: Int = 0
+
+  // Заморозка записи фона под открытой статичной модалкой:
+  // после 1 свежего кадра переиспользует готовый GPU-слой без повторной перерисовки подложки
+  var freezeCapture by mutableStateOf(false)
+
+  fun invalidateFrozenCapture() {
+    hasRecordedFrame = false
+  }
   
   private var pendingScrollDeltaY: Float = 0f
 
@@ -367,16 +378,29 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         size.width > 0f &&
         size.height > 0f
       ) {
-        state.isRecording = true
-        try {
-          state.layer.record {
-            this@drawWithContent.drawContent()
+        val w = size.width.roundToInt()
+        val h = size.height.roundToInt()
+        val canReuseFrozen = state.freezeCapture &&
+          state.hasRecordedFrame &&
+          state.recordedWidthPx == w &&
+          state.recordedHeightPx == h &&
+          state.layer.size.width > 0 &&
+          state.layer.size.height > 0
+
+        if (!canReuseFrozen) {
+          state.isRecording = true
+          try {
+            state.layer.record {
+              this@drawWithContent.drawContent()
+            }
+          } finally {
+            state.isRecording = false
           }
-        } finally {
-          state.isRecording = false
-        }
-        if (!state.hasRecordedFrame) {
-          state.hasRecordedFrame = true
+          state.recordedWidthPx = w
+          state.recordedHeightPx = h
+          if (!state.hasRecordedFrame) {
+            state.hasRecordedFrame = true
+          }
         }
         drawLayer(state.layer)
       } else {
@@ -520,9 +544,9 @@ fun LiquidGlassSurface(
   Box(
     modifier = modifier
       .clip(shape)
-      .onGloballyPositioned { coords ->
+     .onGloballyPositioned { coords ->
         val pos = coords.positionInWindow()
-        if (elementOffsetInWindow != pos) {
+        if (abs(elementOffsetInWindow.x - pos.x) >= 1f || abs(elementOffsetInWindow.y - pos.y) >= 1f) {
           elementOffsetInWindow = pos
         }
       },
