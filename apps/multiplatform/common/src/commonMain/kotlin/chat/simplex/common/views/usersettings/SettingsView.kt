@@ -701,7 +701,11 @@ fun FlexSettingsView() {
     val supportsLiquid = LiquidCapsuleConfig.isLiquidCapsuleSupported
     val ultraModeEnabled = LiquidCapsuleConfig.ultraModeState.value
     val backdropState = LocalChatBackdrop.current
-  val btMicEnabled = rememberSaveable { mutableStateOf(BluetoothMicRouter.isEnabled()) }
+    val btMicEnabled = rememberSaveable { mutableStateOf(BluetoothMicRouter.isEnabled()) }
+
+    LaunchedEffect(Unit) {
+        FrozenHolidayConfig.refreshDateWindow()
+    }
 
     fun toggleBluetoothMic(newVal: Boolean) {
         btMicEnabled.value = newVal
@@ -765,7 +769,7 @@ fun FlexSettingsView() {
                     )
                 }
 
-SettingsActionItemWithContent(
+                SettingsActionItemWithContent(
                     icon = painterResource(MR.images.ic_mic),
                     text = "Use Bluetooth Headphones Mic",
                     click = {
@@ -780,7 +784,7 @@ SettingsActionItemWithContent(
                         onCheckedChange = { newVal -> toggleBluetoothMic(newVal) }
                     )
                 }
-                
+
                 if (supportsLiquid) {
                     SettingsActionItemWithContent(
                         icon = painterResource(MR.images.ic_bolt),
@@ -805,6 +809,12 @@ SettingsActionItemWithContent(
                 } else {
                     "Material 3 Expressive design is active on this Android version. Liquid Capsule requires Android 13 or newer."
                 }
+            )
+
+            SectionDividerSpaced()
+
+            FrozenHolidaySettingsCard(
+                modifier = Modifier.padding(horizontal = DEFAULT_PADDING)
             )
 
             SectionBottomSpacer()
