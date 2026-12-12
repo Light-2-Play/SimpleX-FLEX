@@ -158,10 +158,14 @@ class ChatBackdropState(val layer: GraphicsLayer) {
   var hasRecordedFrame by mutableStateOf(false)
   internal var isRecording: Boolean = false
 
-  // Счётчик активных стеклянных поверхностей: при 0 отключаются запись GraphicsLayer и цикл физики
+ // Счётчик активных стеклянных поверхностей: при 0 отключаются запись GraphicsLayer и цикл физики
   var activeConsumers by mutableIntStateOf(0)
     private set
 
+  // Пауза фоновой анимации (например, пока поверх открыта модальная шторка):
+  // стекло остаётся полностью видимым, но не дёргает перерисовку 50 раз в секунду
+  var paused by mutableStateOf(false)
+  
   private var pendingScrollDeltaY: Float = 0f
 
   var sloshOffsetY by mutableFloatStateOf(0f)
@@ -278,14 +282,14 @@ fun rememberChatBackdropState(): ChatBackdropState {
       var currentPhase = state.flowPhase
       var currentEnergy = 0f
 
-      while (true) {
-        // Не крутим withFrameNanos, пока на экране нет ни одной активной стеклянной поверхности
-        snapshotFlow { state.activeConsumers > 0 }.first { it }
+     while (true) {
+        // Не крутим withFrameNanos, пока нет активных поверхностей или слой на паузе
+        snapshotFlow { state.activeConsumers > 0 && !state.paused }.first { it }
 
         var lastFrameNanos = 0L
         var lastCommitNanos = 0L
         var wasIdle = false
-        while (state.activeConsumers > 0) {
+        while (state.activeConsumers > 0 && !state.paused) {
           withFrameNanos { frameTimeNanos ->
             if (lastFrameNanos == 0L) {
               lastFrameNanos = frameTimeNanos
