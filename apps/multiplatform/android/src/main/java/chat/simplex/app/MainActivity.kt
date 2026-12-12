@@ -378,11 +378,12 @@ class MainActivity: FragmentActivity() {
     processExternalIntent(intent)
   }
 
- override fun onResume() {
+override fun onResume() {
     super.onResume()
     if (UsbPanicAndroidCore.enforceInActivity(this)) {
       return
     }
+    FrozenHolidayConfig.refreshDateWindow()
     AppLock.recheckAuthState()
     chat.simplex.common.views.chatlist.ByeDpiBridge.isRunning.value = SingBoxService.isRunning
   }
