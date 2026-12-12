@@ -340,6 +340,12 @@ val chatListBackdropState = rememberChatBackdropState()
   val userPickerBackdropState = rememberChatBackdropState()
   val liquidMenuHostState = rememberLiquidMenuHostState()
 
+  val userPickerStateValue by userPickerState.collectAsState()
+  val isUserPickerActive = userPickerStateValue != AnimatedViewState.GONE
+  LaunchedEffect(isUserPickerActive) {
+    chatListBackdropState.paused = isUserPickerActive
+  }
+
   CompositionLocalProvider(
     LocalChatBackdrop provides chatListBackdropState,
     LocalLiquidSettings provides chatListSettingsState,
@@ -348,7 +354,7 @@ val chatListBackdropState = rememberChatBackdropState()
     Box(
       Modifier
         .fillMaxSize()
-        .captureChatBackdrop(userPickerBackdropState)
+        .captureChatBackdrop(if (isUserPickerActive) userPickerBackdropState else null)
         .background(MaterialTheme.colors.background)
     ) {
       ChatListWithLoadingScreen(searchText, listState)
@@ -1265,8 +1271,6 @@ fun BoxScope.NavigationBarBackground(modifier: Modifier, color: Color = Material
 @Composable
 private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listState: LazyListState) {
   var scrollDirection by remember { mutableStateOf(ScrollDirection.Idle) }
-  var previousIndex by remember { mutableStateOf(0) }
-  var previousScrollOffset by remember { mutableStateOf(0) }
   val keyboardState by getKeyboardState()
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val oneHandUICardShown = remember { appPrefs.oneHandUICardShown.state }
@@ -1278,41 +1282,61 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
   val crowdfunding = crowdfundingAvailable()
   val activeFilter = remember { chatModel.activeChatTagFilter }
 
-  LaunchedEffect(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
-    val currentIndex = listState.firstVisibleItemIndex
-    val currentScrollOffset = listState.firstVisibleItemScrollOffset
-    val threshold = 25
-
-    scrollDirection = when {
-      currentIndex > previousIndex -> ScrollDirection.Down
-      currentIndex < previousIndex -> ScrollDirection.Up
-      currentScrollOffset > previousScrollOffset + threshold -> ScrollDirection.Down
-      currentScrollOffset < previousScrollOffset - threshold -> ScrollDirection.Up
-      currentScrollOffset == previousScrollOffset -> ScrollDirection.Idle
-      else -> scrollDirection
-    }
-
-    previousIndex = currentIndex
-    previousScrollOffset = currentScrollOffset
+  LaunchedEffect(listState) {
+    var previousIndex = listState.firstVisibleItemIndex
+    var previousScrollOffset = listState.firstVisibleItemScrollOffset
+    snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+      .collect { (currentIndex, currentScrollOffset) ->
+        val threshold = 25
+        scrollDirection = when {
+          currentIndex > previousIndex -> ScrollDirection.Down
+          currentIndex < previousIndex -> ScrollDirection.Up
+          currentScrollOffset > previousScrollOffset + threshold -> ScrollDirection.Down
+          currentScrollOffset < previousScrollOffset - threshold -> ScrollDirection.Up
+          currentScrollOffset == previousScrollOffset -> ScrollDirection.Idle
+          else -> scrollDirection
+        }
+        previousIndex = currentIndex
+        previousScrollOffset = currentScrollOffset
+      }
   }
 
   DisposableEffect(Unit) {
     onDispose { lazyListState = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
   }
-  val allChats = remember { chatModel.chats }
+ val allChats = remember { chatModel.chats }
   val searchShowingSimplexLink = remember { mutableStateOf(false) }
   val searchChatFilteredBySimplexLink = remember { mutableStateOf<Set<String>>(emptySet()) }
   val connectNameCandidate = remember { mutableStateOf<String?>(null) }
-  val chats = filteredChats(searchShowingSimplexLink, searchChatFilteredBySimplexLink, searchText.value.text, allChats.value.toList(), activeFilter.value)
+  val chats by remember(searchShowingSimplexLink, searchChatFilteredBySimplexLink, searchText, allChats, activeFilter) {
+    derivedStateOf {
+      filteredChats(
+        searchShowingSimplexLink,
+        searchChatFilteredBySimplexLink,
+        searchText.value.text,
+        allChats.value.toList(),
+        activeFilter.value
+      )
+    }
+  }
   val topPaddingToContent = topPaddingToContent(false)
   val blankSpaceSize = if (oneHandUI.value) WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + AppBarHeight * fontSizeSqrtMultiplier else topPaddingToContent
 
- val isLight = MaterialTheme.colors.isLight
-  val chatCardColor = lerp(
-    MaterialTheme.colors.surface,
-    MaterialTheme.colors.primary,
-    if (isLight) 0.06f else 0.09f
-  )
+  val isLight = MaterialTheme.colors.isLight
+  val baseColors = MaterialTheme.colors
+  val chatCardColor = remember(baseColors.surface, baseColors.primary, isLight) {
+    lerp(
+      baseColors.surface,
+      baseColors.primary,
+      if (isLight) 0.06f else 0.09f
+    )
+  }
+  val chatCardColors = remember(baseColors, chatCardColor) {
+    baseColors.copy(
+      background = chatCardColor,
+      surface = chatCardColor
+    )
+  }
   val backdropState = LocalChatBackdrop.current
   val settingsState = LocalLiquidSettings.current
   val density = LocalDensity.current
@@ -1415,12 +1439,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           rimWidth = 8.dp,
           backgroundColor = chatCardColor
         ) {
-          MaterialTheme(
-            colors = MaterialTheme.colors.copy(
-              background = chatCardColor,
-              surface = chatCardColor
-            )
-          ) {
+          MaterialTheme(colors = chatCardColors) {
             ChatListNavLinkView(chat, nextChatSelected)
           }
         }
