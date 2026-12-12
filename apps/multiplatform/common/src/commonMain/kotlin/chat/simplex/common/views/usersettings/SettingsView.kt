@@ -813,10 +813,10 @@ fun FlexSettingsView() {
 
             SectionDividerSpaced()
 
-            FrozenHolidaySettingsCard(
+           ThemesSettingsCard(
                 modifier = Modifier.padding(horizontal = DEFAULT_PADDING)
             )
-
+           
             SectionBottomSpacer()
         }
     }
