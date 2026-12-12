@@ -55,6 +55,9 @@ object LiquidCapsuleConfig {
   var onUltraModeChanged: ((Boolean) -> Unit)? = null
   @Volatile var tiltX: Float = 0f
   @Volatile var tiltY: Float = 0f
+  @Volatile var crackIntensity: Float = 0f
+  @Volatile var crackSeed: Float = 1.37f
+  var crackVersion by mutableIntStateOf(0)
 
   // Полный Liquid Capsule доступен на Android 13+ (API 33+, поддержка AGSL RuntimeShader).
   // На Android 12 и ниже используется Material 3 Expressive без захвата GraphicsLayer.
@@ -528,6 +531,8 @@ fun LiquidGlassSurface(
           .graphicsLayer {
             @Suppress("UNUSED_VARIABLE")
             val frostSync = FrozenHolidayConfig.effectiveFrostLevel
+            @Suppress("UNUSED_VARIABLE")
+            val crackSync = LiquidCapsuleConfig.crackVersion
             clip = true
             renderEffect = if (size.width > 1f && size.height > 1f) {
               shaderHolder.buildRenderEffect(
@@ -1104,8 +1109,9 @@ fun LiquidSettingsRimOverlay(
               val scrollSync = backdrop.scrollTick
               @Suppress("UNUSED_VARIABLE")
               val frostSync = FrozenHolidayConfig.effectiveFrostLevel
+              @Suppress("UNUSED_VARIABLE")
+              val crackSync = LiquidCapsuleConfig.crackVersion
               val flowPhase = backdrop.flowPhase
-
               val c = entry.coordinates
               val o = overlayCoords
               if (c == null || !c.isAttached || o == null || !o.isAttached) {
