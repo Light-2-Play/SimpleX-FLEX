@@ -340,10 +340,13 @@ val chatListBackdropState = rememberChatBackdropState()
   val userPickerBackdropState = rememberChatBackdropState()
   val liquidMenuHostState = rememberLiquidMenuHostState()
 
+ val isLightTheme = MaterialTheme.colors.isLight
   val userPickerStateValue by userPickerState.collectAsState()
   val isUserPickerActive = userPickerStateValue != AnimatedViewState.GONE
-  LaunchedEffect(isUserPickerActive) {
+  LaunchedEffect(isUserPickerActive, isLightTheme) {
     chatListBackdropState.paused = isUserPickerActive
+    userPickerBackdropState.freezeCapture = isUserPickerActive
+    userPickerBackdropState.invalidateFrozenCapture()
   }
 
   CompositionLocalProvider(
