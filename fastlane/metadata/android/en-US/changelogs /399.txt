@@ -1,0 +1,25 @@
+Design:
+
+Liquid Capsule, also has Ultra mode for powerful devices.
+Redesigned QR Codes.
+Also added Seasonal Theme.
+CameraX:
+
+Zoom Wheel slider in CameraX.
+Supported to use change lens from back to front with-in recording.
+Also support to lock recording if swipe up when holding at record button in CameraX.
+Temporary Content:
+
+Added send feature to Verified and Contacs, also added Private Share to send Temporary Content to selected contacts.
+Added sending SDR or HDR metadate in Video.
+Resolution Choice: HD (720p) / FHD (1080p) / QHD (1440p) for video.
+Additional Features:
+
+Message Portal for pin the messages in selected chat. (Opens when you hold down the "Paperclip" button inside a chat)
+Private Keyboard to ask keyboard for activate Incognito mode.
+Bluetooth Headphones as mic for record Voice Messages and Video in CameraX.
+Profile Picture supports to use GIF file.
+In-app Music player.
+On-device HTML Viewer for HTML Games / Mini-Games. (Supporting: WebGL and WebGPU)
+FIxes:
+Reworked Temporary Content Send function.
