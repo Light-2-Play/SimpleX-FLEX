@@ -1,1 +1,1 @@
-SimpleX Chat - e2e encrypted messenger without any user IDs - private by design!
+Feature-rich fork of SimpleX Chat with Liquid UI, voice transcription & proxy and "stories" - Temporary Content
