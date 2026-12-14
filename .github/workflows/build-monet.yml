@@ -1,13 +1,16 @@
-name: Build SimpleX Chat APK
+name: Build SimpleX FLEX APK
 
 on:
   push:
     branches: [ Flex ]
+    tags: [ 'v*' ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -22,28 +25,28 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | sdkmanager --licenses || true
 
-      # Скачиваем официальные APK и распаковываем Haskell core библиотеки
+      # Скачиваем официальный arm64 APK и распаковываем Haskell core библиотеки
       - name: Extract prebuilt Haskell core from official APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p /tmp/apk_extract
           cd /tmp/apk_extract
-          
-          gh release download --repo simplex-chat/simplex-chat --pattern "*.apk" --clobber
-          
+
+          gh release download --repo simplex-chat/simplex-chat --pattern "*arm64*.apk" --clobber
+
           for apk in *.apk; do
             echo "Распаковка библиотек из $apk..."
             unzip -qo "$apk" "lib/*"
           done
-          
-          mkdir -p $GITHUB_WORKSPACE/apps/multiplatform/android/src/main/jniLibs
-          cp -r lib/* $GITHUB_WORKSPACE/apps/multiplatform/android/src/main/jniLibs/
-          
-          find $GITHUB_WORKSPACE/apps/multiplatform/android/src/main/jniLibs -name "libapp-lib.so" -delete
-          
-          mkdir -p $GITHUB_WORKSPACE/apps/multiplatform/common/src/commonMain/cpp/android/libs
-          cp -r lib/* $GITHUB_WORKSPACE/apps/multiplatform/common/src/commonMain/cpp/android/libs/
+
+          mkdir -p "$GITHUB_WORKSPACE/apps/multiplatform/android/src/main/jniLibs"
+          cp -r lib/* "$GITHUB_WORKSPACE/apps/multiplatform/android/src/main/jniLibs/"
+
+          find "$GITHUB_WORKSPACE/apps/multiplatform/android/src/main/jniLibs" -name "libapp-lib.so" -delete
+
+          mkdir -p "$GITHUB_WORKSPACE/apps/multiplatform/common/src/commonMain/cpp/android/libs"
+          cp -r lib/* "$GITHUB_WORKSPACE/apps/multiplatform/common/src/commonMain/cpp/android/libs/"
 
       - name: Make gradlew executable
         run: chmod +x apps/multiplatform/gradlew
@@ -61,10 +64,10 @@ jobs:
           chmod +x "$TARGET_SO"
           ls -lh "$TARGET_SO"
 
-      - name: Build Debug APK
+      - name: Build Release APK
         run: |
           cd apps/multiplatform
-          ./gradlew assembleFossDebug --no-daemon
+          ./gradlew assembleFossRelease --no-daemon
 
       - name: Align and Sign Android APKs
         run: |
@@ -75,7 +78,7 @@ jobs:
 
           mkdir -p signed-apks
 
-          find apps/multiplatform/android/build/outputs/apk/foss/debug/ -name "*.apk" | while read -r apk; do
+          find apps/multiplatform/android/build/outputs/apk/foss/release/ -name "*arm64-v8a*.apk" | while read -r apk; do
             filename=$(basename "$apk")
             echo "Processing $filename..."
 
@@ -86,12 +89,19 @@ jobs:
               --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
               --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
               --key-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
-              --out "signed-apks/${filename%.apk}-signed.apk" \
+              --out "signed-apks/SimpleX-FLEX-${{ github.ref_name }}-arm64-v8a.apk" \
               "aligned-$filename"
           done
 
       - name: Upload Signed APKs
         uses: actions/upload-artifact@v4
         with:
-          name: simplex-chat-monet-signed
+          name: simplex-flex-signed
           path: signed-apks/*.apk
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: signed-apks/*.apk
+          generate_release_notes: true
