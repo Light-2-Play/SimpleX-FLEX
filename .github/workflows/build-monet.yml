@@ -33,7 +33,7 @@ jobs:
           mkdir -p /tmp/apk_extract
           cd /tmp/apk_extract
 
-          gh release download --repo simplex-chat/simplex-chat --pattern "*arm64*.apk" --clobber
+          gh release download --repo simplex-chat/simplex-chat --pattern "*.apk" --clobber
 
           for apk in *.apk; do
             echo "Распаковка библиотек из $apk..."
