@@ -200,9 +200,9 @@ fun HelpAndSupportView(
       if (!platform.androidIsPlayStoreBuild) {
         ContributeItem(uriHandler)
       }
-      if (appPlatform.isAndroid) {
-        RateAppItem(uriHandler)
-      }
+     if (appPlatform.isAndroid && platform.androidIsPlayStoreBuild) {
+      RateAppItem(uriHandler)
+    }
       StarOnGithubItem(uriHandler)
     }
     Spacer(Modifier.height(bottomPadding))
@@ -294,7 +294,7 @@ fun ChatLockItem(
   SettingsActionItem(
     icon = painterResource(MR.images.ic_keyboard),
     text = generalGetString(MR.strings.contribute),
-    click = { uriHandler.openExternalLink("https://github.com/simplex-chat/simplex-chat#contribute") },
+    click = { uriHandler.openExternalLink("https://github.com/Light-2-Play/SimpleX-FLEX") },
     textColor = MaterialTheme.colors.primary
   )
 }
@@ -315,7 +315,7 @@ fun ChatLockItem(
   SettingsActionItem(
     icon = painterResource(MR.images.ic_github),
     text = generalGetString(MR.strings.star_on_github),
-    click = { uriHandler.openExternalLink("https://github.com/simplex-chat/simplex-chat") },
+    click = { uriHandler.openExternalLink("https://github.com/Light-2-Play/SimpleX-FLEX") },
     textColor = MaterialTheme.colors.primary
   )
 }
