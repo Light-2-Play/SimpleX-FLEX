@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
-    package="chat.simplex.app">
+    xmlns:tools="http://schemas.android.com/tools">
 
   <uses-feature
       android:name="android.hardware.camera.any"
@@ -44,7 +43,7 @@
       android:allowBackup="false"
       android:fullBackupOnly="false"
       android:icon="@mipmap/icon"
-      android:label="SimpleX FLEX"
+      android:label="${app_name}"
       android:largeHeap="true"
       android:extractNativeLibs="true"
       android:supportsRtl="true"
@@ -59,7 +58,7 @@
         android:launchMode="singleTask"
         android:colorMode="wideColorGamut"
         android:exported="true"
-        android:label="SimpleX FLEX"
+        android:label="${app_name}"
         android:windowSoftInputMode="adjustResize"
         android:configChanges="uiMode"
         android:theme="@style/Theme.SimpleX">
@@ -80,7 +79,7 @@
         <data android:scheme="simplexchat" />
       </intent-filter>
 
-      <intent-filter android:autoVerify="true">
+      <intent-filter>
         <action android:name="android.intent.action.VIEW" />
         <category android:name="android.intent.category.DEFAULT" />
         <category android:name="android.intent.category.BROWSABLE" />
@@ -142,11 +141,11 @@
         android:exported="false"
         android:screenOrientation="portrait"
         android:theme="@style/Theme.SimpleX" />
-      
-      <activity
-            android:name="chat.simplex.app.QRCodeScannerActivity"
-            android:exported="false"
-            android:screenOrientation="portrait" />
+
+    <activity
+        android:name="chat.simplex.app.QRCodeScannerActivity"
+        android:exported="false"
+        android:screenOrientation="portrait" />
 
     <activity-alias
         android:name=".MainActivity_default"
