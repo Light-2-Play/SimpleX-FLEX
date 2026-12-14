@@ -257,19 +257,21 @@ class MainActivity: FragmentActivity() {
       )
     }
 
-   try {
-      android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-        try {
-          if (!isFinishing && !isDestroyed && !UsbPanicAndroidCore.shouldBlockStartup(this@MainActivity)) {
-            SingBoxService.start(this@MainActivity)
-          }
-        } catch (e: Throwable) {
-          android.util.Log.e("SimpleXMod", "SingBox Startup Error", e)
-        }
-      }, 1000)
+  try {
+  android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+    try {
+      val autoStart = getSharedPreferences("flex_proxy_prefs", MODE_PRIVATE)
+        .getBoolean("singbox_auto_start", false)
+      if (autoStart && !isFinishing && !isDestroyed && !UsbPanicAndroidCore.shouldBlockStartup(this@MainActivity)) {
+        SingBoxService.start(this@MainActivity)
+      }
     } catch (e: Throwable) {
-      android.util.Log.e("SimpleXMod", "Handler Call failure", e)
-   }
+      android.util.Log.e("SimpleXMod", "SingBox Startup Error", e)
+    }
+  }, 1000)
+} catch (e: Throwable) {
+  android.util.Log.e("SimpleXMod", "Handler Call failure", e)
+}
     enableEdgeToEdge()
 
     setContent {
@@ -820,6 +822,8 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                   onClick = {
                     RichHaptics.perform(HapticPattern.TOGGLE_OFF)
                     SingBoxService.stop()
+                    activity.getSharedPreferences("flex_proxy_prefs", android.content.Context.MODE_PRIVATE)
+  .edit().putBoolean("singbox_auto_start", false).apply()
                     showSingBoxDialogState.value = false
                   },
                   interactionSource = disableInteraction,
@@ -854,6 +858,8 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                       SingBoxService.setServerLimit(activity, limits[selectedIndex])
                       if (SingBoxService.isRunning) SingBoxService.restart(activity)
                       else SingBoxService.start(activity)
+                      activity.getSharedPreferences("flex_proxy_prefs", android.content.Context.MODE_PRIVATE)
+  .edit().putBoolean("singbox_auto_start", true).apply()
                       showSingBoxDialogState.value = false
                     }
                   },
@@ -1014,6 +1020,8 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                       SingBoxService.setCustomKey(activity, key)
                       if (SingBoxService.isRunning) SingBoxService.restart(activity)
                       else SingBoxService.start(activity)
+                      activity.getSharedPreferences("flex_proxy_prefs", android.content.Context.MODE_PRIVATE)
+  .edit().putBoolean("singbox_auto_start", true).apply()
                       showCustomInputDialog = false
                       showSingBoxDialogState.value = false
                     } else {
