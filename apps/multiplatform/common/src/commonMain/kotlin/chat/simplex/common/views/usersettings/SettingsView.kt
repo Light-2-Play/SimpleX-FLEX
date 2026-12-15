@@ -109,8 +109,13 @@ fun SettingsLayout(
     ColumnWithScrollBar {
       AppBarTitle(stringResource(MR.strings.your_settings))
 
-    // Вход в FLEX Settings через нативный модальный стек
+   // Вход в FLEX Settings через нативный модальный стек
     FlexSettingsEntryTile(onClick = showSettingsModal { FlexSettingsView() })
+
+    if (appPlatform == AppPlatform.ANDROID) {
+      CheckUpdatesSection()
+      SectionDividerSpaced()
+    }
 
     SectionView {
       SettingsActionItem(painterResource(MR.images.ic_light_mode), stringResource(MR.strings.appearance_settings), showSettingsModal { AppearanceView(it) })
@@ -829,6 +834,208 @@ private fun EnsureLiquidSettingsHost(content: @Composable () -> Unit) {
   } else {
     LiquidSettingsHost {
       content()
+    }
+  }
+}
+
+@Composable
+private fun CheckUpdatesSection() {
+  val updateState = AppUpdater.state.value
+
+  SectionView {
+    SettingsActionItemWithContent(
+      icon = painterResource(MR.images.ic_bigtop_updates),
+      text = "Check Updates",
+      click = {
+        when (updateState) {
+          is AppUpdateState.Downloading -> {}
+          is AppUpdateState.ReadyToInstall -> AppUpdater.installDownloaded()
+          else -> AppUpdater.checkForUpdates()
+        }
+      },
+      iconColor = when (updateState) {
+        is AppUpdateState.Available, is AppUpdateState.ReadyToInstall -> SimplexGreen
+        is AppUpdateState.Error -> MaterialTheme.colors.error
+        else -> MaterialTheme.colors.primary.copy(alpha = 0.85f)
+      }
+    ) {
+      when (updateState) {
+        is AppUpdateState.Idle -> {
+          Text(
+            "GitHub Releases",
+            color = MaterialTheme.colors.secondary,
+            fontSize = 13.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+        is AppUpdateState.Checking -> {
+          CircularProgressIndicator(
+            modifier = Modifier.size(18.dp),
+            strokeWidth = 2.dp,
+            color = MaterialTheme.colors.primary
+          )
+        }
+        is AppUpdateState.UpToDate -> {
+          Text(
+            "Up to date (${updateState.latestTag})",
+            color = MaterialTheme.colors.secondary,
+            fontSize = 13.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+        is AppUpdateState.Available -> {
+          Text(
+            "New: ${updateState.info.tagName}",
+            color = SimplexGreen,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+        is AppUpdateState.Downloading -> {
+          Text(
+            "${updateState.percent}%",
+            color = MaterialTheme.colors.primary,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold
+          )
+        }
+        is AppUpdateState.ReadyToInstall -> {
+          Text(
+            "Tap to install",
+            color = SimplexGreen,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold
+          )
+        }
+        is AppUpdateState.Error -> {
+          Text(
+            "Retry",
+            color = MaterialTheme.colors.error,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium
+          )
+        }
+      }
+    }
+
+    when (updateState) {
+      is AppUpdateState.Available -> {
+        val info = updateState.info
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = DEFAULT_PADDING, vertical = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Text(
+            text = buildString {
+              append(info.assetName)
+              if (info.sizeText.isNotEmpty()) append(" • ${info.sizeText}")
+            },
+            color = MaterialTheme.colors.secondary,
+            fontSize = 13.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+          )
+          if (info.releaseNotes.isNotEmpty()) {
+            Text(
+              text = info.releaseNotes,
+              color = MaterialTheme.colors.onSurface.copy(alpha = 0.85f),
+              fontSize = 13.5.sp,
+              maxLines = 6,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+          ) {
+            Button(
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                AppUpdater.downloadAndInstall(info)
+              },
+              shape = RoundedCornerShape(14.dp),
+              colors = ButtonDefaults.buttonColors(
+                backgroundColor = MaterialTheme.colors.primary,
+                contentColor = MaterialTheme.colors.onPrimary
+              )
+            ) {
+              Text("Download & Install")
+            }
+          }
+        }
+      }
+
+      is AppUpdateState.Downloading -> {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = DEFAULT_PADDING, vertical = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          LinearProgressIndicator(
+            progress = updateState.percent / 100f,
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+            color = MaterialTheme.colors.primary
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text(
+              text = "Downloading ${updateState.info.assetName}...",
+              color = MaterialTheme.colors.secondary,
+              fontSize = 12.5.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = { AppUpdater.cancelDownload() }) {
+              Text("Cancel", color = MaterialTheme.colors.error)
+            }
+          }
+        }
+      }
+
+      is AppUpdateState.ReadyToInstall -> {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = DEFAULT_PADDING, vertical = 8.dp),
+          horizontalArrangement = Arrangement.End
+        ) {
+          Button(
+            onClick = {
+              RichHaptics.perform(HapticPattern.CLICK)
+              AppUpdater.installDownloaded()
+            },
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+              backgroundColor = MaterialTheme.colors.primary,
+              contentColor = MaterialTheme.colors.onPrimary
+            )
+          ) {
+            Text("Install APK")
+          }
+        }
+      }
+
+      is AppUpdateState.Error -> {
+        Text(
+          text = updateState.message,
+          color = MaterialTheme.colors.error,
+          fontSize = 12.5.sp,
+          modifier = Modifier.padding(horizontal = DEFAULT_PADDING, vertical = 8.dp)
+        )
+      }
+
+      else -> {}
     }
   }
 }
