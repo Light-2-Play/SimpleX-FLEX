@@ -13,7 +13,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import chat.simplex.app.rememberDirectMonetColors
-import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun WhisperDownloadDialog(
@@ -22,17 +22,14 @@ fun WhisperDownloadDialog(
     onDismiss: () -> Unit,
     onModelReady: (WhisperModelType) -> Unit
 ) {
-    // Получаем системные цвета Monet напрямую из MainActivity
     val monet = rememberDirectMonetColors()
     val context = LocalContext.current
     val downloadState by downloader.downloadState.collectAsState()
     var selectedType by remember { mutableStateOf(initialModelType) }
-    val scope = rememberCoroutineScope()
+    var refreshTrigger by remember { mutableIntStateOf(0) }
 
     Dialog(
-        onDismissRequest = {
-            if (downloadState !is DownloadState.Progress) onDismiss()
-        },
+        onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
@@ -66,8 +63,12 @@ fun WhisperDownloadDialog(
 
                         Spacer(modifier = Modifier.height(18.dp))
 
-                        val tinyAvailable = remember(state) { WhisperModelType.TINY.isAvailable(context) }
-                        val baseAvailable = remember(state) { WhisperModelType.BASE.isAvailable(context) }
+                        val tinyAvailable = remember(state, refreshTrigger) {
+                            WhisperModelType.TINY.isAvailable(context)
+                        }
+                        val baseAvailable = remember(state, refreshTrigger) {
+                            WhisperModelType.BASE.isAvailable(context)
+                        }
 
                         // Модель Tiny
                         Row(
@@ -86,17 +87,30 @@ fun WhisperDownloadDialog(
                                 )
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Tiny (~135 MB)",
+                                    text = "Tiny (~105 MB)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = monet.onSurface
                                 )
                                 Text(
-                                    text = if (tinyAvailable) "Downloaded • Fast & lightweight" else "Not downloaded • ~135 MB",
+                                    text = if (tinyAvailable) "Downloaded • Fast & lightweight" else "Not downloaded • ~105 MB",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (tinyAvailable) monet.primary else monet.onSurfaceVariant
                                 )
+                            }
+                            if (tinyAvailable) {
+                                TextButton(
+                                    onClick = {
+                                        downloader.deleteModel(WhisperModelType.TINY)
+                                        refreshTrigger++
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.error
+                                    )
+                                ) {
+                                    Text("Delete")
+                                }
                             }
                         }
 
@@ -117,23 +131,37 @@ fun WhisperDownloadDialog(
                                 )
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Base (~230 MB)",
+                                    text = "Base (~205 MB)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = monet.onSurface
                                 )
                                 Text(
-                                    text = if (baseAvailable) "Downloaded • Higher accuracy" else "Not downloaded • ~230 MB",
+                                    text = if (baseAvailable) "Downloaded • Higher accuracy" else "Not downloaded • ~205 MB",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (baseAvailable) monet.primary else monet.onSurfaceVariant
                                 )
+                            }
+                            if (baseAvailable) {
+                                TextButton(
+                                    onClick = {
+                                        downloader.deleteModel(WhisperModelType.BASE)
+                                        refreshTrigger++
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.error
+                                    )
+                                ) {
+                                    Text("Delete")
+                                }
                             }
                         }
 
                         Spacer(modifier = Modifier.height(24.dp))
 
-                        val isSelectedModelAvailable = if (selectedType == WhisperModelType.TINY) tinyAvailable else baseAvailable
+                        val isSelectedModelAvailable =
+                            if (selectedType == WhisperModelType.TINY) tinyAvailable else baseAvailable
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -153,9 +181,7 @@ fun WhisperDownloadDialog(
                                         onModelReady(selectedType)
                                         onDismiss()
                                     } else {
-                                        scope.launch {
-                                            downloader.downloadModel(selectedType)
-                                        }
+                                        downloader.startDownload(selectedType)
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(
@@ -182,11 +208,37 @@ fun WhisperDownloadDialog(
                             trackColor = monet.outline.copy(alpha = 0.2f)
                         )
                         Spacer(modifier = Modifier.height(8.dp))
+                        val sizeText = if (state.totalMb > 0f) {
+                            String.format(Locale.US, "%d%% • %.1f / %.1f MB", state.percent, state.downloadedMb, state.totalMb)
+                        } else {
+                            String.format(Locale.US, "%d%% • %.1f MB", state.percent, state.downloadedMb)
+                        }
                         Text(
-                            text = "${state.percent}%",
+                            text = sizeText,
                             style = MaterialTheme.typography.labelLarge,
                             color = monet.primary
                         )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = { downloader.cancelDownload() },
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                )
+                            ) {
+                                Text("Cancel Download")
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            TextButton(
+                                onClick = onDismiss,
+                                colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
+                            ) {
+                                Text("Hide")
+                            }
+                        }
                     }
 
                     is DownloadState.Error -> {
@@ -196,16 +248,29 @@ fun WhisperDownloadDialog(
                             color = MaterialTheme.colorScheme.error
                         )
                         Spacer(modifier = Modifier.height(16.dp))
-                        Button(
-                            onClick = {
-                                scope.launch { downloader.downloadModel(selectedType) }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
                         ) {
-                            Text("Retry")
+                            TextButton(
+                                onClick = {
+                                    downloader.deleteModel(selectedType)
+                                    refreshTrigger++
+                                },
+                                colors = ButtonDefaults.textButtonColors(contentColor = monet.primary)
+                            ) {
+                                Text("Reset Files")
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = { downloader.startDownload(selectedType) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                )
+                            ) {
+                                Text("Retry")
+                            }
                         }
                     }
                 }
