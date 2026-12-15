@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -32,30 +33,77 @@ actual object AppUpdater {
   private const val LATEST_RELEASE_URL =
     "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
   private const val RELEASES_LIST_URL =
-    "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=1"
+    "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=20"
+
   private const val PREFS_NAME = "flex_github_updater"
+  private const val KEY_CHANNEL = "update_channel"
+  private const val CACHE_DIR_NAME = "flex_updates"
+  private const val APK_CACHE_TTL_MS = 60L * 60L * 1000L // 1 час
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
   private val _state = mutableStateOf<AppUpdateState>(AppUpdateState.Idle)
   actual val state: State<AppUpdateState> = _state
 
+  private val _channel = mutableStateOf(UpdateChannel.STABLE)
+  actual val channel: State<UpdateChannel> = _channel
+
   private var activeJob: Job? = null
+  private var cleanupJob: Job? = null
   private var lastDownloadedFile: File? = null
+  private var prefsLoaded = false
+
+  actual fun onSettingsOpened() {
+    val context = androidAppContext
+    if (!prefsLoaded) {
+      val savedId = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_CHANNEL, UpdateChannel.STABLE.id)
+      _channel.value = UpdateChannel.fromId(savedId)
+      prefsLoaded = true
+    }
+    scope.launch {
+      cleanupExpiredApks(context)
+    }
+  }
+
+  actual fun setChannel(newChannel: UpdateChannel) {
+    if (_channel.value == newChannel) return
+    if (_state.value is AppUpdateState.Downloading) return
+
+    _channel.value = newChannel
+    prefsLoaded = true
+    androidAppContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_CHANNEL, newChannel.id)
+      .apply()
+
+    activeJob?.cancel()
+    activeJob = null
+    _state.value = AppUpdateState.Idle
+  }
 
   actual fun checkForUpdates() {
     if (_state.value is AppUpdateState.Checking || _state.value is AppUpdateState.Downloading) return
 
+    val targetChannel = _channel.value
     activeJob?.cancel()
     activeJob = scope.launch {
+      val context = androidAppContext
+      cleanupExpiredApks(context)
       setState(AppUpdateState.Checking)
       try {
-        val result = fetchLatestApkUpdate(androidAppContext)
+        val result = fetchLatestApkUpdate(context, targetChannel)
         if (result == null) {
-          setState(AppUpdateState.Error("No .apk found in the latest GitHub Release"))
+          val emptyMsg = if (targetChannel == UpdateChannel.BETA) {
+            "No Pre-release with .apk found"
+          } else {
+            "No Latest release with .apk found"
+          }
+          setState(AppUpdateState.Error(emptyMsg))
         } else if (result.second) {
           setState(AppUpdateState.Available(result.first))
         } else {
-          setState(AppUpdateState.UpToDate(result.first.tagName))
+          setState(AppUpdateState.UpToDate(result.first.tagName, targetChannel))
         }
       } catch (e: CancellationException) {
         setState(AppUpdateState.Idle)
@@ -69,11 +117,13 @@ actual object AppUpdater {
     if (_state.value is AppUpdateState.Downloading) return
 
     activeJob?.cancel()
+    cleanupJob?.cancel()
     activeJob = scope.launch {
       setState(AppUpdateState.Downloading(info, 0))
       try {
         val context = androidAppContext
-        val updatesDir = File(context.cacheDir, "flex_updates").apply { mkdirs() }
+        val updatesDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
+        // Перед новой загрузкой чистим все старые APK из временного кэша
         updatesDir.listFiles()?.forEach { it.delete() }
 
         val tempFile = File(updatesDir, "${info.assetName}.tmp")
@@ -96,9 +146,12 @@ actual object AppUpdater {
           tempFile.delete()
         }
 
+        // Фиксируем точное время завершения загрузки для отсчёта 1 часа
+        apkFile.setLastModified(System.currentTimeMillis())
         lastDownloadedFile = apkFile
+        scheduleApkAutoDelete(apkFile)
 
-        // Фиксируем pending-установку: засчитается только если lastUpdateTime приложения вырастет
+        // Засчитываем assetId установленным только если после установки вырастет lastUpdateTime
         val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
           .edit()
@@ -119,8 +172,11 @@ actual object AppUpdater {
   }
 
   actual fun installDownloaded() {
-    val file = lastDownloadedFile ?: return
-    if (!file.exists()) {
+    val file = lastDownloadedFile
+    if (file == null || !file.exists() || isExpired(file)) {
+      file?.delete()
+      lastDownloadedFile = null
+      _state.value = AppUpdateState.Idle
       checkForUpdates()
       return
     }
@@ -132,12 +188,60 @@ actual object AppUpdater {
   actual fun cancelDownload() {
     activeJob?.cancel()
     activeJob = null
-    if (_state.value is AppUpdateState.Downloading) {
-      val info = (_state.value as AppUpdateState.Downloading).info
-      _state.value = AppUpdateState.Available(info)
+    val current = _state.value
+    if (current is AppUpdateState.Downloading) {
+      _state.value = AppUpdateState.Available(current.info)
     } else {
       _state.value = AppUpdateState.Idle
     }
+  }
+
+  private fun scheduleApkAutoDelete(targetFile: File) {
+    cleanupJob?.cancel()
+    cleanupJob = scope.launch {
+      delay(APK_CACHE_TTL_MS)
+      if (targetFile.exists()) {
+        targetFile.delete()
+      }
+      if (lastDownloadedFile?.absolutePath == targetFile.absolutePath) {
+        lastDownloadedFile = null
+        withContext(Dispatchers.Main) {
+          if (_state.value is AppUpdateState.ReadyToInstall) {
+            _state.value = AppUpdateState.Idle
+          }
+        }
+      }
+    }
+  }
+
+  private suspend fun cleanupExpiredApks(context: Context) {
+    if (_state.value is AppUpdateState.Downloading) return
+    val updatesDir = File(context.cacheDir, CACHE_DIR_NAME)
+    if (!updatesDir.exists()) return
+
+    var activeFileDeleted = false
+    updatesDir.listFiles()?.forEach { file ->
+      if (file.name.endsWith(".tmp") || isExpired(file)) {
+        if (lastDownloadedFile?.absolutePath == file.absolutePath) {
+          activeFileDeleted = true
+        }
+        file.delete()
+      }
+    }
+
+    if (activeFileDeleted || (lastDownloadedFile != null && lastDownloadedFile?.exists() != true)) {
+      lastDownloadedFile = null
+      withContext(Dispatchers.Main) {
+        if (_state.value is AppUpdateState.ReadyToInstall) {
+          _state.value = AppUpdateState.Idle
+        }
+      }
+    }
+  }
+
+  private fun isExpired(file: File): Boolean {
+    val ageMs = System.currentTimeMillis() - file.lastModified()
+    return ageMs >= APK_CACHE_TTL_MS
   }
 
   private suspend fun setState(newState: AppUpdateState) {
@@ -146,8 +250,11 @@ actual object AppUpdater {
     }
   }
 
-  private fun fetchLatestApkUpdate(context: Context): Pair<AppUpdateInfo, Boolean>? {
-    val releaseJson = fetchReleaseJson() ?: return null
+  private fun fetchLatestApkUpdate(
+    context: Context,
+    targetChannel: UpdateChannel
+  ): Pair<AppUpdateInfo, Boolean>? {
+    val releaseJson = fetchReleaseJson(targetChannel) ?: return null
     val tagName = releaseJson.optString("tag_name", "").trim()
     val releaseNotes = releaseJson.optString("body", "").trim()
     val assets = releaseJson.optJSONArray("assets") ?: return null
@@ -161,7 +268,6 @@ actual object AppUpdater {
     }
     if (apkAssets.isEmpty()) return null
 
-    // Сначала ищем APK под ABI телефона; если нет совпадений — берём самый свежий APK из релиза
     val supportedAbis = Build.SUPPORTED_ABIS.orEmpty()
     val matchingAbi = supportedAbis.firstNotNullOfOrNull { abi ->
       val matched = apkAssets.filter { it.optString("name").contains(abi, ignoreCase = true) }
@@ -199,39 +305,57 @@ actual object AppUpdater {
     val alreadyInstalledThisAsset = installedAssetId != -1L && assetId == installedAssetId
     val isNewerSemverTag = isVersionNewer(cleanTag, installedVersion)
     val isNewlyUploadedApk = updatedAtMs > (installedAtMs + 60_000L)
+    val isDifferentBetaTag = targetChannel == UpdateChannel.BETA &&
+      cleanTag.isNotEmpty() &&
+      !cleanTag.equals(installedVersion, ignoreCase = true)
 
-    val isUpdateAvailable = !alreadyInstalledThisAsset && (isNewerSemverTag || isNewlyUploadedApk)
+    val isUpdateAvailable = !alreadyInstalledThisAsset &&
+      (isNewerSemverTag || isNewlyUploadedApk || isDifferentBetaTag)
 
     val info = AppUpdateInfo(
-      tagName = tagName.ifEmpty { "latest" },
+      tagName = tagName.ifEmpty { targetChannel.label },
       assetId = assetId,
       assetName = assetName,
       downloadUrl = downloadUrl,
       sizeText = formatSize(sizeBytes),
       sizeBytes = sizeBytes,
-      releaseNotes = releaseNotes
+      releaseNotes = releaseNotes,
+      channel = targetChannel
     )
     return info to isUpdateAvailable
   }
 
-  private fun fetchReleaseJson(): JSONObject? {
-    val latest = httpGetString(LATEST_RELEASE_URL)
-    if (latest.first in 200..299 && latest.second != null) {
-      return JSONObject(latest.second)
-    }
-    if (latest.first == 403) {
-      error("GitHub API rate limit (HTTP 403). Try again later.")
-    }
-    if (latest.first == 404) {
-      // Фолбэк для Pre-release тегов
-      val list = httpGetString(RELEASES_LIST_URL)
-      if (list.first in 200..299 && list.second != null) {
-        val arr = JSONArray(list.second)
-        if (arr.length() > 0) return arr.getJSONObject(0)
+  private fun fetchReleaseJson(targetChannel: UpdateChannel): JSONObject? {
+    return when (targetChannel) {
+      UpdateChannel.STABLE -> {
+        val latest = httpGetString(LATEST_RELEASE_URL)
+        when {
+          latest.first in 200..299 && latest.second != null -> JSONObject(latest.second)
+          latest.first == 404 -> null
+          latest.first == 403 -> error("GitHub API rate limit (HTTP 403). Try again later.")
+          else -> error("GitHub API error: HTTP ${latest.first}")
+        }
       }
-      return null
+      UpdateChannel.BETA -> {
+        val list = httpGetString(RELEASES_LIST_URL)
+        if (list.first == 403) {
+          error("GitHub API rate limit (HTTP 403). Try again later.")
+        }
+        if (list.first !in 200..299 || list.second == null) {
+          error("GitHub API error: HTTP ${list.first}")
+        }
+        val arr = JSONArray(list.second)
+        for (i in 0 until arr.length()) {
+          val item = arr.getJSONObject(i)
+          val isDraft = item.optBoolean("draft", false)
+          val isPrerelease = item.optBoolean("prerelease", false)
+          if (!isDraft && isPrerelease) {
+            return item
+          }
+        }
+        null
+      }
     }
-    error("GitHub API error: HTTP ${latest.first}")
   }
 
   private fun httpGetString(urlStr: String): Pair<Int, String?> {
