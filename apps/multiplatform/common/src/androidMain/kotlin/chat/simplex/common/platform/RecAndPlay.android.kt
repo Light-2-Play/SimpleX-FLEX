@@ -152,16 +152,27 @@ actual object AudioPlayer: AudioPlayerInterface {
   private val audioManager = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
   private var audioFocusRequest: AudioFocusRequest? = null
 
+  @Volatile
+  private var isReconfiguring: Boolean = false
+
   private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
     when (focusChange) {
       AudioManager.AUDIOFOCUS_LOSS,
       AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-        // Если другое приложение или звонок перехватили звук — останавливаем войс
-        if (player.isPlaying) {
+        if (runCatching { player.isPlaying }.getOrDefault(false)) {
           AudioPlayer.stop()
         }
       }
     }
+  }
+
+  private fun configureAudioAttributes(mp: MediaPlayer) {
+    mp.setAudioAttributes(
+      AudioAttributes.Builder()
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .build()
+    )
   }
 
   private fun requestAudioFocus() {
@@ -202,16 +213,10 @@ actual object AudioPlayer: AudioPlayerInterface {
   }
 
   private val player = MediaPlayer().apply {
-    setAudioAttributes(
-      AudioAttributes.Builder()
-        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-        .setUsage(AudioAttributes.USAGE_MEDIA)
-        .build()
-    )
+    configureAudioAttributes(this)
     audioManager.registerAudioPlaybackCallback(object: AudioPlaybackCallback() {
       override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
         if (configs?.any { it.audioAttributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION } == true) {
-          // In a process of making a call
           RecorderInterface.stopRecording?.invoke()
           AudioPlayer.stop()
         }
@@ -234,83 +239,132 @@ actual object AudioPlayer: AudioPlayerInterface {
 
   override val playbackSpeed: MutableState<Float> = mutableStateOf(1.0f)
 
+  private fun prepareDataSource(fileSource: CryptoFile): Boolean {
+    val absoluteFilePath = if (fileSource.isAbsolutePath) fileSource.filePath else getAppFilePath(fileSource.filePath)
+    if (!File(absoluteFilePath).exists()) {
+      Log.e(TAG, "No such file: ${fileSource.filePath}")
+      return false
+    }
+
+    player.reset()
+    configureAudioAttributes(player)
+
+    runCatching {
+      if (fileSource.cryptoArgs != null) {
+        player.setDataSource(CryptoMediaSource(readCryptoFile(absoluteFilePath, fileSource.cryptoArgs)))
+      } else {
+        player.setDataSource(absoluteFilePath)
+      }
+    }.onFailure {
+      Log.e(TAG, it.stackTraceToString())
+      AlertManager.shared.showAlertMsg(generalGetString(MR.strings.unknown_error), it.stackTraceToString())
+      return false
+    }
+
+    runCatching { player.prepare() }.onFailure {
+      Log.e(TAG, it.stackTraceToString())
+      AlertManager.shared.showAlertMsg(generalGetString(MR.strings.unknown_error), it.stackTraceToString())
+      return false
+    }
+
+    return true
+  }
+
+  private fun applySpeedToPlayer(speed: Float): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+    return runCatching {
+      val params = PlaybackParams()
+        .setSpeed(speed)
+        .setPitch(1.0f)
+        .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+      player.playbackParams = params
+      val actual = player.playbackParams.speed
+      val ok = kotlin.math.abs(actual - speed) < 0.05f
+      if (!ok) {
+        Log.e(TAG, "Playback speed mismatch: requested=$speed, actual=$actual")
+      }
+      ok
+    }.onFailure {
+      Log.e(TAG, "Failed to apply playback speed $speed: ${it.message}")
+    }.getOrDefault(false)
+  }
+
+  private fun reloadCurrentAtSpeed(fileSource: CryptoFile, seekPos: Int, speed: Float): Boolean {
+    isReconfiguring = true
+    return try {
+      if (!prepareDataSource(fileSource)) return false
+      if (seekPos > 0) player.seekTo(seekPos)
+      applySpeedToPlayer(speed)
+      if (!player.isPlaying) {
+        player.start()
+      }
+      true
+    } finally {
+      isReconfiguring = false
+    }
+  }
+
   override fun setPlaybackSpeed(speed: Float) {
     playbackSpeed.value = speed
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      runCatching {
-        val params = player.playbackParams
-        params.speed = speed
-        params.pitch = 1.0f
-        player.playbackParams = params
-      }
+    val current = currentlyPlaying.value ?: return
+    if (!runCatching { player.isPlaying }.getOrDefault(false)) return
+
+    if (!applySpeedToPlayer(speed)) {
+      val pos = runCatching { player.currentPosition }.getOrDefault(0)
+      reloadCurrentAtSpeed(current.fileSource, pos, speed)
     }
   }
 
   // Returns real duration of the track
   private fun start(fileSource: CryptoFile, smallView: Boolean, seek: Int? = null, onProgressUpdate: (position: Int?, state: TrackState) -> Unit): Int? {
-    val absoluteFilePath = if (fileSource.isAbsolutePath) fileSource.filePath else getAppFilePath(fileSource.filePath)
-    if (!File(absoluteFilePath).exists()) {
-      Log.e(TAG, "No such file: ${fileSource.filePath}")
-      return null
-    }
-
     VideoPlayerHolder.stopAll()
     RecorderInterface.stopRecording?.invoke()
+
     val current = currentlyPlaying.value
-    if (current == null || current.fileSource.filePath != fileSource.filePath || smallView != current.smallView) {
+    val needsPrepare = current == null || current.fileSource.filePath != fileSource.filePath || smallView != current.smallView
+    if (needsPrepare) {
       stopListener()
-      player.reset()
-      runCatching {
-        if (fileSource.cryptoArgs != null) {
-          player.setDataSource(CryptoMediaSource(readCryptoFile(absoluteFilePath, fileSource.cryptoArgs)))
-        } else {
-          player.setDataSource(absoluteFilePath)
-        }
-      }.onFailure {
-        Log.e(TAG, it.stackTraceToString())
-        AlertManager.shared.showAlertMsg(generalGetString(MR.strings.unknown_error), it.stackTraceToString())
-        return null
-      }
-      runCatching { player.prepare() }.onFailure {
-        // Can happen when audio file is broken
-        Log.e(TAG, it.stackTraceToString())
-        AlertManager.shared.showAlertMsg(generalGetString(MR.strings.unknown_error), it.stackTraceToString())
-        return null
-      }
+      if (!prepareDataSource(fileSource)) return null
     }
     if (seek != null) player.seekTo(seek)
 
-    // Запрашиваем временный аудиофокус перед воспроизведением (ставит внешнюю музыку на паузу)
     requestAudioFocus()
-    player.start()
 
-    // Применяем сохранённую скорость к начавшемуся треку
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && playbackSpeed.value != 1.0f) {
-      runCatching {
-        val params = player.playbackParams
-        params.speed = playbackSpeed.value
-        params.pitch = 1.0f
-        player.playbackParams = params
+    val targetSpeed = playbackSpeed.value
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && (!needsPrepare || targetSpeed != 1.0f)) {
+      val applied = applySpeedToPlayer(targetSpeed)
+      if (!applied && !needsPrepare) {
+        val pos = seek ?: runCatching { player.currentPosition }.getOrDefault(0)
+        if (!reloadCurrentAtSpeed(fileSource, pos, targetSpeed)) return null
+      } else if (!player.isPlaying) {
+        player.start()
       }
+    } else {
+      player.start()
     }
 
     currentlyPlaying.value = CurrentlyPlayingState(fileSource, onProgressUpdate, smallView)
     progressJob = CoroutineScope(Dispatchers.Default).launch {
-      onProgressUpdate(player.currentPosition, TrackState.PLAYING)
-      while(isActive && player.isPlaying) {
+      onProgressUpdate(runCatching { player.currentPosition }.getOrNull(), TrackState.PLAYING)
+      while (isActive && (isReconfiguring || runCatching { player.isPlaying }.getOrDefault(false))) {
         keepScreenOn(true)
-        if (player.currentPosition == player.duration) {
-          onProgressUpdate(player.currentPosition, TrackState.PLAYING)
-          break
+        if (!isReconfiguring) {
+          val pos = runCatching { player.currentPosition }.getOrNull()
+          val dur = runCatching { player.duration }.getOrNull()
+          if (pos != null && dur != null && pos >= dur) {
+            onProgressUpdate(pos, TrackState.PLAYING)
+            break
+          }
+          if (pos != null) {
+            onProgressUpdate(pos, TrackState.PLAYING)
+          }
         }
         delay(50)
-        onProgressUpdate(player.currentPosition, TrackState.PLAYING)
       }
 
       if (isActive) {
-        onProgressUpdate(player.duration, TrackState.PAUSED)
+        onProgressUpdate(runCatching { player.duration }.getOrNull(), TrackState.PAUSED)
       }
-      // Освобождаем фокус при завершении трека, чтобы музыка возобновилась
       abandonAudioFocus()
       keepScreenOn(false)
       onProgressUpdate(null, TrackState.PAUSED)
@@ -319,23 +373,21 @@ actual object AudioPlayer: AudioPlayerInterface {
         stopListener()
       }
     }
-    return player.duration
+    return runCatching { player.duration }.getOrNull()
   }
 
   private fun pause(): Int {
     progressJob?.cancel()
     progressJob = null
-    player.pause()
-    // Освобождаем фокус при паузе
+    runCatching { player.pause() }
     abandonAudioFocus()
     keepScreenOn(false)
-    return player.currentPosition
+    return runCatching { player.currentPosition }.getOrDefault(0)
   }
 
   override fun stop() {
     if (currentlyPlaying.value == null) return
-    player.stop()
-    // Освобождаем фокус при остановке
+    runCatching { player.stop() }
     abandonAudioFocus()
     stopListener()
     keepScreenOn(false)
@@ -400,7 +452,7 @@ actual object AudioPlayer: AudioPlayerInterface {
   override fun seekTo(ms: Int, pro: MutableState<Int>, filePath: String?) {
     pro.value = ms
     if (currentlyPlaying.value?.fileSource?.filePath == filePath) {
-      player.seekTo(ms)
+      runCatching { player.seekTo(ms) }
     }
   }
 
