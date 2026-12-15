@@ -3,4 +3,5 @@
     <files-path name="app_temp" path="../app_temp"/>
     <cache-path name="cache" path="." />
     <cache-path name="updates" path="updates/" />
+    <cache-path name="flex_updates" path="flex_updates/" />
 </paths>
