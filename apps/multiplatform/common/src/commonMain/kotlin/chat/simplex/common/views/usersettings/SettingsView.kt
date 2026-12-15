@@ -841,6 +841,12 @@ private fun EnsureLiquidSettingsHost(content: @Composable () -> Unit) {
 @Composable
 private fun CheckUpdatesSection() {
   val updateState = AppUpdater.state.value
+  val selectedChannel = AppUpdater.channel.value
+  val isDownloading = updateState is AppUpdateState.Downloading
+
+  LaunchedEffect(Unit) {
+    AppUpdater.onSettingsOpened()
+  }
 
   SectionView {
     SettingsActionItemWithContent(
@@ -862,7 +868,7 @@ private fun CheckUpdatesSection() {
       when (updateState) {
         is AppUpdateState.Idle -> {
           Text(
-            "GitHub Releases",
+            selectedChannel.label,
             color = MaterialTheme.colors.secondary,
             fontSize = 13.5.sp,
             maxLines = 1,
@@ -922,6 +928,53 @@ private fun CheckUpdatesSection() {
       }
     }
 
+    // Переключатель канала: Stable (Latest) / Beta (Pre-release)
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = DEFAULT_PADDING, vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      Text(
+        text = "Channel",
+        color = MaterialTheme.colors.secondary,
+        fontSize = 13.5.sp,
+        modifier = Modifier.weight(1f)
+      )
+      UpdateChannel.entries.forEach { ch ->
+        val isSelected = selectedChannel == ch
+        val bgColor = if (isSelected) {
+          MaterialTheme.colors.primary
+        } else {
+          lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.1f)
+        }
+        val contentColor = if (isSelected) {
+          MaterialTheme.colors.onPrimary
+        } else {
+          MaterialTheme.colors.onSurface
+        }
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgColor)
+            .clickable(enabled = !isDownloading) {
+              RichHaptics.perform(HapticPattern.CLICK)
+              AppUpdater.setChannel(ch)
+            }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          Text(
+            text = ch.label,
+            color = if (isDownloading && !isSelected) MaterialTheme.colors.secondary else contentColor,
+            fontSize = 12.5.sp,
+            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+          )
+        }
+      }
+    }
+
     when (updateState) {
       is AppUpdateState.Available -> {
         val info = updateState.info
@@ -933,7 +986,7 @@ private fun CheckUpdatesSection() {
         ) {
           Text(
             text = buildString {
-              append(info.assetName)
+              append("${info.channel.label} • ${info.assetName}")
               if (info.sizeText.isNotEmpty()) append(" • ${info.sizeText}")
             },
             color = MaterialTheme.colors.secondary,
@@ -1008,8 +1061,15 @@ private fun CheckUpdatesSection() {
           modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = DEFAULT_PADDING, vertical = 8.dp),
-          horizontalArrangement = Arrangement.End
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
         ) {
+          Text(
+            text = "Cached APK auto-deletes in 1 hour",
+            color = MaterialTheme.colors.secondary,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f)
+          )
           Button(
             onClick = {
               RichHaptics.perform(HapticPattern.CLICK)
