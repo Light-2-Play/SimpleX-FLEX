@@ -25,7 +25,6 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | sdkmanager --licenses || true
 
-      # Скачиваем официальный arm64 APK и распаковываем Haskell core библиотеки
       - name: Extract prebuilt Haskell core from official APK
         env:
           GH_TOKEN: ${{ github.token }}
@@ -36,7 +35,7 @@ jobs:
           gh release download --repo simplex-chat/simplex-chat --pattern "*.apk" --clobber
 
           for apk in *.apk; do
-            echo "Распаковка библиотек из $apk..."
+            echo "Unpacking libraries from $apk..."
             unzip -qo "$apk" "lib/*"
           done
 
@@ -51,18 +50,41 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x apps/multiplatform/gradlew
 
-      # Принудительная загрузка стабильного ядра Sing-Box для Android arm64
       - name: Prepare sing-box core for Android
         run: |
           mkdir -p apps/multiplatform/android/src/main/jniLibs/arm64-v8a
           TARGET_SO="$GITHUB_WORKSPACE/apps/multiplatform/android/src/main/jniLibs/arm64-v8a/libsingbox.so"
 
-          echo "Загрузка официального стабильного ядра Sing-Box v1.11.4..."
           curl -Lo singbox.tar.gz https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-android-arm64.tar.gz
           tar -xzf singbox.tar.gz
           cp sing-box-*/sing-box "$TARGET_SO"
           chmod +x "$TARGET_SO"
-          ls -lh "$TARGET_SO"
+
+      - name: Apply custom launcher icons
+        run: |
+          if [ -d "flex-icons" ]; then
+            RES_DIR="apps/multiplatform/android/src/main/res"
+            rm -rf "$RES_DIR"/mipmap-mdpi "$RES_DIR"/mipmap-hdpi "$RES_DIR"/mipmap-xhdpi "$RES_DIR"/mipmap-xxhdpi "$RES_DIR"/mipmap-xxxhdpi "$RES_DIR"/mipmap-anydpi-v26
+            mkdir -p "$RES_DIR/mipmap-xxxhdpi" "$RES_DIR/mipmap-anydpi-v26"
+
+            cp flex-icons/icon.png "$RES_DIR/mipmap-xxxhdpi/icon.png"
+            cp flex-icons/icon.png "$RES_DIR/mipmap-xxxhdpi/icon_round.png"
+            cp flex-icons/icon.png "$RES_DIR/mipmap-xxxhdpi/icon_dark_blue.png"
+            cp flex-icons/icon.png "$RES_DIR/mipmap-xxxhdpi/icon_dark_blue_round.png"
+            cp flex-icons/icon.png "$RES_DIR/mipmap-xxxhdpi/icon_round_dark_blue.png"
+            cp flex-icons/icon_background.png "$RES_DIR/mipmap-xxxhdpi/icon_background.png"
+            cp flex-icons/icon_foreground.png "$RES_DIR/mipmap-xxxhdpi/icon_foreground.png"
+
+            MONO_LINE=""
+            if [ -f "flex-icons/ic_launcher_monochrome.png" ]; then
+              cp flex-icons/ic_launcher_monochrome.png "$RES_DIR/mipmap-xxxhdpi/ic_launcher_monochrome.png"
+              MONO_LINE='    <monochrome android:drawable="@mipmap/ic_launcher_monochrome" />\n'
+            fi
+
+            for name in icon icon_round icon_dark_blue icon_dark_blue_round icon_round_dark_blue; do
+              printf '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@mipmap/icon_background" />\n    <foreground android:drawable="@mipmap/icon_foreground" />\n%b</adaptive-icon>\n' "$MONO_LINE" > "$RES_DIR/mipmap-anydpi-v26/${name}.xml"
+            done
+          fi
 
       - name: Build Release APK
         run: |
@@ -80,8 +102,6 @@ jobs:
 
           find apps/multiplatform/android/build/outputs/apk/foss/release/ -name "*arm64-v8a*.apk" | while read -r apk; do
             filename=$(basename "$apk")
-            echo "Processing $filename..."
-
             $ZIPALIGN -f -p 4 "$apk" "aligned-$filename"
 
             $APKSIGNER sign \
