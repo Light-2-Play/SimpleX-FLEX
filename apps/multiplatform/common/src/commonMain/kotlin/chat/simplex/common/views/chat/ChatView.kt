@@ -1148,13 +1148,15 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
                 Box(Modifier.height(AppBarHeight * fontSizeSqrtMultiplier))
               }
             }
-        } else {
+                } else {
             val density = LocalDensity.current
-         Box(
+            val imeInsets = WindowInsets.ime
+            Box(
               Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .onSizeChanged {
+                  chatBackdropState.notifyImeInsetPx(imeInsets.getBottom(density))
                   val newHeight = with(density) { it.height.toDp() }
                   if (composeViewHeight.value != newHeight) {
                     composeViewHeight.value = newHeight
@@ -1167,6 +1169,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
               composeView(composeViewFocusRequester)
             }
           }
+
         }
         val reportsCount = reportsCount(chatInfo?.id)
         val supportUnreadCount = supportUnreadCount(chatInfo?.id)
@@ -2682,18 +2685,24 @@ val terminal = LocalTerminalLayout.current
         drawWallpaperImage = !LocalTerminalLayout.current
       )
   ) {
+   val listContentPadding = remember(topPaddingToContent, composeViewHeight) {
+    object : PaddingValues {
+      override fun calculateLeftPadding(layoutDirection: LayoutDirection) = 0.dp
+      override fun calculateRightPadding(layoutDirection: LayoutDirection) = 0.dp
+      override fun calculateTopPadding() = topPaddingToContent
+      override fun calculateBottomPadding() = composeViewHeight.value
+    }
+  }
   LazyColumnWithScrollBar(
     modifier.align(Alignment.BottomCenter),
     state = listState.value,
-    contentPadding = PaddingValues(
-      top = topPaddingToContent,
-      bottom = composeViewHeight.value
-    ),
+    contentPadding = listContentPadding,
     reverseLayout = true,
     additionalBarOffset = composeViewHeight,
     additionalTopBar = rememberUpdatedState(chatsCtx.secondaryContextFilter == null && (reportsCount > 0 || supportUnreadCount > 0)),
     chatBottomBar = remember { appPrefs.chatBottomBar.state }
   ) {
+
     val mergedItemsValue = mergedItems.value
     itemsIndexed(mergedItemsValue.items, key = { _, merged -> keyForItem(merged.newest().item) }) { index, merged ->
       val listItem = merged.newest()
@@ -3586,13 +3595,11 @@ private fun BoxScope.BottomEndFloatingButton(
   val showArrow = showButtonWithArrow.value && !animatedScrollingInProgress.value
 
   if (showCounter || showArrow) {
-    Row(
+       Row(
       modifier = Modifier
-        .padding(
-          end = DEFAULT_PADDING,
-          bottom = composeViewHeight.value + 8.dp
-        )
-        .align(Alignment.BottomEnd),
+        .align(Alignment.BottomEnd)
+        .padding(end = DEFAULT_PADDING)
+        .offset { IntOffset(0, -(composeViewHeight.value + 8.dp).roundToPx()) },
       horizontalArrangement = Arrangement.spacedBy(10.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
