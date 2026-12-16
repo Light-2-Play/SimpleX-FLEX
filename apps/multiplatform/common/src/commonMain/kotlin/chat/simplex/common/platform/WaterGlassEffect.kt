@@ -43,6 +43,9 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import java.io.File
 import kotlin.math.PI
@@ -50,10 +53,6 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
-
 
 object LiquidCapsuleConfig {
   var onUltraModeChanged: ((Boolean) -> Unit)? = null
@@ -162,7 +161,7 @@ class ChatBackdropState(val layer: GraphicsLayer) {
   var hasRecordedFrame by mutableStateOf(false)
   internal var isRecording: Boolean = false
 
- // Счётчик активных стеклянных поверхностей: при 0 отключаются запись GraphicsLayer и цикл физики
+  // Счётчик активных стеклянных поверхностей: при 0 отключаются запись GraphicsLayer и цикл физики
   var activeConsumers by mutableIntStateOf(0)
     private set
 
@@ -197,11 +196,10 @@ class ChatBackdropState(val layer: GraphicsLayer) {
     }
   }
 
-  
   fun invalidateFrozenCapture() {
     hasRecordedFrame = false
   }
-  
+
   private var pendingScrollDeltaY: Float = 0f
 
   var sloshOffsetY by mutableFloatStateOf(0f)
@@ -311,7 +309,7 @@ fun rememberChatBackdropState(): ChatBackdropState {
   val supportsFluid = LiquidCapsuleConfig.isLiquidCapsuleSupported
 
   if (supportsFluid) {
-       val imeInsets = WindowInsets.ime
+    val imeInsets = WindowInsets.ime
     val density = LocalDensity.current
 
     LaunchedEffect(state, imeInsets, density) {
@@ -333,6 +331,19 @@ fun rememberChatBackdropState(): ChatBackdropState {
           }
         }
     }
+
+    LaunchedEffect(state) {
+      var smoothedScrollSpeed = 0f
+      var currentVel = 0f
+      var currentOffset = 0f
+      var currentPhase = state.flowPhase
+      var currentEnergy = 0f
+
+      while (true) {
+        // Не крутим withFrameNanos, пока нет активных поверхностей, слой на паузе или едет клавиатура
+        snapshotFlow {
+          state.activeConsumers > 0 && !state.paused && !state.isImeAnimating
+        }.first { it }
 
         var lastFrameNanos = 0L
         var lastCommitNanos = 0L
@@ -401,7 +412,6 @@ fun rememberChatBackdropState(): ChatBackdropState {
 
   return state
 }
-
 
 fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
   if (state == null || !LiquidCapsuleConfig.isLiquidCapsuleSupported) return this
@@ -526,7 +536,7 @@ fun LiquidGlassSurface(
   val backdropState = if (useBackdrop && !insideCapture && !backdropSuspended) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
-     val latestOffsetRef = remember {
+  val latestOffsetRef = remember {
     object {
       var value: Offset = Offset.Zero
       var frozen: Offset = Offset.Zero
@@ -534,9 +544,6 @@ fun LiquidGlassSurface(
     }
   }
   var offsetTick by remember { mutableIntStateOf(0) }
-
-  var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
-
   val density = LocalDensity.current
   val isDarkFloat = if (isLight) 0f else 1f
 
@@ -546,12 +553,12 @@ fun LiquidGlassSurface(
   val hasLiveBackdrop = backdropState != null && shaderHolder.supportsRealBlur
   val hasFluidShader = backdropState != null && shaderHolder.supportsFluidShader
 
-    if (hasLiveBackdrop && backdropState != null) {
+  if (hasLiveBackdrop && backdropState != null) {
     DisposableEffect(backdropState) {
       backdropState.acquireConsumer()
       onDispose { backdropState.releaseConsumer() }
     }
-
+  }
 
   val tintStrength = when (dynamic?.styleHint) {
     DynamicColorStyleHint.NEUTRAL -> 0.04f
@@ -600,7 +607,7 @@ fun LiquidGlassSurface(
     )
   }
 
-     Box(
+  Box(
     modifier = modifier
       .clip(shape)
       .onGloballyPositioned { coords ->
@@ -670,8 +677,6 @@ fun LiquidGlassSurface(
           }
       )
     }
-
-
 
     Box(
       modifier = Modifier
