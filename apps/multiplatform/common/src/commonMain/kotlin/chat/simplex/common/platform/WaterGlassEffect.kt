@@ -158,6 +158,7 @@ object BackdropCaptureLock {
 @Stable
 class ChatBackdropState(val layer: GraphicsLayer) {
   var rootOffsetInWindow by mutableStateOf(Offset.Zero)
+  internal var rootCoords: LayoutCoordinates? = null
   var hasRecordedFrame by mutableStateOf(false)
   internal var isRecording: Boolean = false
 
@@ -325,7 +326,7 @@ fun rememberChatBackdropState(): ChatBackdropState {
         .distinctUntilChanged()
         .collectLatest { version ->
           if (version > 0) {
-            delay(120L)
+            delay(41L)
             state.isImeAnimating = false
             state.imeSettledTick++
           }
@@ -418,12 +419,15 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
   return this
     .nestedScroll(state.nestedScrollConnection)
     .onGloballyPositioned { coords ->
+      state.rootCoords = coords
       val pos = coords.positionInWindow()
       if (state.rootOffsetInWindow != pos) {
         state.rootOffsetInWindow = pos
       }
     }
     .drawWithContent {
+      @Suppress("UNUSED_VARIABLE")
+      val imeSync = state.imeChangeVersion
       @Suppress("UNUSED_VARIABLE")
       val settledSync = state.imeSettledTick
       if (
@@ -433,35 +437,31 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         size.width > 0f &&
         size.height > 0f
       ) {
-        if (state.isImeAnimating) {
-          drawContent()
-        } else {
-          val w = size.width.roundToInt()
-          val h = size.height.roundToInt()
-          val canReuseFrozen = state.freezeCapture &&
-            state.hasRecordedFrame &&
-            state.recordedWidthPx == w &&
-            state.recordedHeightPx == h &&
-            state.layer.size.width > 0 &&
-            state.layer.size.height > 0
+        val w = size.width.roundToInt()
+        val h = size.height.roundToInt()
+        val canReuseFrozen = state.freezeCapture &&
+          state.hasRecordedFrame &&
+          state.recordedWidthPx == w &&
+          state.recordedHeightPx == h &&
+          state.layer.size.width > 0 &&
+          state.layer.size.height > 0
 
-          if (!canReuseFrozen) {
-            state.isRecording = true
-            try {
-              state.layer.record {
-                this@drawWithContent.drawContent()
-              }
-            } finally {
-              state.isRecording = false
+        if (!canReuseFrozen) {
+          state.isRecording = true
+          try {
+            state.layer.record {
+              this@drawWithContent.drawContent()
             }
-            state.recordedWidthPx = w
-            state.recordedHeightPx = h
-            if (!state.hasRecordedFrame) {
-              state.hasRecordedFrame = true
-            }
+          } finally {
+            state.isRecording = false
           }
-          drawLayer(state.layer)
+          state.recordedWidthPx = w
+          state.recordedHeightPx = h
+          if (!state.hasRecordedFrame) {
+            state.hasRecordedFrame = true
+          }
         }
+        drawLayer(state.layer)
       } else {
         drawContent()
       }
@@ -536,11 +536,10 @@ fun LiquidGlassSurface(
   val backdropState = if (useBackdrop && !insideCapture && !backdropSuspended) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
-  val latestOffsetRef = remember {
+  val coordsHolder = remember {
     object {
-      var value: Offset = Offset.Zero
-      var frozen: Offset = Offset.Zero
-      var initialized: Boolean = false
+      var coords: LayoutCoordinates? = null
+      var lastPos: Offset = Offset.Zero
     }
   }
   var offsetTick by remember { mutableIntStateOf(0) }
@@ -611,17 +610,11 @@ fun LiquidGlassSurface(
     modifier = modifier
       .clip(shape)
       .onGloballyPositioned { coords ->
+        coordsHolder.coords = coords
         val pos = coords.positionInWindow()
-        latestOffsetRef.value = pos
-        if (!latestOffsetRef.initialized) {
-          latestOffsetRef.initialized = true
-          latestOffsetRef.frozen = pos
+        if (abs(coordsHolder.lastPos.x - pos.x) >= 0.5f || abs(coordsHolder.lastPos.y - pos.y) >= 0.5f) {
+          coordsHolder.lastPos = pos
           offsetTick++
-        } else if (backdropState?.isImeAnimating != true) {
-          if (abs(latestOffsetRef.frozen.x - pos.x) >= 1f || abs(latestOffsetRef.frozen.y - pos.y) >= 1f) {
-            latestOffsetRef.frozen = pos
-            offsetTick++
-          }
         }
       },
     contentAlignment = contentAlignment
@@ -657,19 +650,19 @@ fun LiquidGlassSurface(
             @Suppress("UNUSED_VARIABLE")
             val offsetSync = offsetTick
             @Suppress("UNUSED_VARIABLE")
+            val imeSync = backdropState.imeChangeVersion
+            @Suppress("UNUSED_VARIABLE")
             val settledSync = backdropState.imeSettledTick
             val recorded = backdropState.hasRecordedFrame
             val layer = backdropState.layer
             if (!backdropState.isRecording && BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               drawRect(backdropBaseFill)
-              val elemPos = if (backdropState.isImeAnimating && latestOffsetRef.initialized) {
-                latestOffsetRef.frozen
-              } else {
-                latestOffsetRef.frozen = latestOffsetRef.value
-                latestOffsetRef.value
-              }
-              val dx = elemPos.x - backdropState.rootOffsetInWindow.x
-              val dy = elemPos.y - backdropState.rootOffsetInWindow.y
+              val elemPos = coordsHolder.coords?.takeIf { it.isAttached }?.positionInWindow()
+                ?: coordsHolder.lastPos
+              val rootPos = backdropState.rootCoords?.takeIf { it.isAttached }?.positionInWindow()
+                ?: backdropState.rootOffsetInWindow
+              val dx = elemPos.x - rootPos.x
+              val dy = elemPos.y - rootPos.y
               translate(left = -dx, top = -dy) {
                 drawLayer(layer)
               }
@@ -1220,6 +1213,8 @@ fun LiquidSettingsRimOverlay(
               @Suppress("UNUSED_VARIABLE")
               val scrollSync = backdrop.scrollTick
               @Suppress("UNUSED_VARIABLE")
+              val imeSync = backdrop.imeChangeVersion
+              @Suppress("UNUSED_VARIABLE")
               val frostSync = FrozenHolidayConfig.effectiveFrostLevel
               @Suppress("UNUSED_VARIABLE")
               val crackSync = LiquidCapsuleConfig.crackVersion
@@ -1272,6 +1267,10 @@ fun LiquidSettingsRimOverlay(
             .drawBehind {
               @Suppress("UNUSED_VARIABLE")
               val drawSync = backdrop.scrollTick
+              @Suppress("UNUSED_VARIABLE")
+              val imeSync = backdrop.imeChangeVersion
+              @Suppress("UNUSED_VARIABLE")
+              val settledSync = backdrop.imeSettledTick
 
               val c = entry.coordinates
               val o = overlayCoords
@@ -1285,8 +1284,10 @@ fun LiquidSettingsRimOverlay(
 
               val layer = backdrop.layer
               if (!backdrop.isRecording && backdrop.hasRecordedFrame && layer.size.width > 0 && layer.size.height > 0) {
-                val dx = (pos.x - bleedXPx) - backdrop.rootOffsetInWindow.x
-                val dy = (pos.y - bleedYPx) - backdrop.rootOffsetInWindow.y
+                val rootPos = backdrop.rootCoords?.takeIf { it.isAttached }?.positionInWindow()
+                  ?: backdrop.rootOffsetInWindow
+                val dx = (pos.x - bleedXPx) - rootPos.x
+                val dy = (pos.y - bleedYPx) - rootPos.y
                 translate(left = -dx, top = -dy) {
                   drawLayer(layer)
                 }
