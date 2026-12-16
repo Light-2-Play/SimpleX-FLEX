@@ -181,7 +181,8 @@ class ChatBackdropState(val layer: GraphicsLayer) {
   var isImeAnimating by mutableStateOf(false)
   var isImeOpen by mutableStateOf(false)
   var imeSettledTick by mutableIntStateOf(0)
-  internal var lastObservedImePx: Int = -1
+  internal var imeChangeVersion by mutableIntStateOf(0)
+  private var lastObservedImePx: Int = -1
 
   fun notifyImeInsetPx(imePx: Int) {
     isImeOpen = imePx > 0
@@ -192,6 +193,7 @@ class ChatBackdropState(val layer: GraphicsLayer) {
     if (lastObservedImePx != imePx) {
       lastObservedImePx = imePx
       isImeAnimating = true
+      imeChangeVersion++
     }
   }
 
@@ -309,35 +311,28 @@ fun rememberChatBackdropState(): ChatBackdropState {
   val supportsFluid = LiquidCapsuleConfig.isLiquidCapsuleSupported
 
   if (supportsFluid) {
-    val imeInsets = WindowInsets.ime
+       val imeInsets = WindowInsets.ime
     val density = LocalDensity.current
 
     LaunchedEffect(state, imeInsets, density) {
       snapshotFlow { imeInsets.getBottom(density) }
         .distinctUntilChanged()
-        .collectLatest { currentIme ->
-          val prev = state.lastObservedImePx
+        .collect { currentIme ->
           state.notifyImeInsetPx(currentIme)
-          if (prev != -1 && prev != currentIme) {
-            delay(140L)
+        }
+    }
+
+    LaunchedEffect(state) {
+      snapshotFlow { state.imeChangeVersion }
+        .distinctUntilChanged()
+        .collectLatest { version ->
+          if (version > 0) {
+            delay(120L)
             state.isImeAnimating = false
             state.imeSettledTick++
           }
         }
     }
-
-    LaunchedEffect(state) {
-      var smoothedScrollSpeed = 0f
-      var currentVel = 0f
-      var currentOffset = 0f
-      var currentPhase = state.flowPhase
-      var currentEnergy = 0f
-
-      while (true) {
-        // Не крутим withFrameNanos, пока нет активных поверхностей, слой на паузе или едет клавиатура
-        snapshotFlow {
-          state.activeConsumers > 0 && !state.paused && !state.isImeAnimating
-        }.first { it }
 
         var lastFrameNanos = 0L
         var lastCommitNanos = 0L
@@ -531,12 +526,15 @@ fun LiquidGlassSurface(
   val backdropState = if (useBackdrop && !insideCapture && !backdropSuspended) LocalChatBackdrop.current else null
   val shaderHolder = remember { WaterGlassShaderHolder() }
   val ultraMode = LiquidCapsuleConfig.ultraModeState.value
-    val latestOffsetRef = remember {
+     val latestOffsetRef = remember {
     object {
       var value: Offset = Offset.Zero
+      var frozen: Offset = Offset.Zero
       var initialized: Boolean = false
     }
   }
+  var offsetTick by remember { mutableIntStateOf(0) }
+
   var elementOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
 
   val density = LocalDensity.current
@@ -553,19 +551,6 @@ fun LiquidGlassSurface(
       backdropState.acquireConsumer()
       onDispose { backdropState.releaseConsumer() }
     }
-    LaunchedEffect(backdropState) {
-      snapshotFlow { backdropState.isImeAnimating }
-        .distinctUntilChanged()
-        .collect { animating ->
-          if (!animating && latestOffsetRef.initialized) {
-            val pos = latestOffsetRef.value
-            if (abs(elementOffsetInWindow.x - pos.x) >= 1f || abs(elementOffsetInWindow.y - pos.y) >= 1f) {
-              elementOffsetInWindow = pos
-            }
-          }
-        }
-    }
-  }
 
 
   val tintStrength = when (dynamic?.styleHint) {
@@ -615,17 +600,20 @@ fun LiquidGlassSurface(
     )
   }
 
-    Box(
+     Box(
     modifier = modifier
       .clip(shape)
       .onGloballyPositioned { coords ->
         val pos = coords.positionInWindow()
         latestOffsetRef.value = pos
-        val deferForIme = backdropState?.isImeAnimating == true && latestOffsetRef.initialized
-        if (!deferForIme) {
+        if (!latestOffsetRef.initialized) {
           latestOffsetRef.initialized = true
-          if (abs(elementOffsetInWindow.x - pos.x) >= 1f || abs(elementOffsetInWindow.y - pos.y) >= 1f) {
-            elementOffsetInWindow = pos
+          latestOffsetRef.frozen = pos
+          offsetTick++
+        } else if (backdropState?.isImeAnimating != true) {
+          if (abs(latestOffsetRef.frozen.x - pos.x) >= 1f || abs(latestOffsetRef.frozen.y - pos.y) >= 1f) {
+            latestOffsetRef.frozen = pos
+            offsetTick++
           }
         }
       },
@@ -660,13 +648,21 @@ fun LiquidGlassSurface(
           }
           .drawBehind {
             @Suppress("UNUSED_VARIABLE")
+            val offsetSync = offsetTick
+            @Suppress("UNUSED_VARIABLE")
             val settledSync = backdropState.imeSettledTick
             val recorded = backdropState.hasRecordedFrame
             val layer = backdropState.layer
             if (!backdropState.isRecording && BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               drawRect(backdropBaseFill)
-              val dx = elementOffsetInWindow.x - backdropState.rootOffsetInWindow.x
-              val dy = elementOffsetInWindow.y - backdropState.rootOffsetInWindow.y
+              val elemPos = if (backdropState.isImeAnimating && latestOffsetRef.initialized) {
+                latestOffsetRef.frozen
+              } else {
+                latestOffsetRef.frozen = latestOffsetRef.value
+                latestOffsetRef.value
+              }
+              val dx = elemPos.x - backdropState.rootOffsetInWindow.x
+              val dy = elemPos.y - backdropState.rootOffsetInWindow.y
               translate(left = -dx, top = -dy) {
                 drawLayer(layer)
               }
@@ -674,6 +670,7 @@ fun LiquidGlassSurface(
           }
       )
     }
+
 
 
     Box(
