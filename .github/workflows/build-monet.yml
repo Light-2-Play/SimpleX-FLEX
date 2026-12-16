@@ -22,6 +22,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Accept Android SDK Licenses
         run: yes | sdkmanager --licenses || true
 
@@ -85,6 +88,47 @@ jobs:
               printf '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@mipmap/icon_background" />\n    <foreground android:drawable="@mipmap/icon_foreground" />\n%b</adaptive-icon>\n' "$MONO_LINE" > "$RES_DIR/mipmap-anydpi-v26/${name}.xml"
             done
           fi
+
+      - name: Use Google Maven Central mirror
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          def replaceMavenCentral = { repos ->
+            repos.all { repo ->
+              if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
+                def u = repo.url?.toString() ?: ""
+                if (u.startsWith("https://repo.maven.apache.org/maven2") ||
+                    u.startsWith("https://repo1.maven.org/maven2") ||
+                    u.startsWith("http://repo.maven.apache.org/maven2") ||
+                    u.startsWith("http://repo1.maven.org/maven2")) {
+                  repo.setUrl(mirrorUrl)
+                }
+              }
+            }
+          }
+
+          gradle.beforeSettings { settings ->
+            settings.pluginManagement.repositories.maven { url = mirrorUrl }
+            replaceMavenCentral(settings.pluginManagement.repositories)
+            settings.buildscript.repositories.maven { url = mirrorUrl }
+            replaceMavenCentral(settings.buildscript.repositories)
+            replaceMavenCentral(settings.dependencyResolutionManagement.repositories)
+          }
+
+          gradle.settingsEvaluated { settings ->
+            if (settings.pluginManagement.repositories.size() == 1) {
+              settings.pluginManagement.repositories.gradlePluginPortal()
+            }
+          }
+
+          gradle.beforeProject { proj ->
+            proj.buildscript.repositories.maven { url = mirrorUrl }
+            replaceMavenCentral(proj.buildscript.repositories)
+            replaceMavenCentral(proj.repositories)
+          }
+          EOF
 
       - name: Build Release APK
         run: |
