@@ -21,6 +21,7 @@ import chat.simplex.app.MainActivity.Companion.OLD_ANDROID_UI_FLAGS
 import chat.simplex.app.model.NtfManager
 import chat.simplex.app.model.NtfManager.AcceptCallAction
 import chat.simplex.app.views.call.CallActivity
+import chat.simplex.common.platform.AppUpdater
 import chat.simplex.common.helpers.*
 import chat.simplex.common.model.*
 import chat.simplex.common.model.ChatController.appPrefs
@@ -51,6 +52,8 @@ class SimplexApp: Application(), LifecycleEventObserver {
 
  override fun onCreate() {
     super.onCreate()
+
+    AppUpdater.initBackgroundChecks(this)
 
     // Полный Shutdown по аналогии с AppShutdownItem (воркеры + все сервисы)
     UsbPanicAndroidCore.attachShutdownHook { ctx ->
