@@ -974,6 +974,22 @@ private fun CheckUpdatesSection() {
         }
       }
     }
+    val notifyEnabled = AppUpdater.notifyUpdatesEnabled.value
+    SettingsActionItemWithContent(
+      icon = painterResource(MR.images.ic_notifications),
+      text = "Update Notifications",
+      click = {
+        val next = !notifyEnabled
+        RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+        AppUpdater.setNotifyUpdatesEnabled(next)
+      },
+      iconColor = if (notifyEnabled) MaterialTheme.colors.primary.copy(alpha = 0.85f) else MaterialTheme.colors.secondary
+    ) {
+      DefaultSwitch(
+        checked = notifyEnabled,
+        onCheckedChange = { AppUpdater.setNotifyUpdatesEnabled(it) }
+      )
+    }
 
     when (updateState) {
       is AppUpdateState.Available -> {
