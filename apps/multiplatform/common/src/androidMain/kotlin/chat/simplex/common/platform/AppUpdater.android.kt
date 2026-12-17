@@ -1,5 +1,14 @@
 package chat.simplex.common.platform
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,7 +17,10 @@ import android.os.Build
 import android.provider.Settings
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import chat.simplex.res.MR
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +39,33 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
+class AppUpdateCheckJobService : JobService() {
+  private var checkJob: Job? = null
+
+  override fun onStartJob(params: JobParameters?): Boolean {
+    val appCtx = applicationContext
+    checkJob?.cancel()
+    checkJob = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+      val needsReschedule = try {
+        AppUpdater.checkInBackgroundAndNotify(appCtx)
+        false
+      } catch (_: CancellationException) {
+        true
+      } catch (_: Exception) {
+        true
+      }
+      jobFinished(params, needsReschedule)
+    }
+    return true
+  }
+
+  override fun onStopJob(params: JobParameters?): Boolean {
+    checkJob?.cancel()
+    checkJob = null
+    return true
+  }
+}
+
 actual object AppUpdater {
   private const val REPO_OWNER = "Light-2-Play"
   private const val REPO_NAME = "SimpleX-FLEX"
@@ -37,8 +76,18 @@ actual object AppUpdater {
 
   private const val PREFS_NAME = "flex_github_updater"
   private const val KEY_CHANNEL = "update_channel"
+  private const val KEY_NOTIFY_ENABLED = "notify_updates_enabled"
+  private const val KEY_LAST_NOTIFIED_ASSET_ID = "last_notified_asset_id"
+  private const val KEY_LAST_BG_CHECK_MS = "last_bg_check_ms"
+
   private const val CACHE_DIR_NAME = "flex_updates"
   private const val APK_CACHE_TTL_MS = 60L * 60L * 1000L // 1 час
+  private const val BG_CHECK_INTERVAL_MS = 3L * 60L * 60L * 1000L // 3 часа
+  private const val STARTUP_CHECK_THROTTLE_MS = 60L * 60L * 1000L // не чаще раза в час при запуске
+
+  private const val UPDATE_JOB_ID = 774201
+  private const val UPDATE_NOTIFICATION_ID = 774202
+  private const val UPDATE_NOTIFICATION_CHANNEL_ID = "flex_app_updates"
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -48,19 +97,37 @@ actual object AppUpdater {
   private val _channel = mutableStateOf(UpdateChannel.STABLE)
   actual val channel: State<UpdateChannel> = _channel
 
+  private val _notifyUpdatesEnabled = mutableStateOf(true)
+  actual val notifyUpdatesEnabled: State<Boolean> = _notifyUpdatesEnabled
+
   private var activeJob: Job? = null
   private var cleanupJob: Job? = null
   private var lastDownloadedFile: File? = null
   private var prefsLoaded = false
 
+  /** Вызывай один раз из SimplexApp.onCreate() */
+  fun initBackgroundChecks(context: Context) {
+    val appCtx = context.applicationContext
+    loadPrefsIfNeeded(appCtx)
+    syncBackgroundSchedule(appCtx)
+
+    if (_notifyUpdatesEnabled.value) {
+      val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val lastCheck = prefs.getLong(KEY_LAST_BG_CHECK_MS, 0L)
+      val now = System.currentTimeMillis()
+      if (now - lastCheck >= STARTUP_CHECK_THROTTLE_MS) {
+        scope.launch {
+          runCatching { checkInBackgroundAndNotify(appCtx) }
+        }
+      }
+    }
+  }
+
   actual fun onSettingsOpened() {
     val context = androidAppContext
-    if (!prefsLoaded) {
-      val savedId = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getString(KEY_CHANNEL, UpdateChannel.STABLE.id)
-      _channel.value = UpdateChannel.fromId(savedId)
-      prefsLoaded = true
-    }
+    loadPrefsIfNeeded(context)
+    syncBackgroundSchedule(context)
+    cancelUpdateNotification(context)
     scope.launch {
       cleanupExpiredApks(context)
     }
@@ -75,6 +142,7 @@ actual object AppUpdater {
     androidAppContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putString(KEY_CHANNEL, newChannel.id)
+      .remove(KEY_LAST_NOTIFIED_ASSET_ID)
       .apply()
 
     activeJob?.cancel()
@@ -82,17 +150,38 @@ actual object AppUpdater {
     _state.value = AppUpdateState.Idle
   }
 
+  actual fun setNotifyUpdatesEnabled(enabled: Boolean) {
+    val context = androidAppContext
+    _notifyUpdatesEnabled.value = enabled
+    prefsLoaded = true
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_NOTIFY_ENABLED, enabled)
+      .apply()
+
+    syncBackgroundSchedule(context)
+    if (!enabled) {
+      cancelUpdateNotification(context)
+    }
+  }
+
   actual fun checkForUpdates() {
     if (_state.value is AppUpdateState.Checking || _state.value is AppUpdateState.Downloading) return
 
+    val context = androidAppContext
+    loadPrefsIfNeeded(context)
     val targetChannel = _channel.value
     activeJob?.cancel()
     activeJob = scope.launch {
-      val context = androidAppContext
       cleanupExpiredApks(context)
       setState(AppUpdateState.Checking)
       try {
         val result = fetchLatestApkUpdate(context, targetChannel)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .edit()
+          .putLong(KEY_LAST_BG_CHECK_MS, System.currentTimeMillis())
+          .apply()
+
         if (result == null) {
           val emptyMsg = if (targetChannel == UpdateChannel.BETA) {
             "No Pre-release with .apk found"
@@ -101,6 +190,11 @@ actual object AppUpdater {
           }
           setState(AppUpdateState.Error(emptyMsg))
         } else if (result.second) {
+          // Пользователь уже видит обновление на экране — дублирующее уведомление не нужно
+          context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_NOTIFIED_ASSET_ID, result.first.assetId)
+            .apply()
           setState(AppUpdateState.Available(result.first))
         } else {
           setState(AppUpdateState.UpToDate(result.first.tagName, targetChannel))
@@ -113,17 +207,47 @@ actual object AppUpdater {
     }
   }
 
+  internal suspend fun checkInBackgroundAndNotify(context: Context) {
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (!prefs.getBoolean(KEY_NOTIFY_ENABLED, true)) return
+
+    cleanupExpiredApks(appCtx)
+
+    val savedChannel = UpdateChannel.fromId(prefs.getString(KEY_CHANNEL, UpdateChannel.STABLE.id))
+    val result = fetchLatestApkUpdate(appCtx, savedChannel) ?: return
+
+    prefs.edit().putLong(KEY_LAST_BG_CHECK_MS, System.currentTimeMillis()).apply()
+
+    val (info, isUpdateAvailable) = result
+    if (!isUpdateAvailable) return
+
+    // Обновляем UI-состояние, если сейчас не идёт скачивание
+    withContext(Dispatchers.Main) {
+      if (_state.value !is AppUpdateState.Downloading && _state.value !is AppUpdateState.ReadyToInstall) {
+        _state.value = AppUpdateState.Available(info)
+      }
+    }
+
+    val lastNotifiedAssetId = prefs.getLong(KEY_LAST_NOTIFIED_ASSET_ID, -1L)
+    if (info.assetId != lastNotifiedAssetId) {
+      showUpdateNotification(appCtx, info)
+      prefs.edit().putLong(KEY_LAST_NOTIFIED_ASSET_ID, info.assetId).apply()
+    }
+  }
+
   actual fun downloadAndInstall(info: AppUpdateInfo) {
     if (_state.value is AppUpdateState.Downloading) return
 
     activeJob?.cancel()
     cleanupJob?.cancel()
+    cancelUpdateNotification(androidAppContext)
+
     activeJob = scope.launch {
       setState(AppUpdateState.Downloading(info, 0))
       try {
         val context = androidAppContext
         val updatesDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
-        // Перед новой загрузкой чистим все старые APK из временного кэша
         updatesDir.listFiles()?.forEach { it.delete() }
 
         val tempFile = File(updatesDir, "${info.assetName}.tmp")
@@ -146,12 +270,10 @@ actual object AppUpdater {
           tempFile.delete()
         }
 
-        // Фиксируем точное время завершения загрузки для отсчёта 1 часа
         apkFile.setLastModified(System.currentTimeMillis())
         lastDownloadedFile = apkFile
         scheduleApkAutoDelete(apkFile)
 
-        // Засчитываем assetId установленным только если после установки вырастет lastUpdateTime
         val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
           .edit()
@@ -194,6 +316,98 @@ actual object AppUpdater {
     } else {
       _state.value = AppUpdateState.Idle
     }
+  }
+
+  private fun loadPrefsIfNeeded(context: Context) {
+    if (prefsLoaded) return
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    _channel.value = UpdateChannel.fromId(prefs.getString(KEY_CHANNEL, UpdateChannel.STABLE.id))
+    _notifyUpdatesEnabled.value = prefs.getBoolean(KEY_NOTIFY_ENABLED, true)
+    prefsLoaded = true
+  }
+
+  private fun syncBackgroundSchedule(context: Context) {
+    val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+    val enabled = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getBoolean(KEY_NOTIFY_ENABLED, true)
+
+    if (!enabled) {
+      scheduler.cancel(UPDATE_JOB_ID)
+      return
+    }
+
+    val alreadyScheduled = scheduler.allPendingJobs.any { it.id == UPDATE_JOB_ID }
+    if (alreadyScheduled) return
+
+    val component = ComponentName(context, AppUpdateCheckJobService::class.java)
+    val jobInfo = JobInfo.Builder(UPDATE_JOB_ID, component)
+      .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+      .setPeriodic(BG_CHECK_INTERVAL_MS)
+      .setPersisted(true)
+      .build()
+
+    runCatching { scheduler.schedule(jobInfo) }
+  }
+
+  private fun showUpdateNotification(context: Context, info: AppUpdateInfo) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) {
+      return
+    }
+
+    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel = NotificationChannel(
+        UPDATE_NOTIFICATION_CHANNEL_ID,
+        "App Updates",
+        NotificationManager.IMPORTANCE_DEFAULT
+      ).apply {
+        description = "Notifications when a new SimpleX FLEX version is released on GitHub"
+      }
+      manager.createNotificationChannel(channel)
+    }
+
+    val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
+
+    val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
+    val contentIntent = launchIntent?.let {
+      PendingIntent.getActivity(context, UPDATE_NOTIFICATION_ID, it, pendingFlags)
+    }
+
+    val subtitle = buildString {
+      append("${info.tagName} (${info.channel.label})")
+      if (info.sizeText.isNotEmpty()) append(" • ${info.sizeText}")
+    }
+    val expandedText = if (info.releaseNotes.isNotEmpty()) {
+      "$subtitle\n${info.releaseNotes}"
+    } else {
+      "$subtitle — ${info.assetName}\nOpen Settings → Check Updates to install."
+    }
+
+    val notification = NotificationCompat.Builder(context, UPDATE_NOTIFICATION_CHANNEL_ID)
+      .setSmallIcon(MR.images.ic_bigtop_updates.drawableResId)
+      .setContentTitle("SimpleX FLEX update available")
+      .setContentText(subtitle)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(expandedText))
+      .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+      .setAutoCancel(true)
+      .apply {
+        if (contentIntent != null) setContentIntent(contentIntent)
+      }
+      .build()
+
+    manager.notify(UPDATE_NOTIFICATION_ID, notification)
+  }
+
+  private fun cancelUpdateNotification(context: Context) {
+    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    manager.cancel(UPDATE_NOTIFICATION_ID)
   }
 
   private fun scheduleApkAutoDelete(targetFile: File) {
