@@ -36,8 +36,10 @@ sealed class AppUpdateState {
 expect object AppUpdater {
   val state: State<AppUpdateState>
   val channel: State<UpdateChannel>
+  val notifyUpdatesEnabled: State<Boolean>
   fun onSettingsOpened()
   fun setChannel(newChannel: UpdateChannel)
+  fun setNotifyUpdatesEnabled(enabled: Boolean)
   fun checkForUpdates()
   fun downloadAndInstall(info: AppUpdateInfo)
   fun installDownloaded()
