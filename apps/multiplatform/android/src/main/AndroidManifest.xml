@@ -206,6 +206,11 @@
         android:foregroundServiceType="remoteMessaging" />
 
     <service
+        android:name="chat.simplex.common.platform.AppUpdateCheckJobService"
+        android:permission="android.permission.BIND_JOB_SERVICE"
+        android:exported="false" />
+
+    <service
         android:name=".CallService"
         android:enabled="true"
         android:exported="false"
