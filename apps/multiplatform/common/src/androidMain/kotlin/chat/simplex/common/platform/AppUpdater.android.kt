@@ -20,7 +20,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import chat.simplex.res.MR
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -390,8 +389,8 @@ actual object AppUpdater {
       "$subtitle — ${info.assetName}\nOpen Settings → Check Updates to install."
     }
 
-    val notification = NotificationCompat.Builder(context, UPDATE_NOTIFICATION_CHANNEL_ID)
-      .setSmallIcon(MR.images.ic_bigtop_updates.drawableResId)
+      val notification = NotificationCompat.Builder(context, UPDATE_NOTIFICATION_CHANNEL_ID)
+      .setSmallIcon(android.R.drawable.stat_sys_download_done)
       .setContentTitle("SimpleX FLEX update available")
       .setContentText(subtitle)
       .setStyle(NotificationCompat.BigTextStyle().bigText(expandedText))
@@ -401,6 +400,7 @@ actual object AppUpdater {
         if (contentIntent != null) setContentIntent(contentIntent)
       }
       .build()
+
 
     manager.notify(UPDATE_NOTIFICATION_ID, notification)
   }
