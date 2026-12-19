@@ -10,20 +10,32 @@ After this, you can just turn on SOCKS Proxy
 And after you can turn on VLESS Shield
 (VLESS Proxy) in Main Screen.
 
-Screenshots: <img width="1152" height="2496" alt="Screenshot_20261104-144834" src="https://github.com/user-attachments/assets/84f91594-0f04-4724-ad86-5ea73bd035f5" />
-
-------
-
-<img width="1152" height="2496" alt="Screenshot_20261104-144851" src="https://github.com/user-attachments/assets/123d1c02-4978-40ec-91ae-8b19a75e3e11" />
+Screenshots: <img width="1152" height="2496" alt="Screenshot_20261219-031855" src="https://github.com/user-attachments/assets/de49baf2-a3f1-4437-8e2e-056c53a43a3e" />
 
 
 ------
 
-<img width="1440" height="2934" alt="Screenshot_20261104-145516" src="https://github.com/user-attachments/assets/197f0ca8-3601-48c7-a760-b593f76da4ea" />
+<img width="1152" height="2496" alt="Screenshot_20261219-031900" src="https://github.com/user-attachments/assets/334289b7-cd27-4af9-bcb7-b6b6d54401c1" />
+
 
 ------
 
-<img width="1152" height="2496" alt="Screenshot_20261104-145527" src="https://github.com/user-attachments/assets/c8970b36-830a-4fdd-81b0-feb3b0a94d0c" />
+<img width="1152" height="2496" alt="Screenshot_20261219-032304" src="https://github.com/user-attachments/assets/b0c248cb-ce00-4534-a2fb-aac21aa5c05f" />
+
+
+------
+
+<img width="1152" height="2496" alt="Screenshot_20261219-031922" src="https://github.com/user-attachments/assets/790351ae-2c81-4fc5-998d-ba64e010c132" />
+
+
+------
+
+<img width="1152" height="2496" alt="Screenshot_20261219-031913" src="https://github.com/user-attachments/assets/732e7275-38f2-40ad-9a34-07d3a698d126" />
+
+
+------
+
+<img width="1152" height="2496" alt="Screenshot_20261219-031932" src="https://github.com/user-attachments/assets/5528b1c5-2112-4de0-9bbd-b7257cd399e6" />
 
 
 
