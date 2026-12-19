@@ -19,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
+import chat.simplex.common.views.newchat.strIsSimplexLink
 
 internal object NfcProtocol {
   val SELECT_NDEF_APP = byteArrayOf(
@@ -448,12 +449,24 @@ actual object NfcBridge {
     return null
   }
 
-  private fun isSimplexUri(uri: String): Boolean {
-    val lower = uri.trim().lowercase()
+   private fun isSimplexUri(uri: String): Boolean {
+    val trimmed = uri.trim()
+    if (trimmed.isEmpty()) return false
+    if (runCatching { strIsSimplexLink(trimmed) }.getOrDefault(false)) {
+      return true
+    }
+    val lower = trimmed.lowercase()
     return lower.startsWith("simplex:") ||
       lower.startsWith("simplexchat:") ||
-      lower.startsWith("https://simplex.chat/")
+      lower.startsWith("https://simplex.chat/") ||
+      lower.startsWith("http://simplex.chat/") ||
+      lower.contains(".simplex.im/") ||
+      lower.contains(".simplexonflux.com/") ||
+      ((lower.startsWith("https://") || lower.startsWith("http://")) &&
+        (lower.contains("/a#") || lower.contains("/c#") || lower.contains("/i#") || lower.contains("/g#") ||
+          lower.contains("/contact#") || lower.contains("/invitation#")))
   }
+
 
   private fun ensureNfcReady(): Boolean {
     if (!isSupported) {
