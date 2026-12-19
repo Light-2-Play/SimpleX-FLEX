@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/app_name"
+    android:requireDeviceUnlock="true">
+
+  <aid-group
+      android:category="other"
+      android:description="@string/app_name">
+    <!-- Стандартный NFC Forum Type 4 Tag (NDEF) для NFC Share -->
+    <aid-filter android:name="D2760000850101" />
+    <!-- Кастомный AID SimpleX FLEX ("SIMPLEX") для двусторонней NFC Verification -->
+    <aid-filter android:name="F053494D504C4558" />
+  </aid-group>
+</host-apdu-service>
