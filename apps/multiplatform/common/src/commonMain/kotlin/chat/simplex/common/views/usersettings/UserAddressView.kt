@@ -356,6 +356,11 @@ private fun UserAddressLayout(
             modifier = Modifier.padding(16.dp)
           )
 
+                    NfcShareButton(
+            uri = addressUri,
+            modifier = Modifier.padding(horizontal = 16.dp)
+          )
+
         } else {
           val addressSettingsState = remember { mutableStateOf(AddressSettingsState(settings = userAddress.addressSettings)) }
           val savedAddressSettingsState = remember { mutableStateOf(addressSettingsState.value) }
@@ -446,6 +451,15 @@ private fun UserAddressLayout(
                   Text(stringResource(MR.strings.share_via_chat), fontWeight = FontWeight.Medium, maxLines = 1)
                 }
               }
+                            NfcShareButton(
+                uri = addressUri,
+                interceptStart = if (userAddress.shouldBeUpgraded) {
+                  { startEmit ->
+                    showAddShortLinkAlert { startEmit() }
+                  }
+                } else null
+              )
+
             }
           }
           // --- КОНЕЦ НОВОГО БЛОКА ---
