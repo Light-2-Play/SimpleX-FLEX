@@ -144,16 +144,21 @@
         <data android:mimeType="image/*" />
       </intent-filter>
 
-      <!-- NFC Share: приём simplex:/ и https://simplex.chat по NDEF -->
+          <!-- NFC Share: приём simplex:/, simplexchat:/, simplex.chat и коротких ссылок SMP по NDEF -->
       <intent-filter>
         <action android:name="android.nfc.action.NDEF_DISCOVERED" />
         <category android:name="android.intent.category.DEFAULT" />
         <data android:scheme="simplex" />
+        <data android:scheme="simplexchat" />
       </intent-filter>
       <intent-filter>
         <action android:name="android.nfc.action.NDEF_DISCOVERED" />
         <category android:name="android.intent.category.DEFAULT" />
-        <data android:scheme="https" android:host="simplex.chat" />
+        <data android:scheme="http" />
+        <data android:scheme="https" />
+        <data android:host="simplex.chat" />
+        <data android:host="*.simplex.im" />
+        <data android:host="*.simplexonflux.com" />
       </intent-filter>
     </activity>
 
