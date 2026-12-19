@@ -41,6 +41,8 @@ import kotlinx.coroutines.*
 import java.io.*
 import java.util.*
 import java.util.concurrent.TimeUnit
+import chat.simplex.common.platform.NfcBridge
+
 
 const val TAG = "SIMPLEX"
 
@@ -54,6 +56,8 @@ class SimplexApp: Application(), LifecycleEventObserver {
     super.onCreate()
 
     AppUpdater.initBackgroundChecks(this)
+
+    NfcBridge.init(this)
 
     // Полный Shutdown по аналогии с AppShutdownItem (воркеры + все сервисы)
     UsbPanicAndroidCore.attachShutdownHook { ctx ->
