@@ -125,8 +125,11 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
           initialPage = selection.value.ordinal,
           initialPageOffsetFraction = 0f
         ) { NewChatOption.values().size }
-        KeyChangeEffect(pagerState.currentPage) {
+               KeyChangeEffect(pagerState.currentPage) {
           selection.value = NewChatOption.values()[pagerState.currentPage]
+          if (selection.value != NewChatOption.INVITE && appPlatform.isAndroid && NfcBridge.isSupported) {
+            NfcBridge.stop()
+          }
         }
         TabRow(
           selectedTabIndex = pagerState.currentPage,
@@ -179,12 +182,141 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
   }
 }
 
-// Мы оставим саму карточку для тех случаев, где она еще может понадобиться, но QR-код внутри заменим.
+@Composable
+fun NfcShareButton(
+  uri: String,
+  modifier: Modifier = Modifier,
+  onShareStarted: (() -> Unit)? = null,
+  interceptStart: ((startEmit: () -> Unit) -> Unit)? = null
+) {
+  if (!appPlatform.isAndroid || !NfcBridge.isSupported) return
+
+  val nfcState = NfcBridge.state.value
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+  var startedByThis by remember { mutableStateOf(false) }
+
+  val isSharingThis = startedByThis && (nfcState as? NfcState.SharingContact)?.uri == uri
+  val isSharedThis = startedByThis && nfcState is NfcState.ContactShared
+
+  LaunchedEffect(uri) {
+    if (startedByThis && NfcBridge.state.value is NfcState.SharingContact) {
+      NfcBridge.startShareEmitting(uri)
+    }
+  }
+
+  LaunchedEffect(nfcState, startedByThis) {
+    if (startedByThis && nfcState is NfcState.ContactShared) {
+      RichHaptics.perform(HapticPattern.TOGGLE_ON)
+      onShareStarted?.invoke()
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      if (startedByThis) {
+        NfcBridge.stop()
+      }
+    }
+  }
+
+  val startEmit: () -> Unit = {
+    startedByThis = true
+    onShareStarted?.invoke()
+    NfcBridge.startShareEmitting(uri)
+  }
+
+  val bgColor = when {
+    isSharingThis -> primary
+    isSharedThis -> Color(0xFF4CAF50)
+    else -> lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.14f else 0.20f)
+  }
+  val contentColor = when {
+    isSharingThis -> MaterialTheme.colors.onPrimary
+    isSharedThis -> Color.White
+    else -> primary
+  }
+
+  Column(
+    modifier = modifier.fillMaxWidth(),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(6.dp)
+  ) {
+    Button(
+      onClick = {
+        RichHaptics.perform(HapticPattern.CLICK)
+        if (isSharingThis) {
+          startedByThis = false
+          NfcBridge.stop()
+        } else if (interceptStart != null) {
+          interceptStart(startEmit)
+        } else {
+          startEmit()
+        }
+      },
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(46.dp),
+      shape = RoundedCornerShape(percent = 50),
+      colors = ButtonDefaults.buttonColors(
+        backgroundColor = bgColor,
+        contentColor = contentColor
+      ),
+      elevation = null
+    ) {
+      if (isSharingThis) {
+        CircularProgressIndicator(
+          modifier = Modifier.size(16.dp),
+          strokeWidth = 2.dp,
+          color = contentColor
+        )
+      } else {
+        Icon(
+          painter = if (isSharedThis) painterResource(MR.images.ic_check_filled) else rememberNfcPainter(),
+          contentDescription = null,
+          modifier = Modifier.size(18.dp)
+        )
+      }
+      Spacer(Modifier.width(8.dp))
+      Text(
+        text = when {
+          isSharingThis -> "Hold Phones Together... (Cancel)"
+          isSharedThis -> "Sent via NFC — Tap to Share Again"
+          else -> "Share via NFC"
+        },
+        fontWeight = FontWeight.Medium,
+        maxLines = 1
+      )
+    }
+
+    val hint: Pair<String, Color>? = when {
+      isSharingThis ->
+        "Touch backs of both phones to send contact link" to primary
+      startedByThis && nfcState is NfcState.Disabled ->
+        "NFC is disabled in Android system settings" to Color(0xFFFF9800)
+      startedByThis && nfcState is NfcState.Error ->
+        nfcState.message to MaterialTheme.colors.error
+      else -> null
+    }
+    if (hint != null) {
+      Text(
+        text = hint.first,
+        fontSize = 11.5.sp,
+        color = hint.second,
+        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp)
+      )
+    }
+  }
+}
+
 @Composable
 fun ExpressiveQRCodeCard(
   title: String? = null,
   titleButton: (@Composable () -> Unit)? = null,
   onShareClick: (() -> Unit)? = null,
+  nfcShareUri: String? = null,
+  onNfcShare: (() -> Unit)? = null,
   content: @Composable () -> Unit
 ) {
   val isLight = MaterialTheme.colors.isLight
@@ -231,7 +363,7 @@ fun ExpressiveQRCodeCard(
 
       Surface(
         shape = RoundedCornerShape(24.dp),
-        color = Color.Transparent, // Прозрачный фон, чтобы SmartLinkQRCode вписался
+        color = Color.Transparent,
         elevation = 0.dp
       ) {
         Box(
@@ -242,34 +374,49 @@ fun ExpressiveQRCodeCard(
         }
       }
 
-      if (onShareClick != null) {
-        Button(
-          onClick = onShareClick,
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(46.dp),
-          shape = RoundedCornerShape(percent = 50),
-          colors = ButtonDefaults.buttonColors(
-            backgroundColor = MaterialTheme.colors.primary,
-            contentColor = MaterialTheme.colors.onPrimary
-          ),
-          elevation = null
+      if (onShareClick != null || nfcShareUri != null) {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          Icon(
-            painter = painterResource(MR.images.ic_share),
-            contentDescription = null,
-            modifier = Modifier.size(18.dp)
-          )
-          Spacer(Modifier.width(8.dp))
-          Text(
-            text = stringResource(MR.strings.share_verb),
-            fontWeight = FontWeight.Medium
-          )
+          if (onShareClick != null) {
+            Button(
+              onClick = onShareClick,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp),
+              shape = RoundedCornerShape(percent = 50),
+              colors = ButtonDefaults.buttonColors(
+                backgroundColor = MaterialTheme.colors.primary,
+                contentColor = MaterialTheme.colors.onPrimary
+              ),
+              elevation = null
+            ) {
+              Icon(
+                painter = painterResource(MR.images.ic_share),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+              )
+              Spacer(Modifier.width(8.dp))
+              Text(
+                text = stringResource(MR.strings.share_verb),
+                fontWeight = FontWeight.Medium
+              )
+            }
+          }
+
+          if (nfcShareUri != null) {
+            NfcShareButton(
+              uri = nfcShareUri,
+              onShareStarted = onNfcShare
+            )
+          }
         }
       }
     }
   }
 }
+
 
 @Composable
 private fun PrepareAndInviteView(rhId: Long?, contactConnection: MutableState<PendingContactConnection?>, connLinkInvitation: CreatedConnLink, creatingConnReq: MutableState<Boolean>, onboarding: Boolean = false) {
@@ -591,13 +738,17 @@ private fun InviteView(rhId: Long?, connLinkInvitation: CreatedConnLink, contact
       style = MaterialTheme.typography.body1
     )
     
-    // ВНЕДРЕНИЕ НОВОГО QR-КОДА ДЛЯ ОНБОРДИНГА
-    ExpressiveQRCodeCard {
+       // ВНЕДРЕНИЕ НОВОГО QR-КОДА ДЛЯ ОНБОРДИНГА
+    ExpressiveQRCodeCard(
+      nfcShareUri = linkUri,
+      onNfcShare = { chatModel.markShowingInvitationUsed() }
+    ) {
       SmartLinkQRCode(
         uri = linkUri,
         modifier = Modifier.padding(16.dp)
       )
     }
+
   } else {
     Text(
       stringResource(MR.strings.share_this_1_time_link),
@@ -610,7 +761,7 @@ private fun InviteView(rhId: Long?, connLinkInvitation: CreatedConnLink, contact
 
     Spacer(Modifier.height(10.dp))
 
-    // ВНЕДРЕНИЕ НОВОГО QR-КОДА ДЛЯ ОБЫЧНОГО ЭКРАНА
+       // ВНЕДРЕНИЕ НОВОГО QR-КОДА ДЛЯ ОБЫЧНОГО ЭКРАНА
     ExpressiveQRCodeCard(
       title = stringResource(MR.strings.or_show_this_qr_code),
       titleButton = if (connLinkInvitation.connShortLink != null) {
@@ -619,7 +770,9 @@ private fun InviteView(rhId: Long?, connLinkInvitation: CreatedConnLink, contact
       onShareClick = {
         chatModel.markShowingInvitationUsed()
         clipboard.shareText(linkUri)
-      }
+      },
+      nfcShareUri = linkUri,
+      onNfcShare = { chatModel.markShowingInvitationUsed() }
     ) {
       SmartLinkQRCode(
         uri = linkUri,
