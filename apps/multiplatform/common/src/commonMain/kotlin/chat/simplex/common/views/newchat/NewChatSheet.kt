@@ -43,6 +43,10 @@ import chat.simplex.res.*
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+
 
 @Composable
 fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
@@ -69,13 +73,20 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
     ) {
       val closeAll = { ModalManager.start.closeModals() }
 
-      NewChatSheetLayout(
+           NewChatSheetLayout(
         addContact = {
           ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ -> NewChatView(chatModel.currentRemoteHost.value, NewChatOption.INVITE, close = closeAll) }
         },
         scanPaste = {
           ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ -> NewChatView(chatModel.currentRemoteHost.value, NewChatOption.CONNECT, showQRCodeScanner = appPlatform.isAndroid, close = closeAll) }
         },
+        scanNfc = if (appPlatform.isAndroid && NfcBridge.isSupported) {
+          {
+            ModalManager.start.showModalCloseable { closeNfc ->
+              NfcScanContactView(close = closeNfc, closeAll = closeAll)
+            }
+          }
+        } else null,
         createGroup = {
           ModalManager.start.showCustomModal { close -> AddGroupView(chatModel, chatModel.currentRemoteHost.value, close, closeAll) }
         },
@@ -85,6 +96,7 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
         rh = rh,
         close = close
       )
+
 
       if (!oneHandUI.value) {
         Row(
@@ -206,6 +218,7 @@ private fun ModalData.NewChatSheetLayout(
   rh: RemoteHostInfo?,
   addContact: () -> Unit,
   scanPaste: () -> Unit,
+  scanNfc: (() -> Unit)?,
   createGroup: () -> Unit,
   createChannel: () -> Unit,
   close: () -> Unit,
@@ -298,28 +311,47 @@ private fun ModalData.NewChatSheetLayout(
     }
   }
 
-  val actionButtonsOriginal = listOf(
-    Triple(
-      painterResource(MR.images.ic_add_link),
-      stringResource(MR.strings.create_1_time_link),
-      addContact,
-    ),
-    Triple(
-      painterResource(MR.images.ic_qr_code),
-      if (appPlatform.isAndroid) stringResource(MR.strings.scan_paste_link) else stringResource(MR.strings.paste_link),
-      scanPaste,
-    ),
-    Triple(
-      painterResource(MR.images.ic_group),
-      stringResource(MR.strings.create_group_button),
-      createGroup,
-    ),
-    Triple(
-      painterResource(MR.images.ic_bigtop_updates),
-      stringResource(MR.strings.create_channel_button),
-      createChannel,
+   val nfcPainter = rememberNfcPainter()
+  val actionButtonsOriginal = buildList {
+    add(
+      Triple(
+        painterResource(MR.images.ic_add_link),
+        stringResource(MR.strings.create_1_time_link),
+        addContact,
+      )
     )
-  )
+    add(
+      Triple(
+        painterResource(MR.images.ic_qr_code),
+        if (appPlatform.isAndroid) stringResource(MR.strings.scan_paste_link) else stringResource(MR.strings.paste_link),
+        scanPaste,
+      )
+    )
+    if (scanNfc != null) {
+      add(
+        Triple(
+          nfcPainter,
+          "Add contact via NFC",
+          scanNfc,
+        )
+      )
+    }
+    add(
+      Triple(
+        painterResource(MR.images.ic_group),
+        stringResource(MR.strings.create_group_button),
+        createGroup,
+      )
+    )
+    add(
+      Triple(
+        painterResource(MR.images.ic_bigtop_updates),
+        stringResource(MR.strings.create_channel_button),
+        createChannel,
+      )
+    )
+  }
+
 
   @Composable
   fun DeletedChatsItem(actionButtons: List<Triple<Painter, String, () -> Unit>>) {
@@ -1189,6 +1221,187 @@ fun ActionButton(
     }
   }
 }
+
+@Composable
+fun rememberNfcPainter(): Painter {
+  val vector = remember {
+    ImageVector.Builder(
+      name = "NfcWaves",
+      defaultWidth = 24.dp,
+      defaultHeight = 24.dp,
+      viewportWidth = 24f,
+      viewportHeight = 24f
+    ).apply {
+      path(
+        stroke = SolidColor(Color.Black),
+        strokeLineWidth = 2f,
+        strokeLineCap = StrokeCap.Round,
+        strokeLineJoin = StrokeJoin.Round
+      ) {
+        moveTo(6f, 8.5f)
+        curveTo(8.5f, 10.5f, 8.5f, 13.5f, 6f, 15.5f)
+        moveTo(10.5f, 6f)
+        curveTo(14.2f, 9.2f, 14.2f, 14.8f, 10.5f, 18f)
+        moveTo(15f, 3.5f)
+        curveTo(20f, 8f, 20f, 16f, 15f, 20.5f)
+      }
+    }.build()
+  }
+  return rememberVectorPainter(vector)
+}
+
+@Composable
+private fun NfcScanContactView(
+  close: () -> Unit,
+  closeAll: () -> Unit,
+) {
+  val nfcState = NfcBridge.state.value
+  val isLight = MaterialTheme.colors.isLight
+  val primary = MaterialTheme.colors.primary
+  val dynamic = LocalFlexDynamicPalette.current
+  var handledUri by remember { mutableStateOf<String?>(null) }
+
+  DisposableEffect(Unit) {
+    NfcBridge.startShareScanning()
+    onDispose {
+      NfcBridge.stop()
+    }
+  }
+
+  LaunchedEffect(nfcState) {
+    if (nfcState is NfcState.ContactReceived && handledUri != nfcState.uri) {
+      handledUri = nfcState.uri
+      RichHaptics.perform(HapticPattern.TOGGLE_ON)
+      withBGApi {
+        planAndConnect(
+          chatModel.remoteHostId(),
+          nfcState.uri.trim(),
+          filterKnownContact = { close() },
+          close = closeAll,
+          cleanup = null,
+        )
+      }
+    }
+  }
+
+  val cardBg = if (dynamic != null) {
+    if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
+  } else {
+    androidx.compose.ui.graphics.lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.055f else 0.11f)
+  }
+
+  val body: @Composable () -> Unit = {
+    ColumnWithScrollBar(Modifier.padding(horizontal = DEFAULT_PADDING)) {
+      AppBarTitle("Add Contact via NFC", withPadding = false)
+
+      LiquidSettingsCard(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 4.dp, vertical = 6.dp),
+        cornerRadius = 30.dp,
+        rimWidth = 8.dp,
+        backgroundColor = cardBg
+      ) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+          Box(
+            modifier = Modifier
+              .size(84.dp)
+              .clip(RoundedCornerShape(percent = 50))
+              .background(
+                when (nfcState) {
+                  is NfcState.ContactReceived -> Color(0xFF4CAF50).copy(alpha = 0.16f)
+                  is NfcState.Error, is NfcState.Disabled -> MaterialTheme.colors.error.copy(alpha = 0.14f)
+                  else -> primary.copy(alpha = 0.14f)
+                }
+              ),
+            contentAlignment = Alignment.Center
+          ) {
+            Icon(
+              painter = when (nfcState) {
+                is NfcState.ContactReceived -> painterResource(MR.images.ic_check_filled)
+                is NfcState.Error, is NfcState.Disabled -> painterResource(MR.images.ic_close)
+                else -> rememberNfcPainter()
+              },
+              contentDescription = null,
+              tint = when (nfcState) {
+                is NfcState.ContactReceived -> Color(0xFF4CAF50)
+                is NfcState.Error, is NfcState.Disabled -> MaterialTheme.colors.error
+                else -> primary
+              },
+              modifier = Modifier.size(40.dp)
+            )
+          }
+
+          Text(
+            text = when (nfcState) {
+              is NfcState.ScanningContact -> "Hold phone near another device or NFC tag"
+              is NfcState.ContactReceived -> "Contact received! Connecting..."
+              is NfcState.Disabled -> "NFC is turned off"
+              is NfcState.Error -> nfcState.message
+              else -> "Preparing NFC reader..."
+            },
+            style = MaterialTheme.typography.subtitle1,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colors.onSurface,
+            textAlign = TextAlign.Center
+          )
+
+          Text(
+            text = when (nfcState) {
+              is NfcState.Disabled -> "Enable NFC in Android settings and tap Retry."
+              is NfcState.ContactReceived -> "Creating secure connection..."
+              else -> "Ask your contact to tap 'Share via NFC' on their invite link or SimpleX address, then touch the backs of both phones."
+            },
+            style = MaterialTheme.typography.body2,
+            color = MaterialTheme.colors.onSurface.copy(alpha = 0.68f),
+            textAlign = TextAlign.Center
+          )
+
+          if (nfcState is NfcState.ScanningContact || nfcState is NfcState.ContactReceived) {
+            CircularProgressIndicator(
+              modifier = Modifier.size(28.dp),
+              strokeWidth = 2.5.dp,
+              color = primary
+            )
+          } else {
+            Button(
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                handledUri = null
+                NfcBridge.startShareScanning()
+              },
+              shape = RoundedCornerShape(percent = 50),
+              colors = ButtonDefaults.buttonColors(
+                backgroundColor = primary,
+                contentColor = MaterialTheme.colors.onPrimary
+              )
+            ) {
+              Text("Retry NFC Scan")
+            }
+          }
+        }
+      }
+
+      Spacer(Modifier.height(24.dp))
+    }
+  }
+
+  if (LocalLiquidSettings.current != null) {
+    body()
+  } else {
+    LiquidSettingsHost {
+      body()
+    }
+  }
+}
+
+
 
 @Preview
 @Composable
