@@ -94,20 +94,6 @@
         <category android:name="android.intent.category.DEFAULT" />
         <category android:name="android.intent.category.BROWSABLE" />
 
-                <!-- NFC Share: приём simplex:/ и https://simplex.chat по NDEF -->
-      <intent-filter>
-        <action android:name="android.nfc.action.NDEF_DISCOVERED" />
-        <category android:name="android.intent.category.DEFAULT" />
-        <data android:scheme="simplex" />
-      </intent-filter>
-          
-      <intent-filter>
-        <action android:name="android.nfc.action.NDEF_DISCOVERED" />
-        <category android:name="android.intent.category.DEFAULT" />
-        <data android:scheme="https" android:host="simplex.chat" />
-      </intent-filter>
-
-
         <data android:scheme="http" />
         <data android:scheme="https" />
         <data android:host="simplex.chat" />
@@ -153,11 +139,25 @@
         <data android:mimeType="*/*" />
       </intent-filter>
       <intent-filter>
+             <intent-filter>
         <action android:name="android.intent.action.SEND_MULTIPLE" />
         <category android:name="android.intent.category.DEFAULT" />
         <data android:mimeType="image/*" />
       </intent-filter>
+
+      <!-- NFC Share: приём simplex:/ и https://simplex.chat по NDEF -->
+      <intent-filter>
+        <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="simplex" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="https" android:host="simplex.chat" />
+      </intent-filter>
     </activity>
+
 
     <!-- Активность встроенной камеры (CameraX) -->
     <activity
