@@ -2,7 +2,8 @@ SimpleX FLEX is my fork of SimpleX Chat.
 This fork have a Material You colors, Video Messages 1:1, Transcription Voice Messages and In-App VPN.
 Just how i see this app for myself.
 
-For use In-App VPN
+For use In-App VPN (Servers pre-installed need for Russia, but you can take a custom VLESS Key for your country)
+[Supporting Just a VLESS Protocol]
 You need: 
  Go Settings --> Network & Servers --> Socks Proxy settings --> Reset to Defaults.
 
@@ -10,7 +11,9 @@ After this, you can just turn on SOCKS Proxy
 And after you can turn on VLESS Shield
 (VLESS Proxy) in Main Screen.
 
-Screenshots: <img width="1152" height="2496" alt="Screenshot_20261219-031855" src="https://github.com/user-attachments/assets/de49baf2-a3f1-4437-8e2e-056c53a43a3e" />
+Message Portal can be open if you will press and hold at Paper clip into the chats.
+
+Screenshots with (i do named it "Liquid Capsule"): <img width="1152" height="2496" alt="Screenshot_20261219-031855" src="https://github.com/user-attachments/assets/de49baf2-a3f1-4437-8e2e-056c53a43a3e" />
 
 
 ------
