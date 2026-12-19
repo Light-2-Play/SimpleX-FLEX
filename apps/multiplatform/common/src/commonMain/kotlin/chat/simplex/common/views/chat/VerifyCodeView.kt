@@ -397,14 +397,12 @@ private fun ExpressiveVerificationQRCodeCard(
                     color = MaterialTheme.colors.onPrimary
                   )
                 } else {
-                  Icon(
-                    painter = painterResource(
-                      when (nfcState) {
-                        is NfcState.VerifyMatched -> MR.images.ic_verified_user
-                        is NfcState.VerifyMismatch -> MR.images.ic_report_filled
-                        else -> MR.images.ic_wifi_tethering
-                      }
-                    ),
+                   Icon(
+                    painter = when (nfcState) {
+                      is NfcState.VerifyMatched -> painterResource(MR.images.ic_verified_user)
+                      is NfcState.VerifyMismatch -> painterResource(MR.images.ic_close)
+                      else -> rememberNfcPainter()
+                    },
                     contentDescription = null,
                     tint = MaterialTheme.colors.onPrimary,
                     modifier = Modifier.size(18.dp)
