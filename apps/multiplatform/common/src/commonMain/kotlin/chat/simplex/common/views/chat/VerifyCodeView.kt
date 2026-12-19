@@ -66,6 +66,47 @@ private fun VerifyCodeLayout(
   verifyDescription: StringResource,
   verifyCode: suspend (String?) -> Boolean,
 ) {
+  val nfcSupported = remember { appPlatform.isAndroid && NfcBridge.isSupported }
+  val nfcState = if (nfcSupported) NfcBridge.state.value else NfcState.Unavailable
+  var handledNfcMatch by remember(connectionCode) { mutableStateOf(false) }
+
+  if (nfcSupported) {
+    DisposableEffect(connectionCode) {
+      if (NfcBridge.isEnabled) {
+        NfcBridge.startVerifyEmitting(connectionCode)
+      }
+      onDispose {
+        NfcBridge.stop()
+      }
+    }
+
+    LaunchedEffect(nfcState, connectionVerified) {
+      when (nfcState) {
+        is NfcState.VerifyMatched -> {
+          if (!handledNfcMatch) {
+            handledNfcMatch = true
+            RichHaptics.perform(HapticPattern.SUCCESS)
+            if (!connectionVerified) {
+              withApi {
+                val verified = verifyCode(connectionCode)
+                if (!verified) {
+                  handledNfcMatch = false
+                  AlertManager.shared.showAlertMsg(
+                    title = generalGetString(MR.strings.incorrect_code)
+                  )
+                }
+              }
+            }
+          }
+        }
+        is NfcState.VerifyMismatch -> {
+          RichHaptics.perform(HapticPattern.TOGGLE_OFF)
+        }
+        else -> {}
+      }
+    }
+  }
+
   val content: @Composable () -> Unit = {
     ColumnWithScrollBar(Modifier.padding(horizontal = DEFAULT_PADDING)) {
       AppBarTitle(stringResource(MR.strings.security_code), withPadding = false)
@@ -97,8 +138,23 @@ private fun VerifyCodeLayout(
         verificationUri = connectionCode,
         safetyNumberShort = splitToParts(connectionCode, 18),
         isVerified = connectionVerified,
-           onScanOtherClick = if (appPlatform.isAndroid) {
+        nfcSupported = nfcSupported,
+        nfcState = nfcState,
+        onNfcVerifyClick = if (nfcSupported) {
           {
+            if (NfcBridge.state.value is NfcState.VerifyScanning) {
+              NfcBridge.startVerifyEmitting(connectionCode)
+            } else {
+              handledNfcMatch = false
+              NfcBridge.startVerifyScanning(connectionCode)
+            }
+          }
+        } else null,
+        onScanOtherClick = if (appPlatform.isAndroid) {
+          {
+            if (nfcSupported && NfcBridge.state.value is NfcState.VerifyScanning) {
+              NfcBridge.startVerifyEmitting(connectionCode)
+            }
             ModalManager.end.showModalCloseable { close ->
               ScanCodeView(verifyCode, close)
             }
@@ -147,6 +203,9 @@ private fun ExpressiveVerificationQRCodeCard(
   verificationUri: String,
   safetyNumberShort: String,
   isVerified: Boolean,
+  nfcSupported: Boolean,
+  nfcState: NfcState,
+  onNfcVerifyClick: (() -> Unit)?,
   onScanOtherClick: (() -> Unit)?,
   onConfirmVerification: () -> Unit,
   onClearVerification: () -> Unit
@@ -243,7 +302,7 @@ private fun ExpressiveVerificationQRCodeCard(
       }
 
       // Универсальный Liquid Capsule QR Code для верификации
-     LiquidQRCode(
+      LiquidQRCode(
         content = verificationUri,
         mode = LiquidQRCodeMode.VERIFICATION,
         size = 248.dp,
@@ -302,6 +361,95 @@ private fun ExpressiveVerificationQRCodeCard(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(9.dp)
       ) {
+        if (nfcSupported && onNfcVerifyClick != null) {
+          val isScanning = nfcState is NfcState.VerifyScanning
+          val nfcInteraction = remember { MutableInteractionSource() }
+          val nfcBtnBg = when {
+            isScanning -> lerp(primary, MaterialTheme.colors.surface, 0.22f)
+            nfcState is NfcState.VerifyMatched -> Color(0xFF4CAF50)
+            nfcState is NfcState.VerifyMismatch -> MaterialTheme.colors.error
+            else -> primary
+          }
+
+          if (!isVerified || isScanning || nfcState is NfcState.VerifyMatched || nfcState is NfcState.VerifyMismatch) {
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .expressivePress(nfcInteraction, targetScale = 0.96f)
+                .clip(RoundedCornerShape(percent = 50))
+                .background(nfcBtnBg)
+                .border(0.75.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(percent = 50))
+                .clickable(
+                  interactionSource = nfcInteraction,
+                  indication = LocalIndication.current
+                ) {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  onNfcVerifyClick()
+                },
+              contentAlignment = Alignment.Center
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isScanning) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colors.onPrimary
+                  )
+                } else {
+                  Icon(
+                    painter = painterResource(
+                      when (nfcState) {
+                        is NfcState.VerifyMatched -> MR.images.ic_verified_user
+                        is NfcState.VerifyMismatch -> MR.images.ic_report_filled
+                        else -> MR.images.ic_wifi_tethering
+                      }
+                    ),
+                    contentDescription = null,
+                    tint = MaterialTheme.colors.onPrimary,
+                    modifier = Modifier.size(18.dp)
+                  )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                  text = when (nfcState) {
+                    is NfcState.VerifyScanning -> "Hold Phones Together... (Cancel)"
+                    is NfcState.VerifyMatched -> "Verified via NFC"
+                    is NfcState.VerifyMismatch -> "Mismatch — Tap to Retry NFC"
+                    else -> "Verify via NFC"
+                  },
+                  color = MaterialTheme.colors.onPrimary,
+                  fontSize = 14.5.sp,
+                  fontWeight = FontWeight.SemiBold
+                )
+              }
+            }
+          }
+
+          val nfcHint: Pair<String, Color>? = when (nfcState) {
+            is NfcState.VerifyScanning ->
+              "Touch backs of both phones (second phone must have Security Code open)" to primary
+            is NfcState.VerifyReadyToEmit ->
+              "NFC ready — tap Verify via NFC on either phone and touch backs" to MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
+            is NfcState.VerifyMismatch ->
+              "Security codes do NOT match! Check that both phones have the same chat open." to MaterialTheme.colors.error
+            is NfcState.Disabled ->
+              "NFC is disabled in Android system settings" to WarningOrange
+            is NfcState.Error ->
+              nfcState.message to MaterialTheme.colors.error
+            else -> null
+          }
+          if (nfcHint != null) {
+            Text(
+              text = nfcHint.first,
+              fontSize = 11.5.sp,
+              color = nfcHint.second,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp)
+            )
+          }
+        }
+
         if (onScanOtherClick != null) {
           val scanInteraction = remember { MutableInteractionSource() }
           Box(
@@ -310,8 +458,12 @@ private fun ExpressiveVerificationQRCodeCard(
               .height(48.dp)
               .expressivePress(scanInteraction, targetScale = 0.96f)
               .clip(RoundedCornerShape(percent = 50))
-              .background(primary)
-              .border(0.75.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(percent = 50))
+              .background(if (nfcSupported && !isVerified) secondaryBtnBg else primary)
+              .border(
+                0.75.dp,
+                if (nfcSupported && !isVerified) secondaryBtnContent.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.30f),
+                RoundedCornerShape(percent = 50)
+              )
               .clickable(
                 interactionSource = scanInteraction,
                 indication = LocalIndication.current
@@ -325,13 +477,13 @@ private fun ExpressiveVerificationQRCodeCard(
               Icon(
                 painter = painterResource(MR.images.ic_qr_code),
                 contentDescription = null,
-                tint = MaterialTheme.colors.onPrimary,
+                tint = if (nfcSupported && !isVerified) secondaryBtnContent else MaterialTheme.colors.onPrimary,
                 modifier = Modifier.size(18.dp)
               )
               Spacer(Modifier.width(8.dp))
               Text(
                 text = "Scan Contact's QR Code",
-                color = MaterialTheme.colors.onPrimary,
+                color = if (nfcSupported && !isVerified) secondaryBtnContent else MaterialTheme.colors.onPrimary,
                 fontSize = 14.5.sp,
                 fontWeight = FontWeight.SemiBold
               )
