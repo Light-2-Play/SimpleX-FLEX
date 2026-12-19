@@ -5,7 +5,16 @@
   <uses-feature
       android:name="android.hardware.camera.any"
       android:required="false" />
+    
+      <uses-feature
+      android:name="android.hardware.nfc"
+      android:required="false" />
+  <uses-feature
+      android:name="android.hardware.nfc.hce"
+      android:required="false" />
 
+    
+  <uses-permission android:name="android.permission.NFC" />
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.VIDEO_CAPTURE" />
@@ -84,6 +93,20 @@
         <action android:name="android.intent.action.VIEW" />
         <category android:name="android.intent.category.DEFAULT" />
         <category android:name="android.intent.category.BROWSABLE" />
+
+                <!-- NFC Share: приём simplex:/ и https://simplex.chat по NDEF -->
+      <intent-filter>
+        <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="simplex" />
+      </intent-filter>
+          
+      <intent-filter>
+        <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="https" android:host="simplex.chat" />
+      </intent-filter>
+
 
         <data android:scheme="http" />
         <data android:scheme="https" />
@@ -217,6 +240,19 @@
         android:stopWithTask="false"
         android:foregroundServiceType="mediaPlayback|microphone|camera|remoteMessaging" />
 
+    <service
+        android:name="chat.simplex.common.platform.FlexNfcHceService"
+        android:exported="true"
+        android:permission="android.permission.BIND_NFC_SERVICE">
+      <intent-filter>
+        <action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE" />
+      </intent-filter>
+      <meta-data
+          android:name="android.nfc.cardemulation.host_apdu_service"
+          android:resource="@xml/nfc_aid_list" />
+    </service>
+
+      
     <receiver
         android:name=".CallService$CallActionReceiver"
         android:enabled="true"
