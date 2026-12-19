@@ -175,6 +175,8 @@ class MainActivity: FragmentActivity() {
   UsbPanicAndroidCore.startMonitoring(this)
     mainActivity = WeakReference(this)
 
+        NfcBridge.init(application)
+
     StorySyncManager.startBackgroundObserver(chatModel)
 
     chat.simplex.common.views.usersettings.TemporaryContentPickerBridge.pickMedia = { mediaType, callback ->
@@ -1076,14 +1078,37 @@ fun processNotificationIntent(intent: Intent?) {
   }
 }
 
+@Suppress("DEPRECATION")
 fun processIntent(intent: Intent?) {
   when (intent?.action) {
-    "android.intent.action.VIEW" -> {
+    Intent.ACTION_VIEW -> {
       val uri = intent.data
       if (uri != null) {
         chatModel.appOpenUrl.value = null to uri.toString()
       } else {
-        AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error_parsing_uri_title), generalGetString(MR.strings.error_parsing_uri_desc))
+        AlertManager.shared.showAlertMsg(
+          generalGetString(MR.strings.error_parsing_uri_title),
+          generalGetString(MR.strings.error_parsing_uri_desc)
+        )
+      }
+    }
+    android.nfc.NfcAdapter.ACTION_NDEF_DISCOVERED -> {
+      val nfcUri = intent.data?.toString() ?: run {
+        val rawMsgs = intent.getParcelableArrayExtra(android.nfc.NfcAdapter.EXTRA_NDEF_MESSAGES)
+        rawMsgs
+          ?.asSequence()
+          ?.mapNotNull { it as? android.nfc.NdefMessage }
+          ?.flatMap { it.records.asSequence() }
+          ?.mapNotNull { it.toUri()?.toString() }
+          ?.firstOrNull { it.isNotBlank() }
+      }
+      if (!nfcUri.isNullOrBlank()) {
+        chatModel.appOpenUrl.value = null to nfcUri
+      } else {
+        AlertManager.shared.showAlertMsg(
+          generalGetString(MR.strings.error_parsing_uri_title),
+          generalGetString(MR.strings.error_parsing_uri_desc)
+        )
       }
     }
   }
