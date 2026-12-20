@@ -97,7 +97,7 @@ object TemporaryChatManager {
     return (rec.lastActivityMs + rec.ttlMs - nowMs()).coerceAtLeast(0L)
   }
 
-  fun createTemporaryChat(
+    fun createTemporaryChat(
     model: ChatModel,
     rhId: Long?,
     contact: Contact,
@@ -109,29 +109,27 @@ object TemporaryChatManager {
     }
     isCreating.value = true
 
-    withBGApi {
+    withLongRunningApi(slow = 120_000) {
       try {
-        val safeBase = contact.chatViewName
-          .filter { it.isLetterOrDigit() }
-          .take(12)
+        val asciiBase = contact.chatViewName
+          .filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+          .take(10)
           .ifEmpty { "Chat" }
-        val suffix = Random.nextInt(100, 999)
-        val groupDisplayName = "Temp_${safeBase}_$suffix"
+        val suffix = Random.nextInt(1000, 9999)
+        val groupDisplayName = "Temp${asciiBase}${suffix}"
 
         val groupProfile = GroupProfile(
           displayName = groupDisplayName,
-          fullName = "",
-          shortDescr = "$TEMP_MARKER Auto-deletes after 60m of inactivity",
+          fullName = "Temp 60m $TEMP_MARKER",
+          shortDescr = null,
           image = null,
           groupPreferences = GroupPreferences(history = GroupPreference(GroupFeatureEnabled.ON))
         )
 
         val groupInfo = model.controller.apiNewGroup(rhId, false, groupProfile)
         if (groupInfo == null) {
-          withContext(Dispatchers.Main) {
-            AlertManager.shared.showAlertMsg("Temporary Chat", "Failed to create temporary chat.")
-          }
-          return@withBGApi
+          Log.e(TAG, "TemporaryChatManager: apiNewGroup returned null for $groupDisplayName")
+          return@withLongRunningApi
         }
 
         val member = model.controller.apiAddMember(
@@ -166,6 +164,7 @@ object TemporaryChatManager {
       }
     }
   }
+
 
   fun syncOpenChatActivity(chatInfo: ChatInfo?, items: List<ChatItem>) {
     if (chatInfo !is ChatInfo.Group) return
@@ -333,10 +332,13 @@ object TemporaryChatManager {
     }
   }
 
-  private fun hasMarker(chatInfo: ChatInfo.Group): Boolean {
+   private fun hasMarker(chatInfo: ChatInfo.Group): Boolean {
+    val fullName = chatInfo.fullName.ifEmpty { chatInfo.groupInfo.groupProfile.fullName }
     val shortDescr = chatInfo.shortDescr ?: chatInfo.groupInfo.groupProfile.shortDescr
-    return shortDescr?.contains(TEMP_MARKER, ignoreCase = true) == true
+    return fullName.contains(TEMP_MARKER, ignoreCase = true) ||
+      shortDescr?.contains(TEMP_MARKER, ignoreCase = true) == true
   }
+
 
   private fun registerOrUpdateRecord(record: TemporaryChatRecord) {
     synchronized(lock) {
