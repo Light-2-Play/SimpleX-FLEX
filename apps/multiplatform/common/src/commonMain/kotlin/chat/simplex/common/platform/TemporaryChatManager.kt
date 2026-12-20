@@ -97,7 +97,7 @@ object TemporaryChatManager {
     return (rec.lastActivityMs + rec.ttlMs - nowMs()).coerceAtLeast(0L)
   }
 
-    fun createTemporaryChat(
+     fun createTemporaryChat(
     model: ChatModel,
     rhId: Long?,
     contact: Contact,
@@ -111,16 +111,38 @@ object TemporaryChatManager {
 
     withLongRunningApi(slow = 120_000) {
       try {
-        val asciiBase = contact.chatViewName
-          .filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
-          .take(10)
-          .ifEmpty { "Chat" }
-        val suffix = Random.nextInt(1000, 9999)
-        val groupDisplayName = "Temp${asciiBase}${suffix}"
+        val rawNick = contact.chatViewName.trim().ifEmpty { "Chat" }
+        val cleanNick = rawNick
+          .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+          .trim('_', '-')
+          .take(18)
+
+        val baseHandle = if (cleanNick.isNotEmpty()) "TempChat_$cleanNick" else "TempChat"
+
+        val existingNames = model.chats.value
+          .asSequence()
+          .mapNotNull { (it.chatInfo as? ChatInfo.Group)?.groupInfo }
+          .flatMap {
+            sequenceOf(
+              it.localDisplayName.lowercase(),
+              it.groupProfile.displayName.lowercase()
+            )
+          }
+          .toSet()
+
+        var groupDisplayName = baseHandle
+        var counter = 2
+        while (groupDisplayName.lowercase() in existingNames) {
+          groupDisplayName = "${baseHandle}_$counter"
+          counter++
+        }
+
+        // Отображаемое имя группы (если нужны именно скобки и кавычки — замени на "(TempChat \"$rawNick\")")
+        val displayTitle = "TempChat $rawNick"
 
         val groupProfile = GroupProfile(
           displayName = groupDisplayName,
-          fullName = "Temp 60m $TEMP_MARKER",
+          fullName = "$displayTitle $TEMP_MARKER",
           shortDescr = null,
           image = null,
           groupPreferences = GroupPreferences(history = GroupPreference(GroupFeatureEnabled.ON))
@@ -132,9 +154,15 @@ object TemporaryChatManager {
           return@withLongRunningApi
         }
 
-        val member = model.controller.apiAddMember(
+        val aliasedGroupInfo = model.controller.apiSetGroupAlias(
           rhId,
           groupInfo.groupId,
+          displayTitle
+        ) ?: groupInfo
+
+        val member = model.controller.apiAddMember(
+          rhId,
+          aliasedGroupInfo.groupId,
           contact.contactId,
           GroupMemberRole.Member
         )
@@ -142,7 +170,7 @@ object TemporaryChatManager {
         val now = nowMs()
         registerOrUpdateRecord(
           TemporaryChatRecord(
-            chatId = groupInfo.id,
+            chatId = aliasedGroupInfo.id,
             remoteHostId = rhId,
             lastActivityMs = now,
             ttlMs = DEFAULT_TTL_MS
@@ -150,13 +178,13 @@ object TemporaryChatManager {
         )
 
         withContext(Dispatchers.Main) {
-          model.chatsContext.updateGroup(rhId = rhId, groupInfo)
+          model.chatsContext.updateGroup(rhId = rhId, aliasedGroupInfo)
           if (member != null) {
-            model.chatsContext.upsertGroupMember(rhId, groupInfo, member)
+            model.chatsContext.upsertGroupMember(rhId, aliasedGroupInfo, member)
           }
-          openGroupChat(rhId, groupInfo.groupId)
+          openGroupChat(rhId, aliasedGroupInfo.groupId)
         }
-        setGroupMembers(rhId, groupInfo, model)
+        setGroupMembers(rhId, aliasedGroupInfo, model)
       } finally {
         withContext(Dispatchers.Main) {
           isCreating.value = false
@@ -164,6 +192,7 @@ object TemporaryChatManager {
       }
     }
   }
+
 
 
   fun syncOpenChatActivity(chatInfo: ChatInfo?, items: List<ChatItem>) {
