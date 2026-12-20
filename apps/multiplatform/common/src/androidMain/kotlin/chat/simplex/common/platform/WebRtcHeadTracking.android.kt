@@ -7,10 +7,13 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.Spatializer
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import java.io.File
@@ -84,8 +87,8 @@ actual object WebRtcHeadTracking {
     return _headTrackerAvailableState.value
   }
 
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
   internal fun canSpatialize51(sp: Spatializer, sampleRate: Int): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
     val attrs = buildSpatialAttributes()
     val format = build51Format(sampleRate)
     return sp.canBeSpatialized(attrs, format)
@@ -109,10 +112,6 @@ actual object WebRtcHeadTracking {
       .build()
 }
 
-/**
- * Нативный 5.1 PCM AudioTrack с привязкой к системному Android Spatializer + Bluetooth Head Tracker.
- * Голос собеседника подаётся в центральный канал (Front Center) + лёгкая стерео-подложка FL/FR.
- */
 class WebRtcHeadTrackingSession(
   private val context: Context,
   private val onRouteChanged: ((headTrackingActive: Boolean) -> Unit)? = null
@@ -123,27 +122,43 @@ class WebRtcHeadTrackingSession(
     val channels: Int
   )
 
+  private val mainHandler = Handler(Looper.getMainLooper())
   private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
   private val queue = ArrayBlockingQueue<PcmPacket>(6)
   private val running = AtomicBoolean(false)
   private val active = AtomicBoolean(false)
+  private val pausedForCall = AtomicBoolean(false)
+
+  private val _isActiveState = mutableStateOf(false)
+  val isActiveState: State<Boolean> = _isActiveState
+
+  private val _isAvailableForCallState = mutableStateOf(false)
+  val isAvailableForCallState: State<Boolean> = _isAvailableForCallState
 
   private var playbackThread: Thread? = null
-  private var stateListener: Spatializer.OnSpatializerStateChangedListener? = null
-  private var headTrackerListener: Spatializer.OnHeadTrackerAvailableListener? = null
+  private var api33Listeners: Any? = null
 
   val isActive: Boolean
     get() = active.get()
 
   fun start() {
     if (!WebRtcHeadTracking.enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-      active.set(false)
+      setActiveState(false, available = false, notifyCallback = false)
       return
     }
     if (!running.compareAndSet(false, true)) return
 
-    registerSpatializerListeners()
-    reevaluateState()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val listeners = Api33Listeners(context, audioManager, onStateChange = { reevaluateState() }, onModeChange = { mode ->
+        if (active.get() && mode == AudioManager.MODE_IN_COMMUNICATION) {
+          enforceSpatialAudioMode()
+        }
+      })
+      listeners.register()
+      api33Listeners = listeners
+    }
+
+    reevaluateState(notifyCallback = false)
 
     playbackThread = Thread({
       Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -157,10 +172,34 @@ class WebRtcHeadTrackingSession(
   fun stop() {
     running.set(false)
     active.set(false)
-    unregisterSpatializerListeners()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      (api33Listeners as? Api33Listeners)?.unregister()
+    }
+    api33Listeners = null
     queue.clear()
     playbackThread?.interrupt()
     playbackThread = null
+    postUiState(active = false, available = false)
+  }
+
+  fun toggleForCurrentCall() {
+    if (!running.get()) return
+    pausedForCall.set(!pausedForCall.get())
+    reevaluateState(notifyCallback = true)
+  }
+
+  fun enforceSpatialAudioMode() {
+    if (!active.get() || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val am = audioManager ?: return
+    mainHandler.post {
+      if (!active.get()) return@post
+      runCatching {
+        am.clearCommunicationDevice()
+        if (am.mode != AudioManager.MODE_NORMAL) {
+          am.mode = AudioManager.MODE_NORMAL
+        }
+      }
+    }
   }
 
   fun attachToWebView(webView: WebView) {
@@ -172,57 +211,37 @@ class WebRtcHeadTrackingSession(
     webView.evaluateJavascript(JS_HOOK_SCRIPT, null)
   }
 
-  private fun reevaluateState() {
-    val nowActive = WebRtcHeadTracking.shouldUseForCall()
+  private fun reevaluateState(notifyCallback: Boolean = true) {
+    val hwAvailable = WebRtcHeadTracking.shouldUseForCall()
+    val nowActive = hwAvailable && !pausedForCall.get()
+    setActiveState(nowActive, available = hwAvailable, notifyCallback = notifyCallback)
+  }
+
+  private fun setActiveState(nowActive: Boolean, available: Boolean, notifyCallback: Boolean) {
     val prev = active.getAndSet(nowActive)
+    postUiState(active = nowActive, available = available)
     if (nowActive) {
-      // Удерживаем A2DP / LE Audio для работы Spatializer + HID Head Tracking
-      runCatching {
-        if (audioManager?.mode == AudioManager.MODE_IN_COMMUNICATION) {
-          audioManager.mode = AudioManager.MODE_NORMAL
-        }
-      }
+      enforceSpatialAudioMode()
     } else {
       queue.clear()
     }
-    if (prev != nowActive) {
-      onRouteChanged?.invoke(nowActive)
+    if (notifyCallback && prev != nowActive) {
+      mainHandler.post {
+        onRouteChanged?.invoke(nowActive)
+      }
     }
   }
 
-  private fun registerSpatializerListeners() {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-    val sp = audioManager?.spatializer ?: return
-    val executor = context.mainExecutor
-
-    val sListener = object : Spatializer.OnSpatializerStateChangedListener {
-      override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) {
-        reevaluateState()
-      }
-
-      override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) {
-        reevaluateState()
+  private fun postUiState(active: Boolean, available: Boolean) {
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      _isActiveState.value = active
+      _isAvailableForCallState.value = available
+    } else {
+      mainHandler.post {
+        _isActiveState.value = active
+        _isAvailableForCallState.value = available
       }
     }
-    val hListener = Spatializer.OnHeadTrackerAvailableListener { _, _ ->
-      reevaluateState()
-    }
-
-    stateListener = sListener
-    headTrackerListener = hListener
-    runCatching {
-      sp.addOnSpatializerStateChangedListener(executor, sListener)
-      sp.addOnHeadTrackerAvailableListener(executor, hListener)
-    }
-  }
-
-  private fun unregisterSpatializerListeners() {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-    val sp = audioManager?.spatializer ?: return
-    stateListener?.let { runCatching { sp.removeOnSpatializerStateChangedListener(it) } }
-    headTrackerListener?.let { runCatching { sp.removeOnHeadTrackerAvailableListener(it) } }
-    stateListener = null
-    headTrackerListener = null
   }
 
   private fun runPlaybackLoop() {
@@ -261,7 +280,7 @@ class WebRtcHeadTrackingSession(
           .order(ByteOrder.LITTLE_ENDIAN)
           .asShortBuffer()
 
-        // CHANNEL_OUT_5POINT1 порядок каналов: [0]=FL, [1]=FR, [2]=FC, [3]=LFE, [4]=BL, [5]=BR
+        // CHANNEL_OUT_5POINT1: [0]=FL, [1]=FR, [2]=FC, [3]=LFE, [4]=BL, [5]=BR
         var outIdx = 0
         if (inCh == 1) {
           for (i in 0 until frames) {
@@ -311,7 +330,6 @@ class WebRtcHeadTrackingSession(
         .setAudioFormat(format)
         .setBufferSizeInBytes(minBuf * 2)
         .setTransferMode(AudioTrack.MODE_STREAM)
-        // PERFORMANCE_MODE_NONE нужен, чтобы HAL направил трек в Spatializer output mix, а не в обходной FastMixer
         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
         .build()
         .apply { play() }
@@ -327,6 +345,42 @@ class WebRtcHeadTrackingSession(
 
   private fun clampShort(v: Float): Short =
     v.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private class Api33Listeners(
+    private val context: Context,
+    private val audioManager: AudioManager?,
+    private val onStateChange: () -> Unit,
+    private val onModeChange: (Int) -> Unit
+  ) {
+    private val stateListener = object : Spatializer.OnSpatializerStateChangedListener {
+      override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) = onStateChange()
+      override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) = onStateChange()
+    }
+    private val headTrackerListener = Spatializer.OnHeadTrackerAvailableListener { _, _ ->
+      onStateChange()
+    }
+    private val modeListener = AudioManager.OnModeChangedListener { mode ->
+      onModeChange(mode)
+    }
+
+    fun register() {
+      val am = audioManager ?: return
+      val executor = context.mainExecutor
+      runCatching {
+        am.spatializer.addOnSpatializerStateChangedListener(executor, stateListener)
+        am.spatializer.addOnHeadTrackerAvailableListener(executor, headTrackerListener)
+        am.addOnModeChangedListener(executor, modeListener)
+      }
+    }
+
+    fun unregister() {
+      val am = audioManager ?: return
+      runCatching { am.spatializer.removeOnSpatializerStateChangedListener(stateListener) }
+      runCatching { am.spatializer.removeOnHeadTrackerAvailableListener(headTrackerListener) }
+      runCatching { am.removeOnModeChangedListener(modeListener) }
+    }
+  }
 
   inner class JsBridge {
     @JavascriptInterface
@@ -370,16 +424,23 @@ class WebRtcHeadTrackingSession(
           return btoa(binary);
         }
 
+        function detachElement(el) {
+          var prev = activePipelines.get(el);
+          if (!prev) return;
+          try { prev.source.disconnect(); } catch (_) {}
+          try { prev.processor.disconnect(); } catch (_) {}
+          try { prev.silentGain.disconnect(); } catch (_) {}
+          activePipelines.delete(el);
+        }
+
         function attachMediaElement(el) {
-          if (!el || activePipelines.has(el)) return;
+          if (!el) return;
           var stream = el.srcObject;
           if (!stream || !stream.getAudioTracks || stream.getAudioTracks().length === 0) return;
 
-          // Не перехватываем локальное превью камеры (у него обычно muted === true по умолчанию)
-          if (el.dataset && el.dataset.flexLocal === '1') return;
-
-          var state = { attached: true, lastActive: false };
-          activePipelines.set(el, state);
+          var existing = activePipelines.get(el);
+          if (existing && existing.stream === stream) return;
+          if (existing) detachElement(el);
 
           try {
             if (!audioCtx) {
@@ -394,6 +455,9 @@ class WebRtcHeadTrackingSession(
             var processor = audioCtx.createScriptProcessor(1024, 1, 1);
             var silentGain = audioCtx.createGain();
             silentGain.gain.value = 0.0;
+
+            var state = { stream: stream, source: source, processor: processor, silentGain: silentGain, lastActive: false };
+            activePipelines.set(el, state);
 
             processor.onaudioprocess = function(e) {
               var bridgeActive = false;
@@ -433,7 +497,7 @@ class WebRtcHeadTrackingSession(
           }
         }
 
-        setInterval(scanMediaElements, 700);
+        setInterval(scanMediaElements, 600);
         scanMediaElements();
       })();
     """.trimIndent()
