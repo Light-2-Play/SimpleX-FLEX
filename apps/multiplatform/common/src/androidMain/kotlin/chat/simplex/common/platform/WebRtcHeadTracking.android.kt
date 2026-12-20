@@ -2,6 +2,7 @@ package chat.simplex.common.platform
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
@@ -11,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Base64
+import android.util.Log as AndroidLog
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.annotation.RequiresApi
@@ -129,6 +131,7 @@ class WebRtcHeadTrackingSession(
   private val running = AtomicBoolean(false)
   private val active = AtomicBoolean(false)
   private val pausedForCall = AtomicBoolean(false)
+  private val trackNeedsRecreate = AtomicBoolean(false)
 
   private val _isActiveState = mutableStateOf(false)
   val isActiveState: State<Boolean> = _isActiveState
@@ -141,6 +144,16 @@ class WebRtcHeadTrackingSession(
 
   private var playbackThread: Thread? = null
   private var api33Listeners: Any? = null
+  private var lastSpatializerReady = false
+  private var graceDeadlineMs = 0L
+
+  private val watchdogRunnable = object : Runnable {
+    override fun run() {
+      if (!running.get()) return
+      checkHealthAndEnforce()
+      mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+    }
+  }
 
   val isActive: Boolean
     get() = active.get()
@@ -154,12 +167,19 @@ class WebRtcHeadTrackingSession(
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val listeners = Api33Listeners(
-        context,
-        audioManager,
-        onStateChange = { reevaluateState() },
-        onModeChange = { mode ->
-          if (active.get() && mode == AudioManager.MODE_IN_COMMUNICATION) {
-            enforceSpatialAudioMode()
+        context = context,
+        audioManager = audioManager,
+        onSpatializerChanged = { onSpatializerSignalChanged() },
+        onModeChanged = { mode ->
+          if (running.get() && active.get() && mode != AudioManager.MODE_NORMAL) {
+            AndroidLog.d(LOG_TAG, "WebView switched audio mode to $mode — restoring MODE_NORMAL")
+            scheduleEnforceBurst()
+          }
+        },
+        onCommDeviceChanged = { device ->
+          if (running.get() && active.get() && device != null) {
+            AndroidLog.d(LOG_TAG, "WebView set commDevice type=${device.type} — clearing for Spatializer")
+            scheduleEnforceBurst()
           }
         }
       )
@@ -167,7 +187,23 @@ class WebRtcHeadTrackingSession(
       api33Listeners = listeners
     }
 
-    reevaluateState(notifyCallback = false)
+    val hwReady = WebRtcHeadTracking.shouldUseForCall()
+    val hasSpatialHeadphones = hasExternalSpatialOutput()
+    val canStartOptimistically = !hwReady && hasSpatialHeadphones && isAudioHijackedByVoip()
+
+    lastSpatializerReady = hwReady
+    if (hwReady || canStartOptimistically) {
+      if (!hwReady) {
+        graceDeadlineMs = System.currentTimeMillis() + GRACE_PERIOD_MS
+      }
+      setActiveState(nowActive = true, available = true, notifyCallback = false)
+      scheduleEnforceBurst()
+    } else {
+      setActiveState(nowActive = false, available = false, notifyCallback = false)
+    }
+
+    mainHandler.removeCallbacks(watchdogRunnable)
+    mainHandler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS)
 
     playbackThread = Thread({
       Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -181,6 +217,8 @@ class WebRtcHeadTrackingSession(
   fun stop() {
     running.set(false)
     active.set(false)
+    graceDeadlineMs = 0L
+    mainHandler.removeCallbacksAndMessages(null)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       (api33Listeners as? Api33Listeners)?.unregister()
     }
@@ -193,22 +231,28 @@ class WebRtcHeadTrackingSession(
 
   fun toggleForCurrentCall() {
     if (!running.get()) return
-    pausedForCall.set(!pausedForCall.get())
-    reevaluateState(notifyCallback = true)
+    val willPause = !pausedForCall.get()
+    pausedForCall.set(willPause)
+    if (willPause) {
+      graceDeadlineMs = 0L
+      setActiveState(nowActive = false, available = hasExternalSpatialOutput(), notifyCallback = true)
+    } else {
+      val hwReady = WebRtcHeadTracking.shouldUseForCall()
+      val hasHeadphones = hasExternalSpatialOutput()
+      if (hwReady || hasHeadphones) {
+        graceDeadlineMs = if (hwReady) 0L else System.currentTimeMillis() + GRACE_PERIOD_MS
+        trackNeedsRecreate.set(true)
+        setActiveState(nowActive = true, available = true, notifyCallback = true)
+        scheduleEnforceBurst()
+      } else {
+        setActiveState(nowActive = false, available = false, notifyCallback = true)
+      }
+    }
   }
 
   fun enforceSpatialAudioMode() {
-    if (!active.get() || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-    val am = audioManager ?: return
-    mainHandler.post {
-      if (!active.get()) return@post
-      runCatching {
-        am.clearCommunicationDevice()
-        if (am.mode != AudioManager.MODE_NORMAL) {
-          am.mode = AudioManager.MODE_NORMAL
-        }
-      }
-    }
+    if (!running.get() || !active.get() || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    scheduleEnforceBurst()
   }
 
   fun attachToWebView(webView: WebView) {
@@ -220,17 +264,158 @@ class WebRtcHeadTrackingSession(
     webView.evaluateJavascript(JS_HOOK_SCRIPT, null)
   }
 
-  private fun reevaluateState(notifyCallback: Boolean = true) {
-    val hwAvailable = WebRtcHeadTracking.shouldUseForCall()
-    val nowActive = hwAvailable && !pausedForCall.get()
-    setActiveState(nowActive, available = hwAvailable, notifyCallback = notifyCallback)
+  private fun scheduleEnforceBurst() {
+    applySpatialAudioModeNow()
+    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 150L)
+    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 500L)
+    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 1200L)
+  }
+
+  @Suppress("DEPRECATION")
+  private fun applySpatialAudioModeNow() {
+    if (!running.get() || !active.get() || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val am = audioManager ?: return
+    val doApply = {
+      if (running.get() && active.get()) {
+        var changed = false
+        runCatching {
+          if (am.communicationDevice != null) {
+            am.clearCommunicationDevice()
+            changed = true
+          }
+        }
+        runCatching {
+          if (am.isBluetoothScoOn) {
+            am.isBluetoothScoOn = false
+            am.stopBluetoothSco()
+            changed = true
+          }
+        }
+        runCatching {
+          if (am.mode != AudioManager.MODE_NORMAL) {
+            am.mode = AudioManager.MODE_NORMAL
+            changed = true
+          }
+        }
+        if (changed) {
+          trackNeedsRecreate.set(true)
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      doApply()
+    } else {
+      mainHandler.post(doApply)
+    }
+  }
+
+  private fun onSpatializerSignalChanged() {
+    if (!running.get()) return
+    mainHandler.post {
+      checkHealthAndEnforce()
+    }
+  }
+
+  private fun checkHealthAndEnforce() {
+    if (!running.get()) return
+
+    val hasHeadphones = hasExternalSpatialOutput()
+    val hwReady = WebRtcHeadTracking.shouldUseForCall()
+
+    // Пользователь вручную поставил Head Tracking на паузу на время звонка
+    if (pausedForCall.get()) {
+      postUiState(active = false, available = hasHeadphones)
+      return
+    }
+
+    // 1. Наушники с Head Tracking сейчас активны и готовы
+    if (hwReady) {
+      graceDeadlineMs = 0L
+      if (!lastSpatializerReady) {
+        // Spatializer только что восстановился после сброса SCO — пересоздаём 5.1 AudioTrack
+        trackNeedsRecreate.set(true)
+      }
+      lastSpatializerReady = true
+      if (!active.get()) {
+        setActiveState(nowActive = true, available = true, notifyCallback = true)
+      } else {
+        postUiState(active = true, available = true)
+      }
+      if (isAudioHijackedByVoip()) {
+        applySpatialAudioModeNow()
+      }
+      return
+    }
+
+    lastSpatializerReady = false
+
+    // 2. Наушники физически отключены — сразу отдаём звук штатному CallAudioDeviceManager
+    if (!hasHeadphones) {
+      graceDeadlineMs = 0L
+      if (active.get() || _isAvailableForCallState.value) {
+        setActiveState(nowActive = false, available = false, notifyCallback = true)
+      }
+      return
+    }
+
+    // 3. Наушники подключены, но Spatializer временно просел (Chromium переключил в MODE_IN_COMMUNICATION / SCO)
+    if (active.get()) {
+      val now = System.currentTimeMillis()
+      if (graceDeadlineMs == 0L) {
+        graceDeadlineMs = now + GRACE_PERIOD_MS
+      }
+      if (isAudioHijackedByVoip()) {
+        applySpatialAudioModeNow()
+        // Пока мы активно отбиваем режим обратно в MODE_NORMAL, продлеваем окно восстановления
+        graceDeadlineMs = maxOf(graceDeadlineMs, now + 2000L)
+      }
+      if (now < graceDeadlineMs) {
+        // Удерживаем режим и капсулу, не даём CallAudioDeviceManager перехватить SCO
+        return
+      }
+      // Прошло 4+ сек в чистом MODE_NORMAL, а Spatializer всё ещё выключен (например, отключили в настройках BT)
+      AndroidLog.d(LOG_TAG, "Spatializer did not recover after grace period — falling back to standard call audio")
+      graceDeadlineMs = 0L
+      setActiveState(nowActive = false, available = false, notifyCallback = true)
+    } else {
+      postUiState(active = false, available = false)
+    }
+  }
+
+  private fun hasExternalSpatialOutput(): Boolean {
+    val am = audioManager ?: return false
+    return runCatching {
+      val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+      outputs.any { dev ->
+        when (dev.type) {
+          AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+          AudioDeviceInfo.TYPE_WIRED_HEADSET,
+          AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+          AudioDeviceInfo.TYPE_USB_HEADSET -> true
+          else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
+            dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+              dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+            )
+        }
+      }
+    }.getOrDefault(false)
+  }
+
+  @Suppress("DEPRECATION")
+  private fun isAudioHijackedByVoip(): Boolean {
+    val am = audioManager ?: return false
+    val nonNormalMode = am.mode != AudioManager.MODE_NORMAL
+    val scoOn = runCatching { am.isBluetoothScoOn }.getOrDefault(false)
+    val hasCommDev = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+      runCatching { am.communicationDevice != null }.getOrDefault(false)
+    return nonNormalMode || scoOn || hasCommDev
   }
 
   private fun setActiveState(nowActive: Boolean, available: Boolean, notifyCallback: Boolean) {
     val prev = active.getAndSet(nowActive)
     postUiState(active = nowActive, available = available)
     if (nowActive) {
-      enforceSpatialAudioMode()
+      applySpatialAudioModeNow()
     } else {
       queue.clear()
     }
@@ -271,7 +456,8 @@ class WebRtcHeadTrackingSession(
 
         if (!active.get()) continue
 
-        if (track == null || currentSampleRate != packet.sampleRate) {
+        val shouldRecreate = trackNeedsRecreate.compareAndSet(true, false)
+        if (track == null || currentSampleRate != packet.sampleRate || shouldRecreate) {
           releaseTrack(track)
           track = createSpatialTrack(packet.sampleRate)
           currentSampleRate = packet.sampleRate
@@ -377,18 +563,22 @@ class WebRtcHeadTrackingSession(
   private class Api33Listeners(
     private val context: Context,
     private val audioManager: AudioManager?,
-    private val onStateChange: () -> Unit,
-    private val onModeChange: (Int) -> Unit
+    private val onSpatializerChanged: () -> Unit,
+    private val onModeChanged: (Int) -> Unit,
+    private val onCommDeviceChanged: (AudioDeviceInfo?) -> Unit
   ) {
     private val stateListener = object : Spatializer.OnSpatializerStateChangedListener {
-      override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) = onStateChange()
-      override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) = onStateChange()
+      override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) = onSpatializerChanged()
+      override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) = onSpatializerChanged()
     }
     private val headTrackerListener = Spatializer.OnHeadTrackerAvailableListener { _, _ ->
-      onStateChange()
+      onSpatializerChanged()
     }
     private val modeListener = AudioManager.OnModeChangedListener { mode ->
-      onModeChange(mode)
+      onModeChanged(mode)
+    }
+    private val commDeviceListener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+      onCommDeviceChanged(device)
     }
 
     fun register() {
@@ -398,6 +588,7 @@ class WebRtcHeadTrackingSession(
         am.spatializer.addOnSpatializerStateChangedListener(executor, stateListener)
         am.spatializer.addOnHeadTrackerAvailableListener(executor, headTrackerListener)
         am.addOnModeChangedListener(executor, modeListener)
+        am.addOnCommunicationDeviceChangedListener(executor, commDeviceListener)
       }
     }
 
@@ -406,6 +597,7 @@ class WebRtcHeadTrackingSession(
       runCatching { am.spatializer.removeOnSpatializerStateChangedListener(stateListener) }
       runCatching { am.spatializer.removeOnHeadTrackerAvailableListener(headTrackerListener) }
       runCatching { am.removeOnModeChangedListener(modeListener) }
+      runCatching { am.removeOnCommunicationDeviceChangedListener(commDeviceListener) }
     }
   }
 
@@ -441,6 +633,9 @@ class WebRtcHeadTrackingSession(
   }
 
   companion object {
+    private const val LOG_TAG = "FlexHeadTrack"
+    private const val GRACE_PERIOD_MS = 4000L
+    private const val WATCHDOG_INTERVAL_MS = 700L
     const val JS_BRIDGE_NAME = "FlexHeadTrackingBridge"
 
     val JS_HOOK_SCRIPT: String = """
@@ -454,11 +649,8 @@ class WebRtcHeadTrackingSession(
         var silentGain = null;
         var lastBridgeActive = false;
 
-        // Все обнаруженные media-элементы (включая созданные через new Audio() вне DOM)
         var knownElements = new Set();
-        // trackId -> { track, el, source, monoBus, gains: [gFL, gFR, gFC, gBL, gBR] }
         var trackNodes = new Map();
-        // Стабильный порядок участников для плавного перераспределения позиций
         var trackOrder = [];
 
         try {
@@ -487,7 +679,6 @@ class WebRtcHeadTrackingSession(
           return s < 0 ? (s * 32768) : (s * 32767);
         }
 
-        // Равномерное распределение участников по бокам и спереди (градусы: -110°..+110°)
         function computeAzimuths(count) {
           if (count <= 1) return [0];
           if (count === 2) return [-55, 55];
@@ -500,9 +691,6 @@ class WebRtcHeadTrackingSession(
           return angles;
         }
 
-        // Constant-power VBAP панорамирование по 5 горизонтальным каналам 5.1:
-        // BL (-110°), FL (-30°), FC (0°), FR (+30°), BR (+110°)
-        // Возвращает [FL, FR, FC, BL, BR]
         function azimuthTo51Gains(deg, isSolo) {
           if (isSolo) {
             return [0.20, 0.20, 0.88, 0.0, 0.0];
@@ -549,7 +737,7 @@ class WebRtcHeadTrackingSession(
           try {
             var AC = window.AudioContext || window.webkitAudioContext;
             audioCtx = new AC({ sampleRate: 48000 });
-            merger = audioCtx.createChannelMerger(6); // 0:FL, 1:FR, 2:FC, 3:LFE, 4:BL, 5:BR
+            merger = audioCtx.createChannelMerger(6);
             processor = audioCtx.createScriptProcessor(1024, 6, 1);
             processor.channelCount = 6;
             processor.channelCountMode = 'explicit';
@@ -570,11 +758,11 @@ class WebRtcHeadTrackingSession(
 
               var inBuf = e.inputBuffer;
               var frames = inBuf.length;
-              var ch0 = inBuf.getChannelData(0); // FL
-              var ch1 = inBuf.getChannelData(1); // FR
-              var ch2 = inBuf.getChannelData(2); // FC
-              var ch4 = inBuf.getChannelData(4); // BL
-              var ch5 = inBuf.getChannelData(5); // BR
+              var ch0 = inBuf.getChannelData(0);
+              var ch1 = inBuf.getChannelData(1);
+              var ch2 = inBuf.getChannelData(2);
+              var ch4 = inBuf.getChannelData(4);
+              var ch5 = inBuf.getChannelData(5);
 
               var count = trackNodes.size;
               var headroom = count > 1 ? (1.0 / Math.sqrt(1.0 + (count - 1) * 0.45)) : 1.0;
@@ -585,7 +773,7 @@ class WebRtcHeadTrackingSession(
                 pcm16[idx++] = floatToPcm16(ch0[i] * headroom);
                 pcm16[idx++] = floatToPcm16(ch1[i] * headroom);
                 pcm16[idx++] = floatToPcm16(ch2[i] * headroom);
-                pcm16[idx++] = 0; // LFE не используем для речи
+                pcm16[idx++] = 0;
                 pcm16[idx++] = floatToPcm16(ch4[i] * headroom);
                 pcm16[idx++] = floatToPcm16(ch5[i] * headroom);
               }
@@ -695,7 +883,6 @@ class WebRtcHeadTrackingSession(
             }
           });
 
-          // Собираем все живые удалённые аудиодорожки (пропуская локальные muted-потоки)
           var liveTracks = new Map();
           candidateEls.forEach(function(el) {
             if (!el || el.muted) return;
@@ -715,7 +902,6 @@ class WebRtcHeadTrackingSession(
 
           var layoutChanged = false;
 
-          // 1. Удаляем отключённые дорожки
           Array.from(trackNodes.keys()).forEach(function(id) {
             if (!liveTracks.has(id)) {
               detachTrack(id);
@@ -723,7 +909,6 @@ class WebRtcHeadTrackingSession(
             }
           });
 
-          // 2. Подключаем новые дорожки и синхронизируем громкость элементов
           liveTracks.forEach(function(entry, id) {
             var existing = trackNodes.get(id);
             if (!existing) {
