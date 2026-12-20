@@ -84,11 +84,15 @@ actual object WebRtcHeadTracking {
     _headTrackerAvailableState.value = available
   }
 
-  actual fun shouldUseForCall(): Boolean {
+   actual fun shouldUseForCall(): Boolean {
     if (!enabled) return false
+    if (runCatching { BluetoothMicRouter.isEnabled() }.getOrDefault(false)) {
+      runCatching { BluetoothMicRouter.setEnabled(false) }
+    }
     refreshAvailability()
     return _headTrackerAvailableState.value
   }
+
 
   @RequiresApi(Build.VERSION_CODES.TIRAMISU)
   internal fun canSpatialize51(sp: Spatializer, sampleRate: Int): Boolean {
