@@ -1017,6 +1017,11 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
     LaunchedEffect(chatInfo.value?.id) {
       portalController.resetForChat()
     }
+        val latestOpenItemId = chatsCtx.chatItems.value.lastOrNull()?.id
+    LaunchedEffect(chatInfo.value?.id, latestOpenItemId, chatsCtx.chatItems.value.size) {
+      TemporaryChatManager.syncOpenChatActivity(chatInfo.value, chatsCtx.chatItems.value)
+    }
+
     CompositionLocalProvider(
       LocalChatBackdrop provides chatBackdropState,
       LocalLiquidMenuHost provides liquidMenuHostState,
@@ -1376,6 +1381,22 @@ fun BoxScope.ChatInfoToolbar(
           showSearch.value = true
         })
       }
+            if (chatInfo.contact.ready && chatInfo.contact.active && !chatInfo.contact.sendMsgToConnect) {
+        val tempTimerIcon = rememberTempTimerPainter()
+        menuItems.add {
+          ItemAction(
+            text = "Temporary Chat (60m)",
+            icon = tempTimerIcon,
+            onClick = {
+              showMenu.value = false
+              RichHaptics.perform(HapticPattern.CLICK)
+              val rhId = chatModel.getChat(chatInfo.id)?.remoteHostId
+              TemporaryChatManager.createTemporaryChat(chatModel, rhId, chatInfo.contact)
+            }
+          )
+        }
+      }
+
     }
     is ChatInfo.Group -> {
       // Add members / group link moved to menu
@@ -1405,6 +1426,32 @@ fun BoxScope.ChatInfoToolbar(
           showMenu.value = false
           showSearch.value = true
         })
+      }
+            if (TemporaryChatManager.isTemporaryChat(chatInfo)) {
+        val tempTimerIcon = rememberTempTimerPainter()
+        menuItems.add {
+          ItemAction(
+            text = "Reset 60m timer",
+            icon = tempTimerIcon,
+            onClick = {
+              showMenu.value = false
+              RichHaptics.perform(HapticPattern.CLICK)
+              TemporaryChatManager.resetTimer(chatInfo)
+            }
+          )
+        }
+        menuItems.add {
+          ItemAction(
+            text = "Delete Temporary Chat now",
+            icon = painterResource(MR.images.ic_delete),
+            color = MaterialTheme.colors.error,
+            onClick = {
+              showMenu.value = false
+              RichHaptics.perform(HapticPattern.CLICK)
+              TemporaryChatManager.confirmAndDeleteNow(chatModel, chatInfo)
+            }
+          )
+        }
       }
     }
     else -> {}
@@ -1851,6 +1898,35 @@ fun ChatInfoToolbarTitle(
           maxLines = 1, overflow = TextOverflow.Ellipsis
         )
       }
+            val tempRemainingMs = rememberTemporaryChatRemainingMs(cInfo).value
+      if (tempRemainingMs != null) {
+        val isUrgent = tempRemainingMs <= 5L * 60L * 1000L
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+          Icon(
+            painter = rememberTempTimerPainter(),
+            contentDescription = null,
+            tint = if (isUrgent) MaterialTheme.colors.error else MaterialTheme.colors.primary,
+            modifier = Modifier.size(12.dp)
+          )
+          Text(
+            text = "Temp • ${TemporaryChatManager.formatCountdown(tempRemainingMs)}",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (isUrgent) MaterialTheme.colors.error else MaterialTheme.colors.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+      } else if (cInfo.fullName != "" && cInfo.fullName != cInfo.displayName && cInfo.localAlias.isEmpty()) {
+        Text(
+          cInfo.fullName,
+          maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+      }
+
       val channelSubscriberCount = (cInfo as? ChatInfo.Group)?.let { g ->
         if (g.groupInfo.useRelays) g.groupInfo.groupSummary.publicMemberCount?.takeIf { it > 0 } else null
       }
