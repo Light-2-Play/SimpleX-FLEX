@@ -711,19 +711,31 @@ fun FlexSettingsView() {
     val headTrackingEnabled = WebRtcHeadTracking.enabledState.value
     val headTrackerAvailable = WebRtcHeadTracking.headTrackerAvailableState.value
 
-    LaunchedEffect(Unit) {
+      LaunchedEffect(Unit) {
         FrozenHolidayConfig.refreshDateWindow()
         WebRtcHeadTracking.refreshAvailability()
+        // Если после прошлой сборки оба режима оказались включены, оставляем Head Tracking и гасим BT-микрофон
+        if (WebRtcHeadTracking.enabled && btMicEnabled.value) {
+            btMicEnabled.value = false
+            runCatching { BluetoothMicRouter.setEnabled(false) }
+        }
     }
 
     fun toggleBluetoothMic(newVal: Boolean) {
         btMicEnabled.value = newVal
         runCatching { BluetoothMicRouter.setEnabled(newVal) }
+        if (newVal && WebRtcHeadTracking.enabled) {
+            WebRtcHeadTracking.enabled = false
+        }
     }
 
     fun toggleHeadTracking(newVal: Boolean) {
         if (!supportsHeadTracking) return
         WebRtcHeadTracking.enabled = newVal
+        if (newVal && btMicEnabled.value) {
+            btMicEnabled.value = false
+            runCatching { BluetoothMicRouter.setEnabled(false) }
+        }
     }
 
     fun toggleUsbPanic(newVal: Boolean) {
@@ -803,16 +815,18 @@ fun FlexSettingsView() {
                     )
                 }
             }
-            SectionTextFooter(
+               SectionTextFooter(
                 when {
                     !supportsHeadTracking ->
                         "Requires Android 13 or newer with Spatial Audio & Head Tracking headphones."
+                    btMicEnabled.value ->
+                        "Bluetooth headphones mic is active (SCO mode). Turning on Head Tracking will disable it automatically."
                     headTrackingEnabled && headTrackerAvailable ->
-                        "Spatial Audio Head Tracker detected and ready for audio/video calls. Keeps Bluetooth in spatial A2DP/LE Audio mode (phone mic is used when classic BT SCO would disable Head Tracking)."
+                        "Spatial Audio Head Tracker is ready for audio/video calls. Uses phone mic so Bluetooth stays in spatial A2DP/LE Audio mode (mutually exclusive with Bluetooth Headphones Mic)."
                     headTrackingEnabled ->
-                        "Enabled. Connect headphones with Spatial Audio & Head Tracking turned on in Android Bluetooth settings to activate during calls."
+                        "Enabled. Connect headphones with Spatial Audio & Head Tracking turned on in Android Bluetooth settings. Mutually exclusive with Bluetooth Headphones Mic."
                     else ->
-                        "Uses Android Spatializer (5.1) + Bluetooth Head Tracking during WebRTC audio and video calls to anchor the caller's voice to your screen."
+                        "Only one mode can be active at a time: Bluetooth Headphones Mic uses mono SCO, while Head Tracking requires spatial A2DP/LE Audio."
                 }
             )
 
