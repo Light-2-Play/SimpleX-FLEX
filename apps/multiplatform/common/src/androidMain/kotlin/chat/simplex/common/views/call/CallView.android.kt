@@ -88,21 +88,48 @@ class ActiveCallState : Closeable {
   var wasConnected = false
   val callAudioDeviceManager = CallAudioDeviceManagerInterface.new()
   private var closed = false
+  private var audioDeviceManagerStarted = false
+
+  val headTrackingSession: WebRtcHeadTrackingSession = WebRtcHeadTrackingSession(androidAppContext) { nowActive ->
+    if (nowActive) {
+      ensureAudioDeviceManagerStopped()
+    } else if (!closed) {
+      ensureAudioDeviceManagerStarted()
+      val hasVideo = chatModel.activeCall.value?.hasVideo == true
+      callAudioDeviceManager.selectLastExternalDeviceOrDefault(hasVideo, true)
+    }
+  }
 
   init {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    headTrackingSession.start()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !headTrackingSession.isActive) {
+      ensureAudioDeviceManagerStarted()
+    }
+  }
+
+  fun ensureAudioDeviceManagerStarted() {
+    if (!audioDeviceManagerStarted && !closed) {
+      audioDeviceManagerStarted = true
       callAudioDeviceManager.start()
+    }
+  }
+
+  fun ensureAudioDeviceManagerStopped() {
+    if (audioDeviceManagerStarted) {
+      audioDeviceManagerStarted = false
+      runCatching { callAudioDeviceManager.stop() }
     }
   }
 
   override fun close() {
     if (closed) return
     closed = true
+    headTrackingSession.stop()
     CallSoundsPlayer.stop()
     if (wasConnected) {
       CallSoundsPlayer.vibrate()
     }
-    callAudioDeviceManager.stop()
+    ensureAudioDeviceManagerStopped()
     dropAudioManagerOverrides()
     if (proximityLock?.isHeld == true) {
       proximityLock.release()
@@ -155,7 +182,7 @@ actual fun ActiveCallView() {
   ) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
       // 1. WebRTCView рендерится напрямую без записи в GraphicsLayer (иначе WebView падает на Android)
-      WebRTCView(chatModel.callCommand) { apiMsg ->
+      WebRTCView(chatModel.callCommand, callState?.headTrackingSession) { apiMsg ->
         Log.d(TAG, "received from WebRTCView: ${apiMsg.resp.javaClass.simpleName}")
         val active = chatModel.activeCall.value
         val activeState = active?.androidCallState as? ActiveCallState
@@ -167,8 +194,10 @@ actual fun ActiveCallView() {
               val callType = CallType(active.initialCallType, r.capabilities)
               chatModel.controller.apiSendCallInvitation(callRh, active.contact, callType)
               updateActiveCall(active) { it.copy(callState = CallState.InvitationSent, localCapabilities = r.capabilities) }
-              if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                activeState.callAudioDeviceManager.start()
+              if (activeState.headTrackingSession.isActive) {
+                activeState.headTrackingSession.enforceSpatialAudioMode()
+              } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                activeState.ensureAudioDeviceManagerStarted()
               } else {
                 activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
               }
@@ -178,8 +207,10 @@ actual fun ActiveCallView() {
             is WCallResponse.Offer -> withBGApi {
               chatModel.controller.apiSendCallOffer(callRh, active.contact, r.offer, r.iceCandidates, active.initialCallType, r.capabilities)
               updateActiveCall(active) { it.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities) }
-              if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                activeState.callAudioDeviceManager.start()
+              if (activeState.headTrackingSession.isActive) {
+                activeState.headTrackingSession.enforceSpatialAudioMode()
+              } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                activeState.ensureAudioDeviceManagerStarted()
               } else {
                 activeState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(active.hasVideo, true)
               }
@@ -188,6 +219,9 @@ actual fun ActiveCallView() {
               chatModel.controller.apiSendCallAnswer(callRh, active.contact, r.answer, r.iceCandidates)
               updateActiveCall(active) { it.copy(callState = CallState.Negotiated) }
               CallSoundsPlayer.stop()
+              if (activeState.headTrackingSession.isActive) {
+                activeState.headTrackingSession.enforceSpatialAudioMode()
+              }
             }
             is WCallResponse.Ice -> withBGApi {
               chatModel.controller.apiSendCallExtraInfo(callRh, active.contact, r.session, r.iceCandidates)
@@ -212,6 +246,9 @@ actual fun ActiveCallView() {
               }
             is WCallResponse.Connected -> {
               updateActiveCall(active) { it.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo) }
+              if (activeState.headTrackingSession.isActive) {
+                activeState.headTrackingSession.enforceSpatialAudioMode()
+              }
             }
             is WCallResponse.PeerMedia -> {
               updateActiveCall(active) {
@@ -304,7 +341,7 @@ actual fun ActiveCallView() {
         else -> false
       }
       if (call != null && showOverlay && callState != null) {
-        ActiveCallOverlay(call, chatModel, callState.callAudioDeviceManager)
+        ActiveCallOverlay(call, chatModel, callState.callAudioDeviceManager, callState.headTrackingSession)
       }
 
       // 4. Оверлей для выпадающего меню выбора аудиоустройства в том же окне
@@ -313,16 +350,29 @@ actual fun ActiveCallView() {
   }
 
   KeyChangeEffect(callState, call?.localMediaSources?.hasVideo) {
-    if (call != null && call.hasVideo && callState != null && callState.callAudioDeviceManager.currentDevice.value?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+    if (call != null && call.hasVideo && callState != null && !callState.headTrackingSession.isActive && callState.callAudioDeviceManager.currentDevice.value?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
       callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
     }
   }
 
   val context = LocalContext.current
+  val headTrackingActive = callState?.headTrackingSession?.isActiveState?.value == true
+  LaunchedEffect(headTrackingActive) {
+    val activity = context as? Activity ?: return@LaunchedEffect
+    activity.volumeControlStream = if (headTrackingActive) {
+      AudioManager.STREAM_MUSIC
+    } else {
+      AudioManager.STREAM_VOICE_CALL
+    }
+  }
   DisposableEffect(Unit) {
     val activity = context as? Activity ?: return@DisposableEffect onDispose {}
     val prevVolumeControlStream = activity.volumeControlStream
-    activity.volumeControlStream = AudioManager.STREAM_VOICE_CALL
+    activity.volumeControlStream = if (headTrackingActive) {
+      AudioManager.STREAM_MUSIC
+    } else {
+      AudioManager.STREAM_VOICE_CALL
+    }
     chatModel.activeCallViewIsVisible.value = true
     chatModel.callCommand.removeAll { it is WCallCommand.End }
     keepScreenOn(true)
@@ -336,14 +386,27 @@ actual fun ActiveCallView() {
 }
 
 @Composable
-private fun ActiveCallOverlay(call: Call, chatModel: ChatModel, callAudioDeviceManager: CallAudioDeviceManagerInterface) {
+private fun ActiveCallOverlay(
+  call: Call,
+  chatModel: ChatModel,
+  callAudioDeviceManager: CallAudioDeviceManagerInterface,
+  headTrackingSession: WebRtcHeadTrackingSession
+) {
   ActiveCallOverlayLayout(
     call = call,
     devices = remember(callAudioDeviceManager) { callAudioDeviceManager.devices }.value,
     currentDevice = remember(callAudioDeviceManager) { callAudioDeviceManager.currentDevice },
+    headTrackingAvailable = headTrackingSession.isAvailableForCallState.value,
+    headTrackingActive = headTrackingSession.isActiveState.value,
+    onToggleHeadTracking = { headTrackingSession.toggleForCurrentCall() },
     dismiss = { withBGApi { chatModel.callManager.endCall(call) } },
     toggleAudio = { chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = !call.localMediaSources.mic)) },
-    selectDevice = { callAudioDeviceManager.selectDevice(it.id) },
+    selectDevice = {
+      if (headTrackingSession.isActive) {
+        headTrackingSession.toggleForCurrentCall()
+      }
+      callAudioDeviceManager.selectDevice(it.id)
+    },
     toggleVideo = {
       if (ContextCompat.checkSelfPermission(androidAppContext, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
         chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Camera, enable = !call.localMediaSources.camera))
@@ -352,10 +415,14 @@ private fun ActiveCallOverlay(call: Call, chatModel: ChatModel, callAudioDeviceM
       }
     },
     toggleSound = {
-      val enableSpeaker = callAudioDeviceManager.currentDevice.value?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-      val preferredInternalDevice = callAudioDeviceManager.devices.value.firstOrNull { it.type == if (enableSpeaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-      if (preferredInternalDevice != null) {
-        callAudioDeviceManager.selectDevice(preferredInternalDevice.id)
+      if (headTrackingSession.isActive) {
+        headTrackingSession.toggleForCurrentCall()
+      } else {
+        val enableSpeaker = callAudioDeviceManager.currentDevice.value?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        val preferredInternalDevice = callAudioDeviceManager.devices.value.firstOrNull { it.type == if (enableSpeaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+        if (preferredInternalDevice != null) {
+          callAudioDeviceManager.selectDevice(preferredInternalDevice.id)
+        }
       }
     },
     flipCamera = { chatModel.callCommand.add(WCallCommand.Camera(call.localCamera.flipped)) }
@@ -395,6 +462,9 @@ private fun ActiveCallOverlayLayout(
   devices: List<AudioDeviceInfo>,
   currentDevice: State<AudioDeviceInfo?>,
   enabled: Boolean = true,
+  headTrackingAvailable: Boolean = false,
+  headTrackingActive: Boolean = false,
+  onToggleHeadTracking: (() -> Unit)? = null,
   dismiss: () -> Unit,
   toggleAudio: () -> Unit,
   selectDevice: (AudioDeviceInfo) -> Unit,
@@ -532,6 +602,53 @@ private fun ActiveCallOverlayLayout(
               fontWeight = FontWeight.Medium,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis
+            )
+          }
+        }
+      }
+    }
+
+    if (headTrackingAvailable && onToggleHeadTracking != null) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.Center
+      ) {
+        val htInteraction = remember { MutableInteractionSource() }
+        LiquidGlassSurface(
+          modifier = Modifier
+            .expressivePress(htInteraction, targetScale = 0.94f)
+            .clickable(
+              interactionSource = htInteraction,
+              indication = LocalIndication.current
+            ) {
+              RichHaptics.perform(if (headTrackingActive) HapticPattern.TOGGLE_OFF else HapticPattern.TOGGLE_ON)
+              onToggleHeadTracking()
+            },
+          shape = RoundedCornerShape(percent = 50),
+          cornerRadius = 18.dp,
+          blurRadius = 6.5.dp,
+          tintColor = if (headTrackingActive) primary.copy(alpha = 0.42f) else callGlassTint,
+          contentColor = Color.White,
+          useBackdrop = useLiveBackdrop
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Icon(
+              painter = painterResource(MR.images.ic_wifi_tethering),
+              contentDescription = null,
+              tint = if (headTrackingActive) Color.White else Color.White.copy(alpha = 0.65f),
+              modifier = Modifier.size(14.dp)
+            )
+            Text(
+              text = if (headTrackingActive) "3D Head Tracking ON" else "3D Head Tracking Paused",
+              color = if (headTrackingActive) Color.White else Color.White.copy(alpha = 0.72f),
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.SemiBold
             )
           }
         }
@@ -1246,7 +1363,11 @@ private fun MultiplePermissionsState.launchMultiplePermissionRequestWithFallback
 }
 
 @Composable
-fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIMessage) -> Unit) {
+fun WebRTCView(
+  callCommand: SnapshotStateList<WCallCommand>,
+  headTrackingSession: WebRtcHeadTrackingSession? = null,
+  onResponse: (WVAPIMessage) -> Unit
+) {
   val webView = remember { mutableStateOf<WebView?>(null) }
   fun processCommand(wv: WebView, cmd: WCallCommand) {
     val apiCall = WVAPICall(command = cmd)
@@ -1299,10 +1420,11 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
                 }
               }
             }
-            this.webViewClient = LocalContentWebViewClient(webView, assetLoader)
+            this.webViewClient = LocalContentWebViewClient(webView, assetLoader, headTrackingSession)
             this.clearHistory()
             this.clearCache(true)
             this.addJavascriptInterface(WebRTCInterface(onResponse), "WebRTCInterface")
+            headTrackingSession?.attachToWebView(this)
             this.setBackgroundColor(android.graphics.Color.BLACK)
             val webViewSettings = this.settings
             webViewSettings.allowFileAccess = true
@@ -1314,6 +1436,7 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
               this.loadUrl("file:android_asset/www/android/call.html")
             } else {
               webView.value = this
+              headTrackingSession?.injectIntoWebView(this)
             }
           }
         } catch (e: Exception) {
@@ -1356,7 +1479,11 @@ private fun reapplyLocale() {
   callActivity.get()?.applyAppLocale(appPrefs.appLanguage)
 }
 
-private class LocalContentWebViewClient(val webView: MutableState<WebView?>, private val assetLoader: WebViewAssetLoader) : WebViewClientCompat() {
+private class LocalContentWebViewClient(
+  val webView: MutableState<WebView?>,
+  private val assetLoader: WebViewAssetLoader,
+  private val headTrackingSession: WebRtcHeadTrackingSession?
+) : WebViewClientCompat() {
   override fun shouldInterceptRequest(
     view: WebView,
     request: WebResourceRequest
@@ -1367,6 +1494,7 @@ private class LocalContentWebViewClient(val webView: MutableState<WebView?>, pri
   override fun onPageFinished(view: WebView, url: String) {
     super.onPageFinished(view, url)
     view.evaluateJavascript("sendMessageToNative = (msg) => WebRTCInterface.postMessage(JSON.stringify(msg))", null)
+    headTrackingSession?.injectIntoWebView(view)
     webView.value = view
     staticWebView = view
     Log.d(TAG, "WebRTCView: webview ready")
