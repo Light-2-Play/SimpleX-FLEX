@@ -234,11 +234,14 @@ actual fun ActiveCallView() {
                 updateActiveCall(active) { it.copy(callState = CallState.Reconnecting) }
               } else try {
                 val callStatus = json.decodeFromString<WebRTCCallStatus>("\"${r.state.connectionState}\"")
-                if (callStatus == WebRTCCallStatus.Connected) {
+                 if (callStatus == WebRTCCallStatus.Connected) {
                   if (active.callState == CallState.Reconnecting) {
                     CallSoundsPlayer.stop()
                   }
                   updateActiveCall(active) { it.copy(callState = CallState.Connected, connectedAt = it.connectedAt ?: Clock.System.now()) }
+                  if (activeState.headTrackingSession.isActive) {
+                    activeState.headTrackingSession.enforceSpatialAudioMode()
+                  }
                 }
                 withBGApi { chatModel.controller.apiCallStatus(callRh, active.contact, callStatus) }
               } catch (e: Throwable) {
