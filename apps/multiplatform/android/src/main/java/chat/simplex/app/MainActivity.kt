@@ -178,6 +178,8 @@ class MainActivity: FragmentActivity() {
         NfcBridge.init(application)
 
     StorySyncManager.startBackgroundObserver(chatModel)
+    TemporaryChatManager.startBackgroundObserver(chatModel)
+
 
     chat.simplex.common.views.usersettings.TemporaryContentPickerBridge.pickMedia = { mediaType, callback ->
       tempContentMediaType = mediaType
