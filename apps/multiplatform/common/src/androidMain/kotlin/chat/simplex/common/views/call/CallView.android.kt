@@ -396,8 +396,9 @@ private fun ActiveCallOverlay(
     call = call,
     devices = remember(callAudioDeviceManager) { callAudioDeviceManager.devices }.value,
     currentDevice = remember(callAudioDeviceManager) { callAudioDeviceManager.currentDevice },
-    headTrackingAvailable = headTrackingSession.isAvailableForCallState.value,
+       headTrackingAvailable = headTrackingSession.isAvailableForCallState.value,
     headTrackingActive = headTrackingSession.isActiveState.value,
+    remoteTrackCount = headTrackingSession.remoteTrackCountState.value,
     onToggleHeadTracking = { headTrackingSession.toggleForCurrentCall() },
     dismiss = { withBGApi { chatModel.callManager.endCall(call) } },
     toggleAudio = { chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = !call.localMediaSources.mic)) },
@@ -462,8 +463,9 @@ private fun ActiveCallOverlayLayout(
   devices: List<AudioDeviceInfo>,
   currentDevice: State<AudioDeviceInfo?>,
   enabled: Boolean = true,
-  headTrackingAvailable: Boolean = false,
+   headTrackingAvailable: Boolean = false,
   headTrackingActive: Boolean = false,
+  remoteTrackCount: Int = 0,
   onToggleHeadTracking: (() -> Unit)? = null,
   dismiss: () -> Unit,
   toggleAudio: () -> Unit,
@@ -645,7 +647,11 @@ private fun ActiveCallOverlayLayout(
               modifier = Modifier.size(14.dp)
             )
             Text(
-              text = if (headTrackingActive) "3D Head Tracking ON" else "3D Head Tracking Paused",
+              text = when {
+                !headTrackingActive -> "3D Head Tracking Paused"
+                remoteTrackCount > 1 -> "3D Spatial • $remoteTrackCount"
+                else -> "3D Head Tracking ON"
+              },
               color = if (headTrackingActive) Color.White else Color.White.copy(alpha = 0.72f),
               fontSize = 11.5.sp,
               fontWeight = FontWeight.SemiBold
