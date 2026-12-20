@@ -707,14 +707,23 @@ fun FlexSettingsView() {
     val ultraModeEnabled = LiquidCapsuleConfig.ultraModeState.value
     val backdropState = LocalChatBackdrop.current
     val btMicEnabled = rememberSaveable { mutableStateOf(BluetoothMicRouter.isEnabled()) }
+    val supportsHeadTracking = WebRtcHeadTracking.isPlatformSupported
+    val headTrackingEnabled = WebRtcHeadTracking.enabledState.value
+    val headTrackerAvailable = WebRtcHeadTracking.headTrackerAvailableState.value
 
     LaunchedEffect(Unit) {
         FrozenHolidayConfig.refreshDateWindow()
+        WebRtcHeadTracking.refreshAvailability()
     }
 
     fun toggleBluetoothMic(newVal: Boolean) {
         btMicEnabled.value = newVal
         runCatching { BluetoothMicRouter.setEnabled(newVal) }
+    }
+
+    fun toggleHeadTracking(newVal: Boolean) {
+        if (!supportsHeadTracking) return
+        WebRtcHeadTracking.enabled = newVal
     }
 
     fun toggleUsbPanic(newVal: Boolean) {
@@ -757,6 +766,58 @@ fun FlexSettingsView() {
 
             SectionDividerSpaced()
 
+            SectionView(title = "CALLS & AUDIO") {
+                SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_mic),
+                    text = "Use Bluetooth Headphones Mic",
+                    click = {
+                        val next = !btMicEnabled.value
+                        toggleBluetoothMic(next)
+                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                    },
+                    iconColor = if (btMicEnabled.value) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+                ) {
+                    DefaultSwitch(
+                        checked = btMicEnabled.value,
+                        onCheckedChange = { newVal -> toggleBluetoothMic(newVal) }
+                    )
+                }
+
+                SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_wifi_tethering),
+                    text = "WebRTC Bluetooth HeadTracking",
+                    click = if (supportsHeadTracking) {
+                        {
+                            val next = !headTrackingEnabled
+                            toggleHeadTracking(next)
+                            runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                        }
+                    } else null,
+                    iconColor = if (headTrackingEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
+                    disabled = !supportsHeadTracking
+                ) {
+                    DefaultSwitch(
+                        checked = headTrackingEnabled,
+                        onCheckedChange = { newVal -> toggleHeadTracking(newVal) },
+                        enabled = supportsHeadTracking
+                    )
+                }
+            }
+            SectionTextFooter(
+                when {
+                    !supportsHeadTracking ->
+                        "Requires Android 13 or newer with Spatial Audio & Head Tracking headphones."
+                    headTrackingEnabled && headTrackerAvailable ->
+                        "Spatial Audio Head Tracker detected and ready for audio/video calls. Keeps Bluetooth in spatial A2DP/LE Audio mode (phone mic is used when classic BT SCO would disable Head Tracking)."
+                    headTrackingEnabled ->
+                        "Enabled. Connect headphones with Spatial Audio & Head Tracking turned on in Android Bluetooth settings to activate during calls."
+                    else ->
+                        "Uses Android Spatializer (5.1) + Bluetooth Head Tracking during WebRTC audio and video calls to anchor the caller's voice to your screen."
+                }
+            )
+
+            SectionDividerSpaced()
+
             SectionView(title = "INTERFACE & FEEDBACK") {
                 SettingsActionItemWithContent(
                     icon = painterResource(MR.images.ic_notifications),
@@ -771,22 +832,6 @@ fun FlexSettingsView() {
                     DefaultSwitch(
                         checked = advancedHapticsEnabled.value,
                         onCheckedChange = { newVal -> toggleAdvancedHaptics(newVal) }
-                    )
-                }
-
-                SettingsActionItemWithContent(
-                    icon = painterResource(MR.images.ic_mic),
-                    text = "Use Bluetooth Headphones Mic",
-                    click = {
-                        val next = !btMicEnabled.value
-                        toggleBluetoothMic(next)
-                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
-                    },
-                    iconColor = if (btMicEnabled.value) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
-                ) {
-                    DefaultSwitch(
-                        checked = btMicEnabled.value,
-                        onCheckedChange = { newVal -> toggleBluetoothMic(newVal) }
                     )
                 }
 
@@ -818,14 +863,15 @@ fun FlexSettingsView() {
 
             SectionDividerSpaced()
 
-           ThemesSettingsCard(
+            ThemesSettingsCard(
                 modifier = Modifier.padding(horizontal = DEFAULT_PADDING)
             )
-           
+
             SectionBottomSpacer()
         }
     }
 }
+
 
 @Composable
 private fun EnsureLiquidSettingsHost(content: @Composable () -> Unit) {
