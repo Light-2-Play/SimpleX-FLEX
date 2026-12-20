@@ -127,7 +127,7 @@ class WebRtcHeadTrackingSession(
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-  private val queue = ArrayBlockingQueue<PcmPacket>(6)
+  private val queue = ArrayBlockingQueue<PcmPacket>(12)
   private val running = AtomicBoolean(false)
   private val active = AtomicBoolean(false)
   private val pausedForCall = AtomicBoolean(false)
@@ -266,9 +266,9 @@ class WebRtcHeadTrackingSession(
 
   private fun scheduleEnforceBurst() {
     applySpatialAudioModeNow()
-    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 150L)
-    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 500L)
-    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 1200L)
+    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 120L)
+    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 450L)
+    mainHandler.postDelayed({ applySpatialAudioModeNow() }, 1000L)
   }
 
   @Suppress("DEPRECATION")
@@ -277,28 +277,21 @@ class WebRtcHeadTrackingSession(
     val am = audioManager ?: return
     val doApply = {
       if (running.get() && active.get()) {
-        var changed = false
         runCatching {
           if (am.communicationDevice != null) {
             am.clearCommunicationDevice()
-            changed = true
           }
         }
         runCatching {
           if (am.isBluetoothScoOn) {
             am.isBluetoothScoOn = false
             am.stopBluetoothSco()
-            changed = true
           }
         }
         runCatching {
           if (am.mode != AudioManager.MODE_NORMAL) {
             am.mode = AudioManager.MODE_NORMAL
-            changed = true
           }
-        }
-        if (changed) {
-          trackNeedsRecreate.set(true)
         }
       }
     }
@@ -322,17 +315,15 @@ class WebRtcHeadTrackingSession(
     val hasHeadphones = hasExternalSpatialOutput()
     val hwReady = WebRtcHeadTracking.shouldUseForCall()
 
-    // Пользователь вручную поставил Head Tracking на паузу на время звонка
     if (pausedForCall.get()) {
       postUiState(active = false, available = hasHeadphones)
       return
     }
 
-    // 1. Наушники с Head Tracking сейчас активны и готовы
     if (hwReady) {
       graceDeadlineMs = 0L
       if (!lastSpatializerReady) {
-        // Spatializer только что восстановился после сброса SCO — пересоздаём 5.1 AudioTrack
+        // Пересоздаём 5.1 AudioTrack только после реального восстановления Spatializer (false -> true)
         trackNeedsRecreate.set(true)
       }
       lastSpatializerReady = true
@@ -349,7 +340,6 @@ class WebRtcHeadTrackingSession(
 
     lastSpatializerReady = false
 
-    // 2. Наушники физически отключены — сразу отдаём звук штатному CallAudioDeviceManager
     if (!hasHeadphones) {
       graceDeadlineMs = 0L
       if (active.get() || _isAvailableForCallState.value) {
@@ -358,7 +348,6 @@ class WebRtcHeadTrackingSession(
       return
     }
 
-    // 3. Наушники подключены, но Spatializer временно просел (Chromium переключил в MODE_IN_COMMUNICATION / SCO)
     if (active.get()) {
       val now = System.currentTimeMillis()
       if (graceDeadlineMs == 0L) {
@@ -366,14 +355,11 @@ class WebRtcHeadTrackingSession(
       }
       if (isAudioHijackedByVoip()) {
         applySpatialAudioModeNow()
-        // Пока мы активно отбиваем режим обратно в MODE_NORMAL, продлеваем окно восстановления
         graceDeadlineMs = maxOf(graceDeadlineMs, now + 2000L)
       }
       if (now < graceDeadlineMs) {
-        // Удерживаем режим и капсулу, не даём CallAudioDeviceManager перехватить SCO
         return
       }
-      // Прошло 4+ сек в чистом MODE_NORMAL, а Spatializer всё ещё выключен (например, отключили в настройках BT)
       AndroidLog.d(LOG_TAG, "Spatializer did not recover after grace period — falling back to standard call audio")
       graceDeadlineMs = 0L
       setActiveState(nowActive = false, available = false, notifyCallback = true)
@@ -471,7 +457,7 @@ class WebRtcHeadTrackingSession(
           .order(ByteOrder.LITTLE_ENDIAN)
           .asShortBuffer()
 
-        // 1. Готовый пространственный 5.1-поток из WebAudio-микшера (FL, FR, FC, LFE, BL, BR)
+        val written: Int
         if (packet.channels == 6) {
           val frames = totalInShorts / 6
           if (frames <= 0) continue
@@ -480,48 +466,50 @@ class WebRtcHeadTrackingSession(
             outShorts = ShortArray(neededOut)
           }
           inBuf.get(outShorts, 0, neededOut)
-          track.write(outShorts, 0, neededOut, AudioTrack.WRITE_BLOCKING)
-          continue
-        }
-
-        // 2. Резервный путь для моно/стерео (1-на-1)
-        val inCh = packet.channels.coerceIn(1, 2)
-        val frames = totalInShorts / inCh
-        if (frames <= 0) continue
-
-        val neededOut = frames * 6
-        if (outShorts.size < neededOut) {
-          outShorts = ShortArray(neededOut)
-        }
-
-        var outIdx = 0
-        if (inCh == 1) {
-          for (i in 0 until frames) {
-            val s = inBuf.get(i).toFloat()
-            val side = clampShort(s * 0.20f)
-            val center = clampShort(s * 0.88f)
-            outShorts[outIdx++] = side
-            outShorts[outIdx++] = side
-            outShorts[outIdx++] = center
-            outShorts[outIdx++] = 0
-            outShorts[outIdx++] = 0
-            outShorts[outIdx++] = 0
-          }
+          written = track.write(outShorts, 0, neededOut, AudioTrack.WRITE_BLOCKING)
         } else {
-          for (i in 0 until frames) {
-            val l = inBuf.get(i * 2).toFloat()
-            val r = inBuf.get(i * 2 + 1).toFloat()
-            val center = (l + r) * 0.5f
-            outShorts[outIdx++] = clampShort(l * 0.42f)
-            outShorts[outIdx++] = clampShort(r * 0.42f)
-            outShorts[outIdx++] = clampShort(center * 0.72f)
-            outShorts[outIdx++] = 0
-            outShorts[outIdx++] = 0
-            outShorts[outIdx++] = 0
+          val inCh = packet.channels.coerceIn(1, 2)
+          val frames = totalInShorts / inCh
+          if (frames <= 0) continue
+
+          val neededOut = frames * 6
+          if (outShorts.size < neededOut) {
+            outShorts = ShortArray(neededOut)
           }
+
+          var outIdx = 0
+          if (inCh == 1) {
+            for (i in 0 until frames) {
+              val s = inBuf.get(i).toFloat()
+              val side = clampShort(s * 0.20f)
+              val center = clampShort(s * 0.88f)
+              outShorts[outIdx++] = side
+              outShorts[outIdx++] = side
+              outShorts[outIdx++] = center
+              outShorts[outIdx++] = 0
+              outShorts[outIdx++] = 0
+              outShorts[outIdx++] = 0
+            }
+          } else {
+            for (i in 0 until frames) {
+              val l = inBuf.get(i * 2).toFloat()
+              val r = inBuf.get(i * 2 + 1).toFloat()
+              val center = (l + r) * 0.5f
+              outShorts[outIdx++] = clampShort(l * 0.42f)
+              outShorts[outIdx++] = clampShort(r * 0.42f)
+              outShorts[outIdx++] = clampShort(center * 0.72f)
+              outShorts[outIdx++] = 0
+              outShorts[outIdx++] = 0
+              outShorts[outIdx++] = 0
+            }
+          }
+
+          written = track.write(outShorts, 0, neededOut, AudioTrack.WRITE_BLOCKING)
         }
 
-        track.write(outShorts, 0, neededOut, AudioTrack.WRITE_BLOCKING)
+        if (written < 0) {
+          trackNeedsRecreate.set(true)
+        }
       }
     } finally {
       releaseTrack(track)
@@ -541,7 +529,7 @@ class WebRtcHeadTrackingSession(
       AudioTrack.Builder()
         .setAudioAttributes(attrs)
         .setAudioFormat(format)
-        .setBufferSizeInBytes(minBuf * 2)
+        .setBufferSizeInBytes(minBuf * 3)
         .setTransferMode(AudioTrack.MODE_STREAM)
         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
         .build()
@@ -650,8 +638,40 @@ class WebRtcHeadTrackingSession(
         var lastBridgeActive = false;
 
         var knownElements = new Set();
+        var localTrackIds = new Set();
         var trackNodes = new Map();
         var trackOrder = [];
+
+        // 1. Отключаем аппаратный AEC при активном Head Tracking,
+        // чтобы Chromium не переключал Android Audio HAL и шумодав наушников в VoIP/SCO режим разговора
+        try {
+          if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            var origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getUserMedia = function(constraints) {
+              var bridgeActive = false;
+              try { bridgeActive = !!window.$JS_BRIDGE_NAME.isActive(); } catch (_) {}
+              var finalConstraints = constraints;
+              if (bridgeActive && constraints && constraints.audio) {
+                var cloned = Object.assign({}, constraints);
+                var baseAudio = (typeof constraints.audio === 'object') ? Object.assign({}, constraints.audio) : {};
+                baseAudio.echoCancellation = false;
+                if (baseAudio.noiseSuppression === undefined) baseAudio.noiseSuppression = true;
+                if (baseAudio.autoGainControl === undefined) baseAudio.autoGainControl = true;
+                cloned.audio = baseAudio;
+                finalConstraints = cloned;
+              }
+              return origGetUserMedia(finalConstraints).then(function(stream) {
+                try {
+                  var localTracks = stream.getAudioTracks();
+                  for (var i = 0; i < localTracks.length; i++) {
+                    localTrackIds.add(localTracks[i].id);
+                  }
+                } catch (_) {}
+                return stream;
+              });
+            };
+          }
+        } catch (_) {}
 
         try {
           var origPlay = HTMLMediaElement.prototype.play;
@@ -738,7 +758,8 @@ class WebRtcHeadTrackingSession(
             var AC = window.AudioContext || window.webkitAudioContext;
             audioCtx = new AC({ sampleRate: 48000 });
             merger = audioCtx.createChannelMerger(6);
-            processor = audioCtx.createScriptProcessor(1024, 6, 1);
+            // 2048 сэмплов (~42.6 мс) снижают нагрузку на JS-мост в 2 раза и убирают микрозаикания
+            processor = audioCtx.createScriptProcessor(2048, 6, 1);
             processor.channelCount = 6;
             processor.channelCountMode = 'explicit';
             processor.channelInterpretation = 'discrete';
@@ -892,7 +913,7 @@ class WebRtcHeadTrackingSession(
             var tracks = stream.getAudioTracks();
             for (var t = 0; t < tracks.length; t++) {
               var tr = tracks[t];
-              if (tr && tr.kind === 'audio' && tr.readyState === 'live') {
+              if (tr && tr.kind === 'audio' && tr.readyState === 'live' && !localTrackIds.has(tr.id)) {
                 if (!liveTracks.has(tr.id)) {
                   liveTracks.set(tr.id, { track: tr, el: el });
                 }
