@@ -176,6 +176,8 @@ fun FlexAiChatView(close: () -> Unit) {
     }
   }
 
+  var inputText by remember { mutableStateOf("") }
+
   val messages = activeSession.messages
 
   var inputText by remember { mutableStateOf("") }
