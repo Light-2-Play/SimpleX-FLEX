@@ -324,7 +324,8 @@ object FlexAiManager {
   private val _activeSessionId = mutableStateOf<String?>(null)
   val activeSessionId: State<String?> = _activeSessionId
 
-  private val _fetchedModels = mutableStateOf>>(emptyMap())
+    private val _fetchedModels: androidx.compose.runtime.MutableState>> =
+    mutableStateOf(emptyMap())
   val fetchedModelsState: State>> = _fetchedModels
 
   val isOpenAsChat = mutableStateOf(false)
@@ -1109,8 +1110,8 @@ object FlexAiManager {
         }
         val inline = part["inlineData"].asObj() ?: part["inline_data"].asObj()
         val b64 = inline?.get("data").asStr()
-        if (!b64.isNullOrEmpty()) {
-          val mime = inline["mimeType"].asStr() ?: inline["mime_type"].asStr() ?: "image/png"
+               if (!b64.isNullOrEmpty()) {
+          val mime = inline?.get("mimeType").asStr() ?: inline?.get("mime_type").asStr() ?: "image/png"
           val ext = if (mime.contains("jpeg") || mime.contains("jpg")) "jpg" else "png"
           val file = saveMediaFile(FlexBase64.decode(b64), "ai_img", ext)
           onDelta("", "", file)
@@ -1180,9 +1181,9 @@ object FlexAiManager {
       }
       if (type == "content_block_delta") {
         val delta = obj["delta"].asObj()
-        when (delta?.get("type").asStr()) {
-          "text_delta" -> delta["text"].asStr()?.takeIf { it.isNotEmpty() }?.let { onDelta(it, "", null) }
-          "thinking_delta" -> delta["thinking"].asStr()?.takeIf { it.isNotEmpty() }?.let { onDelta("", it, null) }
+               when (delta?.get("type").asStr()) {
+          "text_delta" -> delta?.get("text").asStr()?.takeIf { it.isNotEmpty() }?.let { onDelta(it, "", null) }
+          "thinking_delta" -> delta?.get("thinking").asStr()?.takeIf { it.isNotEmpty() }?.let { onDelta("", it, null) }
         }
       }
       type != "message_stop"
