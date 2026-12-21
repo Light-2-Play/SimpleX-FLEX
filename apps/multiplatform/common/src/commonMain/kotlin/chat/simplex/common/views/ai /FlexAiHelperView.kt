@@ -35,6 +35,9 @@ import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+
 
 enum class FlexAiHelperTool {
   WRITING_ASSISTANT,
@@ -125,18 +128,18 @@ fun FlexAiHelperAnchorBar(
     }
   }
 
-  // 1. Плавающий bubble с логотипом используемого AI (появляется по удержанию на скрепке)
+    // 1. Плавающий bubble с логотипом используемого AI (выезжает правее, не пересекаясь с Portal)
   AnimatedVisibility(
     visible = controller.stage == FlexAiHelperStage.LOGO_BUBBLE,
-    enter = fadeIn() + scaleIn(initialScale = 0.72f),
-    exit = fadeOut() + scaleOut(targetScale = 0.72f)
+    enter = fadeIn() + slideInHorizontally(initialOffsetX = { -it / 2 }) + scaleIn(initialScale = 0.85f),
+    exit = fadeOut() + slideOutHorizontally(targetOffsetX = { -it / 2 }) + scaleOut(targetScale = 0.85f)
   ) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+        .padding(start = 84.dp, end = 12.dp, bottom = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp)
+      horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
     ) {
       LiquidGlassSurface(
         modifier = Modifier
