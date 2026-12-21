@@ -648,6 +648,7 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
   val loadedInRam = FlexLocalAiManager.isModelLoadedInRamState.value
   val accent = Color(0xFF7C4DFF)
   var errorText by remember { mutableStateOf<String?>(null) }
+  var partialRefreshTick by remember { mutableStateOf(0) }
 
   LaunchedEffect(Unit) {
     FlexLocalAiManager.refreshInstalledModels()
@@ -721,11 +722,40 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
           }
         }
 
+        // Ограничитель скорости загрузки (чтобы не вешать роутер / VPN)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text("Download speed cap (router-safe)", fontSize = 11.5.sp, color = MaterialTheme.colors.secondary)
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(2 to "2 MB/s", 4 to "4 MB/s", 8 to "8 MB/s", 0 to "Max").forEach { (limit, label) ->
+              val sel = cfg.downloadSpeedLimitMBs == limit
+              Box(
+                modifier = Modifier
+                  .weight(1f)
+                  .clip(RoundedCornerShape(10.dp))
+                  .background(if (sel) accent.copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+                  .clickable {
+                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                    FlexLocalAiManager.setDownloadSpeedLimitMBs(limit)
+                  }
+                  .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                Text(
+                  text = label,
+                  fontSize = 11.5.sp,
+                  fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                  color = if (sel) accent else MaterialTheme.colors.onSurface
+                )
+              }
+            }
+          }
+        }
+
         if (errorText != null) {
           Text(errorText!!, fontSize = 12.sp, color = MaterialTheme.colors.error)
         }
 
-        // Прогресс активной загрузки
+        // Прогресс активной загрузки + статус автодокачки
         downloadProg?.let { p ->
           Column(
             modifier = Modifier
@@ -738,10 +768,13 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
               Text("Downloading ${p.fileName}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colors.onSurface)
               Text(
-                text = "Cancel",
+                text = "Pause",
                 fontSize = 12.sp,
                 color = MaterialTheme.colors.error,
-                modifier = Modifier.clickable { FlexLocalAiManager.cancelDownload() }
+                modifier = Modifier.clickable {
+                  FlexLocalAiManager.cancelDownload()
+                  partialRefreshTick++
+                }
               )
             }
             if (p.fraction >= 0f) {
@@ -753,6 +786,9 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
             } else {
               LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = accent)
             }
+            if (p.statusNote.isNotBlank()) {
+              Text(p.statusNote, fontSize = 11.5.sp, color = accent)
+            }
           }
         }
 
@@ -761,6 +797,9 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
           val installedItem = installed.firstOrNull { it.fileName.equals(preset.fileName, ignoreCase = true) }
           val isSelected = installedItem != null && cfg.selectedModelPath == installedItem.filePath
           val isDownloadingThis = downloadProg?.presetId == preset.id
+          val partialBytes = remember(preset.id, downloadProg, partialRefreshTick, installed) {
+            FlexLocalAiManager.partialDownloadBytes(preset)
+          }
 
           Column(
             modifier = Modifier
@@ -817,11 +856,13 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
                   Icon(painterResource(MR.images.ic_delete), null, tint = MaterialTheme.colors.error, modifier = Modifier.size(16.dp))
                 }
               } else {
+                val partialMb = partialBytes / (1024L * 1024L)
                 Button(
                   onClick = {
                     errorText = null
                     scope.launch {
                       val res = FlexLocalAiManager.downloadPreset(preset)
+                      partialRefreshTick++
                       res.onSuccess {
                         RichHaptics.perform(HapticPattern.SUCCESS)
                         showToast("${preset.displayName} ready!")
@@ -836,9 +877,24 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
                   enabled = downloadProg == null && !isDownloadingThis,
                   shape = RoundedCornerShape(12.dp),
                   colors = ButtonDefaults.buttonColors(backgroundColor = accent, contentColor = Color.White),
-                  modifier = Modifier.fillMaxWidth()
+                  modifier = Modifier.weight(1f)
                 ) {
-                  Text("Download (${preset.sizeLabel})", fontSize = 13.sp)
+                  Text(
+                    text = if (partialMb > 0L) "Resume ($partialMb MB saved)" else "Download (${preset.sizeLabel})",
+                    fontSize = 13.sp
+                  )
+                }
+                if (partialBytes > 0L && downloadProg == null) {
+                  OutlinedButton(
+                    onClick = {
+                      FlexLocalAiManager.clearPartialDownload(preset)
+                      partialRefreshTick++
+                      showToast("Partial file cleared")
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                  ) {
+                    Icon(painterResource(MR.images.ic_delete), null, tint = MaterialTheme.colors.secondary, modifier = Modifier.size(16.dp))
+                  }
                 }
               }
             }
@@ -894,3 +950,4 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
     }
   }
 }
+
