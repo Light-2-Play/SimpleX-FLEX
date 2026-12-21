@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -13,10 +14,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -52,6 +55,7 @@ data class LocalAiDownloadProgress(
   val fileName: String,
   val downloadedBytes: Long,
   val totalBytes: Long,
+  val statusNote: String = "",
 ) {
   val fraction: Float
     get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
@@ -60,6 +64,8 @@ data class LocalAiDownloadProgress(
 data class FlexLocalAiConfig(
   val selectedModelPath: String = "",
   val backendPref: LocalAiBackendPref = LocalAiBackendPref.AUTO,
+  // 0 = без ограничения, по умолчанию 4 MB/s, чтобы не вешать роутер и VPN
+  val downloadSpeedLimitMBs: Int = 4,
 )
 
 expect object FlexLocalAiRuntime {
@@ -80,6 +86,7 @@ expect object FlexLocalAiRuntime {
 object FlexLocalAiManager {
   private const val CONFIG_FILE = "flex_local_ai_config.json"
   private const val MODELS_DIR = "flex_local_ai_models"
+  private const val MAX_AUTO_RESUME_ATTEMPTS = 15
 
   val presets: List<LocalAiModelPreset> = listOf(
     LocalAiModelPreset(
@@ -130,6 +137,7 @@ object FlexLocalAiManager {
   val isModelLoadedInRamState: State<Boolean> = _isModelLoadedInRam
 
   private var activeDownloadJob: Job? = null
+  @Volatile private var activeDownloadConn: HttpURLConnection? = null
 
   fun ensureLoaded() {
     if (loaded) return
@@ -154,6 +162,15 @@ object FlexLocalAiManager {
     return dir
   }
 
+  fun partialDownloadBytes(preset: LocalAiModelPreset): Long {
+    val part = File(modelsDir(), "${preset.fileName}.part")
+    return if (part.exists() && part.isFile) part.length() else 0L
+  }
+
+  fun clearPartialDownload(preset: LocalAiModelPreset) {
+    runCatching { File(modelsDir(), "${preset.fileName}.part").delete() }
+  }
+
   fun activeModel(): LocalAiInstalledModel? {
     ensureLoaded()
     val installed = _installedModels.value
@@ -175,6 +192,14 @@ object FlexLocalAiManager {
   fun setBackendPref(pref: LocalAiBackendPref) {
     ensureLoaded()
     val updated = _configState.value.copy(backendPref = pref)
+    _configState.value = updated
+    synchronized(lock) { saveConfigLocked(updated) }
+  }
+
+  fun setDownloadSpeedLimitMBs(limitMBs: Int) {
+    ensureLoaded()
+    val safe = limitMBs.coerceIn(0, 100)
+    val updated = _configState.value.copy(downloadSpeedLimitMBs = safe)
     _configState.value = updated
     synchronized(lock) { saveConfigLocked(updated) }
   }
@@ -203,11 +228,17 @@ object FlexLocalAiManager {
   }
 
   fun cancelDownload() {
+    runCatching { activeDownloadConn?.disconnect() }
+    activeDownloadConn = null
     activeDownloadJob?.cancel()
     activeDownloadJob = null
     _downloadProgress.value = null
   }
 
+  /**
+   * Устойчивая загрузка с HTTP Range (206), автодокачкой при обрывах
+   * и ограничением скорости, чтобы не перегружать роутер и VPN.
+   */
   suspend fun downloadPreset(preset: LocalAiModelPreset): Result<LocalAiInstalledModel> = withContext(Dispatchers.IO) {
     val currentJob = currentCoroutineContext()[Job]
     activeDownloadJob = currentJob
@@ -215,75 +246,169 @@ object FlexLocalAiManager {
     val tmpFile = File(modelsDir(), "${preset.fileName}.part")
 
     runCatching {
-      var urlStr = preset.downloadUrl
-      var conn: HttpURLConnection? = null
-      var redirects = 0
-      while (redirects < 6) {
-        val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-          requestMethod = "GET"
-          instanceFollowRedirects = false
-          connectTimeout = 25_000
-          readTimeout = 60_000
-          setRequestProperty("User-Agent", "SimpleX-FLEX/LocalAI")
-        }
-        val code = c.responseCode
-        if (code in listOf(301, 302, 303, 307, 308)) {
-          val next = c.getHeaderField("Location")
-          c.disconnect()
-          if (next.isNullOrBlank()) error("Invalid redirect while downloading ${preset.displayName}.")
-          urlStr = if (next.startsWith("http")) next else URL(URL(urlStr), next).toString()
-          redirects++
-          continue
-        }
-        if (code !in 200..299) {
-          c.disconnect()
-          error("Download failed (HTTP $code).")
-        }
-        conn = c
-        break
-      }
-      val activeConn = conn ?: error("Too many redirects while downloading ${preset.displayName}.")
-      val total = activeConn.contentLengthLong
+      var attempt = 0
+      var knownTotalBytes = -1L
 
       try {
-        var downloaded = 0L
-        var lastUiUpdateMs = 0L
-        withContext(Dispatchers.Main) {
-          _downloadProgress.value = LocalAiDownloadProgress(preset.id, preset.fileName, 0L, total)
-        }
-        BufferedInputStream(activeConn.inputStream, 32 * 1024).use { input ->
-          FileOutputStream(tmpFile).use { output ->
-            val buf = ByteArray(32 * 1024)
-            while (currentCoroutineContext().isActive) {
-              val read = input.read(buf)
-              if (read <= 0) break
-              output.write(buf, 0, read)
-              downloaded += read
-              val now = System.currentTimeMillis()
-              if (now - lastUiUpdateMs >= 250L) {
-                lastUiUpdateMs = now
-                val snap = downloaded
-                withContext(Dispatchers.Main) {
-                  _downloadProgress.value = LocalAiDownloadProgress(preset.id, preset.fileName, snap, total)
+        while (currentCoroutineContext().isActive) {
+          val existingBytes = if (tmpFile.exists()) tmpFile.length() else 0L
+          if (knownTotalBytes > 0L && existingBytes >= knownTotalBytes) {
+            break
+          }
+
+          try {
+            val (conn, code) = openDownloadConnection(preset.downloadUrl, existingBytes)
+            activeDownloadConn = conn
+            try {
+              if (code == 416) {
+                // Range Not Satisfiable: проверяем, вдруг файл уже скачан полностью
+                val totalFrom416 = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+                if (totalFrom416 > 0L && existingBytes >= totalFrom416) {
+                  knownTotalBytes = totalFrom416
+                  break
+                }
+                // Иначе локальный .part не совпадает с сервером — начинаем заново
+                tmpFile.delete()
+                knownTotalBytes = -1L
+                attempt++
+                if (attempt > MAX_AUTO_RESUME_ATTEMPTS) error("HTTP 416: Range mismatch.")
+                continue
+              }
+
+              val isResume = code == 206 && existingBytes > 0L
+              val startOffset = if (isResume) existingBytes else 0L
+              val contentLen = conn.contentLengthLong
+              val rangeTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+              val expectedTotal = when {
+                rangeTotal > 0L -> rangeTotal
+                contentLen > 0L -> startOffset + contentLen
+                knownTotalBytes > 0L -> knownTotalBytes
+                else -> -1L
+              }
+              if (expectedTotal > 0L) knownTotalBytes = expectedTotal
+
+              var downloaded = startOffset
+              var lastUiUpdateMs = 0L
+              var windowStartNs = System.nanoTime()
+              var bytesInWindow = 0L
+
+              withContext(Dispatchers.Main) {
+                _downloadProgress.value = LocalAiDownloadProgress(
+                  presetId = preset.id,
+                  fileName = preset.fileName,
+                  downloadedBytes = downloaded,
+                  totalBytes = expectedTotal,
+                  statusNote = if (isResume) "Resuming..." else ""
+                )
+              }
+
+              BufferedInputStream(conn.inputStream, 16 * 1024).use { input ->
+                FileOutputStream(tmpFile, isResume).use { output ->
+                  val buf = ByteArray(16 * 1024)
+                  while (currentCoroutineContext().isActive) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    downloaded += read
+                    bytesInWindow += read
+
+                    // Сбрасываем счётчик ретраев, как только пошли реальные данные
+                    if (attempt > 0 && bytesInWindow >= 64 * 1024) {
+                      attempt = 0
+                    }
+
+                    // Плавное ограничение скорости (окна по ~50 мс) — роутер и VPN не захлёбываются
+                    val limitMBs = _configState.value.downloadSpeedLimitMBs
+                    if (limitMBs > 0) {
+                      val limitBytesPerSec = limitMBs.toLong() * 1024L * 1024L
+                      val windowChunk = (limitBytesPerSec / 20L).coerceAtLeast(32 * 1024L)
+                      if (bytesInWindow >= windowChunk) {
+                        val expectedNs = (bytesInWindow * 1_000_000_000L) / limitBytesPerSec
+                        val elapsedNs = System.nanoTime() - windowStartNs
+                        val sleepMs = (expectedNs - elapsedNs) / 1_000_000L
+                        if (sleepMs > 0L) {
+                          delay(sleepMs.coerceAtMost(500L))
+                        }
+                        windowStartNs = System.nanoTime()
+                        bytesInWindow = 0L
+                      }
+                    }
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiUpdateMs >= 250L) {
+                      lastUiUpdateMs = now
+                      val snap = downloaded
+                      val tot = expectedTotal
+                      withContext(Dispatchers.Main) {
+                        _downloadProgress.value = LocalAiDownloadProgress(
+                          presetId = preset.id,
+                          fileName = preset.fileName,
+                          downloadedBytes = snap,
+                          totalBytes = tot,
+                          statusNote = ""
+                        )
+                      }
+                    }
+                  }
+                  output.flush()
                 }
               }
+
+              if (!currentCoroutineContext().isActive) {
+                throw CancellationException()
+              }
+
+              // Поток закрылся раньше, чем пришли все байты (тихий unexpected end of stream)
+              if (expectedTotal > 0L && downloaded < expectedTotal) {
+                throw IOException("Stream ended early ($downloaded / $expectedTotal bytes)")
+              }
+
+              // Загрузка завершена полностью
+              break
+            } finally {
+              runCatching { conn.disconnect() }
+              if (activeDownloadConn === conn) activeDownloadConn = null
             }
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (ioe: IOException) {
+            if (!currentCoroutineContext().isActive) throw CancellationException()
+            attempt++
+            if (attempt > MAX_AUTO_RESUME_ATTEMPTS) {
+              error("Download paused after $MAX_AUTO_RESUME_ATTEMPTS retries (${ioe.message ?: "connection dropped"}). Tap Resume to continue.")
+            }
+            val savedNow = if (tmpFile.exists()) tmpFile.length() else 0L
+            val backoffMs = (2000L + attempt * 500L).coerceAtMost(5000L)
+            withContext(Dispatchers.Main) {
+              _downloadProgress.value = LocalAiDownloadProgress(
+                presetId = preset.id,
+                fileName = preset.fileName,
+                downloadedBytes = savedNow,
+                totalBytes = knownTotalBytes,
+                statusNote = "Connection dropped — resuming ($attempt/$MAX_AUTO_RESUME_ATTEMPTS)..."
+              )
+            }
+            delay(backoffMs)
           }
         }
+
         if (!currentCoroutineContext().isActive) {
-          tmpFile.delete()
           throw CancellationException()
         }
+
+        val finalLen = tmpFile.length()
+        if (!tmpFile.exists() || finalLen < 1024L || (knownTotalBytes > 0L && finalLen < knownTotalBytes)) {
+          error("Incomplete download ($finalLen / $knownTotalBytes bytes). Tap Resume to finish.")
+        }
+
         if (targetFile.exists()) targetFile.delete()
         if (!tmpFile.renameTo(targetFile)) {
           tmpFile.copyTo(targetFile, overwrite = true)
           tmpFile.delete()
         }
-      } catch (t: Throwable) {
-        tmpFile.delete()
-        throw t
       } finally {
-        runCatching { activeConn.disconnect() }
+        runCatching { activeDownloadConn?.disconnect() }
+        activeDownloadConn = null
         withContext(Dispatchers.Main) {
           _downloadProgress.value = null
           if (activeDownloadJob == currentJob) activeDownloadJob = null
@@ -297,6 +422,51 @@ object FlexLocalAiManager {
       _installedModels.value.firstOrNull { it.filePath == targetFile.absolutePath }
         ?: LocalAiInstalledModel(targetFile.name, targetFile.absolutePath, preset.displayName, targetFile.length())
     }
+  }
+
+  private fun openDownloadConnection(initialUrl: String, rangeStartBytes: Long): Pair<HttpURLConnection, Int> {
+    var urlStr = initialUrl
+    var redirects = 0
+    while (redirects < 8) {
+      val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = false
+        useCaches = false
+        connectTimeout = 20_000
+        readTimeout = 30_000
+        setRequestProperty("User-Agent", "SimpleX-FLEX/LocalAI")
+        // Отключаем gzip и keep-alive, чтобы не ломался Content-Length и не подвисали битые сокеты
+        setRequestProperty("Accept-Encoding", "identity")
+        setRequestProperty("Connection", "close")
+        if (rangeStartBytes > 0L) {
+          setRequestProperty("Range", "bytes=$rangeStartBytes-")
+        }
+      }
+      val code = conn.responseCode
+      if (code in listOf(301, 302, 303, 307, 308)) {
+        val next = conn.getHeaderField("Location")
+        conn.disconnect()
+        if (next.isNullOrBlank()) throw IOException("Invalid redirect while downloading model.")
+        urlStr = if (next.startsWith("http", ignoreCase = true)) next else URL(URL(urlStr), next).toString()
+        redirects++
+        continue
+      }
+      if (code == 200 || code == 206 || code == 416) {
+        return conn to code
+      }
+      conn.disconnect()
+      if (code >= 500 || code == 429) {
+        throw IOException("Server busy (HTTP $code)")
+      }
+      error("Download failed (HTTP $code).")
+    }
+    throw IOException("Too many redirects while downloading model.")
+  }
+
+  private fun parseTotalFromContentRange(header: String?): Long {
+    if (header.isNullOrBlank()) return -1L
+    val totalPart = header.substringAfter('/', "").trim()
+    return totalPart.toLongOrNull() ?: -1L
   }
 
   /**
@@ -421,7 +591,6 @@ object FlexLocalAiManager {
 
   private fun stripModelArtifacts(raw: String): String {
     var text = raw.trim()
-    // Вырезаем <think>...</think> или <thought>...</thought>, если модель генерирует рассуждения
     text = text.replace(Regex("(?s)<think>.*?</think>"), "")
     text = text.replace(Regex("(?s)<thought>.*?</thought>"), "")
     text = text.trim()
@@ -478,7 +647,8 @@ object FlexLocalAiManager {
       val obj = localJson.parseToJsonElement(f.readText()).asLocalObj() ?: return
       _configState.value = FlexLocalAiConfig(
         selectedModelPath = obj["selectedModelPath"].asLocalStr().orEmpty(),
-        backendPref = LocalAiBackendPref.fromId(obj["backendPref"].asLocalStr())
+        backendPref = LocalAiBackendPref.fromId(obj["backendPref"].asLocalStr()),
+        downloadSpeedLimitMBs = obj["downloadSpeedLimitMBs"].asLocalInt() ?: 4
       )
     }
   }
@@ -488,6 +658,7 @@ object FlexLocalAiManager {
       val root = buildJsonObject {
         put("selectedModelPath", cfg.selectedModelPath)
         put("backendPref", cfg.backendPref.id)
+        put("downloadSpeedLimitMBs", cfg.downloadSpeedLimitMBs)
       }
       File(settingsDir(), CONFIG_FILE).writeText(root.toString())
     }
@@ -536,3 +707,4 @@ object FlexLocalAiManager {
 
 private fun kotlinx.serialization.json.JsonElement?.asLocalObj(): JsonObject? = this as? JsonObject
 private fun kotlinx.serialization.json.JsonElement?.asLocalStr(): String? = (this as? JsonPrimitive)?.contentOrNull
+private fun kotlinx.serialization.json.JsonElement?.asLocalInt(): Int? = (this as? JsonPrimitive)?.intOrNull
