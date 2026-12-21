@@ -61,15 +61,52 @@ import java.net.URI
 import kotlin.math.roundToInt
 
 private fun resolveAttachmentOption(vararg keywords: String): AttachmentOption? {
-  val subclasses = AttachmentOption::class.sealedSubclasses
+  val clazz = AttachmentOption::class.java
+  val candidates = LinkedHashMap<String, AttachmentOption>()
+
+  fun tryCollectClass(cls: Class<*>) {
+    if (!clazz.isAssignableFrom(cls)) return
+    val inst = runCatching {
+      cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+    }.getOrNull() ?: runCatching {
+      cls.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+    }.getOrNull()
+    val opt = inst as? AttachmentOption ?: return
+    val key = cls.simpleName.ifBlank { opt.toString() }
+    candidates[key] = opt
+  }
+
+  // 1. Если AttachmentOption — enum class
+  clazz.enumConstants?.forEach { constant ->
+    val opt = constant as? AttachmentOption ?: return@forEach
+    val key = (constant as? Enum<*>)?.name ?: opt.toString()
+    candidates[key] = opt
+  }
+
+  // 2. Если AttachmentOption — sealed class с вложенными object / data object
+  clazz.declaredClasses.forEach { nested ->
+    tryCollectClass(nested)
+  }
+
+  // 3. Резерв для Android 14+ / JVM 17+, если подклассы sealed class объявлены вне тела класса
+  if (candidates.isEmpty()) {
+    runCatching {
+      val permitted = clazz.javaClass.getMethod("getPermittedSubclasses").invoke(clazz) as? Array<*>
+      permitted?.forEach { item ->
+        (item as? Class<*>)?.let { tryCollectClass(it) }
+      }
+    }
+  }
+
   for (kw in keywords) {
-    val match = subclasses.firstOrNull { cls ->
-      cls.simpleName?.contains(kw, ignoreCase = true) == true
-    }?.objectInstance
+    val match = candidates.entries.firstOrNull { (name, _) ->
+      name.contains(kw, ignoreCase = true)
+    }?.value
     if (match != null) return match
   }
-  return subclasses.firstOrNull { it.objectInstance != null }?.objectInstance
+  return candidates.values.firstOrNull()
 }
+
 
 /**
  * Карточка «AI Chat» в списке чатов (рядом с Private Notes)
@@ -230,9 +267,19 @@ fun FlexAiChatView(close: () -> Unit) {
   val dummyComposeState = remember { mutableStateOf(ComposeState(useLinkPreviews = false)) }
   val attachmentOption = remember { mutableStateOf<AttachmentOption?>(null) }
 
+   fun launchAttachmentPicker(vararg keywords: String) {
+    showAttachMenu = false
+    val opt = resolveAttachmentOption(*keywords)
+    if (opt != null) {
+      attachmentOption.value = opt
+    } else {
+      showToast("Attachment picker option unavailable")
+    }
+  }
+
   fun handlePickedInputUri(uri: URI) {
-    isImportingMedia = true
-    scope.launch {
+    scope.launch(Dispatchers.Main) {
+      isImportingMedia = true
       val res = FlexAiManager.importMediaUriToAiStorage(uri)
       isImportingMedia = false
       res.onSuccess { (file, type) ->
@@ -245,6 +292,7 @@ fun FlexAiChatView(close: () -> Unit) {
       }
     }
   }
+
 
   AttachmentSelection(
     composeState = dummyComposeState,
@@ -503,7 +551,7 @@ fun FlexAiChatView(close: () -> Unit) {
           onQuickPrompt = { prompt -> inputText = prompt },
           onPickMode = { type -> mediaGenMode = type },
           onPickMediaFromGallery = {
-            attachmentOption.value = resolveAttachmentOption("Image", "Gallery", "Video", "File")
+            launchAttachmentPicker("Image", "Gallery", "Photo", "Video", "File")
           }
         )
       }
@@ -636,14 +684,13 @@ fun FlexAiChatView(close: () -> Unit) {
               horizontalArrangement = Arrangement.spacedBy(8.dp),
               verticalAlignment = Alignment.CenterVertically
             ) {
-              AiAttachSourceChip(
+                            AiAttachSourceChip(
                 icon = MR.images.ic_image,
                 label = "Photo",
                 accent = cfg.activeProvider.brandAccentColor(),
                 modifier = Modifier.weight(1f)
               ) {
-                showAttachMenu = false
-                attachmentOption.value = resolveAttachmentOption("Image", "Gallery", "Photo")
+                launchAttachmentPicker("Image", "Photo", "Gallery", "Media")
               }
               AiAttachSourceChip(
                 icon = MR.images.ic_videocam,
@@ -651,8 +698,7 @@ fun FlexAiChatView(close: () -> Unit) {
                 accent = cfg.activeProvider.brandAccentColor(),
                 modifier = Modifier.weight(1f)
               ) {
-                showAttachMenu = false
-                attachmentOption.value = resolveAttachmentOption("Video", "Gallery", "File")
+                launchAttachmentPicker("Video", "Media", "Gallery", "File")
               }
               AiAttachSourceChip(
                 icon = MR.images.ic_draft,
@@ -660,8 +706,7 @@ fun FlexAiChatView(close: () -> Unit) {
                 accent = cfg.activeProvider.brandAccentColor(),
                 modifier = Modifier.weight(0.9f)
               ) {
-                showAttachMenu = false
-                attachmentOption.value = resolveAttachmentOption("File", "Document", "Video", "Image")
+                launchAttachmentPicker("File", "Doc", "Document", "Video", "Image")
               }
             }
           }
