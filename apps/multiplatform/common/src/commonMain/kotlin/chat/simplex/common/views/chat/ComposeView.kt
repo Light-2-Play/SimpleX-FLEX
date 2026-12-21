@@ -1349,7 +1349,7 @@ fun ComposeView(
           && sendMsgEnabled.value
           && !isGroupAndProhibitedFiles
           && !nextSendGrpInv.value
-         Box(
+            Box(
       modifier = Modifier.pointerInput(chat.id) {
         awaitEachGesture {
           val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -1379,6 +1379,7 @@ fun ComposeView(
         onAttachmentClick = attachmentClicked
       )
     }
+  }
 
 
   @Composable
@@ -1936,7 +1937,7 @@ fun ComposeView(
             if (gi.useRelays && gi.membership.memberRole >= GroupMemberRole.Owner && chat.chatInfo.groupChatScope() == null) generalGetString(MR.strings.compose_view_broadcast)
             else null
           }
-          Box(Modifier.weight(1f)) {
+           Box(Modifier.weight(1f)) {
             SendMsgView_(disableSendButton = disableSendButton, placeholder = broadcastPlaceholder)
           }
         }
