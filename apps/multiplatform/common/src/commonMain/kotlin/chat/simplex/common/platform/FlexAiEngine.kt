@@ -324,9 +324,10 @@ object FlexAiManager {
   private val _activeSessionId = mutableStateOf<String?>(null)
   val activeSessionId: State<String?> = _activeSessionId
 
-    private val _fetchedModels: androidx.compose.runtime.MutableState>> =
-    mutableStateOf(emptyMap())
-  val fetchedModelsState: State>> = _fetchedModels
+     private class ProviderModelsBox(val items: List<String>)
+  private val fetchedModelsByProvider = HashMap<AiProvider, ProviderModelsBox>()
+  private val _fetchedModelsVersion = mutableStateOf(0)
+  val fetchedModelsState: State<Int> = _fetchedModelsVersion
 
   val isOpenAsChat = mutableStateOf(false)
 
@@ -502,8 +503,8 @@ object FlexAiManager {
     }
   }
 
-  fun getModelsFor(provider: AiProvider): List<String> {
-    val fetched = _fetchedModels.value[provider].orEmpty()
+   fun getModelsFor(provider: AiProvider): List<String> {
+    val fetched = synchronized(lock) { fetchedModelsByProvider[provider]?.items.orEmpty() }
     return (fetched + provider.presetChatModels).distinct()
   }
 
@@ -557,8 +558,13 @@ object FlexAiManager {
           }
         }
         val cleaned = models.filter { it.isNotBlank() }.distinct().sorted()
-        if (cleaned.isNotEmpty()) {
-          _fetchedModels.value = _fetchedModels.value + (provider to cleaned)
+               if (cleaned.isNotEmpty()) {
+          synchronized(lock) {
+            fetchedModelsByProvider[provider] = ProviderModelsBox(cleaned)
+          }
+          withContext(Dispatchers.Main) {
+            _fetchedModelsVersion.value = _fetchedModelsVersion.value + 1
+          }
         }
         cleaned
       }
