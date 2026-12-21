@@ -25,11 +25,15 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 
@@ -352,6 +356,10 @@ object FlexAiManager {
   private const val MODELS_CACHE_VERSION = 2L
   private const val MEDIA_DIR = "flex_ai_media"
 
+  private const val MAX_INLINE_VIDEO_BYTES = 18L * 1024L * 1024L
+  private const val MAX_GEMINI_FILES_API_VIDEO_BYTES = 100L * 1024L * 1024L
+  private const val MAX_OPENAI_COMPAT_VIDEO_BYTES = 24L * 1024L * 1024L
+
   private val aiJson = Json {
     ignoreUnknownKeys = true
     isLenient = true
@@ -514,8 +522,13 @@ object FlexAiManager {
     val idx = _sessions.indexOfFirst { it.id == sessionId }
     if (idx == -1) return
     val old = _sessions[idx]
-    val newTitle = if (old.messages.isEmpty() && msg.role == "user" && msg.text.isNotBlank()) {
-      msg.text.replace('\n', ' ').trim().take(36)
+    val newTitle = if (old.messages.isEmpty() && msg.role == "user") {
+      when {
+        msg.text.isNotBlank() -> msg.text.replace('\n', ' ').trim().take(36)
+        msg.videoPath != null -> "Video analysis"
+        msg.imagePath != null -> "Image analysis"
+        else -> old.title
+      }
     } else {
       old.title
     }
@@ -610,14 +623,128 @@ object FlexAiManager {
   }
 
   // =========================================================================
-  // КЛАССИФИКАЦИЯ И ПРИОРИТИЗАЦИЯ ВИДЕО / КАРТИНОЧНЫХ / ЧАТ МОДЕЛЕЙ (2026+)
+  // ИМПОРТ ПОЛЬЗОВАТЕЛЬСКИХ ФОТО И ВИДЕО (file:// И Android content://)
   // =========================================================================
+  suspend fun importMediaUriToAiStorage(uri: URI): Result<Pair<File, AiMediaType>> = withContext(Dispatchers.IO) {
+    runCatching {
+      val detectedMime = detectContentMimeType(uri)?.lowercase().orEmpty()
+      val fileName = getFileName(uri).orEmpty()
+      val lowerName = fileName.lowercase()
 
-  /**
-   * Исключает модели, которые НЕ являются генераторами обычных видеоклипов:
-   * - интерактивные world-модели (Genie 3 / Genie 4)
-   * - WebSocket/WebRTC Live-модели, TTS, транскрибация, музыка, робототехника
-   */
+      val isVideo = detectedMime.startsWith("video/") ||
+        lowerName.endsWith(".mp4") ||
+        lowerName.endsWith(".mov") ||
+        lowerName.endsWith(".webm") ||
+        lowerName.endsWith(".mkv") ||
+        lowerName.endsWith(".avi") ||
+        lowerName.endsWith(".mpeg") ||
+        lowerName.endsWith(".mpg") ||
+        lowerName.endsWith(".3gp") ||
+        uri.toString().contains("/video/", ignoreCase = true)
+
+      val isImg = !isVideo && (
+        detectedMime.startsWith("image/") ||
+          isImage(uri) ||
+          lowerName.endsWith(".jpg") ||
+          lowerName.endsWith(".jpeg") ||
+          lowerName.endsWith(".png") ||
+          lowerName.endsWith(".webp") ||
+          lowerName.endsWith(".gif") ||
+          lowerName.endsWith(".heic")
+        )
+
+      if (!isVideo && !isImg) {
+        error("Unsupported file format. Please select a photo or video.")
+      }
+
+      val mediaType = if (isVideo) AiMediaType.VIDEO else AiMediaType.IMAGE
+      val ext = when {
+        fileName.contains('.') -> fileName.substringAfterLast('.').lowercase().take(6)
+        detectedMime.contains("png") -> "png"
+        detectedMime.contains("webp") -> "webp"
+        detectedMime.contains("gif") -> "gif"
+        detectedMime.contains("quicktime") || detectedMime.contains("mov") -> "mov"
+        detectedMime.contains("webm") -> "webm"
+        isVideo -> "mp4"
+        else -> "jpg"
+      }
+
+      val dir = File(getAppFilePath(MEDIA_DIR))
+      if (!dir.exists()) dir.mkdirs()
+      val prefix = if (isVideo) "user_vid" else "user_img"
+      val outFile = File(dir, "${prefix}_${Clock.System.now().toEpochMilliseconds()}.$ext")
+
+      val input = openUriInputStream(uri) ?: error("Unable to read selected file.")
+      var totalBytes = 0L
+      val maxAllowed = if (isVideo) MAX_GEMINI_FILES_API_VIDEO_BYTES else 25L * 1024L * 1024L
+
+      try {
+        BufferedInputStream(input).use { bis ->
+          FileOutputStream(outFile).use { fos ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+              val read = bis.read(buf)
+              if (read <= 0) break
+              totalBytes += read
+              if (totalBytes > maxAllowed) {
+                fos.close()
+                outFile.delete()
+                val mb = maxAllowed / (1024L * 1024L)
+                error("File is too large (max ${mb} MB).")
+              }
+              fos.write(buf, 0, read)
+            }
+          }
+        }
+      } catch (t: Throwable) {
+        outFile.delete()
+        throw t
+      }
+
+      if (!outFile.exists() || outFile.length() == 0L) {
+        outFile.delete()
+        error("Selected file is empty.")
+      }
+
+      outFile to mediaType
+    }
+  }
+
+  private fun openUriInputStream(uri: URI): InputStream? {
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    if (scheme == "file" || scheme.isEmpty()) {
+      val f = runCatching { File(uri) }.getOrElse { File(uri.path) }
+      if (f.exists()) return f.inputStream()
+    }
+    if (scheme == "content") {
+      val androidStream = runCatching {
+        val appClass = Class.forName("android.app.ActivityThread")
+        val app = appClass.getMethod("currentApplication").invoke(null) ?: return@runCatching null
+        val resolver = app.javaClass.getMethod("getContentResolver").invoke(app) ?: return@runCatching null
+        val uriClass = Class.forName("android.net.Uri")
+        val androidUri = uriClass.getMethod("parse", String::class.java).invoke(null, uri.toString())
+        resolver.javaClass.getMethod("openInputStream", uriClass).invoke(resolver, androidUri) as? InputStream
+      }.getOrNull()
+      if (androidStream != null) return androidStream
+    }
+    return runCatching { URL(uri.toString()).openStream() }.getOrNull()
+  }
+
+  private fun detectContentMimeType(uri: URI): String? {
+    if (!uri.scheme.equals("content", ignoreCase = true)) return null
+    return runCatching {
+      val appClass = Class.forName("android.app.ActivityThread")
+      val app = appClass.getMethod("currentApplication").invoke(null) ?: return@runCatching null
+      val resolver = app.javaClass.getMethod("getContentResolver").invoke(app) ?: return@runCatching null
+      val uriClass = Class.forName("android.net.Uri")
+      val androidUri = uriClass.getMethod("parse", String::class.java).invoke(null, uri.toString())
+      resolver.javaClass.getMethod("getType", uriClass).invoke(resolver, androidUri) as? String
+    }.getOrNull()
+  }
+
+  // =========================================================================
+  // КЛАССИФИКАЦИЯ И ПРИОРИТИЗАЦИЯ ВИДЕО / КАРТИНОЧНЫХ / ЧАТ МОДЕЛЕЙ
+  // =========================================================================
   private fun isNonClipVideoModel(id: String, displayName: String, description: String): Boolean {
     val lid = id.lowercase()
     val lname = displayName.lowercase()
@@ -658,13 +785,6 @@ object FlexAiManager {
     return false
   }
 
-  /**
-   * Приоритет выбора клиповой видеомодели (чем выше балл, тем выше модель в списке и тем вероятнее автовыбор):
-   * 1. Gemini Omni 1.2 Flash (и новее) — актуальная быстрая клиповая видеомодель Gemini API
-   * 2. Veo 3.1 Fast / Lite / Generate GA — клиповая генерация Veo
-   * 3. Прочие современные клиповые видеомодели (Kling, Seedance, Wan, Luma, Runway, Hailuo, Vidu и т.д.)
-   * Устаревшие preview/deprecated-варианты всегда ниже GA.
-   */
   private fun videoModelPriorityScore(m: AiModelInfo): Int {
     val lid = m.id.lowercase()
     val lname = m.effectiveName.lowercase()
@@ -829,7 +949,6 @@ object FlexAiManager {
         val lowerName = displayName.lowercase()
         val lowerDesc = description.lowercase()
 
-        // Отсекаем interactive world models (Genie 4), Live-потоки, TTS, музыку, эмбеддинги
         val nonClip = isNonClipVideoModel(id, displayName, description)
 
         val supportsGenerateContent = methods.any { it.equals("generateContent", ignoreCase = true) }
@@ -1095,7 +1214,7 @@ object FlexAiManager {
   }
 
   // =========================================================================
-  // 2. СТРИМИНГОВЫЙ ЧАТ (OPENAI / GEMINI / CLAUDE / DEEPSEEK / OPENROUTER / ...)
+  // 2. СТРИМИНГОВЫЙ ЧАТ С ПОДДЕРЖКОЙ ФОТО И ВИДЕО НА ВХОДЕ
   // =========================================================================
   suspend fun streamChat(
     history: List<AiChatMessage>,
@@ -1399,12 +1518,10 @@ object FlexAiManager {
       val useVeoPredict = model.lowercase().startsWith("veo") ||
         resolvedInfo.supportedMethods.any { it.contains("predictLongRunning", true) }
 
-      // 1) Gemini Omni Flash (gemini-omni-1.2-flash и др.) — через Interactions API (/v1beta/interactions)
       if (!useVeoPredict) {
         return generateGeminiOmniVideo(baseUrl, key, model, resolvedInfo.effectiveName, prompt, onProgress)
       }
 
-      // 2) Google Veo (:predictLongRunning)
       onProgress?.invoke("Starting ${resolvedInfo.effectiveName}...")
       val encodedKey = URLEncoder.encode(key, "UTF-8")
       val payload = buildJsonObject {
@@ -1585,10 +1702,6 @@ object FlexAiManager {
     error("$displayName returned no video bytes or URI.")
   }
 
-  /**
-   * Рекурсивно находит видео-блок в ответе Interactions API (steps / output_video / outputs)
-   * Возвращает Triple(base64Data, uri, mimeType)
-   */
   private fun extractVideoPayloadFromJson(el: JsonElement?, depth: Int = 0): Triple<String?, String?, String>? {
     if (el == null || depth > 12) return null
     when (el) {
@@ -1614,7 +1727,6 @@ object FlexAiManager {
         }
       }
       is JsonArray -> {
-        // Идём с конца, чтобы в multi-step ответе брать финальное сгенерированное видео
         for (i in el.size - 1 downTo 0) {
           extractVideoPayloadFromJson(el[i], depth + 1)?.let { return it }
         }
@@ -1640,7 +1752,7 @@ object FlexAiManager {
   }
 
   // =========================================================================
-  // ПРОТОКОЛЫ СТРИМИНГА
+  // ПРОТОКОЛЫ СТРИМИНГА (ТЕКСТ + ФОТО + ВИДЕО)
   // =========================================================================
   private suspend fun streamOpenAiCompatible(
     cfg: FlexAiConfig,
@@ -1663,25 +1775,42 @@ object FlexAiManager {
             put("content", systemPrompt)
           })
         }
-        history.filter { !it.isError && (it.text.isNotBlank() || it.imagePath != null) }.forEach { m ->
+        history.filter { !it.isError && (it.text.isNotBlank() || it.imagePath != null || it.videoPath != null) }.forEach { m ->
           val imgFile = m.imagePath?.let { File(it) }?.takeIf { it.exists() && cfg.activeProvider.supportsVision }
-          if (m.role == "user" && imgFile != null) {
-            val mime = guessImageMime(imgFile)
-            val b64 = FlexBase64.encode(imgFile.readBytes())
+          val vidFile = m.videoPath?.let { File(it) }?.takeIf { it.exists() }
+          if (m.role == "user" && (imgFile != null || vidFile != null)) {
+            if (vidFile != null && vidFile.length() > MAX_OPENAI_COMPAT_VIDEO_BYTES) {
+              error("Video exceeds 24 MB inline limit for ${cfg.activeProvider.displayName}. Switch provider to Google Gemini (supports up to 100 MB) or choose a shorter clip.")
+            }
             add(buildJsonObject {
               put("role", "user")
               putJsonArray("content") {
-                if (m.text.isNotBlank()) {
+                if (imgFile != null) {
+                  val mime = guessImageMime(imgFile)
+                  val b64 = FlexBase64.encode(imgFile.readBytes())
                   add(buildJsonObject {
-                    put("type", "text")
-                    put("text", m.text)
+                    put("type", "image_url")
+                    putJsonObject("image_url") {
+                      put("url", "data:$mime;base64,$b64")
+                    }
                   })
                 }
+                if (vidFile != null) {
+                  val mime = guessVideoMime(vidFile)
+                  val b64 = FlexBase64.encode(vidFile.readBytes())
+                  add(buildJsonObject {
+                    put("type", "video_url")
+                    putJsonObject("video_url") {
+                      put("url", "data:$mime;base64,$b64")
+                    }
+                  })
+                }
+                val effectivePrompt = m.text.ifBlank {
+                  if (vidFile != null) "Analyze this video." else "Describe this image."
+                }
                 add(buildJsonObject {
-                  put("type", "image_url")
-                  putJsonObject("image_url") {
-                    put("url", "data:$mime;base64,$b64")
-                  }
+                  put("type", "text")
+                  put("text", effectivePrompt)
                 })
               }
             })
@@ -1719,12 +1848,123 @@ object FlexAiManager {
     }
   }
 
+  /**
+   * Загрузка крупных видео (> 18 МБ, до 100 МБ) в Gemini Files API с ожиданием обработки ACTIVE
+   */
+  private suspend fun uploadVideoToGeminiFilesApi(baseUrl: String, key: String, file: File, mimeType: String): String {
+    val uploadBase = baseUrl.replace("/v1beta", "/upload/v1beta").replace("/v1", "/upload/v1")
+    val encodedKey = URLEncoder.encode(key, "UTF-8")
+    val uploadUrl = "$uploadBase/files?key=$encodedKey"
+
+    val conn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
+      requestMethod = "POST"
+      doOutput = true
+      connectTimeout = 30_000
+      readTimeout = 180_000
+      setFixedLengthStreamingMode(file.length())
+      setRequestProperty("X-Goog-Upload-Protocol", "raw")
+      setRequestProperty("X-Goog-Upload-Command", "start, upload, finalize")
+      setRequestProperty("X-Goog-Upload-Header-Content-Length", file.length().toString())
+      setRequestProperty("X-Goog-Upload-Header-Content-Type", mimeType)
+      setRequestProperty("Content-Type", mimeType)
+    }
+
+    val respBody = try {
+      file.inputStream().use { input ->
+        conn.outputStream.use { output ->
+          input.copyTo(output, bufferSize = 32 * 1024)
+        }
+      }
+      val code = conn.responseCode
+      val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+      val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+      if (code !in 200..299) error(extractHttpErrorMessage(code, text))
+      text
+    } finally {
+      runCatching { conn.disconnect() }
+    }
+
+    val fileObj = aiJson.parseToJsonElement(respBody).asObj()?.get("file").asObj()
+      ?: error("Gemini Files API did not return file metadata.")
+    val fileUri = fileObj["uri"].asStr()?.takeIf { it.isNotBlank() }
+      ?: error("Gemini Files API did not return file URI.")
+    val fileName = fileObj["name"].asStr().orEmpty()
+    var state = fileObj["state"].asStr()?.uppercase().orEmpty()
+
+    var attempt = 0
+    while (state == "PROCESSING" && fileName.isNotBlank() && attempt < 30) {
+      currentCoroutineContext().let { if (!it.isActive) throw CancellationException() }
+      attempt++
+      delay(2_000L)
+      val pollBody = httpGet("$baseUrl/$fileName?key=$encodedKey", emptyMap())
+      val pollObj = aiJson.parseToJsonElement(pollBody).asObj() ?: continue
+      state = pollObj["state"].asStr()?.uppercase().orEmpty()
+      if (state == "FAILED") {
+        error("Gemini failed to process the uploaded video.")
+      }
+    }
+
+    return fileUri
+  }
+
   private suspend fun streamGemini(
     cfg: FlexAiConfig,
     history: List<AiChatMessage>,
     systemPrompt: String,
     onDelta: suspend (String, String, File?) -> Unit,
   ) {
+    val activeHistory = history.filter { !it.isError && (it.text.isNotBlank() || it.imagePath != null || it.videoPath != null) }
+    val contentsArray = buildJsonArray {
+      for (m in activeHistory) {
+        val role = if (m.role == "assistant") "model" else "user"
+        val imgFile = m.imagePath?.let { File(it) }?.takeIf { it.exists() }
+        val vidFile = m.videoPath?.let { File(it) }?.takeIf { it.exists() }
+
+        add(buildJsonObject {
+          put("role", role)
+          putJsonArray("parts") {
+            if (m.role == "user" && imgFile != null) {
+              add(buildJsonObject {
+                putJsonObject("inlineData") {
+                  put("mimeType", guessImageMime(imgFile))
+                  put("data", FlexBase64.encode(imgFile.readBytes()))
+                }
+              })
+            }
+            if (m.role == "user" && vidFile != null) {
+              val vidMime = guessVideoMime(vidFile)
+              if (vidFile.length() <= MAX_INLINE_VIDEO_BYTES) {
+                add(buildJsonObject {
+                  putJsonObject("inlineData") {
+                    put("mimeType", vidMime)
+                    put("data", FlexBase64.encode(vidFile.readBytes()))
+                  }
+                })
+              } else {
+                val uploadedUri = uploadVideoToGeminiFilesApi(cfg.activeBaseUrl, cfg.activeApiKey, vidFile, vidMime)
+                add(buildJsonObject {
+                  putJsonObject("fileData") {
+                    put("mimeType", vidMime)
+                    put("fileUri", uploadedUri)
+                  }
+                })
+              }
+            }
+            val promptText = m.text.ifBlank {
+              when {
+                vidFile != null -> "Analyze this video."
+                imgFile != null -> "Describe this image."
+                else -> ""
+              }
+            }
+            if (promptText.isNotBlank()) {
+              add(buildJsonObject { put("text", promptText) })
+            }
+          }
+        })
+      }
+    }
+
     val payload = buildJsonObject {
       if (systemPrompt.isNotBlank()) {
         putJsonObject("systemInstruction") {
@@ -1733,28 +1973,7 @@ object FlexAiManager {
           }
         }
       }
-      putJsonArray("contents") {
-        history.filter { !it.isError && (it.text.isNotBlank() || it.imagePath != null) }.forEach { m ->
-          val role = if (m.role == "assistant") "model" else "user"
-          add(buildJsonObject {
-            put("role", role)
-            putJsonArray("parts") {
-              if (m.text.isNotBlank()) {
-                add(buildJsonObject { put("text", m.text) })
-              }
-              val imgFile = m.imagePath?.let { File(it) }?.takeIf { it.exists() }
-              if (m.role == "user" && imgFile != null) {
-                add(buildJsonObject {
-                  putJsonObject("inlineData") {
-                    put("mimeType", guessImageMime(imgFile))
-                    put("data", FlexBase64.encode(imgFile.readBytes()))
-                  }
-                })
-              }
-            }
-          })
-        }
-      }
+      put("contents", contentsArray)
       putJsonObject("generationConfig") {
         put("temperature", cfg.temperature)
       }
@@ -1804,7 +2023,10 @@ object FlexAiManager {
         put("system", systemPrompt)
       }
       putJsonArray("messages") {
-        history.filter { !it.isError && (it.text.isNotBlank() || it.imagePath != null) }.forEach { m ->
+        history.filter { !it.isError && (it.text.isNotBlank() || it.imagePath != null || it.videoPath != null) }.forEach { m ->
+          if (m.role == "user" && m.videoPath != null && File(m.videoPath).exists()) {
+            error("Anthropic Claude API does not accept video files directly. Switch provider to Google Gemini or OpenRouter to analyze videos.")
+          }
           val imgFile = m.imagePath?.let { File(it) }?.takeIf { it.exists() }
           if (m.role == "user" && imgFile != null) {
             add(buildJsonObject {
@@ -1818,12 +2040,10 @@ object FlexAiManager {
                     put("data", FlexBase64.encode(imgFile.readBytes()))
                   }
                 })
-                if (m.text.isNotBlank()) {
-                  add(buildJsonObject {
-                    put("type", "text")
-                    put("text", m.text)
-                  })
-                }
+                add(buildJsonObject {
+                  put("type", "text")
+                  put("text", m.text.ifBlank { "Describe this image." })
+                })
               }
             })
           } else {
@@ -1981,6 +2201,15 @@ object FlexAiManager {
     else -> "image/jpeg"
   }
 
+  private fun guessVideoMime(file: File): String = when (file.extension.lowercase()) {
+    "webm" -> "video/webm"
+    "mov" -> "video/quicktime"
+    "avi" -> "video/x-msvideo"
+    "mkv" -> "video/x-matroska"
+    "mpeg", "mpg" -> "video/mpeg"
+    else -> "video/mp4"
+  }
+
   private fun saveMediaFile(bytes: ByteArray, prefix: String, ext: String): File {
     val dir = File(getAppFilePath(MEDIA_DIR))
     if (!dir.exists()) dir.mkdirs()
@@ -2019,7 +2248,6 @@ object FlexAiManager {
         val s = v.asStr() ?: return@mapNotNull null
         p to s
       }.toMap()
-      // Автоматически очищаем ранее сохранённые world/live-модели (например, genie-4) из Video Model
       val videoModels = obj["videoModels"].asObj().orEmpty().mapNotNull { (k, v) ->
         val p = AiProvider.entries.firstOrNull { it.id == k } ?: return@mapNotNull null
         val s = v.asStr() ?: return@mapNotNull null
@@ -2060,7 +2288,6 @@ object FlexAiManager {
       val f = File(settingsDir(), MODELS_CACHE_FILE)
       if (!f.exists()) return
       val root = aiJson.parseToJsonElement(f.readText()).asObj() ?: return
-      // Сбрасываем старый кэш (v1), в который могла попасть genie-4
       if (root["_cacheVersion"].asLong() != MODELS_CACHE_VERSION) {
         f.delete()
         return
