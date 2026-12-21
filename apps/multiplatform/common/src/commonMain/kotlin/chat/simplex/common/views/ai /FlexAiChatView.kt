@@ -1,0 +1,1679 @@
+package chat.simplex.common.views.ai
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import chat.simplex.common.platform.*
+import chat.simplex.common.ui.theme.*
+import chat.simplex.common.views.helpers.*
+import chat.simplex.res.MR
+import dev.icerock.moko.resources.compose.painterResource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import java.io.File
+import java.net.URI
+import kotlin.math.roundToInt
+
+/**
+ * Карточка «AI Chat» в списке чатов (рядом с Private Notes)
+ */
+@Composable
+fun FlexAiChatListRow(onClick: () -> Unit) {
+  LaunchedEffect(Unit) {
+    FlexAiManager.ensureLoaded()
+  }
+  val cfg = FlexAiManager.configState.value
+  val sessions = FlexAiManager.sessions
+  val latestSession = sessions.firstOrNull()
+  val lastMsg = latestSession?.messages?.lastOrNull()
+  val accent = cfg.activeProvider.brandAccentColor()
+
+  val previewText = when {
+    !cfg.isConfigured -> "Enter API Key to start chatting with AI"
+    lastMsg == null -> "${cfg.activeProvider.displayName} • ${cfg.activeModel}"
+    lastMsg.videoPath != null -> "Video generated${if (lastMsg.text.isNotBlank()) ": ${lastMsg.text}" else ""}"
+    lastMsg.imagePath != null -> "Image${if (lastMsg.text.isNotBlank()) ": ${lastMsg.text}" else ""}"
+    else -> lastMsg.text.replace('\n', ' ').trim()
+  }
+
+  val timeLabel = remember(lastMsg?.timestampMs) {
+    val ts = lastMsg?.timestampMs ?: return@remember ""
+    runCatching {
+      val dt = Instant.fromEpochMilliseconds(ts).toLocalDateTime(TimeZone.currentSystemDefault())
+      "${dt.hour.toString().padStart(2, '0')}:${dt.minute.toString().padStart(2, '0')}"
+    }.getOrDefault("")
+  }
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clickable(onClick = onClick)
+      .padding(horizontal = 14.dp, vertical = 12.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(12.dp)
+  ) {
+    AiProviderAvatarBadge(provider = cfg.activeProvider, size = 48.dp)
+
+    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.weight(1f)
+        ) {
+          Text(
+            text = "AI Chat",
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 16.sp,
+            color = MaterialTheme.colors.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+          Box(
+            modifier = Modifier
+              .clip(RoundedCornerShape(percent = 50))
+              .background(accent.copy(alpha = 0.16f))
+              .padding(horizontal = 7.dp, vertical = 2.dp)
+          ) {
+            Text(
+              text = if (cfg.isConfigured) cfg.activeProvider.shortName else "Setup Key",
+              color = accent,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1
+            )
+          }
+        }
+        if (timeLabel.isNotEmpty()) {
+          Text(
+            text = timeLabel,
+            fontSize = 12.sp,
+            color = MaterialTheme.colors.secondary
+          )
+        }
+      }
+
+      Text(
+        text = previewText,
+        fontSize = 14.sp,
+        color = MaterialTheme.colors.secondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
+  }
+}
+
+/**
+ * Полноэкранный AI Chat (стриминг, Thinking, Vision, генерация фото/видео, выбор модели, история сессий)
+ */
+@Composable
+fun FlexAiChatView(close: () -> Unit) {
+  BackHandler(onBack = close)
+  LaunchedEffect(Unit) {
+    FlexAiManager.ensureLoaded()
+  }
+
+  val scope = rememberCoroutineScope()
+  val view = LocalMultiplatformView()
+  val clipboard = LocalClipboardManager.current
+  val cfg = FlexAiManager.configState.value
+  val activeSessionId = FlexAiManager.activeSessionId.value
+  val sessions = FlexAiManager.sessions
+  val activeSession = remember(activeSessionId, sessions.toList()) {
+    FlexAiManager.getActiveSession()
+  }
+  val messages = activeSession.messages
+
+  var inputText by remember { mutableStateOf("") }
+  var pendingImagePath by remember { mutableStateOf<String?>(null) }
+  var mediaGenMode by remember { mutableStateOf<AiMediaType?>(null) }
+  var mediaProgress by remember { mutableStateOf<String?>(null) }
+  var isGenerating by remember { mutableStateOf(false) }
+  var activeJob by remember { mutableStateOf<Job?>(null) }
+
+  var showConfigDialog by remember { mutableStateOf(false) }
+  var showModelPicker by remember { mutableStateOf(false) }
+  var showSessionsSheet by remember { mutableStateOf(false) }
+
+  val chosenImageUri = remember { mutableStateOf<URI?>(null) }
+  val imageSheetState = rememberModalBottomSheetState(
+    initialValue = ModalBottomSheetValue.Hidden,
+    skipHalfExpanded = true
+  )
+  val listState = rememberLazyListState()
+  val backdropState = rememberChatBackdropState()
+
+  LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
+    if (messages.isNotEmpty()) {
+      runCatching { listState.scrollToItem(messages.lastIndex) }
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose { activeJob?.cancel() }
+  }
+
+  fun cancelGeneration() {
+    activeJob?.cancel()
+    activeJob = null
+    isGenerating = false
+    mediaProgress = null
+    FlexAiManager.persistSessions()
+  }
+
+  fun runChatCompletion(sessionId: String, historyForApi: List<AiChatMessage>) {
+    val assistantId = "ai_msg_${Clock.System.now().toEpochMilliseconds()}_a"
+    FlexAiManager.appendMessage(
+      sessionId,
+      AiChatMessage(
+        id = assistantId,
+        role = "assistant",
+        text = "",
+        thinking = "",
+        modelUsed = FlexAiManager.currentConfig().activeModel
+      )
+    )
+    isGenerating = true
+    activeJob = scope.launch {
+      val textBuf = StringBuilder()
+      val thinkBuf = StringBuilder()
+      var genImagePath: String? = null
+      val res = FlexAiManager.streamChat(historyForApi) { textChunk, thinkChunk, imgFile ->
+        if (textChunk.isNotEmpty()) textBuf.append(textChunk)
+        if (thinkChunk.isNotEmpty()) thinkBuf.append(thinkChunk)
+        if (imgFile != null) genImagePath = imgFile.absolutePath
+        withContext(Dispatchers.Main) {
+          FlexAiManager.updateMessage(sessionId, assistantId) { old ->
+            old.copy(
+              text = textBuf.toString(),
+              thinking = thinkBuf.toString(),
+              imagePath = genImagePath ?: old.imagePath
+            )
+          }
+        }
+      }
+      withContext(Dispatchers.Main) {
+        res.onFailure { err ->
+          val msg = err.message ?: "Request failed"
+          FlexAiManager.updateMessage(sessionId, assistantId) { old ->
+            old.copy(
+              text = if (old.text.isBlank()) msg else "${old.text}\n\n[Error: $msg]",
+              isError = old.text.isBlank()
+            )
+          }
+        }
+        FlexAiManager.persistSessions()
+        isGenerating = false
+        activeJob = null
+      }
+    }
+  }
+
+  fun runMediaGeneration(sessionId: String, prompt: String, type: AiMediaType) {
+    val assistantId = "ai_msg_${Clock.System.now().toEpochMilliseconds()}_m"
+    FlexAiManager.appendMessage(
+      sessionId,
+      AiChatMessage(
+        id = assistantId,
+        role = "assistant",
+        text = "Generating ${type.label.lowercase()}...",
+        modelUsed = if (type == AiMediaType.IMAGE) cfg.activeImageModel else cfg.activeVideoModel
+      )
+    )
+    isGenerating = true
+    mediaProgress = "Starting ${type.label.lowercase()} generation..."
+    activeJob = scope.launch {
+      val res = FlexAiManager.generateMedia(prompt, type) { status ->
+        scope.launch(Dispatchers.Main) { mediaProgress = status }
+      }
+      withContext(Dispatchers.Main) {
+        res.onSuccess { media ->
+          FlexAiManager.updateMessage(sessionId, assistantId) { old ->
+            old.copy(
+              text = media.revisedPrompt?.takeIf { it.isNotBlank() }
+                ?: "Generated ${type.label.lowercase()} (${media.file.name})",
+              imagePath = if (media.mediaType == AiMediaType.IMAGE) media.file.absolutePath else null,
+              videoPath = if (media.mediaType == AiMediaType.VIDEO) media.file.absolutePath else null,
+              isError = false
+            )
+          }
+          RichHaptics.perform(HapticPattern.SUCCESS)
+        }.onFailure { err ->
+          FlexAiManager.updateMessage(sessionId, assistantId) { old ->
+            old.copy(
+              text = err.message ?: "Media generation failed",
+              isError = true
+            )
+          }
+          RichHaptics.perform(HapticPattern.ERROR)
+        }
+        FlexAiManager.persistSessions()
+        mediaProgress = null
+        isGenerating = false
+        activeJob = null
+      }
+    }
+  }
+
+  fun sendUserInput() {
+    val raw = inputText.trim()
+    val attachedImg = pendingImagePath
+    if (raw.isEmpty() && attachedImg == null) return
+    if (isGenerating) return
+
+    if (!FlexAiManager.currentConfig().isConfigured) {
+      showConfigDialog = true
+      return
+    }
+
+    hideKeyboard(view)
+    RichHaptics.perform(HapticPattern.SEND_MESSAGE)
+
+    val requestedType = when {
+      mediaGenMode != null -> mediaGenMode
+      raw.startsWith("/image ", ignoreCase = true) -> AiMediaType.IMAGE
+      raw.startsWith("/img ", ignoreCase = true) -> AiMediaType.IMAGE
+      raw.startsWith("/video ", ignoreCase = true) -> AiMediaType.VIDEO
+      else -> null
+    }
+
+    val cleanPrompt = when {
+      raw.startsWith("/image ", ignoreCase = true) -> raw.substring(7).trim()
+      raw.startsWith("/img ", ignoreCase = true) -> raw.substring(5).trim()
+      raw.startsWith("/video ", ignoreCase = true) -> raw.substring(7).trim()
+      else -> raw
+    }
+
+    val sessionId = activeSession.id
+    val userMsg = AiChatMessage(
+      id = "ai_msg_${Clock.System.now().toEpochMilliseconds()}_u",
+      role = "user",
+      text = raw,
+      imagePath = attachedImg
+    )
+    FlexAiManager.appendMessage(sessionId, userMsg)
+    inputText = ""
+    pendingImagePath = null
+    mediaGenMode = null
+
+    if (requestedType != null) {
+      runMediaGeneration(sessionId, cleanPrompt.ifEmpty { raw }, requestedType)
+    } else {
+      val updatedHistory = FlexAiManager.getActiveSession().messages
+      runChatCompletion(sessionId, updatedHistory)
+    }
+  }
+
+  ModalBottomSheetLayout(
+    sheetState = imageSheetState,
+    scrimColor = Color.Black.copy(alpha = 0.2f),
+    sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+    sheetContent = {
+      GetImageBottomSheet(
+        chosenImageUri,
+        onImageChange = { bitmap ->
+          val dataUri: String? = runCatching {
+            resizeImageToStrSize(bitmap, maxDataSize = 380_000)
+          }.getOrNull()
+          if (!dataUri.isNullOrBlank()) {
+            saveDataUriImageToAiMedia(dataUri)?.let { saved ->
+              pendingImagePath = saved.absolutePath
+            }
+          }
+        },
+        hideBottomSheet = { scope.launch { imageSheetState.hide() } }
+      )
+    }
+  ) {
+    CompositionLocalProvider(LocalChatBackdrop provides backdropState) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(MaterialTheme.colors.background)
+      ) {
+        // 1. Фон и лента сообщений
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
+            .captureChatBackdrop(backdropState)
+            .background(MaterialTheme.colors.background)
+        ) {
+          if (!cfg.isConfigured && messages.isEmpty()) {
+            AiChatOnboardingCard(
+              modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 16.dp),
+              onConfigured = { showModelPicker = false }
+            )
+          } else if (messages.isEmpty()) {
+            AiChatEmptyWelcome(
+              cfg = cfg,
+              onQuickPrompt = { prompt ->
+                inputText = prompt
+              },
+              onPickMode = { type ->
+                mediaGenMode = type
+              }
+            )
+          } else {
+            LazyColumn(
+              state = listState,
+              modifier = Modifier.fillMaxSize(),
+              contentPadding = PaddingValues(
+                top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 72.dp,
+                bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 140.dp,
+                start = 12.dp,
+                end = 12.dp
+              ),
+              verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              items(messages, key = { it.id }) { msg ->
+                AiChatMessageBubble(
+                  msg = msg,
+                  provider = cfg.activeProvider,
+                  onCopy = {
+                    clipboard.setText(AnnotatedString(msg.text))
+                    showToast("Copied")
+                  },
+                  onDelete = {
+                    FlexAiManager.deleteMessage(activeSession.id, msg.id)
+                  },
+                  onRegenerate = if (msg.role == "assistant" && !isGenerating) {
+                    {
+                      val idx = messages.indexOfFirst { it.id == msg.id }
+                      if (idx > 0) {
+                        val prevHistory = messages.take(idx)
+                        FlexAiManager.deleteMessage(activeSession.id, msg.id)
+                        runChatCompletion(activeSession.id, prevHistory)
+                      }
+                    }
+                  } else null
+                )
+              }
+            }
+          }
+        }
+
+        // 2. Верхняя плавающая Liquid Glass панель
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .align(Alignment.TopCenter)
+            .statusBarsPadding()
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          LiquidGlassSurface(
+            modifier = Modifier.size(48.dp),
+            shape = CircleShape,
+            cornerRadius = 24.dp,
+            contentAlignment = Alignment.Center
+          ) {
+            NavigationButtonBack {
+              hideKeyboard(view)
+              close()
+            }
+          }
+
+          LiquidGlassSurface(
+            modifier = Modifier
+              .weight(1f)
+              .height(48.dp)
+              .clickable {
+                RichHaptics.perform(HapticPattern.CLICK)
+                if (cfg.isConfigured) showModelPicker = true else showConfigDialog = true
+              },
+            shape = RoundedCornerShape(24.dp),
+            cornerRadius = 24.dp,
+            contentAlignment = Alignment.Center
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              AiProviderLogoMark(provider = cfg.activeProvider, size = 20.dp)
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "AI Chat",
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 14.5.sp,
+                  color = MaterialTheme.colors.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                  text = if (cfg.isConfigured) "${cfg.activeProvider.shortName} • ${cfg.activeModel}" else "Tap to add API Key",
+                  fontSize = 11.5.sp,
+                  color = cfg.activeProvider.brandAccentColor(),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+              Icon(
+                painter = painterResource(MR.images.ic_chevron_down),
+                contentDescription = null,
+                tint = MaterialTheme.colors.secondary,
+                modifier = Modifier.size(18.dp)
+              )
+            }
+          }
+
+          LiquidGlassSurface(
+            modifier = Modifier.height(48.dp),
+            shape = RoundedCornerShape(24.dp),
+            cornerRadius = 24.dp,
+            contentAlignment = Alignment.Center
+          ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              IconButton(onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                showSessionsSheet = true
+              }) {
+                Icon(
+                  painter = painterResource(MR.images.ic_menu),
+                  contentDescription = "AI Chats",
+                  tint = MaterialTheme.colors.primary,
+                  modifier = Modifier.size(21.dp)
+                )
+              }
+              IconButton(onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                showConfigDialog = true
+              }) {
+                Icon(
+                  painter = painterResource(MR.images.ic_toggle_on),
+                  contentDescription = "API Keys & Settings",
+                  tint = MaterialTheme.colors.primary,
+                  modifier = Modifier.size(21.dp)
+                )
+              }
+            }
+          }
+        }
+
+        // 3. Нижняя панель ввода (Liquid Glass)
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .align(Alignment.BottomCenter)
+            .imePadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          // Индикатор прогресса генерации медиа
+          AnimatedVisibility(visible = mediaProgress != null, enter = fadeIn(), exit = fadeOut()) {
+            LiquidGlassSurface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(18.dp),
+              cornerRadius = 18.dp
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+              ) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Text(
+                  text = mediaProgress.orEmpty(),
+                  fontSize = 13.sp,
+                  color = MaterialTheme.colors.onSurface,
+                  modifier = Modifier.weight(1f)
+                )
+              }
+            }
+          }
+
+          // Превью прикреплённой картинки для Vision
+          if (pendingImagePath != null) {
+            val previewBmp by rememberLocalImageBitmap(pendingImagePath)
+            LiquidGlassSurface(
+              shape = RoundedCornerShape(18.dp),
+              cornerRadius = 18.dp
+            ) {
+              Row(
+                modifier = Modifier.padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                if (previewBmp != null) {
+                  Image(
+                    bitmap = previewBmp!!,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp))
+                  )
+                }
+                Text("Image attached for Vision", fontSize = 13.sp, color = MaterialTheme.colors.onSurface)
+                IconButton(onClick = { pendingImagePath = null }, modifier = Modifier.size(28.dp)) {
+                  Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary, modifier = Modifier.size(16.dp))
+                }
+              }
+            }
+          }
+
+          // Чип режима генерации Image / Video
+          if (mediaGenMode != null) {
+            LiquidGlassSurface(
+              shape = RoundedCornerShape(percent = 50),
+              cornerRadius = 16.dp
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Icon(
+                  painter = rememberAiMediaGenPainter(),
+                  contentDescription = null,
+                  tint = cfg.activeProvider.brandAccentColor(),
+                  modifier = Modifier.size(16.dp)
+                )
+                Text(
+                  text = "Generate ${mediaGenMode!!.label} mode",
+                  fontSize = 12.5.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  color = cfg.activeProvider.brandAccentColor()
+                )
+                Icon(
+                  painter = painterResource(MR.images.ic_close),
+                  contentDescription = "Cancel mode",
+                  tint = MaterialTheme.colors.secondary,
+                  modifier = Modifier.size(16.dp).clickable { mediaGenMode = null }
+                )
+              }
+            }
+          }
+
+          // Основная капсула ввода
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
+            shape = RoundedCornerShape(28.dp),
+            cornerRadius = 28.dp
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.Bottom
+            ) {
+              // Кнопка прикрепления фото (Vision)
+              IconButton(
+                onClick = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  hideKeyboard(view)
+                  scope.launch { imageSheetState.show() }
+                },
+                enabled = !isGenerating
+              ) {
+                Icon(
+                  painter = painterResource(MR.images.ic_image),
+                  contentDescription = "Attach image",
+                  tint = if (pendingImagePath != null) cfg.activeProvider.brandAccentColor() else MaterialTheme.colors.primary,
+                  modifier = Modifier.size(22.dp)
+                )
+              }
+
+              // Быстрый переключатель генерации картинки/видео
+              IconButton(
+                onClick = {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  mediaGenMode = when (mediaGenMode) {
+                    null -> AiMediaType.IMAGE
+                    AiMediaType.IMAGE -> AiMediaType.VIDEO
+                    AiMediaType.VIDEO -> null
+                  }
+                },
+                enabled = !isGenerating
+              ) {
+                Icon(
+                  painter = rememberAiMediaGenPainter(),
+                  contentDescription = "Generate Media",
+                  tint = if (mediaGenMode != null) cfg.activeProvider.brandAccentColor() else MaterialTheme.colors.secondary,
+                  modifier = Modifier.size(22.dp)
+                )
+              }
+
+              // Поле ввода
+              Box(
+                modifier = Modifier
+                  .weight(1f)
+                  .padding(vertical = 10.dp, horizontal = 4.dp),
+                contentAlignment = Alignment.CenterStart
+              ) {
+                if (inputText.isEmpty()) {
+                  Text(
+                    text = when (mediaGenMode) {
+                      AiMediaType.IMAGE -> "Describe image to generate..."
+                      AiMediaType.VIDEO -> "Describe video to generate..."
+                      null -> "Ask ${cfg.activeProvider.shortName} anything..."
+                    },
+                    color = MaterialTheme.colors.secondary,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+                BasicTextField(
+                  value = inputText,
+                  onValueChange = { inputText = it },
+                  textStyle = MaterialTheme.typography.body1.copy(
+                    color = MaterialTheme.colors.onSurface,
+                    fontSize = 15.sp
+                  ),
+                  maxLines = 5,
+                  cursorBrush = SolidColor(cfg.activeProvider.brandAccentColor()),
+                  modifier = Modifier.fillMaxWidth()
+                )
+              }
+
+              // Кнопка Send / Stop
+              if (isGenerating) {
+                IconButton(onClick = {
+                  RichHaptics.perform(HapticPattern.TICK)
+                  cancelGeneration()
+                }) {
+                  Box(
+                    modifier = Modifier
+                      .size(34.dp)
+                      .clip(CircleShape)
+                      .background(MaterialTheme.colors.error.copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center
+                  ) {
+                    Icon(
+                      painter = painterResource(MR.images.ic_close),
+                      contentDescription = "Stop",
+                      tint = MaterialTheme.colors.error,
+                      modifier = Modifier.size(18.dp)
+                    )
+                  }
+                }
+              } else {
+                val canSend = inputText.isNotBlank() || pendingImagePath != null
+                IconButton(
+                  onClick = { sendUserInput() },
+                  enabled = canSend
+                ) {
+                  Box(
+                    modifier = Modifier
+                      .size(36.dp)
+                      .clip(CircleShape)
+                      .background(
+                        if (canSend) cfg.activeProvider.brandAccentColor()
+                        else MaterialTheme.colors.onSurface.copy(alpha = 0.12f)
+                      ),
+                    contentAlignment = Alignment.Center
+                  ) {
+                    Icon(
+                      painter = rememberAiSendPainter(),
+                      contentDescription = "Send",
+                      tint = if (canSend) Color.White else MaterialTheme.colors.secondary,
+                      modifier = Modifier.size(18.dp)
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // 4. Модалка настроек API Keys и параметров
+        if (showConfigDialog) {
+          FlexAiConfigModal(
+            onDismiss = { showConfigDialog = false }
+          )
+        }
+
+        // 5. Модалка выбора модели и провайдера
+        if (showModelPicker) {
+          FlexAiModelPickerModal(
+            onOpenApiKeys = {
+              showModelPicker = false
+              showConfigDialog = true
+            },
+            onDismiss = { showModelPicker = false }
+          )
+        }
+
+        // 6. Модалка истории сессий AI Chat
+        if (showSessionsSheet) {
+          FlexAiSessionsModal(
+            onDismiss = { showSessionsSheet = false }
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AiChatOnboardingCard(
+  modifier: Modifier = Modifier,
+  onConfigured: () -> Unit,
+) {
+  var selectedProvider by remember { mutableStateOf(FlexAiManager.currentConfig().activeProvider) }
+  var keyInput by remember { mutableStateOf("") }
+  var customUrl by remember { mutableStateOf(FlexAiManager.currentConfig().customBaseUrl) }
+  var showKey by remember { mutableStateOf(false) }
+  val accent = selectedProvider.brandAccentColor()
+
+  LiquidGlassSurface(
+    modifier = modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(28.dp),
+    cornerRadius = 28.dp,
+    blurRadius = 8.dp
+  ) {
+    Column(
+      modifier = Modifier.padding(20.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+      AiProviderAvatarBadge(provider = selectedProvider, size = 60.dp)
+      Text(
+        text = "Connect Any AI Provider",
+        fontSize = 19.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colors.onSurface
+      )
+      Text(
+        text = "Paste your API Key below. Provider is auto-detected for Gemini, OpenAI, Claude, OpenRouter, xAI, Groq & Perplexity — or choose manually.",
+        fontSize = 13.sp,
+        color = MaterialTheme.colors.secondary
+      )
+
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        AiProvider.entries.forEach { p ->
+          val active = p == selectedProvider
+          Row(
+            modifier = Modifier
+              .clip(RoundedCornerShape(percent = 50))
+              .background(if (active) p.brandAccentColor().copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+              .border(
+                width = if (active) 1.dp else 0.dp,
+                color = if (active) p.brandAccentColor() else Color.Transparent,
+                shape = RoundedCornerShape(percent = 50)
+              )
+              .clickable {
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                selectedProvider = p
+              }
+              .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            AiProviderLogoMark(provider = p, size = 15.dp)
+            Text(
+              text = p.shortName,
+              fontSize = 12.5.sp,
+              fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+              color = if (active) p.brandAccentColor() else MaterialTheme.colors.onSurface
+            )
+          }
+        }
+      }
+
+      if (selectedProvider == AiProvider.CUSTOM) {
+        OutlinedTextField(
+          value = customUrl,
+          onValueChange = { customUrl = it },
+          label = { Text("Base URL (OpenAI-compatible)") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth()
+        )
+      }
+
+      OutlinedTextField(
+        value = keyInput,
+        onValueChange = { next ->
+          keyInput = next
+          AiProvider.detectFromKey(next)?.let { detected ->
+            selectedProvider = detected
+          }
+        },
+        label = { Text("${selectedProvider.displayName} API Key (${selectedProvider.keyHint})") },
+        singleLine = true,
+        visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+          TextButton(onClick = { showKey = !showKey }) {
+            Text(if (showKey) "Hide" else "Show", fontSize = 12.sp)
+          }
+        },
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      Button(
+        onClick = {
+          if (selectedProvider == AiProvider.CUSTOM) {
+            FlexAiManager.updateConfig { it.copy(customBaseUrl = customUrl.trim()) }
+          }
+          FlexAiManager.setApiKey(selectedProvider, keyInput, switchToProvider = true)
+          RichHaptics.perform(HapticPattern.SUCCESS)
+          onConfigured()
+        },
+        enabled = keyInput.isNotBlank() || (selectedProvider == AiProvider.CUSTOM && customUrl.isNotBlank()),
+        shape = RoundedCornerShape(18.dp),
+        colors = ButtonDefaults.buttonColors(backgroundColor = accent, contentColor = Color.White),
+        modifier = Modifier.fillMaxWidth().height(46.dp)
+      ) {
+        Text("Save & Start AI Chat", fontWeight = FontWeight.SemiBold)
+      }
+    }
+  }
+}
+
+@Composable
+private fun BoxScope.AiChatEmptyWelcome(
+  cfg: FlexAiConfig,
+  onQuickPrompt: (String) -> Unit,
+  onPickMode: (AiMediaType) -> Unit,
+) {
+  Column(
+    modifier = Modifier
+      .align(Alignment.Center)
+      .padding(horizontal = 24.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(12.dp)
+  ) {
+    AiProviderAvatarBadge(provider = cfg.activeProvider, size = 64.dp)
+    Text(
+      text = "${cfg.activeProvider.displayName}",
+      fontSize = 20.sp,
+      fontWeight = FontWeight.Bold,
+      color = MaterialTheme.colors.onSurface
+    )
+    Text(
+      text = "Model: ${cfg.activeModel}",
+      fontSize = 13.sp,
+      color = MaterialTheme.colors.secondary
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      QuickAiPill("Generate Image") { onPickMode(AiMediaType.IMAGE) }
+      QuickAiPill("Generate Video") { onPickMode(AiMediaType.VIDEO) }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      QuickAiPill("Summarize text") { onQuickPrompt("Summarize this clearly:\n") }
+      QuickAiPill("Write code") { onQuickPrompt("Help me write ") }
+    }
+  }
+}
+
+@Composable
+private fun QuickAiPill(label: String, onClick: () -> Unit) {
+  LiquidGlassSurface(
+    modifier = Modifier.clickable(onClick = onClick),
+    shape = RoundedCornerShape(percent = 50),
+    cornerRadius = 18.dp
+  ) {
+    Text(
+      text = label,
+      fontSize = 13.sp,
+      color = MaterialTheme.colors.primary,
+      fontWeight = FontWeight.Medium,
+      modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+    )
+  }
+}
+
+@Composable
+private fun AiChatMessageBubble(
+  msg: AiChatMessage,
+  provider: AiProvider,
+  onCopy: () -> Unit,
+  onDelete: () -> Unit,
+  onRegenerate: (() -> Unit)?,
+) {
+  val isUser = msg.role == "user"
+  val isLight = MaterialTheme.colors.isLight
+  val bubbleColor = when {
+    msg.isError -> MaterialTheme.colors.error.copy(alpha = 0.14f)
+    isUser -> lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, if (isLight) 0.18f else 0.30f)
+    else -> lerp(MaterialTheme.colors.surface, MaterialTheme.colors.onSurface, if (isLight) 0.05f else 0.08f)
+  }
+  var showThinking by remember(msg.id) { mutableStateOf(false) }
+  val imageBitmap by rememberLocalImageBitmap(msg.imagePath)
+
+  Column(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+  ) {
+    Column(
+      modifier = Modifier
+        .widthIn(max = 330.dp)
+        .clip(
+          RoundedCornerShape(
+            topStart = 20.dp,
+            topEnd = 20.dp,
+            bottomStart = if (isUser) 20.dp else 6.dp,
+            bottomEnd = if (isUser) 6.dp else 20.dp
+          )
+        )
+        .background(bubbleColor)
+        .padding(horizontal = 13.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+      if (!isUser && !msg.modelUsed.isNullOrBlank()) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+          AiProviderLogoMark(provider = provider, size = 13.dp)
+          Text(
+            text = msg.modelUsed,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colors.secondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
+      }
+
+      if (msg.thinking.isNotBlank()) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colors.onSurface.copy(alpha = 0.06f))
+            .clickable { showThinking = !showThinking }
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Text(
+              text = if (showThinking) "Hide reasoning" else "Thinking process",
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colors.primary
+            )
+            Icon(
+              painter = painterResource(if (showThinking) MR.images.ic_chevron_up else MR.images.ic_chevron_down),
+              contentDescription = null,
+              tint = MaterialTheme.colors.primary,
+              modifier = Modifier.size(16.dp)
+            )
+          }
+          if (showThinking) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+              text = msg.thinking,
+              fontSize = 12.sp,
+              fontStyle = FontStyle.Italic,
+              color = MaterialTheme.colors.secondary
+            )
+          }
+        }
+      }
+
+      if (imageBitmap != null) {
+        Image(
+          bitmap = imageBitmap!!,
+          contentDescription = null,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 260.dp)
+            .clip(RoundedCornerShape(14.dp))
+        )
+      }
+
+      if (msg.videoPath != null) {
+        val file = File(msg.videoPath)
+        val sizeKb = if (file.exists()) (file.length() / 1024L) else 0L
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colors.primary.copy(alpha = 0.12f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Icon(painterResource(MR.images.ic_videocam), null, tint = MaterialTheme.colors.primary, modifier = Modifier.size(20.dp))
+          Column(modifier = Modifier.weight(1f)) {
+            Text(file.name, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("MP4 Video • ${sizeKb} KB", fontSize = 11.sp, color = MaterialTheme.colors.secondary)
+          }
+        }
+      }
+
+      if (msg.text.isNotBlank()) {
+        SelectionContainer {
+          Text(
+            text = msg.text,
+            fontSize = 15.sp,
+            color = if (msg.isError) MaterialTheme.colors.error else MaterialTheme.colors.onSurface,
+            lineHeight = 21.sp
+          )
+        }
+      } else if (!isUser) {
+        Text("...", fontSize = 15.sp, color = MaterialTheme.colors.secondary)
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        if (msg.text.isNotBlank()) {
+          Text(
+            text = "Copy",
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colors.secondary,
+            modifier = Modifier
+              .clip(RoundedCornerShape(8.dp))
+              .clickable(onClick = onCopy)
+              .padding(horizontal = 6.dp, vertical = 2.dp)
+          )
+        }
+        if (onRegenerate != null) {
+          Text(
+            text = "Retry",
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colors.primary,
+            modifier = Modifier
+              .clip(RoundedCornerShape(8.dp))
+              .clickable(onClick = onRegenerate)
+              .padding(horizontal = 6.dp, vertical = 2.dp)
+          )
+        }
+        Text(
+          text = "Delete",
+          fontSize = 11.5.sp,
+          color = MaterialTheme.colors.secondary,
+          modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onDelete)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+      }
+    }
+  }
+}
+
+/**
+ * Модалка настройки всех API-ключей, URL, моделей генерации медиа, System Prompt и Temperature
+ */
+@Composable
+fun FlexAiConfigModal(onDismiss: () -> Unit) {
+  BackHandler(onBack = onDismiss)
+  val cfg = FlexAiManager.configState.value
+  var editingProvider by remember { mutableStateOf(cfg.activeProvider) }
+  var keyDraft by remember(editingProvider) { mutableStateOf(cfg.apiKeys[editingProvider].orEmpty()) }
+  var showKey by remember { mutableStateOf(false) }
+  var customUrl by remember { mutableStateOf(cfg.customBaseUrl) }
+  var imgModel by remember(editingProvider) { mutableStateOf(cfg.imageModels[editingProvider] ?: editingProvider.defaultImageModel.orEmpty()) }
+  var vidModel by remember(editingProvider) { mutableStateOf(cfg.videoModels[editingProvider] ?: editingProvider.defaultVideoModel.orEmpty()) }
+  var systemPrompt by remember { mutableStateOf(cfg.systemPrompt) }
+  var temp by remember { mutableStateOf(cfg.temperature.toFloat()) }
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(Color.Black.copy(alpha = 0.45f))
+      .clickable(onClick = onDismiss),
+    contentAlignment = Alignment.Center
+  ) {
+    LiquidGlassSurface(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 32.dp)
+        .clickable(enabled = false) {},
+      shape = RoundedCornerShape(28.dp),
+      cornerRadius = 28.dp,
+      blurRadius = 10.dp
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AiProviderAvatarBadge(provider = editingProvider, size = 32.dp)
+            Text("AI API Keys & Settings", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
+          }
+          IconButton(onClick = onDismiss) {
+            Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary)
+          }
+        }
+
+        // Выбор провайдера
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          AiProvider.entries.forEach { p ->
+            val selected = p == editingProvider
+            val hasKey = !cfg.apiKeys[p].isNullOrBlank()
+            Row(
+              modifier = Modifier
+                .clip(RoundedCornerShape(percent = 50))
+                .background(if (selected) p.brandAccentColor().copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+                .border(
+                  width = if (selected) 1.dp else 0.dp,
+                  color = if (selected) p.brandAccentColor() else Color.Transparent,
+                  shape = RoundedCornerShape(percent = 50)
+                )
+                .clickable {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  editingProvider = p
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+              AiProviderLogoMark(provider = p, size = 14.dp)
+              Text(
+                text = p.shortName + if (hasKey) " ●" else "",
+                fontSize = 12.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) p.brandAccentColor() else MaterialTheme.colors.onSurface
+              )
+            }
+          }
+        }
+
+        OutlinedTextField(
+          value = keyDraft,
+          onValueChange = { next ->
+            keyDraft = next
+            AiProvider.detectFromKey(next)?.let { detected ->
+              if (detected != editingProvider && keyDraft.length > 10) {
+                editingProvider = detected
+              }
+            }
+          },
+          label = { Text("${editingProvider.displayName} API Key (${editingProvider.keyHint})") },
+          singleLine = true,
+          visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+          trailingIcon = {
+            TextButton(onClick = { showKey = !showKey }) {
+              Text(if (showKey) "Hide" else "Show", fontSize = 12.sp)
+            }
+          },
+          modifier = Modifier.fillMaxWidth()
+        )
+
+        if (editingProvider == AiProvider.CUSTOM) {
+          OutlinedTextField(
+            value = customUrl,
+            onValueChange = { customUrl = it },
+            label = { Text("Custom OpenAI-compatible Base URL") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+          )
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedTextField(
+            value = imgModel,
+            onValueChange = { imgModel = it },
+            label = { Text("Image Model") },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+          )
+          OutlinedTextField(
+            value = vidModel,
+            onValueChange = { vidModel = it },
+            label = { Text("Video Model") },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+          )
+        }
+
+        OutlinedTextField(
+          value = systemPrompt,
+          onValueChange = { systemPrompt = it },
+          label = { Text("System Prompt (AI Chat)") },
+          maxLines = 3,
+          modifier = Modifier.fillMaxWidth()
+        )
+
+        Column {
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Temperature", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
+            Text("${((temp * 10f).roundToInt() / 10f)}", fontSize = 13.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colors.primary)
+          }
+          Slider(value = temp, onValueChange = { temp = it }, valueRange = 0f..1.5f)
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedButton(
+            onClick = {
+              FlexAiManager.setApiKey(editingProvider, "", switchToProvider = false)
+              keyDraft = ""
+              showToast("${editingProvider.shortName} key removed")
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f)
+          ) {
+            Text("Clear Key", color = MaterialTheme.colors.error)
+          }
+          Button(
+            onClick = {
+              FlexAiManager.setApiKey(editingProvider, keyDraft, switchToProvider = true)
+              FlexAiManager.setImageModel(editingProvider, imgModel)
+              FlexAiManager.setVideoModel(editingProvider, vidModel)
+              FlexAiManager.updateConfig { old ->
+                old.copy(
+                  activeProvider = editingProvider,
+                  customBaseUrl = customUrl.trim().ifEmpty { AiProvider.CUSTOM.defaultBaseUrl },
+                  systemPrompt = systemPrompt.trim(),
+                  temperature = ((temp * 10.0).roundToInt() / 10.0)
+                )
+              }
+              RichHaptics.perform(HapticPattern.SUCCESS)
+              onDismiss()
+            },
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+              backgroundColor = editingProvider.brandAccentColor(),
+              contentColor = Color.White
+            ),
+            modifier = Modifier.weight(1.4f)
+          ) {
+            Text("Save & Use ${editingProvider.shortName}")
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Модалка выбора провайдера и модели (с загрузкой живого списка моделей через API и вводом кастомного ID)
+ */
+@Composable
+fun FlexAiModelPickerModal(
+  onOpenApiKeys: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  BackHandler(onBack = onDismiss)
+  val scope = rememberCoroutineScope()
+  val cfg = FlexAiManager.configState.value
+  val fetchedMap = FlexAiManager.fetchedModelsState.value
+  var selectedProvider by remember { mutableStateOf(cfg.activeProvider) }
+  var searchQuery by remember { mutableStateOf("") }
+  var customModelInput by remember(selectedProvider) { mutableStateOf(cfg.selectedModels[selectedProvider] ?: selectedProvider.defaultChatModel) }
+  var loadingModels by remember { mutableStateOf(false) }
+  var fetchError by remember { mutableStateOf<String?>(null) }
+
+  val allModels = remember(selectedProvider, fetchedMap) {
+    FlexAiManager.getModelsFor(selectedProvider)
+  }
+  val filteredModels = remember(allModels, searchQuery) {
+    val q = searchQuery.trim().lowercase()
+    if (q.isEmpty()) allModels else allModels.filter { it.lowercase().contains(q) }
+  }
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(Color.Black.copy(alpha = 0.45f))
+      .clickable(onClick = onDismiss),
+    contentAlignment = Alignment.Center
+  ) {
+    LiquidGlassSurface(
+      modifier = Modifier
+        .fillMaxWidth()
+        .fillMaxHeight(0.80f)
+        .padding(horizontal = 14.dp)
+        .clickable(enabled = false) {},
+      shape = RoundedCornerShape(28.dp),
+      cornerRadius = 28.dp,
+      blurRadius = 10.dp
+    ) {
+      Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text("Select Provider & Model", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
+          Row {
+            TextButton(onClick = onOpenApiKeys) {
+              Text("API Keys", fontSize = 13.sp)
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+              Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary)
+            }
+          }
+        }
+
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          AiProvider.entries.forEach { p ->
+            val selected = p == selectedProvider
+            val configured = !cfg.apiKeys[p].isNullOrBlank() || p == AiProvider.CUSTOM
+            Row(
+              modifier = Modifier
+                .clip(RoundedCornerShape(percent = 50))
+                .background(if (selected) p.brandAccentColor().copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+                .clickable {
+                  selectedProvider = p
+                  fetchError = null
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+              AiProviderLogoMark(provider = p, size = 14.dp)
+              Text(
+                text = p.shortName + if (configured) " ●" else "",
+                fontSize = 12.5.sp,
+                color = if (selected) p.brandAccentColor() else MaterialTheme.colors.onSurface
+              )
+            }
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("Search models...") },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+          )
+          Button(
+            onClick = {
+              loadingModels = true
+              fetchError = null
+              scope.launch {
+                val res = FlexAiManager.fetchAvailableModels(selectedProvider)
+                loadingModels = false
+                res.onFailure { fetchError = it.message }
+                  .onSuccess { showToast("Loaded ${it.size} models") }
+              }
+            },
+            enabled = !loadingModels,
+            shape = RoundedCornerShape(14.dp)
+          ) {
+            if (loadingModels) {
+              CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+            } else {
+              Text("Sync", fontSize = 13.sp)
+            }
+          }
+        }
+
+        if (fetchError != null) {
+          Text(fetchError!!, fontSize = 12.sp, color = MaterialTheme.colors.error)
+        }
+
+        // Кастомный ID модели (для любых новых релизов)
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          OutlinedTextField(
+            value = customModelInput,
+            onValueChange = { customModelInput = it },
+            label = { Text("Custom model ID") },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+          )
+          Button(
+            onClick = {
+              FlexAiManager.setActiveProvider(selectedProvider)
+              FlexAiManager.setActiveModel(selectedProvider, customModelInput)
+              RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+              onDismiss()
+            },
+            enabled = customModelInput.isNotBlank(),
+            shape = RoundedCornerShape(14.dp)
+          ) {
+            Text("Use")
+          }
+        }
+
+        Divider()
+
+        LazyColumn(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+          items(filteredModels, key = { it }) { modelId ->
+            val isCurrent = cfg.activeProvider == selectedProvider && cfg.activeModel == modelId
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (isCurrent) selectedProvider.brandAccentColor().copy(alpha = 0.16f) else Color.Transparent)
+                .clickable {
+                  FlexAiManager.setActiveProvider(selectedProvider)
+                  FlexAiManager.setActiveModel(selectedProvider, modelId)
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  onDismiss()
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Text(
+                text = modelId,
+                fontSize = 14.sp,
+                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isCurrent) selectedProvider.brandAccentColor() else MaterialTheme.colors.onSurface,
+                modifier = Modifier.weight(1f)
+              )
+              if (isCurrent) {
+                Icon(painterResource(MR.images.ic_check), null, tint = selectedProvider.brandAccentColor(), modifier = Modifier.size(18.dp))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun FlexAiSessionsModal(onDismiss: () -> Unit) {
+  BackHandler(onBack = onDismiss)
+  val sessions = FlexAiManager.sessions
+  val activeId = FlexAiManager.activeSessionId.value
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(Color.Black.copy(alpha = 0.45f))
+      .clickable(onClick = onDismiss),
+    contentAlignment = Alignment.Center
+  ) {
+    LiquidGlassSurface(
+      modifier = Modifier
+        .fillMaxWidth()
+        .fillMaxHeight(0.68f)
+        .padding(horizontal = 16.dp)
+        .clickable(enabled = false) {},
+      shape = RoundedCornerShape(28.dp),
+      cornerRadius = 28.dp,
+      blurRadius = 10.dp
+    ) {
+      Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text("AI Conversations", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = {
+              FlexAiManager.createNewSession()
+              RichHaptics.perform(HapticPattern.CLICK)
+              onDismiss()
+            }) {
+              Text("+ New", fontWeight = FontWeight.SemiBold)
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+              Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary)
+            }
+          }
+        }
+
+        LazyColumn(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          items(sessions, key = { it.id }) { s ->
+            val selected = s.id == activeId
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(if (selected) MaterialTheme.colors.primary.copy(alpha = 0.14f) else MaterialTheme.colors.onSurface.copy(alpha = 0.05f))
+                .clickable {
+                  FlexAiManager.selectSession(s.id)
+                  onDismiss()
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = s.title,
+                  fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                  fontSize = 14.5.sp,
+                  color = MaterialTheme.colors.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                  text = "${s.messages.size} messages",
+                  fontSize = 12.sp,
+                  color = MaterialTheme.colors.secondary
+                )
+              }
+              IconButton(onClick = {
+                FlexAiManager.deleteSession(s.id)
+                RichHaptics.perform(HapticPattern.TICK)
+              }) {
+                Icon(painterResource(MR.images.ic_delete), null, tint = MaterialTheme.colors.secondary, modifier = Modifier.size(18.dp))
+              }
+            }
+          }
+        }
+
+        OutlinedButton(
+          onClick = {
+            FlexAiManager.clearActiveSessionMessages()
+            onDismiss()
+          },
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Text("Clear current chat", color = MaterialTheme.colors.error)
+        }
+      }
+    }
+  }
+}
+
+@Composable
+internal fun rememberLocalImageBitmap(imagePath: String?): State<ImageBitmap?> {
+  return produceState<ImageBitmap?>(initialValue = null, key1 = imagePath) {
+    value = if (imagePath.isNullOrBlank()) {
+      null
+    } else {
+      withContext(Dispatchers.IO) {
+        runCatching {
+          val file = File(imagePath)
+          if (file.exists()) getBitmapFromUri(file.toURI(), withAlertOnException = false) else null
+        }.getOrNull()
+      }
+    }
+  }
+}
+
+private fun saveDataUriImageToAiMedia(dataUri: String): File? {
+  return runCatching {
+    val comma = dataUri.indexOf(',')
+    val header = if (comma > 0) dataUri.substring(0, comma) else ""
+    val b64 = if (comma > 0) dataUri.substring(comma + 1) else dataUri
+    val ext = if (header.contains("png", ignoreCase = true)) "png" else "jpg"
+    val bytes = FlexBase64.decode(b64)
+    if (bytes.isEmpty()) return null
+    val dir = File(getAppFilePath("flex_ai_media"))
+    if (!dir.exists()) dir.mkdirs()
+    File(dir, "vision_${Clock.System.now().toEpochMilliseconds()}.$ext").apply { writeBytes(bytes) }
+  }.getOrNull()
+}
