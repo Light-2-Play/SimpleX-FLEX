@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.sp
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
-import chat.simplex.res.MR
+import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -456,10 +456,10 @@ fun FlexAiChatView(close: () -> Unit) {
             cornerRadius = 24.dp,
             contentAlignment = Alignment.Center
           ) {
-            NavigationButtonBack {
+                        NavigationButtonBack(onButtonClicked = {
               hideKeyboard(view)
               close()
-            }
+            })
           }
 
           LiquidGlassSurface(
