@@ -7,7 +7,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.Image
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -23,7 +25,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -35,20 +36,17 @@ import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-
+import kotlin.math.roundToInt
 
 enum class FlexAiHelperTool {
   WRITING_ASSISTANT,
   ORTHOGRAPHY_CHECKER,
-  MEDIA_GENERATION,
 }
 
 enum class FlexAiHelperStage {
   HIDDEN,
   LOGO_BUBBLE,
-  MENU_THREE_ITEMS,
+  MENU_TWO_ITEMS,
   ACTIVE_TOOL,
 }
 
@@ -58,7 +56,7 @@ class FlexAiHelperController {
   var activeTool by mutableStateOf<FlexAiHelperTool?>(null)
 
   fun onPaperclipLongPress() {
-    FlexAiManager.ensureLoaded()
+    FlexLocalAiManager.ensureLoaded()
     stage = when (stage) {
       FlexAiHelperStage.HIDDEN -> FlexAiHelperStage.LOGO_BUBBLE
       else -> FlexAiHelperStage.HIDDEN
@@ -69,7 +67,7 @@ class FlexAiHelperController {
   }
 
   fun onLogoBubbleClick() {
-    stage = FlexAiHelperStage.MENU_THREE_ITEMS
+    stage = FlexAiHelperStage.MENU_TWO_ITEMS
     activeTool = null
   }
 
@@ -80,7 +78,7 @@ class FlexAiHelperController {
 
   fun backToMenu() {
     activeTool = null
-    stage = FlexAiHelperStage.MENU_THREE_ITEMS
+    stage = FlexAiHelperStage.MENU_TWO_ITEMS
   }
 
   fun close() {
@@ -93,42 +91,37 @@ class FlexAiHelperController {
 fun rememberFlexAiHelperController(chatId: String): FlexAiHelperController {
   val controller = remember(chatId) { FlexAiHelperController() }
   LaunchedEffect(Unit) {
-    FlexAiManager.ensureLoaded()
+    FlexLocalAiManager.ensureLoaded()
   }
   return controller
 }
 
 /**
- * Рендерится прямо над строкой ввода сообщения в ComposeView.kt
+ * Локальный AI Helper над строкой ввода сообщения в ComposeView.kt
+ * Только 2 инструмента: AI Writing Assistant и Orthography Checker — оба работают офлайн через LiteRT-LM.
  */
 @Composable
 fun FlexAiHelperAnchorBar(
   controller: FlexAiHelperController,
   draftText: String,
   onApplyText: (String) -> Unit,
-  onAttachGeneratedMedia: (AiGeneratedMedia) -> Unit,
+  onAttachGeneratedMedia: ((AiGeneratedMedia) -> Unit)? = null,
 ) {
-  val cfg = FlexAiManager.configState.value
-  val accent = cfg.activeProvider.brandAccentColor()
-
-  val openConfigModal = {
-    ModalManager.fullscreen.showCustomModal { close ->
-      FlexAiConfigModal(onDismiss = close)
-    }
+  val localCfg = FlexLocalAiManager.configState.value
+  val installed = FlexLocalAiManager.installedModelsState.value
+  val downloadProg = FlexLocalAiManager.downloadProgressState.value
+  val activeLocalModel = remember(localCfg.selectedModelPath, installed) {
+    FlexLocalAiManager.activeModel()
   }
-  val openModelPickerModal = {
+  val accent = Color(0xFF7C4DFF)
+
+  val openLocalModelManager = {
     ModalManager.fullscreen.showCustomModal { close ->
-      FlexAiModelPickerModal(
-        onOpenApiKeys = {
-          close()
-          openConfigModal()
-        },
-        onDismiss = close
-      )
+      FlexLocalAiModelsModal(onDismiss = close)
     }
   }
 
-    // 1. Плавающий bubble с логотипом используемого AI (выезжает правее, не пересекаясь с Portal)
+  // 1. Плавающий bubble (выезжает правее, не пересекаясь с Portal)
   AnimatedVisibility(
     visible = controller.stage == FlexAiHelperStage.LOGO_BUBBLE,
     enter = fadeIn() + slideInHorizontally(initialOffsetX = { -it / 2 }) + scaleIn(initialScale = 0.85f),
@@ -157,18 +150,25 @@ fun FlexAiHelperAnchorBar(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          AiProviderAvatarBadge(provider = cfg.activeProvider, size = 34.dp)
+          AiProviderAvatarBadge(provider = AiProvider.CUSTOM, size = 34.dp)
           Column {
             Text(
-              text = cfg.activeProvider.shortName,
+              text = "Local AI",
               fontSize = 13.5.sp,
               fontWeight = FontWeight.Bold,
               color = MaterialTheme.colors.onSurface
             )
             Text(
-              text = if (cfg.isConfigured) "Tap for AI Helper" else "Tap to set API Key",
+              text = when {
+                downloadProg != null -> "Downloading model..."
+                activeLocalModel != null -> activeLocalModel.displayName
+                else -> "Tap to install model"
+              },
               fontSize = 11.sp,
-              color = accent
+              color = accent,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.widthIn(max = 160.dp)
             )
           }
         }
@@ -195,9 +195,9 @@ fun FlexAiHelperAnchorBar(
     }
   }
 
-  // 2. Меню из 3 пунктов прямо над строкой ввода
+  // 2. Меню из 2 локальных пунктов прямо над строкой ввода
   AnimatedVisibility(
-    visible = controller.stage == FlexAiHelperStage.MENU_THREE_ITEMS,
+    visible = controller.stage == FlexAiHelperStage.MENU_TWO_ITEMS,
     enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
     exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
   ) {
@@ -223,21 +223,25 @@ fun FlexAiHelperAnchorBar(
               .clip(RoundedCornerShape(percent = 50))
               .clickable {
                 RichHaptics.perform(HapticPattern.CLICK)
-                if (cfg.isConfigured) openModelPickerModal() else openConfigModal()
+                openLocalModelManager()
               }
               .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
-            AiProviderAvatarBadge(provider = cfg.activeProvider, size = 24.dp)
+            AiProviderAvatarBadge(provider = AiProvider.CUSTOM, size = 24.dp)
             Text(
-              text = if (cfg.isConfigured) "${cfg.activeProvider.shortName} • ${cfg.activeModel}" else "Configure AI API Key",
+              text = when {
+                downloadProg != null -> "Downloading ${downloadProg.fileName}..."
+                activeLocalModel != null -> "On-device • ${activeLocalModel.displayName}"
+                else -> "Install Local Model (Offline)"
+              },
               fontSize = 12.5.sp,
               fontWeight = FontWeight.SemiBold,
               color = accent,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.widthIn(max = 220.dp)
+              modifier = Modifier.widthIn(max = 240.dp)
             )
           }
 
@@ -255,49 +259,40 @@ fun FlexAiHelperAnchorBar(
         AiHelperMenuButton(
           icon = rememberAiWritingAssistantPainter(),
           title = "AI Writing Assistant",
-          subtitle = "Rewrite tone, style, clarity or generate draft",
+          subtitle = "Rewrite tone, style or clarity completely offline",
           accent = accent,
           onClick = {
             RichHaptics.perform(HapticPattern.CLICK)
-            if (!cfg.isConfigured) openConfigModal() else controller.openTool(FlexAiHelperTool.WRITING_ASSISTANT)
+            if (activeLocalModel == null) openLocalModelManager() else controller.openTool(FlexAiHelperTool.WRITING_ASSISTANT)
           }
         )
 
         AiHelperMenuButton(
           icon = rememberAiOrthographyPainter(),
           title = "Orthography Checker",
-          subtitle = "Fix spelling, grammar & punctuation in your draft",
+          subtitle = "Fix spelling, grammar & punctuation on-device",
           accent = accent,
           onClick = {
             RichHaptics.perform(HapticPattern.CLICK)
-            if (!cfg.isConfigured) openConfigModal() else controller.openTool(FlexAiHelperTool.ORTHOGRAPHY_CHECKER)
-          }
-        )
-
-        AiHelperMenuButton(
-          icon = rememberAiMediaGenPainter(),
-          title = "Media Generation",
-          subtitle = "Generate an Image or Video and attach to chat",
-          accent = accent,
-          onClick = {
-            RichHaptics.perform(HapticPattern.CLICK)
-            if (!cfg.isConfigured) openConfigModal() else controller.openTool(FlexAiHelperTool.MEDIA_GENERATION)
+            if (activeLocalModel == null) openLocalModelManager() else controller.openTool(FlexAiHelperTool.ORTHOGRAPHY_CHECKER)
           }
         )
       }
     }
   }
 
-  // 3. Активный инструмент над строкой ввода
+  // 3. Активный локальный инструмент над строкой ввода
   AnimatedVisibility(
     visible = controller.stage == FlexAiHelperStage.ACTIVE_TOOL && controller.activeTool != null,
     enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
     exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
   ) {
     when (controller.activeTool) {
-      FlexAiHelperTool.WRITING_ASSISTANT -> WritingAssistantPanel(
+      FlexAiHelperTool.WRITING_ASSISTANT -> LocalWritingAssistantPanel(
         draftText = draftText,
-        cfg = cfg,
+        activeModelName = activeLocalModel?.displayName ?: "Local AI",
+        accent = accent,
+        onOpenModels = openLocalModelManager,
         onBack = { controller.backToMenu() },
         onClose = { controller.close() },
         onApply = { newText ->
@@ -305,24 +300,15 @@ fun FlexAiHelperAnchorBar(
           controller.close()
         }
       )
-      FlexAiHelperTool.ORTHOGRAPHY_CHECKER -> OrthographyCheckerPanel(
+      FlexAiHelperTool.ORTHOGRAPHY_CHECKER -> LocalOrthographyCheckerPanel(
         draftText = draftText,
-        cfg = cfg,
+        activeModelName = activeLocalModel?.displayName ?: "Local AI",
+        accent = accent,
+        onOpenModels = openLocalModelManager,
         onBack = { controller.backToMenu() },
         onClose = { controller.close() },
         onApply = { fixedText ->
           onApplyText(fixedText)
-          controller.close()
-        }
-      )
-      FlexAiHelperTool.MEDIA_GENERATION -> MediaGenerationPanel(
-        initialPrompt = draftText,
-        cfg = cfg,
-        onOpenConfig = openConfigModal,
-        onBack = { controller.backToMenu() },
-        onClose = { controller.close() },
-        onAttach = { media ->
-          onAttachGeneratedMedia(media)
           controller.close()
         }
       )
@@ -366,9 +352,11 @@ private fun AiHelperMenuButton(
 }
 
 @Composable
-private fun AiToolPanelHeader(
+private fun LocalToolPanelHeader(
   title: String,
-  cfg: FlexAiConfig,
+  modelLabel: String,
+  accent: Color,
+  onOpenModels: () -> Unit,
   onBack: () -> Unit,
   onClose: () -> Unit,
 ) {
@@ -377,7 +365,11 @@ private fun AiToolPanelHeader(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.SpaceBetween
   ) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      modifier = Modifier.weight(1f)
+    ) {
       Text(
         text = "←",
         fontSize = 18.sp,
@@ -388,8 +380,10 @@ private fun AiToolPanelHeader(
           .clickable(onClick = onBack)
           .padding(horizontal = 6.dp, vertical = 2.dp)
       )
-      AiProviderLogoMark(provider = cfg.activeProvider, size = 18.dp)
-      Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
+      Column(modifier = Modifier.clickable(onClick = onOpenModels)) {
+        Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
+        Text("Local • $modelLabel", fontSize = 11.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+      }
     }
     IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
       Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary, modifier = Modifier.size(17.dp))
@@ -398,15 +392,16 @@ private fun AiToolPanelHeader(
 }
 
 @Composable
-private fun WritingAssistantPanel(
+private fun LocalWritingAssistantPanel(
   draftText: String,
-  cfg: FlexAiConfig,
+  activeModelName: String,
+  accent: Color,
+  onOpenModels: () -> Unit,
   onBack: () -> Unit,
   onClose: () -> Unit,
   onApply: (String) -> Unit,
 ) {
   val scope = rememberCoroutineScope()
-  val accent = cfg.activeProvider.brandAccentColor()
   var selectedStyle by remember { mutableStateOf<AiWritingStyle?>(AiWritingStyle.POLISHED) }
   var customNote by remember { mutableStateOf("") }
   var resultText by remember { mutableStateOf<String?>(null) }
@@ -421,13 +416,13 @@ private fun WritingAssistantPanel(
     loading = true
     errorText = null
     job = scope.launch {
-      val res = FlexAiManager.rewriteWithStyle(draftText, selectedStyle, customNote)
+      val res = FlexLocalAiManager.rewriteWithStyleLocal(draftText, selectedStyle, customNote)
       loading = false
       res.onSuccess {
         resultText = it
         RichHaptics.perform(HapticPattern.SUCCESS)
       }.onFailure {
-        errorText = it.message ?: "Failed to rewrite"
+        errorText = it.message ?: "Local rewrite failed"
         RichHaptics.perform(HapticPattern.ERROR)
       }
     }
@@ -443,7 +438,7 @@ private fun WritingAssistantPanel(
       modifier = Modifier.fillMaxWidth().padding(12.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-      AiToolPanelHeader("AI Writing Assistant", cfg, onBack, onClose)
+      LocalToolPanelHeader("AI Writing Assistant", activeModelName, accent, onOpenModels, onBack, onClose)
 
       Row(
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -475,7 +470,7 @@ private fun WritingAssistantPanel(
       OutlinedTextField(
         value = customNote,
         onValueChange = { customNote = it },
-        placeholder = { Text(if (draftText.isBlank()) "What message should AI write?" else "Optional instruction (e.g. translate to English)") },
+        placeholder = { Text(if (draftText.isBlank()) "What message should local AI write?" else "Optional instruction (e.g. shorter / warmer)") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
       )
@@ -483,7 +478,7 @@ private fun WritingAssistantPanel(
       if (loading) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-          Text("Rewriting with ${cfg.activeProvider.shortName}...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
+          Text("Running locally on-device...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
         }
       }
 
@@ -531,15 +526,16 @@ private fun WritingAssistantPanel(
 }
 
 @Composable
-private fun OrthographyCheckerPanel(
+private fun LocalOrthographyCheckerPanel(
   draftText: String,
-  cfg: FlexAiConfig,
+  activeModelName: String,
+  accent: Color,
+  onOpenModels: () -> Unit,
   onBack: () -> Unit,
   onClose: () -> Unit,
   onApply: (String) -> Unit,
 ) {
   val scope = rememberCoroutineScope()
-  val accent = cfg.activeProvider.brandAccentColor()
   var result by remember { mutableStateOf<AiOrthographyResult?>(null) }
   var errorText by remember { mutableStateOf<String?>(null) }
   var loading by remember { mutableStateOf(false) }
@@ -552,13 +548,13 @@ private fun OrthographyCheckerPanel(
     loading = true
     errorText = null
     scope.launch {
-      val res = FlexAiManager.checkOrthography(draftText)
+      val res = FlexLocalAiManager.checkOrthographyLocal(draftText)
       loading = false
       res.onSuccess {
         result = it
         RichHaptics.perform(HapticPattern.SUCCESS)
       }.onFailure {
-        errorText = it.message ?: "Check failed"
+        errorText = it.message ?: "Local check failed"
         RichHaptics.perform(HapticPattern.ERROR)
       }
     }
@@ -580,12 +576,12 @@ private fun OrthographyCheckerPanel(
       modifier = Modifier.fillMaxWidth().padding(12.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-      AiToolPanelHeader("Orthography Checker", cfg, onBack, onClose)
+      LocalToolPanelHeader("Orthography Checker", activeModelName, accent, onOpenModels, onBack, onClose)
 
       if (loading) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-          Text("Checking spelling & punctuation...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
+          Text("Checking offline on-device...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
         }
       }
 
@@ -639,193 +635,259 @@ private fun OrthographyCheckerPanel(
   }
 }
 
+/**
+ * Менеджер локальных LiteRT-LM моделей (.litertlm) для офлайн AI Helper
+ */
 @Composable
-private fun MediaGenerationPanel(
-  initialPrompt: String,
-  cfg: FlexAiConfig,
-  onOpenConfig: () -> Unit,
-  onBack: () -> Unit,
-  onClose: () -> Unit,
-  onAttach: (AiGeneratedMedia) -> Unit,
-) {
+fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
+  BackHandler(onBack = onDismiss)
   val scope = rememberCoroutineScope()
-  val accent = cfg.activeProvider.brandAccentColor()
-  var mediaType by remember { mutableStateOf(AiMediaType.IMAGE) }
-  var prompt by remember { mutableStateOf(initialPrompt.trim()) }
-  var progressText by remember { mutableStateOf<String?>(null) }
-  var generated by remember { mutableStateOf<AiGeneratedMedia?>(null) }
+  val cfg = FlexLocalAiManager.configState.value
+  val installed = FlexLocalAiManager.installedModelsState.value
+  val downloadProg = FlexLocalAiManager.downloadProgressState.value
+  val loadedInRam = FlexLocalAiManager.isModelLoadedInRamState.value
+  val accent = Color(0xFF7C4DFF)
   var errorText by remember { mutableStateOf<String?>(null) }
-  var loading by remember { mutableStateOf(false) }
-  var job by remember { mutableStateOf<Job?>(null) }
 
-  DisposableEffect(Unit) { onDispose { job?.cancel() } }
+  LaunchedEffect(Unit) {
+    FlexLocalAiManager.refreshInstalledModels()
+  }
 
-  val previewBitmap by rememberLocalImageBitmap(
-    if (generated?.mediaType == AiMediaType.IMAGE) generated?.file?.absolutePath else null
-  )
-
-  LiquidGlassSurface(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-    shape = RoundedCornerShape(24.dp),
-    cornerRadius = 24.dp,
-    blurRadius = 8.dp
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(Color.Black.copy(alpha = 0.45f))
+      .clickable(onClick = onDismiss),
+    contentAlignment = Alignment.Center
   ) {
-    Column(
-      modifier = Modifier.fillMaxWidth().padding(12.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp)
+    LiquidGlassSurface(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 28.dp)
+        .clickable(enabled = false) {},
+      shape = RoundedCornerShape(28.dp),
+      cornerRadius = 28.dp,
+      blurRadius = 10.dp
     ) {
-      AiToolPanelHeader("Media Generation", cfg, onBack, onClose)
-
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
       ) {
-        AiMediaType.entries.forEach { t ->
-          val active = mediaType == t
-          Box(
-            modifier = Modifier
-              .weight(1f)
-              .clip(RoundedCornerShape(12.dp))
-              .background(if (active) accent.copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
-              .clickable(enabled = !loading) {
-                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                mediaType = t
-              }
-              .padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center
-          ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text("Local AI Helper Models", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
             Text(
-              text = t.label,
-              fontSize = 13.sp,
-              fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-              color = if (active) accent else MaterialTheme.colors.onSurface
+              text = "Offline LiteRT-LM • 0 limits • 100% private",
+              fontSize = 12.sp,
+              color = accent
             )
           }
-        }
-      }
-
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        Text(
-          text = "Model: ${if (mediaType == AiMediaType.IMAGE) cfg.activeImageModel else cfg.activeVideoModel}",
-          fontSize = 11.5.sp,
-          color = MaterialTheme.colors.secondary,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f)
-        )
-        Text(
-          text = "Change",
-          fontSize = 11.5.sp,
-          fontWeight = FontWeight.SemiBold,
-          color = MaterialTheme.colors.primary,
-          modifier = Modifier.clickable(onClick = onOpenConfig).padding(start = 8.dp)
-        )
-      }
-
-      OutlinedTextField(
-        value = prompt,
-        onValueChange = { prompt = it },
-        placeholder = { Text("Describe the ${mediaType.label.lowercase()} to generate...") },
-        maxLines = 3,
-        modifier = Modifier.fillMaxWidth()
-      )
-
-      if (loading) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-          Text(progressText ?: "Generating...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
-        }
-      }
-
-      if (errorText != null) {
-        Text(errorText!!, fontSize = 12.5.sp, color = MaterialTheme.colors.error)
-      }
-
-      generated?.let { media ->
-        if (media.mediaType == AiMediaType.IMAGE && previewBitmap != null) {
-          Image(
-            bitmap = previewBitmap!!,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(160.dp)
-              .clip(RoundedCornerShape(14.dp))
-          )
-        } else if (media.mediaType == AiMediaType.VIDEO) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clip(RoundedCornerShape(12.dp))
-              .background(accent.copy(alpha = 0.12f))
-              .padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            Icon(painterResource(MR.images.ic_videocam), null, tint = accent, modifier = Modifier.size(20.dp))
-            Text("Video ready: ${media.file.name}", fontSize = 13.sp, color = MaterialTheme.colors.onSurface)
+          IconButton(onClick = onDismiss) {
+            Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary)
           }
         }
-      }
 
-      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (loading) {
+        // Выбор бэкенда (Auto / CPU / GPU)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          LocalAiBackendPref.entries.forEach { pref ->
+            val sel = cfg.backendPref == pref
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (sel) accent.copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+                .clickable {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  FlexLocalAiManager.setBackendPref(pref)
+                }
+                .padding(vertical = 8.dp),
+              contentAlignment = Alignment.Center
+            ) {
+              Text(
+                text = pref.label,
+                fontSize = 11.5.sp,
+                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (sel) accent else MaterialTheme.colors.onSurface,
+                maxLines = 1
+              )
+            }
+          }
+        }
+
+        if (errorText != null) {
+          Text(errorText!!, fontSize = 12.sp, color = MaterialTheme.colors.error)
+        }
+
+        // Прогресс активной загрузки
+        downloadProg?.let { p ->
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(16.dp))
+              .background(accent.copy(alpha = 0.12f))
+              .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+              Text("Downloading ${p.fileName}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colors.onSurface)
+              Text(
+                text = "Cancel",
+                fontSize = 12.sp,
+                color = MaterialTheme.colors.error,
+                modifier = Modifier.clickable { FlexLocalAiManager.cancelDownload() }
+              )
+            }
+            if (p.fraction >= 0f) {
+              LinearProgressIndicator(progress = p.fraction, modifier = Modifier.fillMaxWidth(), color = accent)
+              val pct = (p.fraction * 100f).roundToInt()
+              val mbDone = p.downloadedBytes / (1024L * 1024L)
+              val mbTot = p.totalBytes / (1024L * 1024L)
+              Text("$pct% • $mbDone / $mbTot MB", fontSize = 11.5.sp, color = MaterialTheme.colors.secondary)
+            } else {
+              LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = accent)
+            }
+          }
+        }
+
+        // Список рекомендованных открытых .litertlm моделей
+        FlexLocalAiManager.presets.forEach { preset ->
+          val installedItem = installed.firstOrNull { it.fileName.equals(preset.fileName, ignoreCase = true) }
+          val isSelected = installedItem != null && cfg.selectedModelPath == installedItem.filePath
+          val isDownloadingThis = downloadProg?.presetId == preset.id
+
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(16.dp))
+              .background(if (isSelected) accent.copy(alpha = 0.15f) else MaterialTheme.colors.onSurface.copy(alpha = 0.06f))
+              .border(
+                width = if (isSelected) 1.dp else 0.dp,
+                color = if (isSelected) accent else Color.Transparent,
+                shape = RoundedCornerShape(16.dp)
+              )
+              .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(preset.displayName, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colors.onSurface)
+                Text("${preset.sizeLabel} • ${preset.fileName}", fontSize = 11.sp, color = MaterialTheme.colors.secondary)
+              }
+              if (isSelected) {
+                Icon(painterResource(MR.images.ic_check), null, tint = accent, modifier = Modifier.size(18.dp))
+              }
+            }
+            Text(preset.description, fontSize = 12.sp, color = MaterialTheme.colors.secondary)
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              if (installedItem != null) {
+                Button(
+                  onClick = {
+                    FlexLocalAiManager.selectModel(installedItem.filePath)
+                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                    onDismiss()
+                  },
+                  enabled = !isSelected,
+                  shape = RoundedCornerShape(12.dp),
+                  colors = ButtonDefaults.buttonColors(backgroundColor = accent, contentColor = Color.White),
+                  modifier = Modifier.weight(1f)
+                ) {
+                  Text(if (isSelected) "Active" else "Use Model", fontSize = 12.5.sp)
+                }
+                OutlinedButton(
+                  onClick = {
+                    scope.launch {
+                      FlexLocalAiManager.deleteModel(installedItem.filePath)
+                      showToast("Model deleted")
+                    }
+                  },
+                  shape = RoundedCornerShape(12.dp)
+                ) {
+                  Icon(painterResource(MR.images.ic_delete), null, tint = MaterialTheme.colors.error, modifier = Modifier.size(16.dp))
+                }
+              } else {
+                Button(
+                  onClick = {
+                    errorText = null
+                    scope.launch {
+                      val res = FlexLocalAiManager.downloadPreset(preset)
+                      res.onSuccess {
+                        RichHaptics.perform(HapticPattern.SUCCESS)
+                        showToast("${preset.displayName} ready!")
+                      }.onFailure { err ->
+                        if (err !is kotlinx.coroutines.CancellationException) {
+                          errorText = err.message ?: "Download failed"
+                          RichHaptics.perform(HapticPattern.ERROR)
+                        }
+                      }
+                    }
+                  },
+                  enabled = downloadProg == null && !isDownloadingThis,
+                  shape = RoundedCornerShape(12.dp),
+                  colors = ButtonDefaults.buttonColors(backgroundColor = accent, contentColor = Color.White),
+                  modifier = Modifier.fillMaxWidth()
+                ) {
+                  Text("Download (${preset.sizeLabel})", fontSize = 13.sp)
+                }
+              }
+            }
+          }
+        }
+
+        // Дополнительные пользовательские .litertlm файлы, положенные вручную в папку моделей
+        val customModels = installed.filter { ins ->
+          FlexLocalAiManager.presets.none { it.fileName.equals(ins.fileName, ignoreCase = true) }
+        }
+        if (customModels.isNotEmpty()) {
+          Divider()
+          Text("Custom local models", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colors.secondary)
+          customModels.forEach { m ->
+            val isSel = cfg.selectedModelPath == m.filePath
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (isSel) accent.copy(alpha = 0.16f) else MaterialTheme.colors.onSurface.copy(alpha = 0.05f))
+                .clickable {
+                  FlexLocalAiManager.selectModel(m.filePath)
+                  onDismiss()
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(m.displayName, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colors.onSurface)
+                Text("${m.sizeBytes / (1024L * 1024L)} MB • ${m.fileName}", fontSize = 11.sp, color = MaterialTheme.colors.secondary)
+              }
+              if (isSel) Icon(painterResource(MR.images.ic_check), null, tint = accent, modifier = Modifier.size(16.dp))
+            }
+          }
+        }
+
+        if (loadedInRam) {
           OutlinedButton(
             onClick = {
-              job?.cancel()
-              loading = false
-              progressText = null
+              scope.launch {
+                FlexLocalAiManager.unloadModelFromRam()
+                showToast("Local model unloaded from RAM")
+              }
             },
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth()
           ) {
-            Text("Cancel", color = MaterialTheme.colors.error)
-          }
-        } else {
-          OutlinedButton(
-            onClick = {
-              loading = true
-              errorText = null
-              generated = null
-              job = scope.launch {
-                val res = FlexAiManager.generateMedia(prompt, mediaType) { status ->
-                  scope.launch { progressText = status }
-                }
-                loading = false
-                progressText = null
-                res.onSuccess {
-                  generated = it
-                  RichHaptics.perform(HapticPattern.SUCCESS)
-                }.onFailure {
-                  errorText = it.message ?: "Generation failed"
-                  RichHaptics.perform(HapticPattern.ERROR)
-                }
-              }
-            },
-            enabled = prompt.isNotBlank(),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.weight(1f)
-          ) {
-            Text(if (generated == null) "Generate" else "Regenerate")
-          }
-          val ready = generated
-          if (ready != null) {
-            Button(
-              onClick = {
-                RichHaptics.perform(HapticPattern.SUCCESS)
-                onAttach(ready)
-              },
-              shape = RoundedCornerShape(14.dp),
-              colors = ButtonDefaults.buttonColors(backgroundColor = accent, contentColor = Color.White),
-              modifier = Modifier.weight(1.3f)
-            ) {
-              Text("Attach to Chat")
-            }
+            Text("Unload from RAM (${FlexLocalAiRuntime.activeBackendName})")
           }
         }
       }
