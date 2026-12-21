@@ -76,6 +76,7 @@
         android:configChanges="uiMode"
         android:theme="@style/Theme.SimpleX">
 
+
       <!-- open simplex:/ connection URI -->
       <intent-filter>
         <action android:name="android.intent.action.VIEW" />
@@ -166,6 +167,15 @@
     </activity>
 
 
+<activity
+    android:name="chat.simplex.common.views.ai.FlexAiWebActivity"
+    android:exported="false"
+    android:hardwareAccelerated="true"
+    android:windowSoftInputMode="adjustResize"
+    android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode"
+    android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+      
     <!-- Активность встроенной камеры (CameraX) -->
     <activity
         android:name=".CameraActivity"
