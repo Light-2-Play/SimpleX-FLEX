@@ -155,9 +155,7 @@ fun FlexAiChatListRow(onClick: () -> Unit) {
 @Composable
 fun FlexAiChatView(close: () -> Unit) {
   BackHandler(onBack = close)
-  LaunchedEffect(Unit) {
-    FlexAiManager.ensureLoaded()
-  }
+  FlexAiManager.ensureLoaded()
 
   val scope = rememberCoroutineScope()
   val view = LocalMultiplatformView()
@@ -165,9 +163,19 @@ fun FlexAiChatView(close: () -> Unit) {
   val cfg = FlexAiManager.configState.value
   val activeSessionId = FlexAiManager.activeSessionId.value
   val sessions = FlexAiManager.sessions
-  val activeSession = remember(activeSessionId, sessions.toList()) {
-    FlexAiManager.getActiveSession()
+  val activeSession = sessions.firstOrNull { it.id == activeSessionId }
+    ?: sessions.firstOrNull()
+    ?: remember { FlexAiManager.getActiveSession() }
+  val messages = activeSession.messages
+
+  LaunchedEffect(sessions.size, activeSessionId) {
+    if (sessions.isEmpty()) {
+      FlexAiManager.createNewSession()
+    } else if (activeSessionId == null || sessions.none { it.id == activeSessionId }) {
+      FlexAiManager.selectSession(sessions.first().id)
+    }
   }
+
   val messages = activeSession.messages
 
   var inputText by remember { mutableStateOf("") }
@@ -350,25 +358,29 @@ fun FlexAiChatView(close: () -> Unit) {
     }
   }
 
-  ModalBottomSheetLayout(
+   ModalBottomSheetLayout(
     sheetState = imageSheetState,
     scrimColor = Color.Black.copy(alpha = 0.2f),
     sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
     sheetContent = {
-      GetImageBottomSheet(
-        chosenImageUri,
-        onImageChange = { bitmap ->
-          val dataUri: String? = runCatching {
-            resizeImageToStrSize(bitmap, maxDataSize = 380_000)
-          }.getOrNull()
-          if (!dataUri.isNullOrBlank()) {
-            saveDataUriImageToAiMedia(dataUri)?.let { saved ->
-              pendingImagePath = saved.absolutePath
+      if (imageSheetState.isVisible || imageSheetState.targetValue != ModalBottomSheetValue.Hidden) {
+        GetImageBottomSheet(
+          chosenImageUri,
+          onImageChange = { bitmap ->
+            val dataUri: String? = runCatching {
+              resizeImageToStrSize(bitmap, maxDataSize = 380_000)
+            }.getOrNull()
+            if (!dataUri.isNullOrBlank()) {
+              saveDataUriImageToAiMedia(dataUri)?.let { saved ->
+                pendingImagePath = saved.absolutePath
+              }
             }
-          }
-        },
-        hideBottomSheet = { scope.launch { imageSheetState.hide() } }
-      )
+          },
+          hideBottomSheet = { scope.launch { imageSheetState.hide() } }
+        )
+      } else {
+        Spacer(Modifier.height(1.dp))
+      }
     }
   ) {
     CompositionLocalProvider(LocalChatBackdrop provides backdropState) {
@@ -809,8 +821,11 @@ private fun AiChatOnboardingCard(
     cornerRadius = 28.dp,
     blurRadius = 8.dp
   ) {
-    Column(
-      modifier = Modifier.padding(20.dp),
+        Column(
+      modifier = Modifier
+        .imePadding()
+        .verticalScroll(rememberScrollState())
+        .padding(20.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
