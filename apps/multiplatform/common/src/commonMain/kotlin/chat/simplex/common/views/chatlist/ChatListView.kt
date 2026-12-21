@@ -1349,14 +1349,18 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
   }
 
-  LaunchedEffect(Unit) {
+   LaunchedEffect(Unit) {
     FlexAiManager.ensureLoaded()
+    FlexWebAiStore.ensureLoaded()
   }
-  val aiConfig = FlexAiManager.configState.value
-  val showAiChatRow = remember(searchText.value.text, activeFilter.value, aiConfig.activeProvider) {
+  val webAiConfig = FlexWebAiStore.configState.value
+  val showAiChatRow = remember(searchText.value.text, activeFilter.value, webAiConfig.activeProvider) {
     val q = searchText.value.text.trim().lowercase()
     val filterOk = activeFilter.value == null || activeFilter.value == ActiveFilter.PresetTag(PresetTagKind.NOTES)
-    val searchOk = q.isEmpty() || "ai chat".contains(q) || aiConfig.activeProvider.displayName.lowercase().contains(q)
+    val searchOk = q.isEmpty() ||
+      "ai chat".contains(q) ||
+      webAiConfig.activeProvider.displayName.lowercase().contains(q) ||
+      webAiConfig.displayHost.lowercase().contains(q)
     filterOk && searchOk
   }
 
@@ -1448,9 +1452,13 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
             backgroundColor = chatCardColor
           ) {
             MaterialTheme(colors = chatCardColors) {
-              FlexAiChatListRow(
+                                       FlexAiChatListRow(
                 onClick = {
                   RichHaptics.perform(HapticPattern.CLICK)
+                  launchFlexAiWebView()
+                },
+                onLongClick = {
+                  RichHaptics.perform(HapticPattern.HEAVY_CLICK)
                   ModalManager.fullscreen.showCustomModal { close ->
                     FlexAiChatView(close = close)
                   }
