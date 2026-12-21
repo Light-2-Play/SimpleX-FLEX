@@ -397,17 +397,21 @@ object FlexAiManager {
     }
   }
 
-  fun getActiveSession(): AiChatSession {
+   fun getActiveSession(): AiChatSession {
     ensureLoaded()
     val currentId = _activeSessionId.value
     val existing = _sessions.firstOrNull { it.id == currentId }
     if (existing != null) return existing
     val first = _sessions.firstOrNull()
-    if (first != null) {
-      _activeSessionId.value = first.id
-      return first
-    }
-    return createNewSession()
+    if (first != null) return first
+    val now = Clock.System.now().toEpochMilliseconds()
+    return AiChatSession(
+      id = "ai_${now}_default",
+      title = "New AI Chat",
+      createdAtMs = now,
+      updatedAtMs = now,
+      messages = emptyList()
+    )
   }
 
   fun createNewSession(title: String = "New AI Chat"): AiChatSession {
@@ -1391,42 +1395,57 @@ object FlexAiManager {
     }
   }
 
-  private fun loadSessionsLocked() {
+   private fun loadSessionsLocked() {
     runCatching {
       val f = File(settingsDir(), SESSIONS_FILE)
-      if (!f.exists()) return
-      val arr = aiJson.parseToJsonElement(f.readText()).asArr() ?: return
-      _sessions.clear()
-      arr.forEach { el ->
-        val o = el.asObj() ?: return@forEach
-        val id = o["id"].asStr() ?: return@forEach
-        val msgs = o["messages"].asArr().orEmpty().mapNotNull { mEl ->
-          val mo = mEl.asObj() ?: return@mapNotNull null
-          AiChatMessage(
-            id = mo["id"].asStr() ?: return@mapNotNull null,
-            role = mo["role"].asStr() ?: "user",
-            text = mo["text"].asStr().orEmpty(),
-            thinking = mo["thinking"].asStr().orEmpty(),
-            imagePath = mo["imagePath"].asStr(),
-            videoPath = mo["videoPath"].asStr(),
-            timestampMs = mo["timestampMs"].asLong() ?: 0L,
-            modelUsed = mo["modelUsed"].asStr(),
-            isError = mo["isError"].asBool() == true
+      if (f.exists()) {
+        val arr = aiJson.parseToJsonElement(f.readText()).asArr()
+        _sessions.clear()
+        arr.orEmpty().forEach { el ->
+          val o = el.asObj() ?: return@forEach
+          val id = o["id"].asStr() ?: return@forEach
+          val msgs = o["messages"].asArr().orEmpty().mapNotNull { mEl ->
+            val mo = mEl.asObj() ?: return@mapNotNull null
+            AiChatMessage(
+              id = mo["id"].asStr() ?: return@mapNotNull null,
+              role = mo["role"].asStr() ?: "user",
+              text = mo["text"].asStr().orEmpty(),
+              thinking = mo["thinking"].asStr().orEmpty(),
+              imagePath = mo["imagePath"].asStr(),
+              videoPath = mo["videoPath"].asStr(),
+              timestampMs = mo["timestampMs"].asLong() ?: 0L,
+              modelUsed = mo["modelUsed"].asStr(),
+              isError = mo["isError"].asBool() == true
+            )
+          }
+          _sessions.add(
+            AiChatSession(
+              id = id,
+              title = o["title"].asStr() ?: "AI Chat",
+              createdAtMs = o["createdAtMs"].asLong() ?: 0L,
+              updatedAtMs = o["updatedAtMs"].asLong() ?: 0L,
+              messages = msgs
+            )
           )
         }
-        _sessions.add(
-          AiChatSession(
-            id = id,
-            title = o["title"].asStr() ?: "AI Chat",
-            createdAtMs = o["createdAtMs"].asLong() ?: 0L,
-            updatedAtMs = o["updatedAtMs"].asLong() ?: 0L,
-            messages = msgs
-          )
-        )
       }
-      _activeSessionId.value = _sessions.firstOrNull()?.id
     }
+    if (_sessions.isEmpty()) {
+      val now = Clock.System.now().toEpochMilliseconds()
+      _sessions.add(
+        AiChatSession(
+          id = "ai_${now}_${(100..999).random()}",
+          title = "New AI Chat",
+          createdAtMs = now,
+          updatedAtMs = now,
+          messages = emptyList()
+        )
+      )
+      saveSessionsLocked()
+    }
+    _activeSessionId.value = _sessions.firstOrNull()?.id
   }
+
 
   private fun saveSessionsLocked() {
     runCatching {
