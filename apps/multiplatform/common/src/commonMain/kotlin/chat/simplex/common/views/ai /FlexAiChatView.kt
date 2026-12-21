@@ -45,6 +45,7 @@ import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
@@ -150,7 +151,7 @@ fun FlexAiChatListRow(onClick: () -> Unit) {
 }
 
 /**
- * Полноэкранный AI Chat (стриминг, Thinking, Vision, генерация фото/видео, выбор модели, история сессий)
+ * Полноэкранный AI Chat (стриминг, Thinking, Vision, генерация фото/видео, выбор модели от ключа, история сессий)
  */
 @Composable
 fun FlexAiChatView(close: () -> Unit) {
@@ -176,9 +177,11 @@ fun FlexAiChatView(close: () -> Unit) {
     }
   }
 
-  var inputText by remember { mutableStateOf("") }
-
-  val messages = activeSession.messages
+  LaunchedEffect(cfg.activeProvider, cfg.isConfigured) {
+    if (cfg.isConfigured && !FlexAiManager.getCategorizedModels(cfg.activeProvider).fetchedFromApi) {
+      FlexAiManager.fetchAvailableModels(cfg.activeProvider, autoSelectForConfig = true)
+    }
+  }
 
   var inputText by remember { mutableStateOf("") }
   var pendingImagePath by remember { mutableStateOf<String?>(null) }
@@ -267,13 +270,14 @@ fun FlexAiChatView(close: () -> Unit) {
 
   fun runMediaGeneration(sessionId: String, prompt: String, type: AiMediaType) {
     val assistantId = "ai_msg_${Clock.System.now().toEpochMilliseconds()}_m"
+    val curCfg = FlexAiManager.currentConfig()
     FlexAiManager.appendMessage(
       sessionId,
       AiChatMessage(
         id = assistantId,
         role = "assistant",
         text = "Generating ${type.label.lowercase()}...",
-        modelUsed = if (type == AiMediaType.IMAGE) cfg.activeImageModel else cfg.activeVideoModel
+        modelUsed = if (type == AiMediaType.IMAGE) curCfg.activeImageModel else curCfg.activeVideoModel
       )
     )
     isGenerating = true
@@ -360,7 +364,7 @@ fun FlexAiChatView(close: () -> Unit) {
     }
   }
 
-   ModalBottomSheetLayout(
+  ModalBottomSheetLayout(
     sheetState = imageSheetState,
     scrimColor = Color.Black.copy(alpha = 0.2f),
     sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -470,7 +474,7 @@ fun FlexAiChatView(close: () -> Unit) {
             cornerRadius = 24.dp,
             contentAlignment = Alignment.Center
           ) {
-                        NavigationButtonBack(onButtonClicked = {
+            NavigationButtonBack(onButtonClicked = {
               hideKeyboard(view)
               close()
             })
@@ -563,7 +567,6 @@ fun FlexAiChatView(close: () -> Unit) {
             .padding(horizontal = 8.dp, vertical = 6.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-          // Индикатор прогресса генерации медиа
           AnimatedVisibility(visible = mediaProgress != null, enter = fadeIn(), exit = fadeOut()) {
             LiquidGlassSurface(
               modifier = Modifier.fillMaxWidth(),
@@ -586,7 +589,6 @@ fun FlexAiChatView(close: () -> Unit) {
             }
           }
 
-          // Превью прикреплённой картинки для Vision
           if (pendingImagePath != null) {
             val previewBmp by rememberLocalImageBitmap(pendingImagePath)
             LiquidGlassSurface(
@@ -614,7 +616,6 @@ fun FlexAiChatView(close: () -> Unit) {
             }
           }
 
-          // Чип режима генерации Image / Video
           if (mediaGenMode != null) {
             LiquidGlassSurface(
               shape = RoundedCornerShape(percent = 50),
@@ -647,7 +648,6 @@ fun FlexAiChatView(close: () -> Unit) {
             }
           }
 
-          // Основная капсула ввода
           LiquidGlassSurface(
             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
             shape = RoundedCornerShape(28.dp),
@@ -657,7 +657,6 @@ fun FlexAiChatView(close: () -> Unit) {
               modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
               verticalAlignment = Alignment.Bottom
             ) {
-              // Кнопка прикрепления фото (Vision)
               IconButton(
                 onClick = {
                   RichHaptics.perform(HapticPattern.CLICK)
@@ -674,7 +673,6 @@ fun FlexAiChatView(close: () -> Unit) {
                 )
               }
 
-              // Быстрый переключатель генерации картинки/видео
               IconButton(
                 onClick = {
                   RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
@@ -694,7 +692,6 @@ fun FlexAiChatView(close: () -> Unit) {
                 )
               }
 
-              // Поле ввода
               Box(
                 modifier = Modifier
                   .weight(1f)
@@ -727,7 +724,6 @@ fun FlexAiChatView(close: () -> Unit) {
                 )
               }
 
-              // Кнопка Send / Stop
               if (isGenerating) {
                 IconButton(onClick = {
                   RichHaptics.perform(HapticPattern.TICK)
@@ -784,7 +780,7 @@ fun FlexAiChatView(close: () -> Unit) {
           )
         }
 
-        // 5. Модалка выбора модели и провайдера
+        // 5. Модалка выбора модели и провайдера (из API-ключа)
         if (showModelPicker) {
           FlexAiModelPickerModal(
             onOpenApiKeys = {
@@ -811,6 +807,7 @@ private fun AiChatOnboardingCard(
   modifier: Modifier = Modifier,
   onConfigured: () -> Unit,
 ) {
+  val scope = rememberCoroutineScope()
   var selectedProvider by remember { mutableStateOf(FlexAiManager.currentConfig().activeProvider) }
   var keyInput by remember { mutableStateOf("") }
   var customUrl by remember { mutableStateOf(FlexAiManager.currentConfig().customBaseUrl) }
@@ -823,7 +820,7 @@ private fun AiChatOnboardingCard(
     cornerRadius = 28.dp,
     blurRadius = 8.dp
   ) {
-        Column(
+    Column(
       modifier = Modifier
         .imePadding()
         .verticalScroll(rememberScrollState())
@@ -916,6 +913,9 @@ private fun AiChatOnboardingCard(
           }
           FlexAiManager.setApiKey(selectedProvider, keyInput, switchToProvider = true)
           RichHaptics.perform(HapticPattern.SUCCESS)
+          scope.launch {
+            FlexAiManager.fetchAvailableModels(selectedProvider, autoSelectForConfig = true)
+          }
           onConfigured()
         },
         enabled = keyInput.isNotBlank() || (selectedProvider == AiProvider.CUSTOM && customUrl.isNotBlank()),
@@ -944,7 +944,7 @@ private fun BoxScope.AiChatEmptyWelcome(
   ) {
     AiProviderAvatarBadge(provider = cfg.activeProvider, size = 64.dp)
     Text(
-      text = "${cfg.activeProvider.displayName}",
+      text = cfg.activeProvider.displayName,
       fontSize = 20.sp,
       fontWeight = FontWeight.Bold,
       color = MaterialTheme.colors.onSurface
@@ -1163,20 +1163,77 @@ private fun AiChatMessageBubble(
 }
 
 /**
- * Модалка настройки всех API-ключей, URL, моделей генерации медиа, System Prompt и Temperature
+ * Модалка настройки API-ключей + автоматический выбор Chat / Image / Video моделей из списка провайдера
  */
 @Composable
 fun FlexAiConfigModal(onDismiss: () -> Unit) {
   BackHandler(onBack = onDismiss)
+  val scope = rememberCoroutineScope()
   val cfg = FlexAiManager.configState.value
+  val modelsVer = FlexAiManager.fetchedModelsState.value
+
   var editingProvider by remember { mutableStateOf(cfg.activeProvider) }
   var keyDraft by remember(editingProvider) { mutableStateOf(cfg.apiKeys[editingProvider].orEmpty()) }
   var showKey by remember { mutableStateOf(false) }
   var customUrl by remember { mutableStateOf(cfg.customBaseUrl) }
-  var imgModel by remember(editingProvider) { mutableStateOf(cfg.imageModels[editingProvider] ?: editingProvider.defaultImageModel.orEmpty()) }
-  var vidModel by remember(editingProvider) { mutableStateOf(cfg.videoModels[editingProvider] ?: editingProvider.defaultVideoModel.orEmpty()) }
+
+  var chatModelDraft by remember(editingProvider) { mutableStateOf(cfg.selectedModels[editingProvider].orEmpty()) }
+  var imgModelDraft by remember(editingProvider) { mutableStateOf(cfg.imageModels[editingProvider].orEmpty()) }
+  var vidModelDraft by remember(editingProvider) { mutableStateOf(cfg.videoModels[editingProvider].orEmpty()) }
+
   var systemPrompt by remember { mutableStateOf(cfg.systemPrompt) }
   var temp by remember { mutableStateOf(cfg.temperature.toFloat()) }
+
+  var loadingModels by remember { mutableStateOf(false) }
+  var fetchError by remember { mutableStateOf<String?>(null) }
+  var expandedCategory by remember { mutableStateOf<AiModelCategory?>(null) }
+
+  val providerModels = remember(editingProvider, modelsVer) {
+    FlexAiManager.getCategorizedModels(editingProvider)
+  }
+
+  fun syncDraftSelectionsFrom(models: AiProviderModels) {
+    if (chatModelDraft !in models.chat) {
+      chatModelDraft = models.chat.firstOrNull().orEmpty()
+    }
+    if (imgModelDraft !in models.image) {
+      imgModelDraft = models.image.firstOrNull().orEmpty()
+    }
+    if (vidModelDraft !in models.video) {
+      vidModelDraft = models.video.firstOrNull().orEmpty()
+    }
+  }
+
+  fun loadModelsNow() {
+    val cleanKey = keyDraft.trim()
+    if (cleanKey.isEmpty() && editingProvider != AiProvider.CUSTOM) return
+    loadingModels = true
+    fetchError = null
+    scope.launch {
+      val res = FlexAiManager.fetchAvailableModels(
+        provider = editingProvider,
+        apiKeyOverride = cleanKey,
+        baseUrlOverride = customUrl,
+        autoSelectForConfig = false
+      )
+      loadingModels = false
+      res.onSuccess { loaded ->
+        syncDraftSelectionsFrom(loaded)
+      }.onFailure { err ->
+        fetchError = err.message ?: "Failed to load models from API"
+      }
+    }
+  }
+
+  LaunchedEffect(editingProvider, keyDraft, customUrl) {
+    expandedCategory = null
+    fetchError = null
+    val cleanKey = keyDraft.trim()
+    if (cleanKey.length >= 8 || (editingProvider == AiProvider.CUSTOM && customUrl.isNotBlank())) {
+      delay(550L)
+      loadModelsNow()
+    }
+  }
 
   Box(
     modifier = Modifier
@@ -1188,7 +1245,7 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
     LiquidGlassSurface(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 14.dp, vertical = 32.dp)
+        .padding(horizontal = 14.dp, vertical = 28.dp)
         .clickable(enabled = false) {},
       shape = RoundedCornerShape(28.dp),
       cornerRadius = 28.dp,
@@ -1197,6 +1254,7 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
       Column(
         modifier = Modifier
           .fillMaxWidth()
+          .imePadding()
           .verticalScroll(rememberScrollState())
           .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1215,7 +1273,6 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
           }
         }
 
-        // Выбор провайдера
         Row(
           modifier = Modifier
             .fillMaxWidth()
@@ -1258,7 +1315,7 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
           onValueChange = { next ->
             keyDraft = next
             AiProvider.detectFromKey(next)?.let { detected ->
-              if (detected != editingProvider && keyDraft.length > 10) {
+              if (detected != editingProvider && next.trim().length > 10) {
                 editingProvider = detected
               }
             }
@@ -1284,22 +1341,85 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
           )
         }
 
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          OutlinedTextField(
-            value = imgModel,
-            onValueChange = { imgModel = it },
-            label = { Text("Image Model") },
-            singleLine = true,
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = when {
+              loadingModels -> "Fetching models from ${editingProvider.shortName}..."
+              providerModels.fetchedFromApi ->
+                "From key: ${providerModels.chat.size} chat, ${providerModels.image.size} image, ${providerModels.video.size} video"
+              else -> "Enter API Key to load available models"
+            },
+            fontSize = 12.sp,
+            color = MaterialTheme.colors.secondary,
             modifier = Modifier.weight(1f)
           )
-          OutlinedTextField(
-            value = vidModel,
-            onValueChange = { vidModel = it },
-            label = { Text("Video Model") },
-            singleLine = true,
-            modifier = Modifier.weight(1f)
-          )
+          TextButton(
+            onClick = { loadModelsNow() },
+            enabled = !loadingModels && (keyDraft.isNotBlank() || editingProvider == AiProvider.CUSTOM)
+          ) {
+            if (loadingModels) {
+              CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+            } else {
+              Text("Refresh", fontSize = 12.5.sp)
+            }
+          }
         }
+
+        if (fetchError != null) {
+          Text(fetchError!!, fontSize = 12.sp, color = MaterialTheme.colors.error)
+        }
+
+        AiConfigModelSelectorRow(
+          label = "Chat Model",
+          selectedModel = chatModelDraft,
+          availableModels = providerModels.chat,
+          fetched = providerModels.fetchedFromApi,
+          accent = editingProvider.brandAccentColor(),
+          expanded = expandedCategory == AiModelCategory.CHAT,
+          onToggleExpand = {
+            expandedCategory = if (expandedCategory == AiModelCategory.CHAT) null else AiModelCategory.CHAT
+          },
+          onSelect = {
+            chatModelDraft = it
+            expandedCategory = null
+          }
+        )
+
+        AiConfigModelSelectorRow(
+          label = "Image Model",
+          selectedModel = imgModelDraft,
+          availableModels = providerModels.image,
+          fetched = providerModels.fetchedFromApi,
+          accent = editingProvider.brandAccentColor(),
+          expanded = expandedCategory == AiModelCategory.IMAGE,
+          onToggleExpand = {
+            expandedCategory = if (expandedCategory == AiModelCategory.IMAGE) null else AiModelCategory.IMAGE
+          },
+          onSelect = {
+            imgModelDraft = it
+            expandedCategory = null
+          }
+        )
+
+        AiConfigModelSelectorRow(
+          label = "Video Model",
+          selectedModel = vidModelDraft,
+          availableModels = providerModels.video,
+          fetched = providerModels.fetchedFromApi,
+          accent = editingProvider.brandAccentColor(),
+          expanded = expandedCategory == AiModelCategory.VIDEO,
+          onToggleExpand = {
+            expandedCategory = if (expandedCategory == AiModelCategory.VIDEO) null else AiModelCategory.VIDEO
+          },
+          onSelect = {
+            vidModelDraft = it
+            expandedCategory = null
+          }
+        )
 
         OutlinedTextField(
           value = systemPrompt,
@@ -1322,6 +1442,9 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
             onClick = {
               FlexAiManager.setApiKey(editingProvider, "", switchToProvider = false)
               keyDraft = ""
+              chatModelDraft = ""
+              imgModelDraft = ""
+              vidModelDraft = ""
               showToast("${editingProvider.shortName} key removed")
             },
             shape = RoundedCornerShape(14.dp),
@@ -1332,8 +1455,9 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
           Button(
             onClick = {
               FlexAiManager.setApiKey(editingProvider, keyDraft, switchToProvider = true)
-              FlexAiManager.setImageModel(editingProvider, imgModel)
-              FlexAiManager.setVideoModel(editingProvider, vidModel)
+              if (chatModelDraft.isNotBlank()) FlexAiManager.setActiveModel(editingProvider, chatModelDraft)
+              FlexAiManager.setImageModel(editingProvider, imgModelDraft)
+              FlexAiManager.setVideoModel(editingProvider, vidModelDraft)
               FlexAiManager.updateConfig { old ->
                 old.copy(
                   activeProvider = editingProvider,
@@ -1360,30 +1484,183 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
   }
 }
 
+@Composable
+private fun AiConfigModelSelectorRow(
+  label: String,
+  selectedModel: String,
+  availableModels: List<String>,
+  fetched: Boolean,
+  accent: Color,
+  expanded: Boolean,
+  onToggleExpand: () -> Unit,
+  onSelect: (String) -> Unit,
+) {
+  val hasModels = availableModels.isNotEmpty()
+  val valueText = when {
+    selectedModel.isNotBlank() && (!fetched || selectedModel in availableModels) -> selectedModel
+    hasModels -> availableModels.first()
+    fetched -> "Not available for this API key"
+    else -> "Waiting for API key..."
+  }
+
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(16.dp))
+      .background(MaterialTheme.colors.onSurface.copy(alpha = 0.06f))
+      .border(
+        width = if (expanded) 1.dp else 0.dp,
+        color = if (expanded) accent.copy(alpha = 0.6f) else Color.Transparent,
+        shape = RoundedCornerShape(16.dp)
+      )
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .clickable(enabled = hasModels, onClick = onToggleExpand)
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+      Column(modifier = Modifier.weight(1f)) {
+        Text(label, fontSize = 11.5.sp, color = MaterialTheme.colors.secondary)
+        Text(
+          text = valueText,
+          fontSize = 14.sp,
+          fontWeight = if (hasModels) FontWeight.Medium else FontWeight.Normal,
+          color = if (hasModels) MaterialTheme.colors.onSurface else MaterialTheme.colors.secondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+      }
+      if (hasModels) {
+        Icon(
+          painter = painterResource(if (expanded) MR.images.ic_chevron_up else MR.images.ic_chevron_down),
+          contentDescription = null,
+          tint = accent,
+          modifier = Modifier.size(18.dp)
+        )
+      }
+    }
+
+    if (expanded && hasModels) {
+      var filter by remember(availableModels) { mutableStateOf("") }
+      val shown = remember(availableModels, filter) {
+        val q = filter.trim().lowercase()
+        if (q.isEmpty()) availableModels else availableModels.filter { it.lowercase().contains(q) }
+      }
+      Divider()
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+      ) {
+        if (availableModels.size > 6) {
+          OutlinedTextField(
+            value = filter,
+            onValueChange = { filter = it },
+            placeholder = { Text("Filter $label...") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+          )
+        }
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 180.dp)
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+          shown.forEach { m ->
+            val isSel = m == selectedModel
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isSel) accent.copy(alpha = 0.16f) else Color.Transparent)
+                .clickable {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  onSelect(m)
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Text(
+                text = m,
+                fontSize = 13.5.sp,
+                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isSel) accent else MaterialTheme.colors.onSurface,
+                modifier = Modifier.weight(1f)
+              )
+              if (isSel) {
+                Icon(painterResource(MR.images.ic_check), null, tint = accent, modifier = Modifier.size(16.dp))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
- * Модалка выбора провайдера и модели (с загрузкой живого списка моделей через API и вводом кастомного ID)
+ * Модалка выбора провайдера и модели (Chat / Image / Video) — список загружается автоматически от API-ключа
  */
 @Composable
 fun FlexAiModelPickerModal(
+  initialCategory: AiModelCategory = AiModelCategory.CHAT,
   onOpenApiKeys: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   BackHandler(onBack = onDismiss)
   val scope = rememberCoroutineScope()
   val cfg = FlexAiManager.configState.value
-  val fetchedMap = FlexAiManager.fetchedModelsState.value
+  val modelsVer = FlexAiManager.fetchedModelsState.value
+
   var selectedProvider by remember { mutableStateOf(cfg.activeProvider) }
+  var selectedCategory by remember { mutableStateOf(initialCategory) }
   var searchQuery by remember { mutableStateOf("") }
-  var customModelInput by remember(selectedProvider) { mutableStateOf(cfg.selectedModels[selectedProvider] ?: selectedProvider.defaultChatModel) }
   var loadingModels by remember { mutableStateOf(false) }
   var fetchError by remember { mutableStateOf<String?>(null) }
 
-  val allModels = remember(selectedProvider, fetchedMap) {
-    FlexAiManager.getModelsFor(selectedProvider)
+  val providerModels = remember(selectedProvider, modelsVer) {
+    FlexAiManager.getCategorizedModels(selectedProvider)
   }
-  val filteredModels = remember(allModels, searchQuery) {
+
+  val hasKeyForProvider = !cfg.apiKeys[selectedProvider].isNullOrBlank() || selectedProvider == AiProvider.CUSTOM
+
+  fun refreshModels() {
+    if (!hasKeyForProvider) return
+    loadingModels = true
+    fetchError = null
+    scope.launch {
+      val res = FlexAiManager.fetchAvailableModels(selectedProvider, autoSelectForConfig = true)
+      loadingModels = false
+      res.onFailure { fetchError = it.message ?: "Failed to fetch models" }
+    }
+  }
+
+  LaunchedEffect(selectedProvider, hasKeyForProvider) {
+    fetchError = null
+    if (hasKeyForProvider && !FlexAiManager.getCategorizedModels(selectedProvider).fetchedFromApi) {
+      refreshModels()
+    }
+  }
+
+  val categoryModels = remember(providerModels, selectedCategory) {
+    providerModels.forCategory(selectedCategory)
+  }
+  val filteredModels = remember(categoryModels, searchQuery) {
     val q = searchQuery.trim().lowercase()
-    if (q.isEmpty()) allModels else allModels.filter { it.lowercase().contains(q) }
+    if (q.isEmpty()) categoryModels else categoryModels.filter { it.lowercase().contains(q) }
+  }
+
+  val currentSelectedModelId = when (selectedCategory) {
+    AiModelCategory.CHAT -> cfg.selectedModels[selectedProvider] ?: cfg.activeModel
+    AiModelCategory.IMAGE -> cfg.imageModels[selectedProvider].orEmpty()
+    AiModelCategory.VIDEO -> cfg.videoModels[selectedProvider].orEmpty()
   }
 
   Box(
@@ -1396,7 +1673,7 @@ fun FlexAiModelPickerModal(
     LiquidGlassSurface(
       modifier = Modifier
         .fillMaxWidth()
-        .fillMaxHeight(0.80f)
+        .fillMaxHeight(0.82f)
         .padding(horizontal = 14.dp)
         .clickable(enabled = false) {},
       shape = RoundedCornerShape(28.dp),
@@ -1412,7 +1689,7 @@ fun FlexAiModelPickerModal(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          Text("Select Provider & Model", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
+          Text("Models From API Key", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
           Row {
             TextButton(onClick = onOpenApiKeys) {
               Text("API Keys", fontSize = 13.sp)
@@ -1437,8 +1714,9 @@ fun FlexAiModelPickerModal(
                 .clip(RoundedCornerShape(percent = 50))
                 .background(if (selected) p.brandAccentColor().copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
                 .clickable {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
                   selectedProvider = p
-                  fetchError = null
+                  searchQuery = ""
                 }
                 .padding(horizontal = 10.dp, vertical = 6.dp),
               verticalAlignment = Alignment.CenterVertically,
@@ -1456,28 +1734,51 @@ fun FlexAiModelPickerModal(
 
         Row(
           modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          AiModelCategory.entries.forEach { cat ->
+            val active = selectedCategory == cat
+            val count = providerModels.forCategory(cat).size
+            val accent = selectedProvider.brandAccentColor()
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (active) accent.copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.07f))
+                .clickable {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  selectedCategory = cat
+                  searchQuery = ""
+                }
+                .padding(vertical = 8.dp),
+              contentAlignment = Alignment.Center
+            ) {
+              Text(
+                text = if (providerModels.fetchedFromApi) "${cat.label} ($count)" else cat.label,
+                fontSize = 12.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (active) accent else MaterialTheme.colors.onSurface,
+                maxLines = 1
+              )
+            }
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalAlignment = Alignment.CenterVertically
         ) {
           OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Search models...") },
+            placeholder = { Text("Search ${selectedCategory.label.lowercase()} models...") },
             singleLine = true,
             modifier = Modifier.weight(1f)
           )
           Button(
-            onClick = {
-              loadingModels = true
-              fetchError = null
-              scope.launch {
-                val res = FlexAiManager.fetchAvailableModels(selectedProvider)
-                loadingModels = false
-                res.onFailure { fetchError = it.message }
-                  .onSuccess { showToast("Loaded ${it.size} models") }
-              }
-            },
-            enabled = !loadingModels,
+            onClick = { refreshModels() },
+            enabled = !loadingModels && hasKeyForProvider,
             shape = RoundedCornerShape(14.dp)
           ) {
             if (loadingModels) {
@@ -1492,65 +1793,85 @@ fun FlexAiModelPickerModal(
           Text(fetchError!!, fontSize = 12.sp, color = MaterialTheme.colors.error)
         }
 
-        // Кастомный ID модели (для любых новых релизов)
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          OutlinedTextField(
-            value = customModelInput,
-            onValueChange = { customModelInput = it },
-            label = { Text("Custom model ID") },
-            singleLine = true,
-            modifier = Modifier.weight(1f)
-          )
-          Button(
-            onClick = {
-              FlexAiManager.setActiveProvider(selectedProvider)
-              FlexAiManager.setActiveModel(selectedProvider, customModelInput)
-              RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-              onDismiss()
-            },
-            enabled = customModelInput.isNotBlank(),
-            shape = RoundedCornerShape(14.dp)
-          ) {
-            Text("Use")
-          }
-        }
-
         Divider()
 
-        LazyColumn(
-          modifier = Modifier.weight(1f),
-          verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-          items(filteredModels, key = { it }) { modelId ->
-            val isCurrent = cfg.activeProvider == selectedProvider && cfg.activeModel == modelId
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(if (isCurrent) selectedProvider.brandAccentColor().copy(alpha = 0.16f) else Color.Transparent)
-                .clickable {
-                  FlexAiManager.setActiveProvider(selectedProvider)
-                  FlexAiManager.setActiveModel(selectedProvider, modelId)
-                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                  onDismiss()
+        when {
+          !hasKeyForProvider -> {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+              Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                  text = "Add an API Key for ${selectedProvider.displayName} to load its models.",
+                  fontSize = 14.sp,
+                  color = MaterialTheme.colors.secondary
+                )
+                Button(onClick = onOpenApiKeys, shape = RoundedCornerShape(14.dp)) {
+                  Text("Enter API Key")
                 }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+              }
+            }
+          }
+
+          loadingModels && categoryModels.isEmpty() -> {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+              Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                CircularProgressIndicator(color = selectedProvider.brandAccentColor())
+                Text("Loading models from ${selectedProvider.displayName}...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
+              }
+            }
+          }
+
+          filteredModels.isEmpty() -> {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
               Text(
-                text = modelId,
-                fontSize = 14.sp,
-                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (isCurrent) selectedProvider.brandAccentColor() else MaterialTheme.colors.onSurface,
-                modifier = Modifier.weight(1f)
+                text = if (searchQuery.isNotBlank()) {
+                  "No matching models."
+                } else {
+                  "No ${selectedCategory.label.lowercase()} models returned for this ${selectedProvider.shortName} API key."
+                },
+                fontSize = 13.5.sp,
+                color = MaterialTheme.colors.secondary
               )
-              if (isCurrent) {
-                Icon(painterResource(MR.images.ic_check), null, tint = selectedProvider.brandAccentColor(), modifier = Modifier.size(18.dp))
+            }
+          }
+
+          else -> {
+            LazyColumn(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              items(filteredModels, key = { it }) { modelId ->
+                val isCurrent = cfg.activeProvider == selectedProvider && currentSelectedModelId == modelId
+                val accent = selectedProvider.brandAccentColor()
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (isCurrent) accent.copy(alpha = 0.16f) else Color.Transparent)
+                    .clickable {
+                      FlexAiManager.setActiveProvider(selectedProvider)
+                      when (selectedCategory) {
+                        AiModelCategory.CHAT -> FlexAiManager.setActiveModel(selectedProvider, modelId)
+                        AiModelCategory.IMAGE -> FlexAiManager.setImageModel(selectedProvider, modelId)
+                        AiModelCategory.VIDEO -> FlexAiManager.setVideoModel(selectedProvider, modelId)
+                      }
+                      RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                      onDismiss()
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                  Text(
+                    text = modelId,
+                    fontSize = 14.sp,
+                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isCurrent) accent else MaterialTheme.colors.onSurface,
+                    modifier = Modifier.weight(1f)
+                  )
+                  if (isCurrent) {
+                    Icon(painterResource(MR.images.ic_check), null, tint = accent, modifier = Modifier.size(18.dp))
+                  }
+                }
               }
             }
           }
