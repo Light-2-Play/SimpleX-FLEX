@@ -628,8 +628,9 @@ object FlexAiManager {
   suspend fun importMediaUriToAiStorage(uri: URI): Result<Pair<File, AiMediaType>> = withContext(Dispatchers.IO) {
     runCatching {
       val detectedMime = detectContentMimeType(uri)?.lowercase().orEmpty()
-      val fileName = getFileName(uri).orEmpty()
+      val fileName = resolveUriFileName(uri).orEmpty()
       val lowerName = fileName.lowercase()
+      val lowerUri = uri.toString().lowercase()
 
       val isVideo = detectedMime.startsWith("video/") ||
         lowerName.endsWith(".mp4") ||
@@ -640,17 +641,22 @@ object FlexAiManager {
         lowerName.endsWith(".mpeg") ||
         lowerName.endsWith(".mpg") ||
         lowerName.endsWith(".3gp") ||
-        uri.toString().contains("/video/", ignoreCase = true)
+        lowerName.endsWith(".m4v") ||
+        lowerUri.contains("/video/") ||
+        lowerUri.contains("video%3a")
 
       val isImg = !isVideo && (
         detectedMime.startsWith("image/") ||
-          isImage(uri) ||
           lowerName.endsWith(".jpg") ||
           lowerName.endsWith(".jpeg") ||
           lowerName.endsWith(".png") ||
           lowerName.endsWith(".webp") ||
           lowerName.endsWith(".gif") ||
-          lowerName.endsWith(".heic")
+          lowerName.endsWith(".heic") ||
+          lowerName.endsWith(".heif") ||
+          lowerName.endsWith(".bmp") ||
+          lowerUri.contains("/images/") ||
+          lowerUri.contains("image%3a")
         )
 
       if (!isVideo && !isImg) {
@@ -708,6 +714,42 @@ object FlexAiManager {
 
       outFile to mediaType
     }
+  }
+
+  private fun resolveUriFileName(uri: URI): String? {
+    if (uri.scheme.equals("content", ignoreCase = true)) {
+      val queried = runCatching {
+        val appClass = Class.forName("android.app.ActivityThread")
+        val app = appClass.getMethod("currentApplication").invoke(null) ?: return@runCatching null
+        val resolver = app.javaClass.getMethod("getContentResolver").invoke(app) ?: return@runCatching null
+        val uriClass = Class.forName("android.net.Uri")
+        val androidUri = uriClass.getMethod("parse", String::class.java).invoke(null, uri.toString())
+        val queryMethod = resolver.javaClass.getMethod(
+          "query",
+          uriClass,
+          Array<String>::class.java,
+          String::class.java,
+          Array<String>::class.java,
+          String::class.java
+        )
+        val cursor = queryMethod.invoke(resolver, androidUri, arrayOf("_display_name"), null, null, null)
+          ?: return@runCatching null
+        try {
+          val moveToFirst = cursor.javaClass.getMethod("moveToFirst").invoke(cursor) as? Boolean ?: false
+          if (moveToFirst) {
+            val colIdx = cursor.javaClass.getMethod("getColumnIndex", String::class.java).invoke(cursor, "_display_name") as? Int ?: -1
+            if (colIdx >= 0) {
+              cursor.javaClass.getMethod("getString", Int::class.javaPrimitiveType).invoke(cursor, colIdx) as? String
+            } else null
+          } else null
+        } finally {
+          runCatching { cursor.javaClass.getMethod("close").invoke(cursor) }
+        }
+      }.getOrNull()
+      if (!queried.isNullOrBlank()) return queried
+    }
+    val rawPath = uri.path ?: uri.schemeSpecificPart ?: return null
+    return rawPath.substringAfterLast('/').takeIf { it.isNotBlank() }
   }
 
   private fun openUriInputStream(uri: URI): InputStream? {
@@ -1914,54 +1956,21 @@ object FlexAiManager {
     onDelta: suspend (String, String, File?) -> Unit,
   ) {
     val activeHistory = history.filter { !it.isError && (it.text.isNotBlank() || it.imagePath != null || it.videoPath != null) }
-    val contentsArray = buildJsonArray {
-      for (m in activeHistory) {
-        val role = if (m.role == "assistant") "model" else "user"
-        val imgFile = m.imagePath?.let { File(it) }?.takeIf { it.exists() }
-        val vidFile = m.videoPath?.let { File(it) }?.takeIf { it.exists() }
 
-        add(buildJsonObject {
-          put("role", role)
-          putJsonArray("parts") {
-            if (m.role == "user" && imgFile != null) {
-              add(buildJsonObject {
-                putJsonObject("inlineData") {
-                  put("mimeType", guessImageMime(imgFile))
-                  put("data", FlexBase64.encode(imgFile.readBytes()))
-                }
-              })
-            }
-            if (m.role == "user" && vidFile != null) {
-              val vidMime = guessVideoMime(vidFile)
-              if (vidFile.length() <= MAX_INLINE_VIDEO_BYTES) {
-                add(buildJsonObject {
-                  putJsonObject("inlineData") {
-                    put("mimeType", vidMime)
-                    put("data", FlexBase64.encode(vidFile.readBytes()))
-                  }
-                })
-              } else {
-                val uploadedUri = uploadVideoToGeminiFilesApi(cfg.activeBaseUrl, cfg.activeApiKey, vidFile, vidMime)
-                add(buildJsonObject {
-                  putJsonObject("fileData") {
-                    put("mimeType", vidMime)
-                    put("fileUri", uploadedUri)
-                  }
-                })
-              }
-            }
-            val promptText = m.text.ifBlank {
-              when {
-                vidFile != null -> "Analyze this video."
-                imgFile != null -> "Describe this image."
-                else -> ""
-              }
-            }
-            if (promptText.isNotBlank()) {
-              add(buildJsonObject { put("text", promptText) })
-            }
-          }
-        })
+    // Предварительно загружаем видео > 18 МБ в Gemini Files API до построения JSON (вне любых лямбд)
+    val uploadedVideoUris = HashMap<String, String>()
+    for (m in activeHistory) {
+      if (m.role != "user") continue
+      val path = m.videoPath ?: continue
+      val vidFile = File(path)
+      if (!vidFile.exists() || vidFile.length() <= MAX_INLINE_VIDEO_BYTES) continue
+      if (!uploadedVideoUris.containsKey(path)) {
+        uploadedVideoUris[path] = uploadVideoToGeminiFilesApi(
+          baseUrl = cfg.activeBaseUrl,
+          key = cfg.activeApiKey,
+          file = vidFile,
+          mimeType = guessVideoMime(vidFile)
+        )
       }
     }
 
@@ -1973,7 +1982,56 @@ object FlexAiManager {
           }
         }
       }
-      put("contents", contentsArray)
+      putJsonArray("contents") {
+        for (m in activeHistory) {
+          val role = if (m.role == "assistant") "model" else "user"
+          val imgFile = m.imagePath?.let { File(it) }?.takeIf { it.exists() }
+          val vidFile = m.videoPath?.let { File(it) }?.takeIf { it.exists() }
+
+          add(buildJsonObject {
+            put("role", role)
+            putJsonArray("parts") {
+              if (m.role == "user" && imgFile != null) {
+                add(buildJsonObject {
+                  putJsonObject("inlineData") {
+                    put("mimeType", guessImageMime(imgFile))
+                    put("data", FlexBase64.encode(imgFile.readBytes()))
+                  }
+                })
+              }
+              if (m.role == "user" && vidFile != null) {
+                val vidMime = guessVideoMime(vidFile)
+                val remoteUri = uploadedVideoUris[vidFile.absolutePath]
+                if (remoteUri != null) {
+                  add(buildJsonObject {
+                    putJsonObject("fileData") {
+                      put("mimeType", vidMime)
+                      put("fileUri", remoteUri)
+                    }
+                  })
+                } else {
+                  add(buildJsonObject {
+                    putJsonObject("inlineData") {
+                      put("mimeType", vidMime)
+                      put("data", FlexBase64.encode(vidFile.readBytes()))
+                    }
+                  })
+                }
+              }
+              val promptText = m.text.ifBlank {
+                when {
+                  vidFile != null -> "Analyze this video."
+                  imgFile != null -> "Describe this image."
+                  else -> ""
+                }
+              }
+              if (promptText.isNotBlank()) {
+                add(buildJsonObject { put("text", promptText) })
+              }
+            }
+          })
+        }
+      }
       putJsonObject("generationConfig") {
         put("temperature", cfg.temperature)
       }
