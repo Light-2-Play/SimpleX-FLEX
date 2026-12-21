@@ -61,6 +61,9 @@
       android:theme="@style/Theme.SimpleX"
       tools:replace="android:extractNativeLibs"
       tools:ignore="UnusedAttribute">
+      <uses-native-library android:name="libOpenCL.so" android:required="false" />
+      <uses-native-library android:name="libvndksupport.so" android:required="false" />
+
 
     <!-- Главная активность приложения -->
     <activity
