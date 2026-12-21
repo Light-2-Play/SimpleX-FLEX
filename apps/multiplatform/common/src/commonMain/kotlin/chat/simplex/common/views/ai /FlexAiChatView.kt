@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
-import chat.simplex.common.views.chat.AttachmentOption
 import chat.simplex.common.views.chat.AttachmentSelection
 import chat.simplex.common.views.chat.ComposeState
 import chat.simplex.common.views.helpers.*
@@ -60,6 +59,17 @@ import kotlinx.datetime.toLocalDateTime
 import java.io.File
 import java.net.URI
 import kotlin.math.roundToInt
+
+private fun resolveAttachmentOption(vararg keywords: String): AttachmentOption? {
+  val subclasses = AttachmentOption::class.sealedSubclasses
+  for (kw in keywords) {
+    val match = subclasses.firstOrNull { cls ->
+      cls.simpleName?.contains(kw, ignoreCase = true) == true
+    }?.objectInstance
+    if (match != null) return match
+  }
+  return subclasses.firstOrNull { it.objectInstance != null }?.objectInstance
+}
 
 /**
  * Карточка «AI Chat» в списке чатов (рядом с Private Notes)
@@ -493,7 +503,7 @@ fun FlexAiChatView(close: () -> Unit) {
           onQuickPrompt = { prompt -> inputText = prompt },
           onPickMode = { type -> mediaGenMode = type },
           onPickMediaFromGallery = {
-            attachmentOption.value = AttachmentOption.Gallery
+            attachmentOption.value = resolveAttachmentOption("Image", "Gallery", "Video", "File")
           }
         )
       }
@@ -607,7 +617,7 @@ fun FlexAiChatView(close: () -> Unit) {
           .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
       ) {
-        // Меню выбора источника фото/видео (Галерея / Камера / Файл)
+        // Меню выбора источника фото/видео для модели (Photo / Video / File)
         AnimatedVisibility(
           visible = showAttachMenu,
           enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
@@ -628,33 +638,30 @@ fun FlexAiChatView(close: () -> Unit) {
             ) {
               AiAttachSourceChip(
                 icon = MR.images.ic_image,
-                label = "Photo & Video",
+                label = "Photo",
                 accent = cfg.activeProvider.brandAccentColor(),
                 modifier = Modifier.weight(1f)
               ) {
                 showAttachMenu = false
-                attachmentOption.value = AttachmentOption.Gallery
+                attachmentOption.value = resolveAttachmentOption("Image", "Gallery", "Photo")
               }
               AiAttachSourceChip(
-                icon = MR.images.ic_camera,
-                label = "Camera",
+                icon = MR.images.ic_videocam,
+                label = "Video",
                 accent = cfg.activeProvider.brandAccentColor(),
-                modifier = Modifier.weight(0.85f)
+                modifier = Modifier.weight(1f)
               ) {
                 showAttachMenu = false
-                attachmentOption.value = AttachmentOption.Camera
+                attachmentOption.value = resolveAttachmentOption("Video", "Gallery", "File")
               }
               AiAttachSourceChip(
                 icon = MR.images.ic_draft,
                 label = "File",
                 accent = cfg.activeProvider.brandAccentColor(),
-                modifier = Modifier.weight(0.75f)
+                modifier = Modifier.weight(0.9f)
               ) {
                 showAttachMenu = false
-                val fileOpt = AttachmentOption.entries.firstOrNull {
-                  it.name.startsWith("File", ignoreCase = true)
-                } ?: AttachmentOption.Gallery
-                attachmentOption.value = fileOpt
+                attachmentOption.value = resolveAttachmentOption("File", "Document", "Video", "Image")
               }
             }
           }
@@ -2335,6 +2342,12 @@ internal fun rememberLocalVideoThumbnail(videoPath: String?): State<LocalVideoTh
       }
     }
   }
+}
+
+private fun formatDurationSec(totalSeconds: Long): String {
+  val mins = totalSeconds / 60L
+  val secs = totalSeconds % 60L
+  return "${mins}:${secs.toString().padStart(2, '0')}"
 }
 
 private fun formatMediaSizeLabel(file: File): String {
