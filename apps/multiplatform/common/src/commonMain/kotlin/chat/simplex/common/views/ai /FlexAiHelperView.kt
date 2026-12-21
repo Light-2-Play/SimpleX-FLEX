@@ -31,7 +31,7 @@ import androidx.compose.ui.unit.sp
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
-import chat.simplex.res.MR
+import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
