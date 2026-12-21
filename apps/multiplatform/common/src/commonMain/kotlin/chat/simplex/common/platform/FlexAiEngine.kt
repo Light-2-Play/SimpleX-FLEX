@@ -237,16 +237,41 @@ enum class AiModelCategory(val label: String) {
   VIDEO("Video"),
 }
 
-data class AiProviderModels(
-  val chat: List<String> = emptyList(),
-  val image: List<String> = emptyList(),
-  val video: List<String> = emptyList(),
-  val fetchedFromApi: Boolean = false,
+data class AiModelInfo(
+  val id: String,
+  val displayName: String,
+  val description: String = "",
+  val supportedMethods: List<String> = emptyList(),
+  val outputModalities: List<String> = emptyList(),
 ) {
-  fun forCategory(category: AiModelCategory): List<String> = when (category) {
+  val effectiveName: String
+    get() = displayName.trim().ifEmpty { id }
+
+  val hasDistinctDisplayName: Boolean
+    get() = displayName.isNotBlank() && !displayName.trim().equals(id.trim(), ignoreCase = true)
+}
+
+data class AiProviderModels(
+  val chat: List<AiModelInfo> = emptyList(),
+  val image: List<AiModelInfo> = emptyList(),
+  val video: List<AiModelInfo> = emptyList(),
+  val fetchedFromApi: Boolean = false,
+  val loadedFromCache: Boolean = false,
+) {
+  val hasAnyKnownCatalog: Boolean
+    get() = fetchedFromApi || loadedFromCache
+
+  fun forCategory(category: AiModelCategory): List<AiModelInfo> = when (category) {
     AiModelCategory.CHAT -> chat
     AiModelCategory.IMAGE -> image
     AiModelCategory.VIDEO -> video
+  }
+
+  fun findById(modelId: String): AiModelInfo? {
+    if (modelId.isBlank()) return null
+    return chat.firstOrNull { it.id == modelId }
+      ?: image.firstOrNull { it.id == modelId }
+      ?: video.firstOrNull { it.id == modelId }
   }
 }
 
@@ -312,17 +337,18 @@ data class FlexAiConfig(
   val activeImageModel: String
     get() = imageModels[activeProvider]?.takeIf { it.isNotBlank() }
       ?: activeProvider.defaultImageModel
-      ?: "dall-e-3"
+      ?: ""
 
   val activeVideoModel: String
     get() = videoModels[activeProvider]?.takeIf { it.isNotBlank() }
       ?: activeProvider.defaultVideoModel
-      ?: "veo-2.0-generate-001"
+      ?: ""
 }
 
 object FlexAiManager {
   private const val CONFIG_FILE = "flex_ai_config.json"
   private const val SESSIONS_FILE = "flex_ai_sessions.json"
+  private const val MODELS_CACHE_FILE = "flex_ai_models_cache.json"
   private const val MEDIA_DIR = "flex_ai_media"
 
   private val aiJson = Json {
@@ -355,6 +381,7 @@ object FlexAiManager {
       if (loaded) return
       loaded = true
       loadConfigLocked()
+      loadModelsCacheLocked()
       loadSessionsLocked()
     }
   }
@@ -373,6 +400,14 @@ object FlexAiManager {
 
   fun setApiKey(provider: AiProvider, key: String, switchToProvider: Boolean = true) {
     val clean = key.trim()
+    val prevKey = currentConfig().apiKeys[provider]?.trim().orEmpty()
+    if (clean != prevKey) {
+      synchronized(lock) {
+        fetchedModelsByProvider.remove(provider)
+        saveModelsCacheLocked()
+      }
+      _fetchedModelsVersion.value = _fetchedModelsVersion.value + 1
+    }
     updateConfig { cfg ->
       val nextKeys = cfg.apiKeys.toMutableMap()
       if (clean.isEmpty()) nextKeys.remove(provider) else nextKeys[provider] = clean
@@ -416,7 +451,6 @@ object FlexAiManager {
   }
 
   fun getActiveSession(): AiChatSession {
-    ensureLoaded()
     val currentId = _activeSessionId.value
     val existing = _sessions.firstOrNull { it.id == currentId }
     if (existing != null) return existing
@@ -469,6 +503,7 @@ object FlexAiManager {
   }
 
   fun clearActiveSessionMessages() {
+    ensureLoaded()
     val active = getActiveSession()
     replaceSession(active.copy(title = "New AI Chat", messages = emptyList(), updatedAtMs = Clock.System.now().toEpochMilliseconds()))
   }
@@ -529,12 +564,47 @@ object FlexAiManager {
     return synchronized(lock) { fetchedModelsByProvider[provider] ?: AiProviderModels() }
   }
 
-  fun getModelsFor(provider: AiProvider, category: AiModelCategory = AiModelCategory.CHAT): List<String> {
+  fun getModelsFor(provider: AiProvider, category: AiModelCategory = AiModelCategory.CHAT): List<AiModelInfo> {
     return getCategorizedModels(provider).forCategory(category)
   }
 
+  fun findModelInfo(provider: AiProvider, modelId: String): AiModelInfo? {
+    if (modelId.isBlank()) return null
+    return getCategorizedModels(provider).findById(modelId)
+  }
+
+  fun resolveModelDisplayName(provider: AiProvider, modelId: String): String {
+    if (modelId.isBlank()) return ""
+    return findModelInfo(provider, modelId)?.effectiveName ?: modelId
+  }
+
+  fun resolveSelectedModel(provider: AiProvider, category: AiModelCategory): AiModelInfo? {
+    val cfg = _configState.value
+    val catalog = getCategorizedModels(provider)
+    val available = catalog.forCategory(category)
+    val configuredId = when (category) {
+      AiModelCategory.CHAT -> cfg.selectedModels[provider].orEmpty()
+      AiModelCategory.IMAGE -> cfg.imageModels[provider].orEmpty()
+      AiModelCategory.VIDEO -> cfg.videoModels[provider].orEmpty()
+    }
+
+    if (catalog.hasAnyKnownCatalog) {
+      if (available.isEmpty()) return null
+      return available.firstOrNull { it.id == configuredId } ?: available.first()
+    }
+
+    val fallbackId = configuredId.ifBlank {
+      when (category) {
+        AiModelCategory.CHAT -> provider.defaultChatModel
+        AiModelCategory.IMAGE -> provider.defaultImageModel.orEmpty()
+        AiModelCategory.VIDEO -> provider.defaultVideoModel.orEmpty()
+      }
+    }
+    return fallbackId.takeIf { it.isNotBlank() }?.let { AiModelInfo(id = it, displayName = it) }
+  }
+
   // =========================================================================
-  // 1. ЗАГРУЗКА И КЛАССИФИКАЦИЯ МОДЕЛЕЙ (CHAT / IMAGE / VIDEO) ПО API-КЛЮЧУ
+  // 1. ЗАГРУЗКА И ТОЧНАЯ КЛАССИФИКАЦИЯ МОДЕЛЕЙ (CHAT / IMAGE / VIDEO) ПО КЛЮЧУ
   // =========================================================================
   suspend fun fetchAvailableModels(
     provider: AiProvider = currentConfig().activeProvider,
@@ -555,163 +625,27 @@ object FlexAiManager {
       }
 
       val categorized: AiProviderModels = when (provider.protocol) {
-        AiWireProtocol.GEMINI -> {
-          val encodedKey = URLEncoder.encode(key, "UTF-8")
-          val body = httpGet("$baseUrl/models?pageSize=200&key=$encodedKey", emptyMap())
-          val root = aiJson.parseToJsonElement(body).asObj()
-          val chat = LinkedHashSet<String>()
-          val image = LinkedHashSet<String>()
-          val video = LinkedHashSet<String>()
-
-          root?.get("models").asArr().orEmpty().forEach { el ->
-            val obj = el.asObj() ?: return@forEach
-            val name = obj["name"].asStr()?.removePrefix("models/")?.trim().orEmpty()
-            if (name.isEmpty()) return@forEach
-            val lower = name.lowercase()
-            val methods = obj["supportedGenerationMethods"].asArr().orEmpty().mapNotNull { it.asStr() }
-
-            val isVideo = lower.contains("veo") || methods.any { it.contains("predictLongRunning", true) }
-            val isImage = !isVideo && (
-              lower.contains("imagen") ||
-                lower.contains("-image") ||
-                lower.contains("image-generation") ||
-                methods.any { it.equals("predict", true) }
-              )
-            val isExcludedFromChat = lower.contains("embedding") ||
-              lower.contains("aqa") ||
-              lower.contains("imagen") ||
-              lower.contains("veo") ||
-              lower.contains("tts") ||
-              lower.contains("lyria") ||
-              lower.contains("robotics")
-
-            if (isVideo) video.add(name)
-            if (isImage) image.add(name)
-            if (!isExcludedFromChat && methods.any { it.equals("generateContent", true) }) {
-              chat.add(name)
-            }
-          }
-          AiProviderModels(
-            chat = chat.sortedDescending(),
-            image = image.sortedDescending(),
-            video = video.sortedDescending(),
-            fetchedFromApi = true
-          )
-        }
-
-        AiWireProtocol.ANTHROPIC -> {
-          val body = httpGet(
-            "$baseUrl/models",
-            mapOf(
-              "x-api-key" to key,
-              "anthropic-version" to "2023-06-01"
-            )
-          )
-          val root = aiJson.parseToJsonElement(body).asObj()
-          val chat = root?.get("data").asArr().orEmpty()
-            .mapNotNull { it.asObj()?.get("id").asStr()?.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-          AiProviderModels(
-            chat = chat,
-            image = emptyList(),
-            video = emptyList(),
-            fetchedFromApi = true
-          )
-        }
-
-        AiWireProtocol.OPENAI_COMPATIBLE -> {
-          val headers = buildMap {
-            if (key.isNotEmpty()) put("Authorization", "Bearer $key")
-            if (provider == AiProvider.OPENROUTER) {
-              put("HTTP-Referer", "https://github.com/Light-2-Play/SimpleX-FLEX")
-              put("X-Title", "SimpleX FLEX")
-            }
-          }
-          val body = httpGet("$baseUrl/models", headers)
-          val root = aiJson.parseToJsonElement(body).asObj()
-          val dataArr = root?.get("data").asArr() ?: root?.get("models").asArr()
-          val chat = LinkedHashSet<String>()
-          val image = LinkedHashSet<String>()
-          val video = LinkedHashSet<String>()
-
-          dataArr.orEmpty().forEach { el ->
-            val obj = el.asObj() ?: return@forEach
-            val id = (obj["id"].asStr() ?: obj["name"].asStr())?.trim().orEmpty()
-            if (id.isEmpty()) return@forEach
-            val lower = id.lowercase()
-
-            val outModalities = obj["architecture"].asObj()
-              ?.get("output_modalities").asArr()
-              .orEmpty()
-              .mapNotNull { it.asStr()?.lowercase() }
-
-            val isVideo = "video" in outModalities ||
-              lower.contains("sora") ||
-              lower.contains("veo") ||
-              lower.contains("kling") ||
-              lower.contains("runway") ||
-              lower.contains("luma") ||
-              lower.contains("video")
-
-            val isImage = !isVideo && (
-              "image" in outModalities ||
-                lower.contains("gpt-image") ||
-                lower.contains("dall-e") ||
-                lower.contains("imagen") ||
-                lower.contains("flux") ||
-                lower.contains("grok-2-image") ||
-                lower.contains("grok-imagine") ||
-                lower.contains("stable-diffusion") ||
-                lower.contains("sdxl") ||
-                lower.contains("-image")
-              )
-
-            val isNonChatOnly = isVideo ||
-              lower.contains("dall-e") ||
-              lower.contains("gpt-image") ||
-              lower.contains("imagen") ||
-              lower.contains("grok-2-image") ||
-              lower.contains("embedding") ||
-              lower.contains("embed") ||
-              lower.contains("whisper") ||
-              lower.contains("tts") ||
-              lower.contains("transcribe") ||
-              lower.contains("moderation") ||
-              lower.contains("rerank") ||
-              lower.contains("babbage") ||
-              lower.contains("davinci") ||
-              lower.contains("realtime")
-
-            if (isVideo) video.add(id)
-            if (isImage) image.add(id)
-            if (!isNonChatOnly && (outModalities.isEmpty() || "text" in outModalities)) {
-              chat.add(id)
-            }
-          }
-          AiProviderModels(
-            chat = chat.sorted(),
-            image = image.sorted(),
-            video = video.sorted(),
-            fetchedFromApi = true
-          )
-        }
+        AiWireProtocol.GEMINI -> fetchGeminiModels(baseUrl, key)
+        AiWireProtocol.ANTHROPIC -> fetchAnthropicModels(baseUrl, key)
+        AiWireProtocol.OPENAI_COMPATIBLE -> fetchOpenAiCompatibleModels(provider, baseUrl, key)
       }
 
       synchronized(lock) {
         fetchedModelsByProvider[provider] = categorized
+        saveModelsCacheLocked()
       }
 
       withContext(Dispatchers.Main) {
         _fetchedModelsVersion.value = _fetchedModelsVersion.value + 1
         if (autoSelectForConfig) {
           val cur = currentConfig()
-          val nextChat = cur.selectedModels[provider]?.takeIf { it in categorized.chat }
-            ?: categorized.chat.firstOrNull()
-          val nextImg = cur.imageModels[provider]?.takeIf { it in categorized.image }
-            ?: categorized.image.firstOrNull()
-          val nextVid = cur.videoModels[provider]?.takeIf { it in categorized.video }
-            ?: categorized.video.firstOrNull()
+          val chatIds = categorized.chat.map { it.id }
+          val imgIds = categorized.image.map { it.id }
+          val vidIds = categorized.video.map { it.id }
+
+          val nextChat = cur.selectedModels[provider]?.takeIf { it in chatIds } ?: chatIds.firstOrNull()
+          val nextImg = cur.imageModels[provider]?.takeIf { it in imgIds } ?: imgIds.firstOrNull()
+          val nextVid = cur.videoModels[provider]?.takeIf { it in vidIds } ?: vidIds.firstOrNull()
 
           updateConfig { old ->
             val selMap = old.selectedModels.toMutableMap()
@@ -730,6 +664,272 @@ object FlexAiManager {
       }
       categorized
     }
+  }
+
+  private fun fetchGeminiModels(baseUrl: String, key: String): AiProviderModels {
+    val encodedKey = URLEncoder.encode(key, "UTF-8")
+    val chat = LinkedHashMap<String, AiModelInfo>()
+    val image = LinkedHashMap<String, AiModelInfo>()
+    val video = LinkedHashMap<String, AiModelInfo>()
+
+    var pageToken: String? = null
+    var page = 0
+    while (page < 4) {
+      page++
+      val url = buildString {
+        append("$baseUrl/models?pageSize=1000&key=$encodedKey")
+        if (!pageToken.isNullOrBlank()) {
+          append("&pageToken=")
+          append(URLEncoder.encode(pageToken, "UTF-8"))
+        }
+      }
+      val body = httpGet(url, emptyMap())
+      val root = aiJson.parseToJsonElement(body).asObj() ?: break
+
+      root["models"].asArr().orEmpty().forEach { el ->
+        val obj = el.asObj() ?: return@forEach
+        val id = obj["name"].asStr()?.removePrefix("models/")?.trim().orEmpty()
+        if (id.isEmpty()) return@forEach
+
+        val displayName = obj["displayName"].asStr()?.trim().orEmpty().ifEmpty { id }
+        val description = obj["description"].asStr()?.trim().orEmpty()
+        val methods = obj["supportedGenerationMethods"].asArr().orEmpty().mapNotNull { it.asStr()?.trim() }.filter { it.isNotEmpty() }
+
+        val lowerId = id.lowercase()
+        val lowerName = displayName.lowercase()
+        val lowerDesc = description.lowercase()
+
+        val supportsGenerateContent = methods.any { it.equals("generateContent", ignoreCase = true) }
+        val supportsPredict = methods.any { it.equals("predict", ignoreCase = true) || it.equals("generateImages", ignoreCase = true) }
+        val supportsLongRunning = methods.any { it.contains("predictLongRunning", ignoreCase = true) || it.contains("generateVideos", ignoreCase = true) }
+
+        val isVideo = supportsLongRunning ||
+          lowerId.contains("veo") ||
+          lowerName.contains("veo") ||
+          lowerDesc.contains("video generation") ||
+          lowerDesc.contains("generate video") ||
+          lowerDesc.contains("text-to-video")
+
+        val isImage = !isVideo && (
+          supportsPredict ||
+            lowerId.contains("imagen") ||
+            lowerId.contains("-image") ||
+            lowerId.contains("image-gen") ||
+            lowerId.contains("banana") ||
+            lowerName.contains("imagen") ||
+            lowerName.contains("banana") ||
+            lowerName.contains("image generation") ||
+            lowerName.endsWith(" image") ||
+            lowerDesc.contains("image generation") ||
+            lowerDesc.contains("generate image") ||
+            lowerDesc.contains("creates image") ||
+            lowerDesc.contains("text-to-image")
+          )
+
+        val isAudioOrEmbedOnly = lowerId.contains("embedding") ||
+          lowerId.contains("aqa") ||
+          lowerId.contains("tts") ||
+          lowerId.contains("lyria") ||
+          lowerId.contains("robotics") ||
+          lowerId.contains("native-audio") ||
+          lowerId.contains("bison") ||
+          lowerId.contains("gecko")
+
+        val outModalities = buildList {
+          if (isVideo) add("video")
+          if (isImage) add("image")
+          if (supportsGenerateContent && !isAudioOrEmbedOnly && !lowerId.contains("imagen") && !lowerId.contains("veo")) add("text")
+        }
+
+        val info = AiModelInfo(
+          id = id,
+          displayName = displayName,
+          description = description,
+          supportedMethods = methods,
+          outputModalities = outModalities
+        )
+
+        if (isVideo) video[id] = info
+        if (isImage) image[id] = info
+        if (supportsGenerateContent && !isVideo && !isAudioOrEmbedOnly && !lowerId.contains("imagen")) {
+          chat[id] = info
+        }
+      }
+
+      pageToken = root["nextPageToken"].asStr()?.takeIf { it.isNotBlank() }
+      if (pageToken == null) break
+    }
+
+    return AiProviderModels(
+      chat = chat.values.sortedByDescending { it.id },
+      image = image.values.sortedByDescending { it.id },
+      video = video.values.sortedByDescending { it.id },
+      fetchedFromApi = true,
+      loadedFromCache = false
+    )
+  }
+
+  private fun fetchAnthropicModels(baseUrl: String, key: String): AiProviderModels {
+    val body = httpGet(
+      "$baseUrl/models",
+      mapOf(
+        "x-api-key" to key,
+        "anthropic-version" to "2023-06-01"
+      )
+    )
+    val root = aiJson.parseToJsonElement(body).asObj()
+    val chat = root?.get("data").asArr().orEmpty().mapNotNull { el ->
+      val obj = el.asObj() ?: return@mapNotNull null
+      val id = obj["id"].asStr()?.trim().orEmpty()
+      if (id.isEmpty()) return@mapNotNull null
+      val displayName = obj["display_name"].asStr()?.trim().orEmpty().ifEmpty { id }
+      AiModelInfo(
+        id = id,
+        displayName = displayName,
+        outputModalities = listOf("text")
+      )
+    }.distinctBy { it.id }
+
+    return AiProviderModels(
+      chat = chat,
+      image = emptyList(),
+      video = emptyList(),
+      fetchedFromApi = true,
+      loadedFromCache = false
+    )
+  }
+
+  private fun fetchOpenAiCompatibleModels(provider: AiProvider, baseUrl: String, key: String): AiProviderModels {
+    val headers = buildMap {
+      if (key.isNotEmpty()) put("Authorization", "Bearer $key")
+      if (provider == AiProvider.OPENROUTER) {
+        put("HTTP-Referer", "https://github.com/Light-2-Play/SimpleX-FLEX")
+        put("X-Title", "SimpleX FLEX")
+      }
+    }
+    val body = httpGet("$baseUrl/models", headers)
+    val root = aiJson.parseToJsonElement(body).asObj()
+    val dataArr = root?.get("data").asArr() ?: root?.get("models").asArr()
+
+    val chat = LinkedHashMap<String, AiModelInfo>()
+    val image = LinkedHashMap<String, AiModelInfo>()
+    val video = LinkedHashMap<String, AiModelInfo>()
+
+    dataArr.orEmpty().forEach { el ->
+      val obj = el.asObj() ?: return@forEach
+      val id = (obj["id"].asStr() ?: obj["name"].asStr())?.trim().orEmpty()
+      if (id.isEmpty()) return@forEach
+
+      val rawDisplayName = obj["display_name"].asStr()
+        ?: obj["displayName"].asStr()
+        ?: obj["name"].asStr()
+      val displayName = rawDisplayName?.trim().orEmpty().ifEmpty { id }
+      val description = obj["description"].asStr()?.trim().orEmpty()
+
+      val arch = obj["architecture"].asObj()
+      val modalityStr = arch?.get("modality").asStr()?.lowercase().orEmpty()
+      val modalityOutputPart = if (modalityStr.contains("->")) modalityStr.substringAfter("->") else ""
+
+      val explicitOutModalities = (
+        arch?.get("output_modalities").asArr().orEmpty() +
+          obj["output_modalities"].asArr().orEmpty()
+        ).mapNotNull { it.asStr()?.lowercase()?.trim() }.distinct()
+
+      val lowerId = id.lowercase()
+      val lowerName = displayName.lowercase()
+      val lowerDesc = description.lowercase()
+
+      val isVideo = "video" in explicitOutModalities ||
+        modalityOutputPart.contains("video") ||
+        lowerId.contains("sora") ||
+        lowerId.contains("veo") ||
+        lowerId.contains("kling") ||
+        lowerId.contains("runway") ||
+        lowerId.contains("luma") ||
+        lowerId.contains("pika") ||
+        lowerId.contains("hailuo") ||
+        lowerId.contains("seedance") ||
+        lowerId.contains("cogvideo") ||
+        lowerId.contains("minimax-video") ||
+        lowerId.contains("video-gen") ||
+        lowerName.contains("sora") ||
+        lowerName.contains("veo") ||
+        lowerDesc.contains("video generation") ||
+        lowerDesc.contains("generate video") ||
+        lowerDesc.contains("text-to-video")
+
+      val isImage = !isVideo && (
+        "image" in explicitOutModalities ||
+          modalityOutputPart.contains("image") ||
+          lowerId.contains("gpt-image") ||
+          lowerId.contains("dall-e") ||
+          lowerId.contains("imagen") ||
+          lowerId.contains("flux") ||
+          lowerId.contains("grok-2-image") ||
+          lowerId.contains("grok-imagine") ||
+          lowerId.contains("ideogram") ||
+          lowerId.contains("recraft") ||
+          lowerId.contains("seedream") ||
+          lowerId.contains("nano-banana") ||
+          lowerId.contains("banana") ||
+          lowerId.contains("stable-diffusion") ||
+          lowerId.contains("sdxl") ||
+          lowerId.contains("sd3") ||
+          lowerId.contains("qwen-image") ||
+          lowerId.contains("image-gen") ||
+          lowerId.contains("-image") ||
+          lowerName.contains("imagen") ||
+          lowerName.contains("dall-e") ||
+          lowerName.contains("gpt image") ||
+          lowerName.contains("banana") ||
+          lowerName.contains("image generation") ||
+          lowerDesc.contains("image generation") ||
+          lowerDesc.contains("generate image") ||
+          lowerDesc.contains("text-to-image")
+        )
+
+      val isNonChatOnly = isVideo ||
+        lowerId.contains("dall-e") ||
+        lowerId.contains("gpt-image") ||
+        lowerId.contains("imagen") ||
+        lowerId.contains("grok-2-image") ||
+        lowerId.contains("grok-imagine") ||
+        lowerId.contains("flux") ||
+        lowerId.contains("ideogram") ||
+        lowerId.contains("recraft") ||
+        lowerId.contains("stable-diffusion") ||
+        lowerId.contains("sdxl") ||
+        lowerId.contains("embedding") ||
+        lowerId.contains("embed") ||
+        lowerId.contains("whisper") ||
+        lowerId.contains("tts") ||
+        lowerId.contains("transcribe") ||
+        lowerId.contains("moderation") ||
+        lowerId.contains("rerank") ||
+        lowerId.contains("babbage") ||
+        lowerId.contains("davinci") ||
+        lowerId.contains("realtime") ||
+        (explicitOutModalities.isNotEmpty() && "text" !in explicitOutModalities)
+
+      val info = AiModelInfo(
+        id = id,
+        displayName = displayName,
+        description = description,
+        outputModalities = explicitOutModalities
+      )
+
+      if (isVideo) video[id] = info
+      if (isImage) image[id] = info
+      if (!isNonChatOnly) chat[id] = info
+    }
+
+    return AiProviderModels(
+      chat = chat.values.sortedBy { it.effectiveName.lowercase() },
+      image = image.values.sortedBy { it.effectiveName.lowercase() },
+      video = video.values.sortedBy { it.effectiveName.lowercase() },
+      fetchedFromApi = true,
+      loadedFromCache = false
+    )
   }
 
   // =========================================================================
@@ -843,10 +1043,14 @@ object FlexAiManager {
     if (!cfg.isConfigured) {
       return@withContext Result.failure(IllegalStateException("Configure an AI API Key first."))
     }
+    if (!getCategorizedModels(cfg.activeProvider).fetchedFromApi) {
+      fetchAvailableModels(cfg.activeProvider, autoSelectForConfig = true)
+    }
+    val freshCfg = currentConfig()
     runCatching {
       when (mediaType) {
-        AiMediaType.IMAGE -> generateImageInternal(cfg, cleanPrompt, onProgress)
-        AiMediaType.VIDEO -> generateVideoInternal(cfg, cleanPrompt, onProgress)
+        AiMediaType.IMAGE -> generateImageInternal(freshCfg, cleanPrompt, onProgress)
+        AiMediaType.VIDEO -> generateVideoInternal(freshCfg, cleanPrompt, onProgress)
       }
     }
   }
@@ -859,15 +1063,22 @@ object FlexAiManager {
     prompt: String,
     onProgress: ((String) -> Unit)?,
   ): AiGeneratedMedia {
-    onProgress?.invoke("Generating image via ${cfg.activeProvider.shortName}...")
     val provider = cfg.activeProvider
     val key = cfg.activeApiKey
+    val resolvedInfo = resolveSelectedModel(provider, AiModelCategory.IMAGE)
+    val model = resolvedInfo?.id?.takeIf { it.isNotBlank() }
+      ?: error("No image generation model available for ${provider.displayName} with this API key.")
+
+    onProgress?.invoke("Generating image via ${resolvedInfo.effectiveName}...")
 
     if (provider == AiProvider.GEMINI) {
-      val model = cfg.activeImageModel
       val baseUrl = cfg.activeBaseUrl
-      // 1) Нативный Gemini Image-модель (gemini-*-image*)
-      if (model.startsWith("gemini", ignoreCase = true)) {
+      val methods = resolvedInfo.supportedMethods
+      val useGenerateContent = methods.any { it.equals("generateContent", true) } &&
+        methods.none { it.equals("predict", true) } ||
+        (methods.isEmpty() && model.startsWith("gemini", ignoreCase = true))
+
+      if (useGenerateContent) {
         val payload = buildJsonObject {
           putJsonArray("contents") {
             add(buildJsonObject {
@@ -905,10 +1116,10 @@ object FlexAiManager {
             return AiGeneratedMedia(file, AiMediaType.IMAGE, mime)
           }
         }
-        error("Gemini did not return an image. Try switching image model to imagen-3.0-generate-002.")
+        error("${resolvedInfo.effectiveName} did not return an image.")
       }
 
-      // 2) Google Imagen (imagen-3.0-generate-002 / imagen-4.0-...)
+      // Google Imagen (:predict)
       val payload = buildJsonObject {
         putJsonArray("instances") {
           add(buildJsonObject { put("prompt", prompt) })
@@ -929,7 +1140,7 @@ object FlexAiManager {
       val b64 = pred?.get("bytesBase64Encoded").asStr()
       val mime = pred?.get("mimeType").asStr() ?: "image/png"
       if (b64.isNullOrEmpty()) {
-        error("Imagen returned no image data.")
+        error("${resolvedInfo.effectiveName} returned no image data.")
       }
       val ext = if (mime.contains("jpeg") || mime.contains("jpg")) "jpg" else "png"
       val file = saveMediaFile(FlexBase64.decode(b64), "ai_img", ext)
@@ -938,7 +1149,7 @@ object FlexAiManager {
 
     if (provider == AiProvider.OPENROUTER) {
       val payload = buildJsonObject {
-        put("model", cfg.activeImageModel)
+        put("model", model)
         putJsonArray("modalities") {
           add(JsonPrimitive("image"))
           add(JsonPrimitive("text"))
@@ -963,15 +1174,14 @@ object FlexAiManager {
       if (!urlOrData.isNullOrEmpty()) {
         return materializeImageFromUrlOrDataUri(urlOrData, null)
       }
-      error("OpenRouter model ${cfg.activeImageModel} did not return an image.")
+      error("${resolvedInfo.effectiveName} did not return an image.")
     }
 
     if (provider == AiProvider.ANTHROPIC || provider == AiProvider.DEEPSEEK || provider == AiProvider.GROQ || provider == AiProvider.PERPLEXITY) {
-      error("${provider.displayName} API does not support native image generation. Switch active provider to OpenAI, Gemini, xAI, or OpenRouter.")
+      error("${provider.displayName} API does not support native image generation.")
     }
 
     // OpenAI / xAI / Custom OpenAI-compatible (/images/generations)
-    val model = cfg.activeImageModel
     val payload = buildJsonObject {
       put("model", model)
       put("prompt", prompt)
@@ -989,7 +1199,7 @@ object FlexAiManager {
     val resp = httpPostJson("${cfg.activeBaseUrl}/images/generations", payload.toString(), headers, readTimeoutMs = 120_000)
     val root = aiJson.parseToJsonElement(resp).asObj()
     val first = root?.get("data").asArr()?.firstOrNull()?.asObj()
-      ?: error("No image returned by ${provider.displayName}.")
+      ?: error("No image returned by ${resolvedInfo.effectiveName}.")
     val revised = first["revised_prompt"].asStr()
     val b64 = first["b64_json"].asStr()
     if (!b64.isNullOrEmpty()) {
@@ -1013,10 +1223,12 @@ object FlexAiManager {
   ): AiGeneratedMedia {
     val provider = cfg.activeProvider
     val key = cfg.activeApiKey
-    val model = cfg.activeVideoModel
+    val resolvedInfo = resolveSelectedModel(provider, AiModelCategory.VIDEO)
+    val model = resolvedInfo?.id?.takeIf { it.isNotBlank() }
+      ?: error("No video generation model available for ${provider.displayName} with this API key.")
 
     if (provider == AiProvider.GEMINI) {
-      onProgress?.invoke("Starting Veo video job...")
+      onProgress?.invoke("Starting ${resolvedInfo.effectiveName}...")
       val baseUrl = cfg.activeBaseUrl
       val encodedKey = URLEncoder.encode(key, "UTF-8")
       val payload = buildJsonObject {
@@ -1034,7 +1246,7 @@ object FlexAiManager {
         readTimeoutMs = 90_000
       )
       val opName = aiJson.parseToJsonElement(startResp).asObj()?.get("name").asStr()
-        ?: error("Veo did not return an operation ID.")
+        ?: error("${resolvedInfo.effectiveName} did not return an operation ID.")
 
       var attempt = 0
       while (attempt < 45) {
@@ -1075,13 +1287,13 @@ object FlexAiManager {
           val file = saveMediaFile(bytes, "ai_vid", "mp4")
           return AiGeneratedMedia(file, AiMediaType.VIDEO, "video/mp4")
         }
-        error("Veo finished without returning video bytes or URI.")
+        error("${resolvedInfo.effectiveName} finished without returning video bytes or URI.")
       }
       error("Video generation timed out.")
     }
 
     if (provider == AiProvider.OPENAI || provider == AiProvider.CUSTOM) {
-      onProgress?.invoke("Starting video generation via ${provider.shortName}...")
+      onProgress?.invoke("Starting ${resolvedInfo.effectiveName}...")
       val headers = buildMap {
         if (key.isNotEmpty()) put("Authorization", "Bearer $key")
       }
@@ -1121,7 +1333,7 @@ object FlexAiManager {
       error("Video generation timed out.")
     }
 
-    error("${provider.displayName} API does not support video generation. Switch active provider to Google Gemini (Veo) or OpenAI.")
+    error("${provider.displayName} API does not support video generation.")
   }
 
   private fun materializeImageFromUrlOrDataUri(urlOrData: String, revisedPrompt: String?): AiGeneratedMedia {
@@ -1490,7 +1702,7 @@ object FlexAiManager {
   }
 
   // =========================================================================
-  // ХРАНЕНИЕ КОНФИГА И ИСТОРИИ ЧАТОВ НА ДИСКЕ
+  // ХРАНЕНИЕ КОНФИГА, КЭША МОДЕЛЕЙ И ИСТОРИИ ЧАТОВ НА ДИСКЕ
   // =========================================================================
   private fun settingsDir(): File {
     val dir = File(getAppFilePath("flex_settings_dir"))
@@ -1550,6 +1762,69 @@ object FlexAiManager {
         putJsonObject("videoModels") { cfg.videoModels.forEach { (p, m) -> put(p.id, m) } }
       }
       File(settingsDir(), CONFIG_FILE).writeText(root.toString())
+    }
+  }
+
+  private fun loadModelsCacheLocked() {
+    runCatching {
+      val f = File(settingsDir(), MODELS_CACHE_FILE)
+      if (!f.exists()) return
+      val root = aiJson.parseToJsonElement(f.readText()).asObj() ?: return
+      fetchedModelsByProvider.clear()
+      root.forEach { (providerId, el) ->
+        val provider = AiProvider.entries.firstOrNull { it.id == providerId } ?: return@forEach
+        val obj = el.asObj() ?: return@forEach
+        fun parseList(key: String): List<AiModelInfo> = obj[key].asArr().orEmpty().mapNotNull { mEl ->
+          val mo = mEl.asObj() ?: return@mapNotNull null
+          val id = mo["id"].asStr()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+          AiModelInfo(
+            id = id,
+            displayName = mo["displayName"].asStr().orEmpty().ifBlank { id },
+            description = mo["description"].asStr().orEmpty(),
+            supportedMethods = mo["methods"].asArr().orEmpty().mapNotNull { it.asStr() },
+            outputModalities = mo["modalities"].asArr().orEmpty().mapNotNull { it.asStr() }
+          )
+        }
+        fetchedModelsByProvider[provider] = AiProviderModels(
+          chat = parseList("chat"),
+          image = parseList("image"),
+          video = parseList("video"),
+          fetchedFromApi = false,
+          loadedFromCache = true
+        )
+      }
+    }
+  }
+
+  private fun saveModelsCacheLocked() {
+    runCatching {
+      val root = buildJsonObject {
+        fetchedModelsByProvider.forEach { (provider, catalog) ->
+          putJsonObject(provider.id) {
+            fun putList(key: String, list: List<AiModelInfo>) {
+              putJsonArray(key) {
+                list.forEach { m ->
+                  add(buildJsonObject {
+                    put("id", m.id)
+                    put("displayName", m.displayName)
+                    if (m.description.isNotBlank()) put("description", m.description.take(240))
+                    if (m.supportedMethods.isNotEmpty()) {
+                      putJsonArray("methods") { m.supportedMethods.forEach { add(JsonPrimitive(it)) } }
+                    }
+                    if (m.outputModalities.isNotEmpty()) {
+                      putJsonArray("modalities") { m.outputModalities.forEach { add(JsonPrimitive(it)) } }
+                    }
+                  })
+                }
+              }
+            }
+            putList("chat", catalog.chat)
+            putList("image", catalog.image)
+            putList("video", catalog.video)
+          }
+        }
+      }
+      File(settingsDir(), MODELS_CACHE_FILE).writeText(root.toString())
     }
   }
 
