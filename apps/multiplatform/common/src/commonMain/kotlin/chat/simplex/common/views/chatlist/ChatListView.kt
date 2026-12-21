@@ -66,6 +66,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.LocalIndication
+import chat.simplex.common.views.ai.*
 
 // Векторная иконка щита в щите с молнией (кэшируется в памяти)
 val ShieldIcon: ImageVector by lazy {
@@ -1430,6 +1431,39 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           }
         }
       }
+
+            val aiConfig = FlexAiManager.configState.value
+      val showAiChatRow = remember(searchText.value.text, activeFilter.value, aiConfig.activeProvider) {
+        val q = searchText.value.text.trim().lowercase()
+        val filterOk = activeFilter.value == null || activeFilter.value == ActiveFilter.PresetTag(PresetTagKind.NOTES)
+        val searchOk = q.isEmpty() || "ai chat".contains(q) || aiConfig.activeProvider.displayName.lowercase().contains(q)
+        filterOk && searchOk
+      }
+      if (showAiChatRow) {
+        item(key = "flex_ai_chat_entry") {
+          LiquidSettingsCard(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 3.dp),
+            cornerRadius = 24.dp,
+            rimWidth = 8.dp,
+            backgroundColor = chatCardColor
+          ) {
+            MaterialTheme(colors = chatCardColors) {
+              FlexAiChatListRow(
+                onClick = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  ModalManager.fullscreen.showCustomModal { close ->
+                    FlexAiChatView(close = close)
+                  }
+                }
+              )
+            }
+          }
+        }
+      }
+
+      
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
         val nextChatSelected = remember(chat.id, chats) { derivedStateOf {
           chatModel.chatId.value != null && chats.getOrNull(index + 1)?.id == chatModel.chatId.value
