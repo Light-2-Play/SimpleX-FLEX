@@ -56,6 +56,12 @@ import java.nio.file.Files
 import kotlin.math.min
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import chat.simplex.common.views.ai.*
+
 
 const val MAX_NUMBER_OF_MENTIONS = 3
 
@@ -490,6 +496,7 @@ fun ComposeView(
   val linkPreviewsEnabled = remember { chatModel.controller.appPrefs.privacyLinkPreviews.state }
   val recState: MutableState<RecordingState> = remember { mutableStateOf(RecordingState.NotStarted) }
   val emojiPickerShown = rememberSaveable { mutableStateOf(false) }
+    val aiHelperController = rememberFlexAiHelperController(chat.id)
   AttachmentSelection(composeState, attachmentOption, composeState::processPickedFile) { uris, text -> CoroutineScope(Dispatchers.IO).launch { composeState.processPickedMedia(uris, text) } }
 
   suspend fun fetchAndUpdateLinkPreview(url: String) {
@@ -1342,12 +1349,37 @@ fun ComposeView(
           && sendMsgEnabled.value
           && !isGroupAndProhibitedFiles
           && !nextSendGrpInv.value
-       PaperclipPortalSlotButton(
-      portalController = portalController,
-      attachmentEnabled = attachmentEnabled,
-      onAttachmentClick = attachmentClicked
-    )
-  }
+         Box(
+      modifier = Modifier.pointerInput(chat.id) {
+        awaitEachGesture {
+          val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+          val downPos = down.position
+          val slop = viewConfiguration.touchSlop
+          var cancelled = false
+          val finishedBeforeTimeout = withTimeoutOrNull(420L) {
+            while (true) {
+              val event = awaitPointerEvent(PointerEventPass.Initial)
+              val change = event.changes.firstOrNull { it.id == down.id } ?: break
+              if (!change.pressed || (change.position - downPos).getDistance() > slop) {
+                cancelled = true
+                break
+              }
+            }
+          }
+          if (finishedBeforeTimeout == null && !cancelled) {
+            RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+            aiHelperController.onPaperclipLongPress()
+          }
+        }
+      }
+    ) {
+      PaperclipPortalSlotButton(
+        portalController = portalController,
+        attachmentEnabled = attachmentEnabled,
+        onAttachmentClick = attachmentClicked
+      )
+    }
+
 
   @Composable
   fun ComposeActionButtons() {
@@ -1798,6 +1830,20 @@ fun ComposeView(
       }
     }
 
+    FlexAiHelperAnchorBar(
+      controller = aiHelperController,
+      draftText = composeState.value.message.text,
+      onApplyText = { newText ->
+        onMessageChange(ComposeMessage(newText))
+      },
+      onAttachGeneratedMedia = { media ->
+        CoroutineScope(Dispatchers.IO).launch {
+          composeState.processPickedMedia(listOf(media.file.toURI()), null)
+        }
+      }
+    )
+
+    
     LiquidGlassSurface(
       modifier = Modifier
         .fillMaxWidth()
