@@ -334,14 +334,14 @@ fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<Animate
       VideoPlayerHolder.stopAll()
     }
   }
- val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+  val searchText = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
   val listState = rememberLazyListState(lazyListState.first, lazyListState.second)
-val chatListBackdropState = rememberChatBackdropState()
+  val chatListBackdropState = rememberChatBackdropState()
   val chatListSettingsState = rememberLiquidSettingsState(chatListBackdropState)
   val userPickerBackdropState = rememberChatBackdropState()
   val liquidMenuHostState = rememberLiquidMenuHostState()
 
- val isLightTheme = MaterialTheme.colors.isLight
+  val isLightTheme = MaterialTheme.colors.isLight
   val userPickerStateValue by userPickerState.collectAsState()
   val isUserPickerActive = userPickerStateValue != AnimatedViewState.GONE
   LaunchedEffect(isUserPickerActive, isLightTheme) {
@@ -574,11 +574,11 @@ private fun ConnectBannerCard() {
 private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFieldValue>, listState: LazyListState) {
   val backdropState = LocalChatBackdrop.current
   if (chatModel.chatRunning.value == null) {
-   Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
+    Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
       Text(stringResource(MR.strings.loading_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
     }
   } else if (shouldShowOnboarding()) {
-   Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
+    Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
       if (appPlatform.isAndroid) AndroidOnboardingCards()
     }
   } else {
@@ -590,6 +590,7 @@ private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFiel
     }
   }
 }
+
 @Composable
 private fun AndroidOnboardingCards() {
   val oneHandUI = remember { appPrefs.oneHandUI.state }
@@ -930,7 +931,7 @@ private fun ChatListToolbar(
     }
   }
 }
-    
+
 @Composable
 fun SubscriptionStatusIndicator(click: (() -> Unit)) {
   var subs by remember { mutableStateOf(SMPServerSubs.newSMPServerSubs) }
@@ -1117,10 +1118,9 @@ private fun ChatListSearchBar(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
       ) {
-        // Убран лишний var focusRequester - он создавал путаницу
         var focused by remember { mutableStateOf(false) }
         val focusManager = LocalFocusManager.current
-        
+
         Icon(
           painterResource(MR.images.ic_search),
           contentDescription = null,
@@ -1152,7 +1152,7 @@ private fun ChatListSearchBar(
           }
           Spacer(Modifier.width(padding))
         }
-        
+
         val keyboardState = getKeyboardState()
         LaunchedEffect(keyboardState.value) {
           if (keyboardState.value == KeyboardState.Closed && focused) {
@@ -1161,8 +1161,7 @@ private fun ChatListSearchBar(
         }
       }
       val view = LocalMultiplatformView()
-      
-      // ИСПРАВЛЕНО: закрывающие и открывающие скобки выровнены и восстановлены 
+
       LaunchedEffect(Unit) {
         snapshotFlow { searchText.value.text }
           .distinctUntilChanged()
@@ -1179,15 +1178,10 @@ private fun ChatListSearchBar(
               val candidate = nameSearchCandidate(it.trim())
               connectNameCandidate.value = candidate
               if (candidate != null) {
-                // clear the previous match immediately so the list falls back to text search during the debounce,
-                // instead of showing a stale filtered chat while the new search runs
                 searchChatFilteredBySimplexLink.value = emptySet()
-                // resolve the name locally on each keystroke, debounced; collectLatest cancels the in-flight
-                // search when the next keystroke arrives. A bare name can be a contact or a channel, so search
-                // both and filter every known chat found; drop the row only when both types are already known.
                 delay(NAME_SEARCH_DEBOUNCE_MS)
                 val rhId = chatModel.remoteHostId()
-                val inProgress = mutableStateOf(false) // background search: no spinner, no error alerts
+                val inProgress = mutableStateOf(false)
                 val targets = if (candidate.startsWith("@") || candidate.startsWith("#")) listOf(candidate) else listOf("@$candidate", "#$candidate")
                 val ids = targets.mapNotNull { name ->
                   knownChatId(rhId, chatModel.controller.apiConnectPlan(rhId, name, PlanResolveMode.PRMNever, inProgress = inProgress))
@@ -1308,7 +1302,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
   DisposableEffect(Unit) {
     onDispose { lazyListState = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
   }
- val allChats = remember { chatModel.chats }
+  val allChats = remember { chatModel.chats }
   val searchShowingSimplexLink = remember { mutableStateOf(false) }
   val searchChatFilteredBySimplexLink = remember { mutableStateOf<Set<String>>(emptySet()) }
   val connectNameCandidate = remember { mutableStateOf<String?>(null) }
@@ -1355,6 +1349,17 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
   }
 
+  LaunchedEffect(Unit) {
+    FlexAiManager.ensureLoaded()
+  }
+  val aiConfig = FlexAiManager.configState.value
+  val showAiChatRow = remember(searchText.value.text, activeFilter.value, aiConfig.activeProvider) {
+    val q = searchText.value.text.trim().lowercase()
+    val filterOk = activeFilter.value == null || activeFilter.value == ActiveFilter.PresetTag(PresetTagKind.NOTES)
+    val searchOk = q.isEmpty() || "ai chat".contains(q) || aiConfig.activeProvider.displayName.lowercase().contains(q)
+    filterOk && searchOk
+  }
+
   // 1. Захватываемая лента чатов (.captureChatBackdrop строго ДО .background, чтобы зазоры не были прозрачными)
   Box(
     Modifier
@@ -1367,7 +1372,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
       listState,
       reverseLayout = oneHandUI.value
     ) {
-     item {
+      item {
         val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
         val bottomClearance = if (oneHandUI.value) {
           maxOf(blankSpaceSize + floatingHeaderHeight, imeBottomDp + floatingHeaderHeight + 8.dp)
@@ -1376,7 +1381,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
         Spacer(Modifier.height(bottomClearance))
       }
-  
+
       val alert = bannerBadgeAlert()
       if (alert != null) {
         item {
@@ -1432,13 +1437,6 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-            val aiConfig = FlexAiManager.configState.value
-      val showAiChatRow = remember(searchText.value.text, activeFilter.value, aiConfig.activeProvider) {
-        val q = searchText.value.text.trim().lowercase()
-        val filterOk = activeFilter.value == null || activeFilter.value == ActiveFilter.PresetTag(PresetTagKind.NOTES)
-        val searchOk = q.isEmpty() || "ai chat".contains(q) || aiConfig.activeProvider.displayName.lowercase().contains(q)
-        filterOk && searchOk
-      }
       if (showAiChatRow) {
         item(key = "flex_ai_chat_entry") {
           LiquidSettingsCard(
@@ -1463,7 +1461,6 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-      
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
         val nextChatSelected = remember(chat.id, chats) { derivedStateOf {
           chatModel.chatId.value != null && chats.getOrNull(index + 1)?.id == chatModel.chatId.value
@@ -1490,7 +1487,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
       }
     }
-    if (chats.isEmpty() && chatModel.chats.value.isNotEmpty()) {
+    if (chats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
       Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
         NoChatsView(searchText = searchText)
       }
@@ -2048,6 +2045,7 @@ private fun CollapsedTagsFilterView(searchText: MutableState<TextFieldValue>) {
     }
   }
 }
+
 @Composable
 fun ItemPresetFilterAction(
   presetTag: PresetTagKind,
