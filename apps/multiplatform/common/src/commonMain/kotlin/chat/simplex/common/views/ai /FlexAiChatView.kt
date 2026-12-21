@@ -5,10 +5,12 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -53,9 +55,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
-import kotlinx.datetime.Instant
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import java.io.File
 import java.net.URI
 import kotlin.math.roundToInt
@@ -109,94 +108,66 @@ private fun resolveAttachmentOption(vararg keywords: String): AttachmentOption? 
 
 /**
  * Карточка «AI Chat» в списке чатов (рядом с Private Notes)
+ * Отображает логотип и сайт активного Web AI-провайдера из FlexWebAiStore.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun FlexAiChatListRow(onClick: () -> Unit) {
+fun FlexAiChatListRow(
+  onClick: () -> Unit,
+  onLongClick: (() -> Unit)? = null,
+) {
   LaunchedEffect(Unit) {
-    FlexAiManager.ensureLoaded()
+    FlexWebAiStore.ensureLoaded()
   }
-  val cfg = FlexAiManager.configState.value
-  val modelsVer = FlexAiManager.fetchedModelsState.value
-  val sessions = FlexAiManager.sessions
-  val latestSession = sessions.firstOrNull()
-  val lastMsg = latestSession?.messages?.lastOrNull()
-  val accent = cfg.activeProvider.brandAccentColor()
-
-  val activeModelLabel = remember(cfg.activeProvider, cfg.activeModel, modelsVer) {
-    FlexAiManager.resolveModelDisplayName(cfg.activeProvider, cfg.activeModel)
-  }
-
-  val previewText = when {
-    !cfg.isConfigured -> "Enter API Key or use Web AI"
-    lastMsg == null -> "${cfg.activeProvider.displayName} • $activeModelLabel"
-    lastMsg.videoPath != null -> "Video${if (lastMsg.text.isNotBlank()) ": ${lastMsg.text}" else ""}"
-    lastMsg.imagePath != null -> "Image${if (lastMsg.text.isNotBlank()) ": ${lastMsg.text}" else ""}"
-    else -> lastMsg.text.replace('\n', ' ').trim()
-  }
-
-  val timeLabel = remember(lastMsg?.timestampMs) {
-    val ts = lastMsg?.timestampMs ?: return@remember ""
-    runCatching {
-      val dt = Instant.fromEpochMilliseconds(ts).toLocalDateTime(TimeZone.currentSystemDefault())
-      "${dt.hour.toString().padStart(2, '0')}:${dt.minute.toString().padStart(2, '0')}"
-    }.getOrDefault("")
-  }
+  val webCfg = FlexWebAiStore.configState.value
+  val provider = webCfg.activeProvider
+  val accent = provider.brandAccentColor()
 
   Row(
     modifier = Modifier
       .fillMaxWidth()
-      .clickable(onClick = onClick)
+      .combinedClickable(
+        onClick = onClick,
+        onLongClick = onLongClick
+      )
       .padding(horizontal = 14.dp, vertical = 12.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(12.dp)
   ) {
-    AiProviderAvatarBadge(provider = cfg.activeProvider, size = 48.dp)
+    AiProviderAvatarBadge(provider = provider, size = 48.dp)
 
     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
       ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          modifier = Modifier.weight(1f)
+        Text(
+          text = "AI Chat",
+          fontWeight = FontWeight.SemiBold,
+          fontSize = 16.sp,
+          color = MaterialTheme.colors.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(accent.copy(alpha = 0.16f))
+            .padding(horizontal = 7.dp, vertical = 2.dp)
         ) {
           Text(
-            text = "AI Chat",
+            text = provider.shortName,
+            color = accent,
+            fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 16.sp,
-            color = MaterialTheme.colors.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-          )
-          Box(
-            modifier = Modifier
-              .clip(RoundedCornerShape(percent = 50))
-              .background(accent.copy(alpha = 0.16f))
-              .padding(horizontal = 7.dp, vertical = 2.dp)
-          ) {
-            Text(
-              text = if (cfg.isConfigured) cfg.activeProvider.shortName else "API / Web",
-              color = accent,
-              fontSize = 11.sp,
-              fontWeight = FontWeight.SemiBold,
-              maxLines = 1
-            )
-          }
-        }
-        if (timeLabel.isNotEmpty()) {
-          Text(
-            text = timeLabel,
-            fontSize = 12.sp,
-            color = MaterialTheme.colors.secondary
+            maxLines = 1
           )
         }
       }
 
       Text(
-        text = previewText,
+        text = "${provider.displayName} • ${webCfg.displayHost}",
         fontSize = 14.sp,
         color = MaterialTheme.colors.secondary,
         maxLines = 1,
@@ -207,7 +178,7 @@ fun FlexAiChatListRow(onClick: () -> Unit) {
 }
 
 /**
- * Полноэкранный AI Chat (режимы API и WebView, стриминг, Thinking, Vision по фото/видео, генерация фото/видео)
+ * Полноэкранный API AI Chat (стриминг, Thinking, Vision по фото/видео, генерация фото/видео + кнопка перехода в отдельное WebView)
  */
 @Composable
 fun FlexAiChatView(close: () -> Unit) {
@@ -262,8 +233,6 @@ fun FlexAiChatView(close: () -> Unit) {
   var showConfigDialog by remember { mutableStateOf(false) }
   var showModelPicker by remember { mutableStateOf(false) }
   var showSessionsSheet by remember { mutableStateOf(false) }
-  var useWebPortal by remember { mutableStateOf(false) }
-  var selectedWebSite by remember { mutableStateOf(FlexWebAiSite.GEMINI) }
 
   val dummyComposeState = remember { mutableStateOf(ComposeState(useLinkPreviews = false)) }
   val attachmentOption = remember { mutableStateOf<AttachmentOption?>(null) }
@@ -309,15 +278,8 @@ fun FlexAiChatView(close: () -> Unit) {
   val listState = rememberLazyListState()
   val backdropState = rememberChatBackdropState()
 
-  LaunchedEffect(useWebPortal) {
-    backdropState.paused = useWebPortal
-    if (useWebPortal) {
-      showAttachMenu = false
-    }
-  }
-
   LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
-    if (!useWebPortal && messages.isNotEmpty()) {
+    if (messages.isNotEmpty()) {
       runCatching { listState.scrollToItem(messages.lastIndex) }
     }
   }
@@ -497,437 +459,73 @@ fun FlexAiChatView(close: () -> Unit) {
         .fillMaxSize()
         .background(MaterialTheme.colors.background)
     ) {
-      if (useWebPortal) {
-        // Web-портал (Gemini / ChatGPT / Claude / DeepSeek / Perplexity с веб-лимитами аккаунта)
-        FlexAiWebPortalView(
-          site = selectedWebSite,
-          modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .padding(top = 60.dp),
-          onSiteChange = { selectedWebSite = it }
-        )
-      } else {
-        // 1. Захватываемый фон и лента сообщений
-        Box(
-          modifier = Modifier
-            .fillMaxSize()
-            .captureChatBackdrop(backdropState)
-            .background(MaterialTheme.colors.background)
-        ) {
-          if (messages.isNotEmpty()) {
-            LazyColumn(
-              state = listState,
-              modifier = Modifier.fillMaxSize(),
-              contentPadding = PaddingValues(
-                top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 72.dp,
-                bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 148.dp,
-                start = 12.dp,
-                end = 12.dp
-              ),
-              verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-              items(messages, key = { it.id }) { msg ->
-                AiChatMessageBubble(
-                  msg = msg,
-                  provider = cfg.activeProvider,
-                  onCopy = {
-                    clipboard.setText(AnnotatedString(msg.text))
-                    showToast("Copied")
-                  },
-                  onDelete = {
-                    FlexAiManager.deleteMessage(activeSession.id, msg.id)
-                  },
-                  onRegenerate = if (msg.role == "assistant" && !isGenerating) {
-                    {
-                      val idx = messages.indexOfFirst { it.id == msg.id }
-                      if (idx > 0) {
-                        val prevHistory = messages.take(idx)
-                        FlexAiManager.deleteMessage(activeSession.id, msg.id)
-                        runChatCompletion(activeSession.id, prevHistory)
-                      }
-                    }
-                  } else null
-                )
-              }
-            }
-          }
-        }
-
-        // 2. Карточка онбординга или пустой экран
-        if (!cfg.isConfigured && messages.isEmpty()) {
-          AiChatOnboardingCard(
-            modifier = Modifier
-              .align(Alignment.Center)
-              .padding(horizontal = 16.dp, vertical = 72.dp),
-            onConfigured = { showModelPicker = false }
-          )
-        } else if (messages.isEmpty()) {
-          AiChatEmptyWelcome(
-            cfg = cfg,
-            activeModelDisplayName = activeModelDisplayName,
-            onQuickPrompt = { prompt -> inputText = prompt },
-            onPickMode = { type -> mediaGenMode = type },
-            onPickMediaFromGallery = {
-              launchAttachmentPicker("Image", "Gallery", "Photo", "Video", "File")
-            }
-          )
-        }
-
-        // 4. Нижняя панель ввода (Liquid Glass)
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .align(Alignment.BottomCenter)
-            .imePadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-          verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-          // Меню выбора источника фото/видео для модели (Photo / Video / File)
-          AnimatedVisibility(
-            visible = showAttachMenu,
-            enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
-            exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
+      // 1. Захватываемый фон и лента сообщений
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .captureChatBackdrop(backdropState)
+          .background(MaterialTheme.colors.background)
+      ) {
+        if (messages.isNotEmpty()) {
+          LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+              top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 72.dp,
+              bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 148.dp,
+              start = 12.dp,
+              end = 12.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
-            LiquidGlassSurface(
-              modifier = Modifier.fillMaxWidth(),
-              shape = RoundedCornerShape(22.dp),
-              cornerRadius = 22.dp,
-              blurRadius = 8.dp
-            ) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                AiAttachSourceChip(
-                  icon = MR.images.ic_image,
-                  label = "Photo",
-                  accent = cfg.activeProvider.brandAccentColor(),
-                  modifier = Modifier.weight(1f)
-                ) {
-                  launchAttachmentPicker("Image", "Photo", "Gallery", "Media")
-                }
-                AiAttachSourceChip(
-                  icon = MR.images.ic_videocam,
-                  label = "Video",
-                  accent = cfg.activeProvider.brandAccentColor(),
-                  modifier = Modifier.weight(1f)
-                ) {
-                  launchAttachmentPicker("Video", "Media", "Gallery", "File")
-                }
-                AiAttachSourceChip(
-                  icon = MR.images.ic_draft,
-                  label = "File",
-                  accent = cfg.activeProvider.brandAccentColor(),
-                  modifier = Modifier.weight(0.9f)
-                ) {
-                  launchAttachmentPicker("File", "Doc", "Document", "Video", "Image")
-                }
-              }
-            }
-          }
-
-          // Индикатор копирования/подготовки выбранного фото или видео
-          AnimatedVisibility(visible = isImportingMedia, enter = fadeIn(), exit = fadeOut()) {
-            LiquidGlassSurface(
-              modifier = Modifier.fillMaxWidth(),
-              shape = RoundedCornerShape(18.dp),
-              cornerRadius = 18.dp
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-              ) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                Text("Preparing photo / video...", fontSize = 13.sp, color = MaterialTheme.colors.onSurface)
-              }
-            }
-          }
-
-          // Индикатор прогресса генерации медиа
-          AnimatedVisibility(visible = mediaProgress != null, enter = fadeIn(), exit = fadeOut()) {
-            LiquidGlassSurface(
-              modifier = Modifier.fillMaxWidth(),
-              shape = RoundedCornerShape(18.dp),
-              cornerRadius = 18.dp
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-              ) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                Text(
-                  text = mediaProgress.orEmpty(),
-                  fontSize = 13.sp,
-                  color = MaterialTheme.colors.onSurface,
-                  modifier = Modifier.weight(1f)
-                )
-              }
-            }
-          }
-
-          // Превью прикреплённого фото или видео для модели
-          if (pendingMediaPath != null && pendingMediaType != null) {
-            val isVid = pendingMediaType == AiMediaType.VIDEO
-            val imgBmp by rememberLocalImageBitmap(if (!isVid) pendingMediaPath else null)
-            val vidThumb by rememberLocalVideoThumbnail(if (isVid) pendingMediaPath else null)
-            val file = remember(pendingMediaPath) { File(pendingMediaPath!!) }
-            val sizeLabel = remember(pendingMediaPath) { formatMediaSizeLabel(file) }
-
-            LiquidGlassSurface(
-              modifier = Modifier.fillMaxWidth(),
-              shape = RoundedCornerShape(20.dp),
-              cornerRadius = 20.dp
-            ) {
-              Row(
-                modifier = Modifier.padding(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-              ) {
-                Box(
-                  modifier = Modifier
-                    .size(54.dp)
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(MaterialTheme.colors.onSurface.copy(alpha = 0.08f)),
-                  contentAlignment = Alignment.Center
-                ) {
-                  val bmp = if (isVid) vidThumb?.preview else imgBmp
-                  if (bmp != null) {
-                    Image(
-                      bitmap = bmp,
-                      contentDescription = null,
-                      contentScale = ContentScale.Crop,
-                      modifier = Modifier.fillMaxSize()
-                    )
-                  }
-                  if (isVid) {
-                    Box(
-                      modifier = Modifier
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.55f)),
-                      contentAlignment = Alignment.Center
-                    ) {
-                      Icon(
-                        painter = painterResource(MR.images.ic_videocam),
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(14.dp)
-                      )
+            items(messages, key = { it.id }) { msg ->
+              AiChatMessageBubble(
+                msg = msg,
+                provider = cfg.activeProvider,
+                onCopy = {
+                  clipboard.setText(AnnotatedString(msg.text))
+                  showToast("Copied")
+                },
+                onDelete = {
+                  FlexAiManager.deleteMessage(activeSession.id, msg.id)
+                },
+                onRegenerate = if (msg.role == "assistant" && !isGenerating) {
+                  {
+                    val idx = messages.indexOfFirst { it.id == msg.id }
+                    if (idx > 0) {
+                      val prevHistory = messages.take(idx)
+                      FlexAiManager.deleteMessage(activeSession.id, msg.id)
+                      runChatCompletion(activeSession.id, prevHistory)
                     }
                   }
-                }
-
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                  Text(
-                    text = if (isVid) "Video attached for ${cfg.activeProvider.shortName}" else "Photo attached for ${cfg.activeProvider.shortName}",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                  )
-                  val durText = vidThumb?.durationMs?.takeIf { it > 0 }?.let { formatDurationSec(it / 1000L) }
-                  Text(
-                    text = listOfNotNull(durText, sizeLabel, file.name).joinToString(" • "),
-                    fontSize = 11.5.sp,
-                    color = MaterialTheme.colors.secondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                  )
-                }
-
-                IconButton(
-                  onClick = {
-                    RichHaptics.perform(HapticPattern.TICK)
-                    pendingMediaPath = null
-                    pendingMediaType = null
-                  },
-                  modifier = Modifier.size(30.dp)
-                ) {
-                  Icon(
-                    painterResource(MR.images.ic_close),
-                    contentDescription = "Remove media",
-                    tint = MaterialTheme.colors.secondary,
-                    modifier = Modifier.size(17.dp)
-                  )
-                }
-              }
-            }
-          }
-
-          // Чип режима генерации Image / Video
-          if (mediaGenMode != null) {
-            LiquidGlassSurface(
-              shape = RoundedCornerShape(percent = 50),
-              cornerRadius = 16.dp
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-              ) {
-                Icon(
-                  painter = rememberAiMediaGenPainter(),
-                  contentDescription = null,
-                  tint = cfg.activeProvider.brandAccentColor(),
-                  modifier = Modifier.size(16.dp)
-                )
-                Text(
-                  text = "Generate ${mediaGenMode!!.label} mode",
-                  fontSize = 12.5.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = cfg.activeProvider.brandAccentColor()
-                )
-                Icon(
-                  painter = painterResource(MR.images.ic_close),
-                  contentDescription = "Cancel mode",
-                  tint = MaterialTheme.colors.secondary,
-                  modifier = Modifier.size(16.dp).clickable { mediaGenMode = null }
-                )
-              }
-            }
-          }
-
-          // Основная капсула ввода
-          LiquidGlassSurface(
-            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
-            shape = RoundedCornerShape(28.dp),
-            cornerRadius = 28.dp
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-              verticalAlignment = Alignment.Bottom
-            ) {
-              // Кнопка выбора фото / видео для отправки модели
-              IconButton(
-                onClick = {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  hideKeyboard(view)
-                  showAttachMenu = !showAttachMenu
-                },
-                enabled = !isGenerating && !isImportingMedia
-              ) {
-                Icon(
-                  painter = painterResource(MR.images.ic_image),
-                  contentDescription = "Attach photo or video",
-                  tint = if (pendingMediaPath != null || showAttachMenu) cfg.activeProvider.brandAccentColor() else MaterialTheme.colors.primary,
-                  modifier = Modifier.size(22.dp)
-                )
-              }
-
-              // Переключатель генерации картинки/видео
-              IconButton(
-                onClick = {
-                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                  showAttachMenu = false
-                  mediaGenMode = when (mediaGenMode) {
-                    null -> AiMediaType.IMAGE
-                    AiMediaType.IMAGE -> AiMediaType.VIDEO
-                    AiMediaType.VIDEO -> null
-                  }
-                },
-                enabled = !isGenerating
-              ) {
-                Icon(
-                  painter = rememberAiMediaGenPainter(),
-                  contentDescription = "Generate Media",
-                  tint = if (mediaGenMode != null) cfg.activeProvider.brandAccentColor() else MaterialTheme.colors.secondary,
-                  modifier = Modifier.size(22.dp)
-                )
-              }
-
-              Box(
-                modifier = Modifier
-                  .weight(1f)
-                  .padding(vertical = 10.dp, horizontal = 4.dp),
-                contentAlignment = Alignment.CenterStart
-              ) {
-                if (inputText.isEmpty()) {
-                  Text(
-                    text = when {
-                      pendingMediaType == AiMediaType.VIDEO -> "Ask about this video..."
-                      pendingMediaType == AiMediaType.IMAGE -> "Ask about this photo..."
-                      mediaGenMode == AiMediaType.IMAGE -> "Describe image to generate..."
-                      mediaGenMode == AiMediaType.VIDEO -> "Describe video to generate..."
-                      else -> "Ask ${cfg.activeProvider.shortName} anything..."
-                    },
-                    color = MaterialTheme.colors.secondary,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                  )
-                }
-                BasicTextField(
-                  value = inputText,
-                  onValueChange = { inputText = it },
-                  textStyle = MaterialTheme.typography.body1.copy(
-                    color = MaterialTheme.colors.onSurface,
-                    fontSize = 15.sp
-                  ),
-                  maxLines = 5,
-                  cursorBrush = SolidColor(cfg.activeProvider.brandAccentColor()),
-                  modifier = Modifier.fillMaxWidth()
-                )
-              }
-
-              if (isGenerating) {
-                IconButton(onClick = {
-                  RichHaptics.perform(HapticPattern.TICK)
-                  cancelGeneration()
-                }) {
-                  Box(
-                    modifier = Modifier
-                      .size(34.dp)
-                      .clip(CircleShape)
-                      .background(MaterialTheme.colors.error.copy(alpha = 0.18f)),
-                    contentAlignment = Alignment.Center
-                  ) {
-                    Icon(
-                      painter = painterResource(MR.images.ic_close),
-                      contentDescription = "Stop",
-                      tint = MaterialTheme.colors.error,
-                      modifier = Modifier.size(18.dp)
-                    )
-                  }
-                }
-              } else {
-                val canSend = (inputText.isNotBlank() || pendingMediaPath != null) && !isImportingMedia
-                IconButton(
-                  onClick = { sendUserInput() },
-                  enabled = canSend
-                ) {
-                  Box(
-                    modifier = Modifier
-                      .size(36.dp)
-                      .clip(CircleShape)
-                      .background(
-                        if (canSend) cfg.activeProvider.brandAccentColor()
-                        else MaterialTheme.colors.onSurface.copy(alpha = 0.12f)
-                      ),
-                    contentAlignment = Alignment.Center
-                  ) {
-                    Icon(
-                      painter = rememberAiSendPainter(),
-                      contentDescription = "Send",
-                      tint = if (canSend) Color.White else MaterialTheme.colors.secondary,
-                      modifier = Modifier.size(18.dp)
-                    )
-                  }
-                }
-              }
+                } else null
+              )
             }
           }
         }
       }
 
-      // 3. Верхняя плавающая Liquid Glass панель (всегда поверх API-чата и Web-портала)
+      // 2. Карточка онбординга или пустой экран
+      if (!cfg.isConfigured && messages.isEmpty()) {
+        AiChatOnboardingCard(
+          modifier = Modifier
+            .align(Alignment.Center)
+            .padding(horizontal = 16.dp, vertical = 72.dp),
+          onConfigured = { showModelPicker = false }
+        )
+      } else if (messages.isEmpty()) {
+        AiChatEmptyWelcome(
+          cfg = cfg,
+          activeModelDisplayName = activeModelDisplayName,
+          onQuickPrompt = { prompt -> inputText = prompt },
+          onPickMode = { type -> mediaGenMode = type },
+          onPickMediaFromGallery = {
+            launchAttachmentPicker("Image", "Gallery", "Photo", "Video", "File")
+          }
+        )
+      }
+
+      // 3. Верхняя плавающая Liquid Glass панель
       Row(
         modifier = Modifier
           .fillMaxWidth()
@@ -953,7 +551,7 @@ fun FlexAiChatView(close: () -> Unit) {
           modifier = Modifier
             .weight(1f)
             .height(48.dp)
-            .clickable(enabled = !useWebPortal) {
+            .clickable {
               RichHaptics.perform(HapticPattern.CLICK)
               if (cfg.isConfigured) showModelPicker = true else showConfigDialog = true
             },
@@ -966,18 +564,7 @@ fun FlexAiChatView(close: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            val headerProvider = if (useWebPortal) {
-              when (selectedWebSite) {
-                FlexWebAiSite.GEMINI -> AiProvider.GEMINI
-                FlexWebAiSite.CHATGPT -> AiProvider.OPENAI
-                FlexWebAiSite.CLAUDE -> AiProvider.ANTHROPIC
-                FlexWebAiSite.DEEPSEEK -> AiProvider.DEEPSEEK
-                FlexWebAiSite.PERPLEXITY -> AiProvider.PERPLEXITY
-              }
-            } else {
-              cfg.activeProvider
-            }
-            AiProviderLogoMark(provider = headerProvider, size = 20.dp)
+            AiProviderLogoMark(provider = cfg.activeProvider, size = 20.dp)
             Column(modifier = Modifier.weight(1f)) {
               Text(
                 text = "AI Chat",
@@ -988,25 +575,19 @@ fun FlexAiChatView(close: () -> Unit) {
                 overflow = TextOverflow.Ellipsis
               )
               Text(
-                text = when {
-                  useWebPortal -> "Web • ${selectedWebSite.label}"
-                  cfg.isConfigured -> "${cfg.activeProvider.shortName} • $activeModelDisplayName"
-                  else -> "Tap to add API Key"
-                },
+                text = if (cfg.isConfigured) "${cfg.activeProvider.shortName} • $activeModelDisplayName" else "Tap to add API Key",
                 fontSize = 11.5.sp,
-                color = headerProvider.brandAccentColor(),
+                color = cfg.activeProvider.brandAccentColor(),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
               )
             }
-            if (!useWebPortal) {
-              Icon(
-                painter = painterResource(MR.images.ic_chevron_down),
-                contentDescription = null,
-                tint = MaterialTheme.colors.secondary,
-                modifier = Modifier.size(18.dp)
-              )
-            }
+            Icon(
+              painter = painterResource(MR.images.ic_chevron_down),
+              contentDescription = null,
+              tint = MaterialTheme.colors.secondary,
+              modifier = Modifier.size(18.dp)
+            )
           }
         }
 
@@ -1022,49 +603,396 @@ fun FlexAiChatView(close: () -> Unit) {
           ) {
             Box(
               modifier = Modifier
-                .padding(start = 4.dp, end = if (useWebPortal) 4.dp else 0.dp)
+                .padding(start = 4.dp)
                 .clip(RoundedCornerShape(percent = 50))
-                .background(
-                  if (useWebPortal) MaterialTheme.colors.primary.copy(alpha = 0.22f)
-                  else MaterialTheme.colors.onSurface.copy(alpha = 0.08f)
-                )
+                .background(MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
                 .clickable {
                   RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
                   hideKeyboard(view)
-                  useWebPortal = !useWebPortal
+                  launchFlexAiWebView()
                 }
                 .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
               Text(
-                text = if (useWebPortal) "API" else "Web",
+                text = "Web",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (useWebPortal) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface
+                color = MaterialTheme.colors.onSurface
               )
             }
 
-            if (!useWebPortal) {
-              IconButton(onClick = {
-                RichHaptics.perform(HapticPattern.CLICK)
-                showSessionsSheet = true
-              }) {
-                Icon(
-                  painter = painterResource(MR.images.ic_menu),
-                  contentDescription = "AI Chats",
-                  tint = MaterialTheme.colors.primary,
-                  modifier = Modifier.size(21.dp)
+            IconButton(onClick = {
+              RichHaptics.perform(HapticPattern.CLICK)
+              showSessionsSheet = true
+            }) {
+              Icon(
+                painter = painterResource(MR.images.ic_menu),
+                contentDescription = "AI Chats",
+                tint = MaterialTheme.colors.primary,
+                modifier = Modifier.size(21.dp)
+              )
+            }
+            IconButton(onClick = {
+              RichHaptics.perform(HapticPattern.CLICK)
+              showConfigDialog = true
+            }) {
+              Icon(
+                painter = painterResource(MR.images.ic_toggle_on),
+                contentDescription = "API Keys & Settings",
+                tint = MaterialTheme.colors.primary,
+                modifier = Modifier.size(21.dp)
+              )
+            }
+          }
+        }
+      }
+
+      // 4. Нижняя панель ввода (Liquid Glass)
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .align(Alignment.BottomCenter)
+          .imePadding()
+          .navigationBarsPadding()
+          .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        // Меню выбора источника фото/видео для модели (Photo / Video / File)
+        AnimatedVisibility(
+          visible = showAttachMenu,
+          enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
+          exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
+        ) {
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            cornerRadius = 22.dp,
+            blurRadius = 8.dp
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              AiAttachSourceChip(
+                icon = MR.images.ic_image,
+                label = "Photo",
+                accent = cfg.activeProvider.brandAccentColor(),
+                modifier = Modifier.weight(1f)
+              ) {
+                launchAttachmentPicker("Image", "Photo", "Gallery", "Media")
+              }
+              AiAttachSourceChip(
+                icon = MR.images.ic_videocam,
+                label = "Video",
+                accent = cfg.activeProvider.brandAccentColor(),
+                modifier = Modifier.weight(1f)
+              ) {
+                launchAttachmentPicker("Video", "Media", "Gallery", "File")
+              }
+              AiAttachSourceChip(
+                icon = MR.images.ic_draft,
+                label = "File",
+                accent = cfg.activeProvider.brandAccentColor(),
+                modifier = Modifier.weight(0.9f)
+              ) {
+                launchAttachmentPicker("File", "Doc", "Document", "Video", "Image")
+              }
+            }
+          }
+        }
+
+        // Индикатор копирования/подготовки выбранного фото или видео
+        AnimatedVisibility(visible = isImportingMedia, enter = fadeIn(), exit = fadeOut()) {
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            cornerRadius = 18.dp
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+              Text("Preparing photo / video...", fontSize = 13.sp, color = MaterialTheme.colors.onSurface)
+            }
+          }
+        }
+
+        // Индикатор прогресса генерации медиа
+        AnimatedVisibility(visible = mediaProgress != null, enter = fadeIn(), exit = fadeOut()) {
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            cornerRadius = 18.dp
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+              Text(
+                text = mediaProgress.orEmpty(),
+                fontSize = 13.sp,
+                color = MaterialTheme.colors.onSurface,
+                modifier = Modifier.weight(1f)
+              )
+            }
+          }
+        }
+
+        // Превью прикреплённого фото или видео для модели
+        if (pendingMediaPath != null && pendingMediaType != null) {
+          val isVid = pendingMediaType == AiMediaType.VIDEO
+          val imgBmp by rememberLocalImageBitmap(if (!isVid) pendingMediaPath else null)
+          val vidThumb by rememberLocalVideoThumbnail(if (isVid) pendingMediaPath else null)
+          val file = remember(pendingMediaPath) { File(pendingMediaPath!!) }
+          val sizeLabel = remember(pendingMediaPath) { formatMediaSizeLabel(file) }
+
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            cornerRadius = 20.dp
+          ) {
+            Row(
+              modifier = Modifier.padding(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              Box(
+                modifier = Modifier
+                  .size(54.dp)
+                  .clip(RoundedCornerShape(13.dp))
+                  .background(MaterialTheme.colors.onSurface.copy(alpha = 0.08f)),
+                contentAlignment = Alignment.Center
+              ) {
+                val bmp = if (isVid) vidThumb?.preview else imgBmp
+                if (bmp != null) {
+                  Image(
+                    bitmap = bmp,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                  )
+                }
+                if (isVid) {
+                  Box(
+                    modifier = Modifier
+                      .size(24.dp)
+                      .clip(CircleShape)
+                      .background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center
+                  ) {
+                    Icon(
+                      painter = painterResource(MR.images.ic_videocam),
+                      contentDescription = null,
+                      tint = Color.White,
+                      modifier = Modifier.size(14.dp)
+                    )
+                  }
+                }
+              }
+
+              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                  text = if (isVid) "Video attached for ${cfg.activeProvider.shortName}" else "Photo attached for ${cfg.activeProvider.shortName}",
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colors.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+                val durText = vidThumb?.durationMs?.takeIf { it > 0 }?.let { formatDurationSec(it / 1000L) }
+                Text(
+                  text = listOfNotNull(durText, sizeLabel, file.name).joinToString(" • "),
+                  fontSize = 11.5.sp,
+                  color = MaterialTheme.colors.secondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
                 )
               }
-              IconButton(onClick = {
-                RichHaptics.perform(HapticPattern.CLICK)
-                showConfigDialog = true
-              }) {
+
+              IconButton(
+                onClick = {
+                  RichHaptics.perform(HapticPattern.TICK)
+                  pendingMediaPath = null
+                  pendingMediaType = null
+                },
+                modifier = Modifier.size(30.dp)
+              ) {
                 Icon(
-                  painter = painterResource(MR.images.ic_toggle_on),
-                  contentDescription = "API Keys & Settings",
-                  tint = MaterialTheme.colors.primary,
-                  modifier = Modifier.size(21.dp)
+                  painterResource(MR.images.ic_close),
+                  contentDescription = "Remove media",
+                  tint = MaterialTheme.colors.secondary,
+                  modifier = Modifier.size(17.dp)
                 )
+              }
+            }
+          }
+        }
+
+        // Чип режима генерации Image / Video
+        if (mediaGenMode != null) {
+          LiquidGlassSurface(
+            shape = RoundedCornerShape(percent = 50),
+            cornerRadius = 16.dp
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Icon(
+                painter = rememberAiMediaGenPainter(),
+                contentDescription = null,
+                tint = cfg.activeProvider.brandAccentColor(),
+                modifier = Modifier.size(16.dp)
+              )
+              Text(
+                text = "Generate ${mediaGenMode!!.label} mode",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = cfg.activeProvider.brandAccentColor()
+              )
+              Icon(
+                painter = painterResource(MR.images.ic_close),
+                contentDescription = "Cancel mode",
+                tint = MaterialTheme.colors.secondary,
+                modifier = Modifier.size(16.dp).clickable { mediaGenMode = null }
+              )
+            }
+          }
+        }
+
+        // Основная капсула ввода
+        LiquidGlassSurface(
+          modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
+          shape = RoundedCornerShape(28.dp),
+          cornerRadius = 28.dp
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.Bottom
+          ) {
+            // Кнопка выбора фото / видео для отправки модели
+            IconButton(
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                hideKeyboard(view)
+                showAttachMenu = !showAttachMenu
+              },
+              enabled = !isGenerating && !isImportingMedia
+            ) {
+              Icon(
+                painter = painterResource(MR.images.ic_image),
+                contentDescription = "Attach photo or video",
+                tint = if (pendingMediaPath != null || showAttachMenu) cfg.activeProvider.brandAccentColor() else MaterialTheme.colors.primary,
+                modifier = Modifier.size(22.dp)
+              )
+            }
+
+            // Переключатель генерации картинки/видео
+            IconButton(
+              onClick = {
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                showAttachMenu = false
+                mediaGenMode = when (mediaGenMode) {
+                  null -> AiMediaType.IMAGE
+                  AiMediaType.IMAGE -> AiMediaType.VIDEO
+                  AiMediaType.VIDEO -> null
+                }
+              },
+              enabled = !isGenerating
+            ) {
+              Icon(
+                painter = rememberAiMediaGenPainter(),
+                contentDescription = "Generate Media",
+                tint = if (mediaGenMode != null) cfg.activeProvider.brandAccentColor() else MaterialTheme.colors.secondary,
+                modifier = Modifier.size(22.dp)
+              )
+            }
+
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .padding(vertical = 10.dp, horizontal = 4.dp),
+              contentAlignment = Alignment.CenterStart
+            ) {
+              if (inputText.isEmpty()) {
+                Text(
+                  text = when {
+                    pendingMediaType == AiMediaType.VIDEO -> "Ask about this video..."
+                    pendingMediaType == AiMediaType.IMAGE -> "Ask about this photo..."
+                    mediaGenMode == AiMediaType.IMAGE -> "Describe image to generate..."
+                    mediaGenMode == AiMediaType.VIDEO -> "Describe video to generate..."
+                    else -> "Ask ${cfg.activeProvider.shortName} anything..."
+                  },
+                  color = MaterialTheme.colors.secondary,
+                  fontSize = 15.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+              BasicTextField(
+                value = inputText,
+                onValueChange = { inputText = it },
+                textStyle = MaterialTheme.typography.body1.copy(
+                  color = MaterialTheme.colors.onSurface,
+                  fontSize = 15.sp
+                ),
+                maxLines = 5,
+                cursorBrush = SolidColor(cfg.activeProvider.brandAccentColor()),
+                modifier = Modifier.fillMaxWidth()
+              )
+            }
+
+            if (isGenerating) {
+              IconButton(onClick = {
+                RichHaptics.perform(HapticPattern.TICK)
+                cancelGeneration()
+              }) {
+                Box(
+                  modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colors.error.copy(alpha = 0.18f)),
+                  contentAlignment = Alignment.Center
+                ) {
+                  Icon(
+                    painter = painterResource(MR.images.ic_close),
+                    contentDescription = "Stop",
+                    tint = MaterialTheme.colors.error,
+                    modifier = Modifier.size(18.dp)
+                  )
+                }
+              }
+            } else {
+              val canSend = (inputText.isNotBlank() || pendingMediaPath != null) && !isImportingMedia
+              IconButton(
+                onClick = { sendUserInput() },
+                enabled = canSend
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(
+                      if (canSend) cfg.activeProvider.brandAccentColor()
+                      else MaterialTheme.colors.onSurface.copy(alpha = 0.12f)
+                    ),
+                  contentAlignment = Alignment.Center
+                ) {
+                  Icon(
+                    painter = rememberAiSendPainter(),
+                    contentDescription = "Send",
+                    tint = if (canSend) Color.White else MaterialTheme.colors.secondary,
+                    modifier = Modifier.size(18.dp)
+                  )
+                }
               }
             }
           }
