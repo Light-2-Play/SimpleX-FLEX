@@ -12,6 +12,8 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -23,8 +25,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +61,10 @@ enum class FlexAiHelperStage {
 class FlexAiHelperController {
   var stage by mutableStateOf(FlexAiHelperStage.HIDDEN)
   var activeTool by mutableStateOf<FlexAiHelperTool?>(null)
+  var anchorBoundsInWindow by mutableStateOf<Rect?>(null)
+
+  val isOpen: Boolean
+    get() = stage != FlexAiHelperStage.HIDDEN
 
   fun onPaperclipLongPress() {
     FlexLocalAiManager.ensureLoaded()
@@ -63,6 +74,7 @@ class FlexAiHelperController {
     }
     if (stage == FlexAiHelperStage.HIDDEN) {
       activeTool = null
+      anchorBoundsInWindow = null
     }
   }
 
@@ -84,6 +96,25 @@ class FlexAiHelperController {
   fun close() {
     stage = FlexAiHelperStage.HIDDEN
     activeTool = null
+    anchorBoundsInWindow = null
+  }
+}
+
+/**
+ * Закрывает AI Helper с первого касания за пределами его панели (включая тап по пустому месту,
+ * по кнопке Portal или по скрепке), не перехватывая само нажатие.
+ */
+fun Modifier.dismissAiHelperOnOutsideTap(controller: FlexAiHelperController): Modifier {
+  return this.pointerInput(controller) {
+    awaitEachGesture {
+      val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+      if (controller.isOpen) {
+        val bounds = controller.anchorBoundsInWindow
+        if (bounds == null || !bounds.contains(down.position)) {
+          controller.close()
+        }
+      }
+    }
   }
 }
 
@@ -98,13 +129,13 @@ fun rememberFlexAiHelperController(chatId: String): FlexAiHelperController {
 
 /**
  * Локальный AI Helper над строкой ввода сообщения в ComposeView.kt
- * Только 2 инструмента: AI Writing Assistant и Orthography Checker — оба работают офлайн через LiteRT-LM.
  */
 @Composable
 fun FlexAiHelperAnchorBar(
   controller: FlexAiHelperController,
   draftText: String,
   onApplyText: (String) -> Unit,
+  onOpenAiHelper: () -> Unit = {},
   onAttachGeneratedMedia: ((AiGeneratedMedia) -> Unit)? = null,
 ) {
   val localCfg = FlexLocalAiManager.configState.value
@@ -115,82 +146,109 @@ fun FlexAiHelperAnchorBar(
   }
   val accent = Color(0xFF7C4DFF)
 
+  BackHandler(enabled = controller.isOpen) {
+    if (controller.stage == FlexAiHelperStage.ACTIVE_TOOL) {
+      controller.backToMenu()
+    } else {
+      controller.close()
+    }
+  }
+
+  DisposableEffect(controller.stage) {
+    if (controller.stage == FlexAiHelperStage.HIDDEN) {
+      controller.anchorBoundsInWindow = null
+    }
+    onDispose {}
+  }
+
   val openLocalModelManager = {
     ModalManager.fullscreen.showCustomModal { close ->
       FlexLocalAiModelsModal(onDismiss = close)
     }
   }
 
-  // 1. Плавающий bubble (выезжает правее, не пересекаясь с Portal)
+  // 1. Плавающий bubble (справа, не перекрывает Portal слева)
   AnimatedVisibility(
     visible = controller.stage == FlexAiHelperStage.LOGO_BUBBLE,
     enter = fadeIn() + slideInHorizontally(initialOffsetX = { -it / 2 }) + scaleIn(initialScale = 0.85f),
     exit = fadeOut() + slideOutHorizontally(targetOffsetX = { -it / 2 }) + scaleOut(targetScale = 0.85f)
   ) {
-    Row(
+    Box(
       modifier = Modifier
         .fillMaxWidth()
         .padding(start = 84.dp, end = 12.dp, bottom = 6.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+      contentAlignment = Alignment.CenterEnd
     ) {
-      LiquidGlassSurface(
+      Row(
         modifier = Modifier
-          .border(1.2.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(percent = 50))
-          .clickable {
-            RichHaptics.perform(HapticPattern.CLICK)
-            controller.onLogoBubbleClick()
+          .wrapContentWidth()
+          .onGloballyPositioned { coords ->
+            if (controller.stage == FlexAiHelperStage.LOGO_BUBBLE && coords.isAttached) {
+              controller.anchorBoundsInWindow = coords.boundsInWindow()
+            }
           },
-        shape = RoundedCornerShape(percent = 50),
-        cornerRadius = 26.dp,
-        blurRadius = 7.dp
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        Row(
-          modifier = Modifier.padding(start = 7.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        LiquidGlassSurface(
+          modifier = Modifier
+            .border(1.2.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(percent = 50))
+            .clickable {
+              RichHaptics.perform(HapticPattern.CLICK)
+              onOpenAiHelper()
+              controller.onLogoBubbleClick()
+            },
+          shape = RoundedCornerShape(percent = 50),
+          cornerRadius = 26.dp,
+          blurRadius = 7.dp
         ) {
-          AiProviderAvatarBadge(provider = AiProvider.CUSTOM, size = 34.dp)
-          Column {
-            Text(
-              text = "Local AI",
-              fontSize = 13.5.sp,
-              fontWeight = FontWeight.Bold,
-              color = MaterialTheme.colors.onSurface
-            )
-            Text(
-              text = when {
-                downloadProg != null -> "Downloading model..."
-                activeLocalModel != null -> activeLocalModel.displayName
-                else -> "Tap to install model"
-              },
-              fontSize = 11.sp,
-              color = accent,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.widthIn(max = 160.dp)
-            )
+          Row(
+            modifier = Modifier.padding(start = 7.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            AiProviderAvatarBadge(provider = AiProvider.CUSTOM, size = 34.dp)
+            Column {
+              Text(
+                text = "Local AI",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colors.onSurface
+              )
+              Text(
+                text = when {
+                  downloadProg != null -> "Downloading model..."
+                  activeLocalModel != null -> activeLocalModel.displayName
+                  else -> "Tap to install model"
+                },
+                fontSize = 11.sp,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 160.dp)
+              )
+            }
           }
         }
-      }
 
-      LiquidGlassSurface(
-        modifier = Modifier
-          .size(34.dp)
-          .clickable {
-            RichHaptics.perform(HapticPattern.TICK)
-            controller.close()
-          },
-        shape = CircleShape,
-        cornerRadius = 17.dp,
-        contentAlignment = Alignment.Center
-      ) {
-        Icon(
-          painter = painterResource(MR.images.ic_close),
-          contentDescription = "Close",
-          tint = MaterialTheme.colors.secondary,
-          modifier = Modifier.size(16.dp)
-        )
+        LiquidGlassSurface(
+          modifier = Modifier
+            .size(34.dp)
+            .clickable {
+              RichHaptics.perform(HapticPattern.TICK)
+              controller.close()
+            },
+          shape = CircleShape,
+          cornerRadius = 17.dp,
+          contentAlignment = Alignment.Center
+        ) {
+          Icon(
+            painter = painterResource(MR.images.ic_close),
+            contentDescription = "Close",
+            tint = MaterialTheme.colors.secondary,
+            modifier = Modifier.size(16.dp)
+          )
+        }
       }
     }
   }
@@ -204,7 +262,12 @@ fun FlexAiHelperAnchorBar(
     LiquidGlassSurface(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 8.dp, vertical = 4.dp),
+        .padding(horizontal = 8.dp, vertical = 4.dp)
+        .onGloballyPositioned { coords ->
+          if (controller.stage == FlexAiHelperStage.MENU_TWO_ITEMS && coords.isAttached) {
+            controller.anchorBoundsInWindow = coords.boundsInWindow()
+          }
+        },
       shape = RoundedCornerShape(24.dp),
       cornerRadius = 24.dp,
       blurRadius = 8.dp
@@ -287,32 +350,42 @@ fun FlexAiHelperAnchorBar(
     enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
     exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
   ) {
-    when (controller.activeTool) {
-      FlexAiHelperTool.WRITING_ASSISTANT -> LocalWritingAssistantPanel(
-        draftText = draftText,
-        activeModelName = activeLocalModel?.displayName ?: "Local AI",
-        accent = accent,
-        onOpenModels = openLocalModelManager,
-        onBack = { controller.backToMenu() },
-        onClose = { controller.close() },
-        onApply = { newText ->
-          onApplyText(newText)
-          controller.close()
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .onGloballyPositioned { coords ->
+          if (controller.stage == FlexAiHelperStage.ACTIVE_TOOL && coords.isAttached) {
+            controller.anchorBoundsInWindow = coords.boundsInWindow()
+          }
         }
-      )
-      FlexAiHelperTool.ORTHOGRAPHY_CHECKER -> LocalOrthographyCheckerPanel(
-        draftText = draftText,
-        activeModelName = activeLocalModel?.displayName ?: "Local AI",
-        accent = accent,
-        onOpenModels = openLocalModelManager,
-        onBack = { controller.backToMenu() },
-        onClose = { controller.close() },
-        onApply = { fixedText ->
-          onApplyText(fixedText)
-          controller.close()
-        }
-      )
-      null -> {}
+    ) {
+      when (controller.activeTool) {
+        FlexAiHelperTool.WRITING_ASSISTANT -> LocalWritingAssistantPanel(
+          draftText = draftText,
+          activeModelName = activeLocalModel?.displayName ?: "Local AI",
+          accent = accent,
+          onOpenModels = openLocalModelManager,
+          onBack = { controller.backToMenu() },
+          onClose = { controller.close() },
+          onApply = { newText ->
+            onApplyText(newText)
+            controller.close()
+          }
+        )
+        FlexAiHelperTool.ORTHOGRAPHY_CHECKER -> LocalOrthographyCheckerPanel(
+          draftText = draftText,
+          activeModelName = activeLocalModel?.displayName ?: "Local AI",
+          accent = accent,
+          onOpenModels = openLocalModelManager,
+          onBack = { controller.backToMenu() },
+          onClose = { controller.close() },
+          onApply = { fixedText ->
+            onApplyText(fixedText)
+            controller.close()
+          }
+        )
+        null -> {}
+      }
     }
   }
 }
@@ -950,4 +1023,3 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
     }
   }
 }
-
