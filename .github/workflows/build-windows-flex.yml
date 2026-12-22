@@ -1,0 +1,150 @@
+name: Build SimpleX FLEX Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_msi:
+        description: 'Дополнительно собрать MSI-установщик'
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Extract prebuilt Haskell core & VLC from official Windows MSI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dlDir = Join-Path $env:RUNNER_TEMP "msi_download"
+          $extractDir = Join-Path $env:RUNNER_TEMP "msi_extract"
+          New-Item -ItemType Directory -Force -Path $dlDir, $extractDir | Out-Null
+
+          Push-Location $dlDir
+          gh release download --repo simplex-chat/simplex-chat --pattern "*.msi" --clobber
+          $msi = Get-ChildItem -Filter "*.msi" | Select-Object -First 1
+          Pop-Location
+
+          if (-not $msi) {
+            throw "Не удалось скачать официальный .msi из simplex-chat/simplex-chat"
+          }
+          Write-Host "Extracting $($msi.Name)..."
+
+          $proc = Start-Process -FilePath "msiexec.exe" `
+            -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$extractDir`"" `
+            -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            throw "msiexec завершился с кодом $($proc.ExitCode)"
+          }
+
+          $resourcesDir = Get-ChildItem -Path $extractDir -Directory -Recurse -Filter "resources" |
+            Where-Object { $_.Parent.Name -eq "app" } |
+            Select-Object -First 1
+
+          if (-not $resourcesDir) {
+            Get-ChildItem -Path $extractDir -Recurse -Depth 4
+            throw "Папка app\resources не найдена внутри MSI"
+          }
+
+          $linksDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\build\links\windows-x64"
+          $cppLibsDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\common\src\commonMain\cpp\desktop\libs\windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $linksDir, $cppLibsDir | Out-Null
+
+          # Копируем всё содержимое resources (Haskell core, JNI DLL, VLC и плагины)
+          Copy-Item -Path (Join-Path $resourcesDir.FullName "*") -Destination $linksDir -Recurse -Force
+          Get-ChildItem -Path $resourcesDir.FullName -Filter "*.dll" | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination $cppLibsDir -Force
+          }
+
+          Write-Host "=== Extracted into build/links/windows-x64 ==="
+          Get-ChildItem -Path $linksDir | Select-Object Name, Length
+
+      - name: Use Google Maven Central mirror
+        shell: pwsh
+        run: |
+          $initDir = Join-Path $env:USERPROFILE ".gradle\init.d"
+          New-Item -ItemType Directory -Force -Path $initDir | Out-Null
+          @'
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def replaceMavenCentral = { repos ->
+            repos.all { repo ->
+              if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
+                def u = repo.url?.toString() ?: ""
+                if (u.startsWith("https://repo.maven.apache.org/maven2") ||
+                    u.startsWith("https://repo1.maven.org/maven2") ||
+                    u.startsWith("http://repo.maven.apache.org/maven2") ||
+                    u.startsWith("http://repo1.maven.org/maven2")) {
+                  repo.setUrl(mirrorUrl)
+                }
+              }
+            }
+          }
+          gradle.beforeSettings { settings ->
+            settings.pluginManagement.repositories.maven { url = mirrorUrl }
+            replaceMavenCentral(settings.pluginManagement.repositories)
+            settings.buildscript.repositories.maven { url = mirrorUrl }
+            replaceMavenCentral(settings.buildscript.repositories)
+            replaceMavenCentral(settings.dependencyResolutionManagement.repositories)
+          }
+          gradle.settingsEvaluated { settings ->
+            if (settings.pluginManagement.repositories.size() == 1) {
+              settings.pluginManagement.repositories.gradlePluginPortal()
+            }
+          }
+          gradle.beforeProject { proj ->
+            proj.buildscript.repositories.maven { url = mirrorUrl }
+            replaceMavenCentral(proj.buildscript.repositories)
+            replaceMavenCentral(proj.repositories)
+          }
+          '@ | Set-Content -Path (Join-Path $initDir "maven-mirror.gradle") -Encoding UTF8
+
+      - name: Build Windows Portable (createDistributable)
+        shell: pwsh
+        working-directory: apps/multiplatform
+        run: |
+          ./gradlew.bat :desktop:createDistributable -x cmakeBuildAndCopy -x cmakeBuild --no-daemon
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $appParent = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\release\main\app"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "windows-artifacts"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $zipPath = Join-Path $outDir "SimpleX-FLEX-${{ github.ref_name }}-windows-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $appParent "*") -DestinationPath $zipPath -Force
+
+      - name: Build Windows MSI (optional)
+        if: ${{ inputs.build_msi }}
+        shell: pwsh
+        working-directory: apps/multiplatform
+        run: |
+          ./gradlew.bat :desktop:packageMsi -x cmakeBuildAndCopy -x cmakeBuild --no-daemon
+          $msiDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\release\main\msi"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "windows-artifacts"
+          Copy-Item -Path (Join-Path $msiDir "*.msi") -Destination $outDir -Force
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: simplex-flex-windows
+          path: windows-artifacts/*
