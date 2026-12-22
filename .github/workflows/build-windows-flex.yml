@@ -78,44 +78,6 @@ jobs:
           Write-Host "=== Extracted into build/links/windows-x64 ==="
           Get-ChildItem -Path $linksDir | Select-Object Name, Length
 
-                - name: Apply custom FLEX icons for Windows
-       shell: pwsh
-       run: |
-          $srcIcon = Join-Path $env:GITHUB_WORKSPACE "flex-icons\icon.png"
-          if (-not (Test-Path $srcIcon)) {
-            Write-Host "flex-icons/icon.png not found, skipping custom icon."
-            exit 0
-          }
-
-          python -m pip install --quiet pillow
-
-          $resDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\desktop\src\jvmMain\resources"
-          python -c @"
-          from PIL import Image
-          import os, glob
-
-          src = r'$srcIcon'
-          res_dir = r'$resDir'
-          img = Image.open(src).convert('RGBA')
-
-          ico_path = os.path.join(res_dir, 'distribute', 'simplex.ico')
-          if os.path.exists(os.path.dirname(ico_path)):
-              img.save(ico_path, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
-              print('Updated:', ico_path)
-
-          png_path = os.path.join(res_dir, 'distribute', 'simplex.png')
-          if os.path.exists(os.path.dirname(png_path)):
-              img.resize((512, 512), Image.LANCZOS).save(png_path, format='PNG')
-              print('Updated:', png_path)
-
-          # Показываем все остальные иконки в desktop resources (для окна и трея)
-          for root, _, files in os.walk(res_dir):
-              for f in files:
-                  if f.lower().endswith(('.png', '.ico')):
-                      print('Found desktop icon asset:', os.path.join(root, f))
-          "@
-
-
       - name: Prepare sing-box.exe for Windows
         shell: pwsh
         run: |
@@ -144,27 +106,28 @@ jobs:
           }
           python -m pip install --quiet pillow
           $resDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\desktop\src\jvmMain\resources"
-          python -c @"
+          $pyScript = Join-Path $env:RUNNER_TEMP "apply_icons.py"
+          @'
           from PIL import Image
-          import os
+          import os, sys
 
-          img = Image.open(r'$srcIcon').convert('RGBA')
-          res_dir = r'$resDir'
+          src_icon, res_dir = sys.argv[1], sys.argv[2]
+          img = Image.open(src_icon).convert("RGBA")
 
           for root, _, files in os.walk(res_dir):
               for f in files:
                   full = os.path.join(root, f)
                   low = f.lower()
-                  if low.endswith('.ico'):
-                      img.save(full, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
-                      print('Replaced ICO:', full)
-                  elif low in ('simplex.png', 'icon.png', 'app_icon.png', 'tray.png'):
+                  if low.endswith(".ico"):
+                      img.save(full, format="ICO", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+                      print("Replaced ICO:", full)
+                  elif low in ("simplex.png", "icon.png", "app_icon.png", "tray.png"):
                       with Image.open(full) as orig:
                           target_size = orig.size
-                      img.resize(target_size, Image.LANCZOS).save(full, format='PNG')
-                      print('Replaced PNG:', full, target_size)
-          "@
-
+                      img.resize(target_size, Image.LANCZOS).save(full, format="PNG")
+                      print("Replaced PNG:", full, target_size)
+          '@ | Set-Content -Path $pyScript -Encoding UTF8
+          python $pyScript $srcIcon $resDir
 
       - name: Use Google Maven Central mirror
         shell: pwsh
