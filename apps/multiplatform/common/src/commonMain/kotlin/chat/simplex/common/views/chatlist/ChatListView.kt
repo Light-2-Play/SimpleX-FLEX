@@ -878,14 +878,20 @@ private fun ChatListToolbar(
         )
         val vpnInteraction = remember { MutableInteractionSource() }
 
-        IconButton(
+         IconButton(
           onClick = {
             RichHaptics.perform(if (isVpnActive) HapticPattern.TICK else HapticPattern.CLICK)
-            ByeDpiBridge.showDialog?.invoke()
+            val handler = ByeDpiBridge.showDialog
+            if (handler != null) {
+              handler.invoke()
+            } else {
+              openPlatformVpnDialog()
+            }
           },
           interactionSource = vpnInteraction,
           modifier = Modifier.expressivePress(vpnInteraction, targetScale = 0.88f)
-        ) {
+        )
+          {
           Icon(
             imageVector = ShieldIcon,
             contentDescription = "VLESS Proxy Settings",
