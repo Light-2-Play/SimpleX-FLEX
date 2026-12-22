@@ -55,6 +55,7 @@ import java.net.URI
 import java.nio.file.Files
 import kotlin.math.min
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -496,7 +497,8 @@ fun ComposeView(
   val linkPreviewsEnabled = remember { chatModel.controller.appPrefs.privacyLinkPreviews.state }
   val recState: MutableState<RecordingState> = remember { mutableStateOf(RecordingState.NotStarted) }
   val emojiPickerShown = rememberSaveable { mutableStateOf(false) }
-    val aiHelperController = rememberFlexAiHelperController(chat.id)
+     val localAiHelperController = LocalFlexAiHelperController.current
+  val aiHelperController = localAiHelperController ?: rememberFlexAiHelperController(chat.id)
   AttachmentSelection(composeState, attachmentOption, composeState::processPickedFile) { uris, text -> CoroutineScope(Dispatchers.IO).launch { composeState.processPickedMedia(uris, text) } }
 
   suspend fun fetchAndUpdateLinkPreview(url: String) {
@@ -1323,7 +1325,7 @@ fun ComposeView(
     }
   }
 
-@Composable
+  @Composable
   fun AttachmentButton() {
     val isGroupAndProhibitedFiles =
       chatsCtx.secondaryContextFilter == null
@@ -1331,6 +1333,7 @@ fun ComposeView(
           && !chat.chatInfo.groupInfo.fullGroupPreferences.files.on(chat.chatInfo.groupInfo.membership)
     val attachmentClicked = if (isGroupAndProhibitedFiles) {
       {
+        aiHelperController.close()
         RichHaptics.perform(HapticPattern.WARNING)
         AlertManager.shared.showAlertMsg(
           title = generalGetString(MR.strings.files_and_media_prohibited),
@@ -1339,6 +1342,7 @@ fun ComposeView(
       }
     } else {
       {
+        aiHelperController.close()
         RichHaptics.perform(HapticPattern.CLICK)
         showChooseAttachment()
       }
@@ -1349,29 +1353,38 @@ fun ComposeView(
           && sendMsgEnabled.value
           && !isGroupAndProhibitedFiles
           && !nextSendGrpInv.value
-            Box(
-      modifier = Modifier.pointerInput(chat.id) {
-        awaitEachGesture {
-          val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-          val downPos = down.position
-          val slop = viewConfiguration.touchSlop
-          var cancelled = false
-          val finishedBeforeTimeout = withTimeoutOrNull(420L) {
-            while (true) {
-              val event = awaitPointerEvent(PointerEventPass.Initial)
-              val change = event.changes.firstOrNull { it.id == down.id } ?: break
-              if (!change.pressed || (change.position - downPos).getDistance() > slop) {
-                cancelled = true
-                break
-              }
-            }
-          }
-          if (finishedBeforeTimeout == null && !cancelled) {
-            RichHaptics.perform(HapticPattern.HEAVY_CLICK)
-            aiHelperController.onPaperclipLongPress()
+    Box(
+      modifier = Modifier
+        .onGloballyPositioned { coords ->
+          if (coords.isAttached) {
+            aiHelperController.paperclipBoundsInWindow = coords.boundsInWindow()
           }
         }
-      }
+        .pointerInput(chat.id, aiHelperController) {
+          awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val downPos = down.position
+            val slop = viewConfiguration.touchSlop
+            var cancelled = false
+            val finishedBeforeTimeout = withTimeoutOrNull(420L) {
+              while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed || (change.position - downPos).getDistance() > slop) {
+                  cancelled = true
+                  break
+                }
+              }
+            }
+            if (finishedBeforeTimeout == null && !cancelled) {
+              RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+              aiHelperController.onPaperclipLongPress()
+            } else if (finishedBeforeTimeout != null && aiHelperController.isOpen) {
+              // Короткий тап по скрепке или по иконке Portal в её слоте — закрываем AI Helper
+              aiHelperController.close()
+            }
+          }
+        }
     ) {
       PaperclipPortalSlotButton(
         portalController = portalController,
@@ -1380,6 +1393,7 @@ fun ComposeView(
       )
     }
   }
+
 
 
   @Composable
@@ -1831,18 +1845,21 @@ fun ComposeView(
       }
     }
 
-    FlexAiHelperAnchorBar(
-      controller = aiHelperController,
-      draftText = composeState.value.message.text,
-      onApplyText = { newText ->
+        SideEffect {
+      aiHelperController.applyTextCallback = { newText ->
         onMessageChange(ComposeMessage(newText))
-      },
-      onAttachGeneratedMedia = { media ->
-        CoroutineScope(Dispatchers.IO).launch {
-          composeState.processPickedMedia(listOf(media.file.toURI()), null)
-        }
       }
-    )
+    }
+
+    if (localAiHelperController == null) {
+      FlexAiHelperAnchorBar(
+        controller = aiHelperController,
+        draftText = composeState.value.message.text,
+        onApplyText = { newText ->
+          onMessageChange(ComposeMessage(newText))
+        }
+      )
+    }
 
     
     LiquidGlassSurface(
