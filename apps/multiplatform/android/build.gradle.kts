@@ -220,7 +220,7 @@ dependencies {
     implementation("androidx.camera:camera-video:$cameraxVersion")
     implementation("androidx.camera:camera-extensions:$cameraxVersion")
 
-runtimeOnly("com.google.ai.edge.litertlm:litertlm-android:latest.release") {
+runtimeOnly("com.google.ai.edge.litertlm:litertlm-android:0.20.1") {
     exclude(group = "org.jetbrains.kotlin")
 }
     
