@@ -71,15 +71,16 @@ compose {
           iconFile.set(project.file("src/jvmMain/resources/distribute/simplex.png"))
           appCategory = "Messenger"
         }
-        windows {
+         windows {
           packageName = "SimpleX-FLEX"
           iconFile.set(project.file("src/jvmMain/resources/distribute/simplex.ico"))
-          console = false
+          console = true
           perUserInstall = false
           dirChooser = true
           shortcut = true
           upgradeUuid = "A7F3E210-9B4C-4D8E-8F1A-6C2D5E4B3A90"
         }
+
 
         macOS {
           packageName = "SimpleX"
