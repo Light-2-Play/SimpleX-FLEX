@@ -53,6 +53,7 @@ import kotlinx.datetime.*
 import java.io.File
 import java.net.URI
 import kotlin.math.*
+import chat.simplex.common.views.ai.*
 
 @Stable
 data class ItemSeparation(val timestamp: Boolean, val largeGap: Boolean, val date: Instant?)
@@ -1014,10 +1015,17 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
    val chatBackdropState = rememberChatBackdropState()
     val liquidMenuHostState = rememberLiquidMenuHostState()
     val portalController = remember { MessagePortalController() }
+    val aiHelperController = rememberFlexAiHelperController(chatInfo.value?.id ?: "")
     LaunchedEffect(chatInfo.value?.id) {
       portalController.resetForChat()
+      aiHelperController.close()
     }
-        val latestOpenItemId = chatsCtx.chatItems.value.lastOrNull()?.id
+    LaunchedEffect(selectedChatItems.value != null, attachmentBottomSheetState.isVisible) {
+      if (selectedChatItems.value != null || attachmentBottomSheetState.isVisible) {
+        aiHelperController.close()
+      }
+    }
+    val latestOpenItemId = chatsCtx.chatItems.value.lastOrNull()?.id
     LaunchedEffect(chatInfo.value?.id, latestOpenItemId, chatsCtx.chatItems.value.size) {
       TemporaryChatManager.syncOpenChatActivity(chatInfo.value, chatsCtx.chatItems.value)
     }
@@ -1025,7 +1033,8 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
     CompositionLocalProvider(
       LocalChatBackdrop provides chatBackdropState,
       LocalLiquidMenuHost provides liquidMenuHostState,
-      LocalMessagePortalController provides portalController
+      LocalMessagePortalController provides portalController,
+      LocalFlexAiHelperController provides aiHelperController
     ) {
     ModalBottomSheetLayout(
       scrimColor = Color.Black.copy(alpha = 0.16F),
@@ -1038,7 +1047,14 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 10.dp, vertical = 10.dp)
-        ) {
+      ){
+      val composeViewHeight = remember { mutableStateOf(0.dp) }
+      Box(
+        Modifier
+          .fillMaxSize()
+          .background(MaterialTheme.colors.background)
+          .dismissAiHelperOnOutsideTap(aiHelperController)
+      ) {
           LiquidGlassSurface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(28.dp),
@@ -1051,6 +1067,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             )
           }
         }
+       }
       },
       sheetState = attachmentBottomSheetState,
       sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
@@ -1252,8 +1269,37 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
           }
         }
-              if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
+                     if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
           MessagePortalSwitcherOverlay(controller = portalController)
+        }
+        if (selectedChatItems.value == null && chatsCtx.contentTag != MsgContentTag.Report) {
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .align(Alignment.BottomCenter)
+              .padding(bottom = composeViewHeight.value)
+          ) {
+            FlexAiHelperAnchorBar(
+              controller = aiHelperController,
+              draftText = composeState.value.message.text,
+              onApplyText = { newText ->
+                val cb = aiHelperController.applyTextCallback
+                if (cb != null) {
+                  cb(newText)
+                } else {
+                  composeState.value = composeState.value.copy(
+                    message = ComposeMessage(newText),
+                    parsedMessage = parseToMarkdown(newText) ?: FormattedText.plain(newText)
+                  )
+                }
+              },
+              onOpenAiHelper = {
+                portalController.resetForChat()
+              }
+            )
+          }
+        }
+        if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
           MessagePortalFlightOverlay(controller = portalController)
           MessagePortalScreenOverlay(
             controller = portalController,
@@ -1263,6 +1309,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             }
           )
         }
+
         if (appPlatform.isAndroid) {
           ModalManager.end.showInView()
         }
