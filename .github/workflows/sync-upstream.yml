@@ -1,0 +1,146 @@
+name: Sync Upstream SimpleX Chat (Keep FLEX)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег релиза из simplex-chat/simplex-chat (например, v7.1.10)'
+        required: true
+        default: 'v7.1.10'
+      target_branch:
+        description: 'Целевая ветка форка (пусто = ветка по умолчанию)'
+        required: false
+        default: ''
+      extra_protected_paths:
+        description: 'Доп. файлы/папки, которые вообще не трогать (через пробел, опционально)'
+        required: false
+        default: 'apps/multiplatform/android/proguard-rules.pro'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git & Fetch Upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/simplex-chat/simplex-chat.git || git remote set-url upstream https://github.com/simplex-chat/simplex-chat.git
+          git fetch upstream --tags
+
+      - name: Safe Merge (Upstream fixes + Keep FLEX)
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BRANCH: ${{ inputs.target_branch }}
+          EXTRA_PROTECTED: ${{ inputs.extra_protected_paths }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TARGET="${INPUT_BRANCH:-${GITHUB_REF_NAME}}"
+          git checkout "$TARGET"
+
+          # 1. Ищем точное имя тега (с префиксом v или без)
+          if git rev-parse "refs/tags/$INPUT_TAG" >/dev/null 2>&1; then
+            TAG="$INPUT_TAG"
+          elif git rev-parse "refs/tags/v${INPUT_TAG#v}" >/dev/null 2>&1; then
+            TAG="v${INPUT_TAG#v}"
+          elif git rev-parse "refs/tags/${INPUT_TAG#v}" >/dev/null 2>&1; then
+            TAG="${INPUT_TAG#v}"
+          else
+            echo "Тег $INPUT_TAG не найден. Доступные теги 7.1.x:"
+            git tag -l "*7.1.*"
+            exit 1
+          fi
+
+          # 2. Страховочный бэкап текущего состояния
+          BACKUP_BRANCH="backup-before-${TAG}"
+          git branch -f "$BACKUP_BRANCH" "$TARGET"
+          git push origin "$BACKUP_BRANCH" --force
+
+          # 3. Работаем в отдельной ветке, чтобы не сломать основную
+          UPDATE_BRANCH="update-upstream-${TAG}"
+          git checkout -B "$UPDATE_BRANCH"
+
+          # 4. Пробный merge: узнаём, какие файлы пересеклись с кодом форка
+          CONFLICT_FILES=""
+          if git merge --no-commit --no-ff "$TAG"; then
+            echo "Чистое слияние без пересечений."
+          else
+            CONFLICT_FILES=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort
+
+            # Реальный merge с приоритетом нашего кода в спорных кусках
+            git merge --no-commit --no-ff -X ours "$TAG" || true
+
+            # Обработка редких modify/delete конфликтов в пользу форка
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              STATUS="${line:0:2}"
+              FILE="${line:3}"
+              case "$STATUS" in
+                "DU"|"DD")
+                  git rm -f "$FILE"
+                  ;;
+                "UD"|"AU"|"UA"|"AA"|"UU")
+                  git checkout --ours -- "$FILE"
+                  git add "$FILE"
+                  ;;
+              esac
+            done < <(git status --porcelain)
+          fi
+
+          # 5. Жёсткая защита наших workflows и указанных файлов/папок
+          git rm -rf --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+          git checkout HEAD -- .github/workflows 2>/dev/null || true
+
+          for path in $EXTRA_PROTECTED; do
+            if git cat-file -e "HEAD:$path" 2>/dev/null; then
+              git checkout HEAD -- "$path"
+            fi
+          done
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "Изменений для слияния нет — форк уже актуален."
+            exit 0
+          fi
+
+          git commit -m "Merge upstream SimpleX Chat $TAG (preserve SimpleX-FLEX)"
+          git push origin "$UPDATE_BRANCH" --force
+
+          # 6. Формируем понятный отчёт и создаём Pull Request
+          PR_BODY="Автоматическое обновление базы до **\`$TAG\`** с сохранением всех изменений **SimpleX-FLEX** (\`-X ours\`).\n\n"
+          PR_BODY+="Резервная копия до обновления сохранена в ветке \`$BACKUP_BRANCH\`.\n\n"
+
+          if [ -n "$CONFLICT_FILES" ]; then
+            PR_BODY+="### Файлы, где автоматически сохранена твоя версия (были пересечения с upstream):\n"
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              PR_BODY+="- \`$f\`\n"
+            done <<< "$CONFLICT_FILES"
+            PR_BODY+="\n> Если сборка APK в Actions выдаст ошибку компиляции, смотри в первую очередь на эти файлы (возможно, в \`$TAG\` изменились параметры вызываемых функций).\n"
+          else
+            PR_BODY+="Конфликтов с кодом форка не было — все правки легли чисто.\n"
+          fi
+
+          printf "%b" "$PR_BODY" > /tmp/pr_body.md
+
+          if gh pr view "$UPDATE_BRANCH" >/dev/null 2>&1; then
+            gh pr edit "$UPDATE_BRANCH" --body-file /tmp/pr_body.md
+          else
+            gh pr create \
+              --base "$TARGET" \
+              --head "$UPDATE_BRANCH" \
+              --title "Update base to SimpleX Chat $TAG" \
+              --body-file /tmp/pr_body.md
+          fi
