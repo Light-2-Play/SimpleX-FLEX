@@ -5,19 +5,25 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 actual object FlexLocalAiRuntime {
   private const val PKG = "com.google.ai.edge.litertlm"
+  private const val HELPER_MAX_TOKENS = 1024
+  private const val IDLE_UNLOAD_DELAY_SEC = 90L
 
-  // Один выделенный фоновый поток владеет Engine и Conversation (требование LiteRT-LM)
-  private val singleThreadDispatcher = Executors.newSingleThreadExecutor { r ->
+  // Один выделенный поток владеет Engine, Conversation и таймером автовыгрузки
+  private val workerExecutor = Executors.newSingleThreadScheduledExecutor { r ->
     Thread(r, "FlexLiteRtLmWorker").apply { isDaemon = true }
-  }.asCoroutineDispatcher()
+  }
+  private val singleThreadDispatcher = workerExecutor.asCoroutineDispatcher()
 
   private var loadedEngine: Any? = null
   private var loadedModelPath: String? = null
   private var loadedPref: LocalAiBackendPref? = null
   private var resolvedBackendLabel: String = "Idle"
+  private var idleUnloadFuture: ScheduledFuture<*>? = null
 
   actual val isSupported: Boolean = true
 
@@ -31,6 +37,8 @@ actual object FlexLocalAiRuntime {
     userPrompt: String,
     temperature: Double,
   ): String = withContext(singleThreadDispatcher) {
+    cancelScheduledUnload()
+
     val file = File(modelPath)
     if (!file.exists()) {
       error("Local model file not found: ${file.name}")
@@ -53,11 +61,30 @@ actual object FlexLocalAiRuntime {
       }
     } catch (ite: InvocationTargetException) {
       throw ite.targetException ?: ite
+    } finally {
+      scheduleIdleUnload()
     }
   }
 
   actual suspend fun unload() = withContext(singleThreadDispatcher) {
+    cancelScheduledUnload()
     closeLoadedEngineLocked()
+  }
+
+  private fun cancelScheduledUnload() {
+    idleUnloadFuture?.cancel(false)
+    idleUnloadFuture = null
+  }
+
+  private fun scheduleIdleUnload() {
+    cancelScheduledUnload()
+    if (loadedEngine != null) {
+      idleUnloadFuture = workerExecutor.schedule(
+        { closeLoadedEngineLocked() },
+        IDLE_UNLOAD_DELAY_SEC,
+        TimeUnit.SECONDS
+      )
+    }
   }
 
   private fun getOrInitializeEngine(modelFile: File, pref: LocalAiBackendPref): Any {
@@ -67,8 +94,17 @@ actual object FlexLocalAiRuntime {
     }
     closeLoadedEngineLocked()
 
+    val cacheDir = File(androidAppContext.cacheDir, "litertlm_cache").apply {
+      if (!exists()) mkdirs()
+    }
+
     fun tryInit(backend: Any, label: String): Any {
-      val engineCfg = buildEngineConfig(modelFile.absolutePath, backend)
+      val engineCfg = buildEngineConfig(
+        modelPath = modelFile.absolutePath,
+        cacheDirPath = cacheDir.absolutePath,
+        backend = backend,
+        maxNumTokens = HELPER_MAX_TOKENS
+      )
       val engineClass = Class.forName("$PKG.Engine")
       val ctor = engineClass.constructors.firstOrNull { c ->
         c.parameterTypes.size == 1 && c.parameterTypes[0].isInstance(engineCfg)
@@ -79,11 +115,10 @@ actual object FlexLocalAiRuntime {
         val initMethod = engineClass.getMethod("initialize")
         initMethod.invoke(eng)
       } catch (t: Throwable) {
-        val cause = (t as? InvocationTargetException)?.targetException ?: t
-        throw cause
+        runCatching { (eng as? AutoCloseable)?.close() }
+        throw unwrap(t)
       }
 
-      // Сохраняем Engine только после успешного initialize()
       loadedEngine = eng
       loadedModelPath = modelFile.absolutePath
       loadedPref = pref
@@ -95,22 +130,43 @@ actual object FlexLocalAiRuntime {
       LocalAiBackendPref.CPU -> tryInit(createCpuBackend(), "CPU")
       LocalAiBackendPref.GPU -> tryInit(createGpuBackend(), "GPU")
       LocalAiBackendPref.AUTO -> {
+        var gpuErr: Throwable? = null
         try {
           tryInit(createGpuBackend(), "GPU")
-        } catch (_: Throwable) {
-          tryInit(createCpuBackend(), "CPU")
+        } catch (t: Throwable) {
+          gpuErr = unwrap(t)
+          try {
+            tryInit(createCpuBackend(), "CPU")
+          } catch (cpuT: Throwable) {
+            val cErr = unwrap(cpuT)
+            error(
+              "GPU failed: ${shortReason(gpuErr)}\n" +
+                "CPU fallback failed: ${shortReason(cErr)}"
+            )
+          }
         }
       }
     }
   }
 
+  private fun unwrap(t: Throwable): Throwable =
+    if (t is InvocationTargetException) t.targetException ?: t else t
+
+  private fun shortReason(t: Throwable?): String {
+    val msg = t?.message?.trim().orEmpty()
+    if (msg.isEmpty()) return t?.javaClass?.simpleName ?: "Unknown error"
+    return if (msg.length > 260) msg.take(260) + "..." else msg
+  }
+
   private fun createCpuBackend(): Any {
     val cpuClass = Class.forName("$PKG.Backend\$CPU")
-    // 1. 0-arg constructor (если доступен)
+    runCatching {
+      val inst = cpuClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+      if (inst != null) return inst
+    }
     runCatching { return cpuClass.getDeclaredConstructor().newInstance() }
-    // 2. Обычный data class constructor CPU(threadCount: Int? = null, numOfThreads: Int? = null)
     val nullableIntCtor = cpuClass.constructors.firstOrNull { c ->
-      c.parameterTypes.all { it == Integer::class.java }
+      !c.isSynthetic && c.parameterTypes.all { it == Integer::class.java }
     }
     if (nullableIntCtor != null) {
       val args = arrayOfNulls<Any>(nullableIntCtor.parameterTypes.size)
@@ -121,51 +177,81 @@ actual object FlexLocalAiRuntime {
 
   private fun createGpuBackend(): Any {
     val gpuClass = Class.forName("$PKG.Backend\$GPU")
+    runCatching {
+      val inst = gpuClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+      if (inst != null) return inst
+    }
     return gpuClass.getDeclaredConstructor().newInstance()
   }
 
-  private fun buildEngineConfig(modelPath: String, backend: Any): Any {
+  private fun buildEngineConfig(
+    modelPath: String,
+    cacheDirPath: String,
+    backend: Any,
+    maxNumTokens: Int,
+  ): Any {
     val cfgClass = Class.forName("$PKG.EngineConfig")
     val backendClass = Class.forName("$PKG.Backend")
-    // @JvmOverloads гарантирует конструктор EngineConfig(String modelPath, Backend backend)
+
+    // Берём основной конструктор (без DefaultConstructorMarker), чтобы передать cacheDir и maxNumTokens,
+    // а visionBackend / audioBackend оставить null (текстовый режим для AI Helper)
+    val primaryCtor = cfgClass.constructors
+      .filter { c ->
+        !c.isSynthetic &&
+          c.parameterTypes.size >= 2 &&
+          c.parameterTypes[0] == String::class.java &&
+          c.parameterTypes[1].isAssignableFrom(backendClass) &&
+          c.parameterTypes.none { it.name.endsWith("DefaultConstructorMarker") }
+      }
+      .maxByOrNull { it.parameterTypes.size }
+
+    if (primaryCtor != null) {
+      var stringIdx = 0
+      var backendIdx = 0
+      var intIdx = 0
+      val args = Array<Any?>(primaryCtor.parameterTypes.size) { i ->
+        val pType = primaryCtor.parameterTypes[i]
+        when {
+          pType == String::class.java -> {
+            stringIdx++
+            when (stringIdx) {
+              1 -> modelPath
+              2 -> cacheDirPath
+              else -> null
+            }
+          }
+          pType.isAssignableFrom(backendClass) -> {
+            backendIdx++
+            if (backendIdx == 1) backend else null
+          }
+          pType == Int::class.javaPrimitiveType || pType == Integer::class.java -> {
+            intIdx++
+            if (intIdx == 1) maxNumTokens else if (pType.isPrimitive) 0 else null
+          }
+          else -> defaultArgFor(pType)
+        }
+      }
+      runCatching { return primaryCtor.newInstance(*args) }
+    }
+
+    // Резерв: 2-аргументный @JvmOverloads конструктор
     val twoArg = cfgClass.constructors.firstOrNull { c ->
       c.parameterTypes.size == 2 &&
         c.parameterTypes[0] == String::class.java &&
         c.parameterTypes[1].isAssignableFrom(backendClass)
-    }
-    if (twoArg != null) {
-      return twoArg.newInstance(modelPath, backend)
-    }
-    // Резерв: берём самый короткий конструктор, начинающийся с (String, Backend, ...)
-    val fallback = cfgClass.constructors
-      .filter { c ->
-        c.parameterTypes.size >= 2 &&
-          c.parameterTypes[0] == String::class.java &&
-          c.parameterTypes[1].isAssignableFrom(backendClass) &&
-          !c.isSynthetic
-      }
-      .minByOrNull { it.parameterTypes.size }
-      ?: error("LiteRT-LM EngineConfig constructor not found.")
+    } ?: error("LiteRT-LM EngineConfig constructor not found.")
 
-    val args = arrayOfNulls<Any>(fallback.parameterTypes.size)
-    args[0] = modelPath
-    args[1] = backend
-    for (i in 2 until args.size) {
-      args[i] = defaultArgFor(fallback.parameterTypes[i])
-    }
-    return fallback.newInstance(*args)
+    return twoArg.newInstance(modelPath, backend)
   }
 
   private fun buildContentsOfText(text: String): Any {
     val contentsClass = Class.forName("$PKG.Contents")
-    // 1. @JvmStatic Contents.of(String)
     val staticOf = contentsClass.methods.firstOrNull { m ->
       m.name == "of" && m.parameterTypes.size == 1 && m.parameterTypes[0] == String::class.java
     }
     if (staticOf != null) {
       return staticOf.invoke(null, text) ?: error("Contents.of returned null")
     }
-    // 2. Contents.Companion.of(String)
     val companionField = contentsClass.getDeclaredField("Companion").apply { isAccessible = true }
     val companionObj = companionField.get(null)
     val compOf = companionObj.javaClass.methods.firstOrNull { m ->
@@ -204,7 +290,6 @@ actual object FlexLocalAiRuntime {
     val sysContents = buildContentsOfText(systemPrompt)
     val sampler = buildSamplerConfig(temperature)
 
-    // 1. Предпочитаем 4-аргументный @JvmOverloads: (Contents, List, List, SamplerConfig)
     if (sampler != null) {
       val fourArg = convCfgClass.constructors.firstOrNull { c ->
         c.parameterTypes.size == 4 &&
@@ -218,7 +303,6 @@ actual object FlexLocalAiRuntime {
       }
     }
 
-    // 2. Резерв: 1-аргументный @JvmOverloads: (Contents)
     val oneArg = convCfgClass.constructors.firstOrNull { c ->
       c.parameterTypes.size == 1 && c.parameterTypes[0].isAssignableFrom(contentsClass)
     }
@@ -231,14 +315,12 @@ actual object FlexLocalAiRuntime {
 
   private fun sendMessageOnConversation(conversation: Any, userPrompt: String): String {
     val cls = conversation.javaClass
-    // 1. sendMessage(String)
     val strMethod = cls.methods.firstOrNull { m ->
       m.name == "sendMessage" && m.parameterTypes.size == 1 && m.parameterTypes[0] == String::class.java
     }
     if (strMethod != null) {
       return strMethod.invoke(conversation, userPrompt)?.toString().orEmpty()
     }
-    // 2. sendMessage(Contents)
     val contentsClass = Class.forName("$PKG.Contents")
     val contentsMethod = cls.methods.firstOrNull { m ->
       m.name == "sendMessage" && m.parameterTypes.size == 1 && m.parameterTypes[0].isAssignableFrom(contentsClass)
