@@ -26,6 +26,8 @@ import chat.simplex.common.platform.RichHaptics
 import chat.simplex.common.platform.UsbPanicDetector
 import chat.simplex.res.MR
 import chat.simplex.res.*
+import chat.simplex.common.platform.appPlatform
+
 
 // =====================================================================
 // 1. ENTRY TILE FOR SETTINGS MENU
@@ -111,6 +113,7 @@ fun FlexSettingsView(chatModel: ChatModel? = null) {
         .padding(vertical = 14.dp)
     )
 
+    if (appPlatform.isAndroid) {
     Spacer(Modifier.height(8.dp))
 
     // SECTION 1: SECURITY
@@ -133,27 +136,30 @@ fun FlexSettingsView(chatModel: ChatModel? = null) {
         }
       )
     }
+  }
+       if (appPlatform.isAndroid) {
+      Spacer(modifier = Modifier.height(20.dp))
 
-    Spacer(modifier = Modifier.height(20.dp))
+      // SECTION 2: INTERFACE & FEEDBACK
+      FlexCategoryHeader("INTERFACE & FEEDBACK")
 
-    // SECTION 2: INTERFACE & FEEDBACK
-    FlexCategoryHeader("INTERFACE & FEEDBACK")
-
-    FlexSettingCard {
-      FlexToggleItem(
-        title = "Advanced Haptics",
-        subtitle = "Tactile vibration and feedback across UI",
-        icon = rememberVectorPainter(Icons.Default.Notifications),
-        iconTint = if (advancedHapticsEnabled) Color(0xFFFFA000) else MaterialTheme.colors.onSurface.copy(alpha = 0.6f),
-        checked = advancedHapticsEnabled,
-        onCheckedChange = { enabled ->
-          advancedHapticsEnabled = enabled
-          RichHaptics.setEnabled(enabled)
-          if (enabled) {
-            RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+      FlexSettingCard {
+        FlexToggleItem(
+          title = "Advanced Haptics",
+          subtitle = "Tactile vibration and feedback across UI",
+          icon = rememberVectorPainter(Icons.Default.Notifications),
+          iconTint = if (advancedHapticsEnabled) Color(0xFFFFA000) else MaterialTheme.colors.onSurface.copy(alpha = 0.6f),
+          checked = advancedHapticsEnabled,
+          activeTrackColor = Color(0xFFFFA000),
+          onCheckedChange = { enabled ->
+            advancedHapticsEnabled = enabled
+            RichHaptics.setEnabled(enabled)
+            if (enabled) {
+              RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+            }
           }
-        }
-      )
+        )
+      }
     }
 
     Spacer(Modifier.height(bottomPadding))
