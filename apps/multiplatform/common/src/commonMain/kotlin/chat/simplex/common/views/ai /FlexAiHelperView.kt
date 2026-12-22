@@ -44,6 +44,10 @@ import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import androidx.compose.ui.composed
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.positionInWindow
+
 
 enum class FlexAiHelperTool {
   WRITING_ASSISTANT,
@@ -62,6 +66,8 @@ class FlexAiHelperController {
   var stage by mutableStateOf(FlexAiHelperStage.HIDDEN)
   var activeTool by mutableStateOf<FlexAiHelperTool?>(null)
   var anchorBoundsInWindow by mutableStateOf<Rect?>(null)
+  var paperclipBoundsInWindow by mutableStateOf<Rect?>(null)
+  var applyTextCallback: ((String) -> Unit)? = null
 
   val isOpen: Boolean
     get() = stage != FlexAiHelperStage.HIDDEN
@@ -100,23 +106,36 @@ class FlexAiHelperController {
   }
 }
 
+val LocalFlexAiHelperController = staticCompositionLocalOf<FlexAiHelperController?> { null }
+
 /**
- * Закрывает AI Helper с первого касания за пределами его панели (включая тап по пустому месту,
- * по кнопке Portal или по скрепке), не перехватывая само нажатие.
+ * Закрывает AI Helper с первого касания за пределами его панели (пустое место, Portal, пункты свитчера),
+ * не перехватывая событие и сверяя координаты в единой системе окна.
  */
-fun Modifier.dismissAiHelperOnOutsideTap(controller: FlexAiHelperController): Modifier {
-  return this.pointerInput(controller) {
-    awaitEachGesture {
-      val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-      if (controller.isOpen) {
-        val bounds = controller.anchorBoundsInWindow
-        if (bounds == null || !bounds.contains(down.position)) {
-          controller.close()
+fun Modifier.dismissAiHelperOnOutsideTap(controller: FlexAiHelperController): Modifier = composed {
+  var rootOriginInWindow by remember { mutableStateOf(Offset.Zero) }
+  this
+    .onGloballyPositioned { coords ->
+      if (coords.isAttached) {
+        val pos = coords.positionInWindow()
+        if (rootOriginInWindow != pos) rootOriginInWindow = pos
+      }
+    }
+    .pointerInput(controller) {
+      awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (controller.isOpen) {
+          val tapInWindow = rootOriginInWindow + down.position
+          val inAnchor = controller.anchorBoundsInWindow?.contains(tapInWindow) == true
+          val inPaperclip = controller.paperclipBoundsInWindow?.contains(tapInWindow) == true
+          if (!inAnchor && !inPaperclip) {
+            controller.close()
+          }
         }
       }
     }
-  }
 }
+
 
 @Composable
 fun rememberFlexAiHelperController(chatId: String): FlexAiHelperController {
