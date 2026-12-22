@@ -832,48 +832,53 @@ fun FlexSettingsView() {
 
             SectionDividerSpaced()
 
-            SectionView(title = "INTERFACE & FEEDBACK") {
-                SettingsActionItemWithContent(
-                    icon = painterResource(MR.images.ic_notifications),
-                    text = "Advanced Haptics",
-                    click = {
-                        val next = !advancedHapticsEnabled.value
-                        toggleAdvancedHaptics(next)
-                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
-                    },
-                    iconColor = WarningOrange
-                ) {
-                    DefaultSwitch(
-                        checked = advancedHapticsEnabled.value,
-                        onCheckedChange = { newVal -> toggleAdvancedHaptics(newVal) }
-                    )
-                }
+                       if (appPlatform.isAndroid || supportsLiquid) {
+                SectionView(title = "INTERFACE & FEEDBACK") {
+                    if (appPlatform.isAndroid) {
+                        SettingsActionItemWithContent(
+                            icon = painterResource(MR.images.ic_notifications),
+                            text = "Advanced Haptics",
+                            click = {
+                                val next = !advancedHapticsEnabled.value
+                                toggleAdvancedHaptics(next)
+                                runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                            },
+                            iconColor = WarningOrange
+                        ) {
+                            DefaultSwitch(
+                                checked = advancedHapticsEnabled.value,
+                                onCheckedChange = { newVal -> toggleAdvancedHaptics(newVal) }
+                            )
+                        }
+                    }
 
-                if (supportsLiquid) {
-                    SettingsActionItemWithContent(
-                        icon = painterResource(MR.images.ic_bolt),
-                        text = "Liquid Capsule Ultra",
-                        click = {
-                            val next = !ultraModeEnabled
-                            toggleLiquidCapsuleUltra(next)
-                            runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
-                        },
-                        iconColor = if (ultraModeEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
-                    ) {
-                        LiquidSwitch(
-                            checked = ultraModeEnabled,
-                            onCheckedChange = { newVal -> toggleLiquidCapsuleUltra(newVal) }
-                        )
+                    if (supportsLiquid) {
+                        SettingsActionItemWithContent(
+                            icon = painterResource(MR.images.ic_bolt),
+                            text = "Liquid Capsule Ultra",
+                            click = {
+                                val next = !ultraModeEnabled
+                                toggleLiquidCapsuleUltra(next)
+                                runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                            },
+                            iconColor = if (ultraModeEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+                        ) {
+                            LiquidSwitch(
+                                checked = ultraModeEnabled,
+                                onCheckedChange = { newVal -> toggleLiquidCapsuleUltra(newVal) }
+                            )
+                        }
                     }
                 }
+                SectionTextFooter(
+                    if (supportsLiquid) {
+                        "High-fidelity optical shaders for Liquid Capsule: 3D Snell refraction, 7-band spectral prism dispersion, caustics, and tilt-reactive highlights. Disabled by default due to higher GPU usage."
+                    } else {
+                        "Material 3 Expressive design is active on this Android version. Liquid Capsule requires Android 13 or newer."
+                    }
+                )
             }
-            SectionTextFooter(
-                if (supportsLiquid) {
-                    "High-fidelity optical shaders for Liquid Capsule: 3D Snell refraction, 7-band spectral prism dispersion, caustics, and tilt-reactive highlights. Disabled by default due to higher GPU and battery usage."
-                } else {
-                    "Material 3 Expressive design is active on this Android version. Liquid Capsule requires Android 13 or newer."
-                }
-            )
+
 
             SectionDividerSpaced()
 
