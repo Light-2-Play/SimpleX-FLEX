@@ -1447,7 +1447,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-                 if (showAiChatRow) {
+             if (showAiChatRow) {
         item(key = "flex_ai_chat_entry") {
           val openNativeAi: () -> Unit = {
             ModalManager.fullscreen.showCustomModal { close ->
@@ -1488,10 +1488,9 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           }
         }
       }
-        }
-      }
 
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
+
         val nextChatSelected = remember(chat.id, chats) { derivedStateOf {
           chatModel.chatId.value != null && chats.getOrNull(index + 1)?.id == chatModel.chatId.value
         } }
