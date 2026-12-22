@@ -69,7 +69,6 @@ jobs:
           $cppLibsDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\common\src\commonMain\cpp\desktop\libs\windows-x86_64"
           New-Item -ItemType Directory -Force -Path $linksDir, $cppLibsDir | Out-Null
 
-          # Копируем всё содержимое resources (Haskell core, JNI DLL, VLC и плагины)
           Copy-Item -Path (Join-Path $resourcesDir.FullName "*") -Destination $linksDir -Recurse -Force
           Get-ChildItem -Path $resourcesDir.FullName -Filter "*.dll" | ForEach-Object {
             Copy-Item -Path $_.FullName -Destination $cppLibsDir -Force
@@ -174,14 +173,13 @@ jobs:
         run: |
           ./gradlew.bat :desktop:createDistributable -x cmakeBuildAndCopy -x cmakeBuild --no-daemon
 
-          - name: Package Portable ZIP
+      - name: Package Portable ZIP
         shell: pwsh
         run: |
           $appParent = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\release\main\app"
           $exeDir = Join-Path $appParent "SimpleX-FLEX"
           $resDir = Join-Path $exeDir "app\resources"
 
-          # Дублируем зависимые DLL в корень рядом с .exe для Windows DLL loader
           if (Test-Path $resDir) {
             Get-ChildItem -Path $resDir -Filter "*.dll" | ForEach-Object {
               Copy-Item -Path $_.FullName -Destination $exeDir -Force
