@@ -153,7 +153,7 @@ object FlexWebAiStore {
     return File(dir, FILE_NAME)
   }
 
-  private fun loadLocked() {
+    private fun loadLocked() {
     runCatching {
       val f = configFile()
       if (!f.exists()) return
@@ -164,14 +164,15 @@ object FlexWebAiStore {
       val provider = if (!providerId.isNullOrBlank()) AiProvider.fromId(providerId) else detectProviderFromUrl(url)
       val saved = (obj["savedLinks"] as? JsonArray).orEmpty()
         .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
-      val openInApp = (obj["openInAppOnDesktop"] as? JsonPrimitive)?.booleanOrNull ?: true
-        _configState.value = FlexWebAiConfig(
+      val openInApp = (obj["openInAppOnDesktop"] as? JsonPrimitive)?.contentOrNull?.let {
+        it.equals("true", ignoreCase = true)
+      } ?: true
+      _configState.value = FlexWebAiConfig(
         currentUrl = url,
         activeProvider = provider,
         savedLinks = saved,
         openInAppOnDesktop = openInApp
       )
-
     }
   }
 
@@ -180,8 +181,8 @@ object FlexWebAiStore {
       val obj = buildJsonObject {
         put("currentUrl", cfg.currentUrl)
         put("activeProvider", cfg.activeProvider.id)
-        putJsonArray("savedLinks") {
         put("openInAppOnDesktop", cfg.openInAppOnDesktop)
+        putJsonArray("savedLinks") {
           cfg.savedLinks.forEach { add(JsonPrimitive(it)) }
         }
       }
