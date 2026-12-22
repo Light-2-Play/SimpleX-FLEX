@@ -29,24 +29,36 @@ fun localQrCodeBitmap(text: String, size: Int, errorLevel: QrCode.ErrorLevel): I
     setError(errorLevel)
     addAutomatic(text)
   }.fixate()
-  val renderer = boofcv.alg.fiducial.qrcode.QrCodeGeneratorImage(8)
+  val renderer = boofcv.alg.fiducial.qrcode.QrCodeGeneratorImage(1)
   renderer.render(qr)
   val img = renderer.gray
 
-  val stream = java.io.ByteArrayOutputStream()
-  val bitmap = android.graphics.Bitmap.createBitmap(img.width, img.height, android.graphics.Bitmap.Config.ARGB_8888)
+  val targetSize = size.coerceAtLeast(1)
+  val bitmap = ImageBitmap(targetSize, targetSize)
+  val canvas = androidx.compose.ui.graphics.Canvas(bitmap)
+  val whitePaint = androidx.compose.ui.graphics.Paint().apply { color = Color.White }
+  val blackPaint = androidx.compose.ui.graphics.Paint().apply { color = Color.Black }
+
+  canvas.drawRect(0f, 0f, targetSize.toFloat(), targetSize.toFloat(), whitePaint)
+
+  val cellW = targetSize.toFloat() / img.width
+  val cellH = targetSize.toFloat() / img.height
   for (y in 0 until img.height) {
     for (x in 0 until img.width) {
-      val isBlack = img.get(x, y) < 128
-      bitmap.setPixel(x, y, if (isBlack) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+      if (img.get(x, y) < 128) {
+        canvas.drawRect(
+          left = kotlin.math.floor(x * cellW),
+          top = kotlin.math.floor(y * cellH),
+          right = kotlin.math.ceil((x + 1) * cellW),
+          bottom = kotlin.math.ceil((y + 1) * cellH),
+          paint = blackPaint
+        )
+      }
     }
   }
-
-  val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, size, size, false)
-  scaled.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, stream)
-  val base64 = java.util.Base64.getEncoder().encodeToString(stream.toByteArray())
-  return base64ToBitmap(base64)!!
+  return bitmap
 }
+
 
 @Composable
 fun ToggleableQRCodeView(
