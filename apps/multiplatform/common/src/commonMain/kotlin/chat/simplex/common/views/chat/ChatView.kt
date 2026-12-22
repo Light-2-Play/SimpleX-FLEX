@@ -1036,7 +1036,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
       LocalMessagePortalController provides portalController,
       LocalFlexAiHelperController provides aiHelperController
     ) {
-    ModalBottomSheetLayout(
+     ModalBottomSheetLayout(
       scrimColor = Color.Black.copy(alpha = 0.16F),
       sheetElevation = 0.dp,
       sheetBackgroundColor = Color.Transparent,
@@ -1045,18 +1045,14 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
         Box(
           modifier = Modifier
             .fillMaxWidth()
+            .wrapContentHeight()
             .navigationBarsPadding()
             .padding(horizontal = 10.dp, vertical = 10.dp)
-      ){
-      val composeViewHeight = remember { mutableStateOf(0.dp) }
-      Box(
-        Modifier
-          .fillMaxSize()
-          .background(MaterialTheme.colors.background)
-          .dismissAiHelperOnOutsideTap(aiHelperController)
-      ) {
+        ) {
           LiquidGlassSurface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+              .fillMaxWidth()
+              .wrapContentHeight(),
             shape = RoundedCornerShape(28.dp),
             cornerRadius = 28.dp,
             blurRadius = 6.dp
@@ -1067,13 +1063,17 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             )
           }
         }
-       }
       },
       sheetState = attachmentBottomSheetState,
       sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
       val composeViewHeight = remember { mutableStateOf(0.dp) }
-      Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
+      Box(
+        Modifier
+          .fillMaxSize()
+          .background(MaterialTheme.colors.background)
+          .dismissAiHelperOnOutsideTap(aiHelperController)
+      ) {
         val remoteHostId = remember { remoteHostId }.value
         val chat = remember { chat }.value
         val chatInfo = chat?.chatInfo
