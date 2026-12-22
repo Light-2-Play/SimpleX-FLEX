@@ -79,8 +79,8 @@ jobs:
           Get-ChildItem -Path $linksDir | Select-Object Name, Length
 
                 - name: Apply custom FLEX icons for Windows
-        shell: pwsh
-        run: |
+       shell: pwsh
+       run: |
           $srcIcon = Join-Path $env:GITHUB_WORKSPACE "flex-icons\icon.png"
           if (-not (Test-Path $srcIcon)) {
             Write-Host "flex-icons/icon.png not found, skipping custom icon."
@@ -113,6 +113,56 @@ jobs:
               for f in files:
                   if f.lower().endswith(('.png', '.ico')):
                       print('Found desktop icon asset:', os.path.join(root, f))
+          "@
+
+
+      - name: Prepare sing-box.exe for Windows
+        shell: pwsh
+        run: |
+          $sbTmp = Join-Path $env:RUNNER_TEMP "singbox_win"
+          New-Item -ItemType Directory -Force -Path $sbTmp | Out-Null
+          $zipPath = Join-Path $sbTmp "singbox.zip"
+          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-windows-amd64.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $sbTmp -Force
+
+          $exe = Get-ChildItem -Path $sbTmp -Recurse -Filter "sing-box.exe" | Select-Object -First 1
+          if (-not $exe) {
+            throw "sing-box.exe not found inside archive"
+          }
+          $linksDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\build\links\windows-x64"
+          New-Item -ItemType Directory -Force -Path $linksDir | Out-Null
+          Copy-Item -Path $exe.FullName -Destination (Join-Path $linksDir "sing-box.exe") -Force
+          Write-Host "Copied sing-box.exe to $linksDir"
+
+      - name: Apply custom FLEX icons for Windows
+        shell: pwsh
+        run: |
+          $srcIcon = Join-Path $env:GITHUB_WORKSPACE "flex-icons\icon.png"
+          if (-not (Test-Path $srcIcon)) {
+            Write-Host "flex-icons/icon.png not found, skipping."
+            exit 0
+          }
+          python -m pip install --quiet pillow
+          $resDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\desktop\src\jvmMain\resources"
+          python -c @"
+          from PIL import Image
+          import os
+
+          img = Image.open(r'$srcIcon').convert('RGBA')
+          res_dir = r'$resDir'
+
+          for root, _, files in os.walk(res_dir):
+              for f in files:
+                  full = os.path.join(root, f)
+                  low = f.lower()
+                  if low.endswith('.ico'):
+                      img.save(full, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+                      print('Replaced ICO:', full)
+                  elif low in ('simplex.png', 'icon.png', 'app_icon.png', 'tray.png'):
+                      with Image.open(full) as orig:
+                          target_size = orig.size
+                      img.resize(target_size, Image.LANCZOS).save(full, format='PNG')
+                      print('Replaced PNG:', full, target_size)
           "@
 
 
