@@ -220,6 +220,10 @@ dependencies {
     implementation("androidx.camera:camera-video:$cameraxVersion")
     implementation("androidx.camera:camera-extensions:$cameraxVersion")
 
+runtimeOnly("com.google.ai.edge.litertlm:litertlm-android:latest.release") {
+    exclude(group = "org.jetbrains.kotlin")
+}
+    
     // Движок автономного распознавания речи (Next-gen Kaldi / ONNX)
     implementation(files("libs/sherpa-onnx.aar"))
 
