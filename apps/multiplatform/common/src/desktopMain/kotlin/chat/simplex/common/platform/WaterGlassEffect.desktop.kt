@@ -255,6 +255,8 @@ private class DesktopUltraRimEffectCache {
 }
 
 private object DesktopLiquidShaderPool {
+  @Volatile var shaderBroken: Boolean = false
+
   @Volatile private var stdFluidEffect: RuntimeEffect? = null
   @Volatile private var stdFluidAttempted = false
   @Volatile private var stdRimEffect: RuntimeEffect? = null
@@ -274,7 +276,7 @@ private object DesktopLiquidShaderPool {
 
   init {
     LiquidCapsuleConfig.onUltraModeChanged = { enabled ->
-      if (enabled) {
+      if (enabled && !shaderBroken) {
         prewarmAsync(includeUltra = true)
       } else {
         releaseUltra()
@@ -310,6 +312,7 @@ private object DesktopLiquidShaderPool {
   }
 
   fun getStandardFluidEffect(sksl: String): RuntimeEffect? {
+    if (shaderBroken) return null
     if (stdFluidAttempted) return stdFluidEffect
     return synchronized(this) {
       if (!stdFluidAttempted) {
@@ -317,6 +320,7 @@ private object DesktopLiquidShaderPool {
         stdFluidEffect = try {
           RuntimeEffect.makeForShader(sksl)
         } catch (_: Throwable) {
+          shaderBroken = true
           null
         }
       }
@@ -325,6 +329,7 @@ private object DesktopLiquidShaderPool {
   }
 
   fun getStandardRimEffect(sksl: String): RuntimeEffect? {
+    if (shaderBroken) return null
     if (stdRimAttempted) return stdRimEffect
     return synchronized(this) {
       if (!stdRimAttempted) {
@@ -332,6 +337,7 @@ private object DesktopLiquidShaderPool {
         stdRimEffect = try {
           RuntimeEffect.makeForShader(sksl)
         } catch (_: Throwable) {
+          shaderBroken = true
           null
         }
       }
@@ -340,7 +346,7 @@ private object DesktopLiquidShaderPool {
   }
 
   fun getUltraFluidEffect(ultraMode: Boolean, sksl: String): RuntimeEffect? {
-    if (!ultraMode) {
+    if (!ultraMode || shaderBroken) {
       if (isUltraLoaded) releaseUltra()
       return null
     }
@@ -350,13 +356,14 @@ private object DesktopLiquidShaderPool {
       ultraFluidEffect ?: try {
         RuntimeEffect.makeForShader(sksl).also { ultraFluidEffect = it }
       } catch (_: Throwable) {
+        shaderBroken = true
         null
       }
     }
   }
 
   fun getUltraRimEffect(ultraMode: Boolean, sksl: String): RuntimeEffect? {
-    if (!ultraMode) {
+    if (!ultraMode || shaderBroken) {
       if (isUltraLoaded) releaseUltra()
       return null
     }
@@ -366,6 +373,7 @@ private object DesktopLiquidShaderPool {
       ultraRimEffect ?: try {
         RuntimeEffect.makeForShader(sksl).also { ultraRimEffect = it }
       } catch (_: Throwable) {
+        shaderBroken = true
         null
       }
     }
@@ -396,6 +404,7 @@ private object DesktopLiquidShaderPool {
     crackQ: Int,
     crackSeedQ: Int
   ): RenderEffect? {
+    if (shaderBroken) return null
     val darkBit = if (isDark > 0.5f) 1 else 0
     ultraFluidEffectCache.get(
       widthPx, heightPx, cornerRadiusPx, blurKey,
@@ -412,6 +421,7 @@ private object DesktopLiquidShaderPool {
       builder.uniform("uFrozen", frost, crack, crackSeed, 0f)
       ImageFilter.makeRuntimeShader(builder, "content", blurFilter).asComposeRenderEffect()
     } catch (_: Throwable) {
+      shaderBroken = true
       blurFilter.asComposeRenderEffect()
     }
 
@@ -453,6 +463,7 @@ private object DesktopLiquidShaderPool {
     crackQ: Int,
     crackSeedQ: Int
   ): RenderEffect? {
+    if (shaderBroken) return null
     val darkBit = if (isDark > 0.5f) 1 else 0
     val rgbPacked = ((primaryR * 255f).roundToInt().coerceIn(0, 255) shl 16) or
       ((primaryG * 255f).roundToInt().coerceIn(0, 255) shl 8) or
@@ -475,6 +486,7 @@ private object DesktopLiquidShaderPool {
       builder.uniform("uFrozen", frost, crack, crackSeed, 0f)
       ImageFilter.makeRuntimeShader(builder, "content", null).asComposeRenderEffect()
     } catch (_: Throwable) {
+      shaderBroken = true
       null
     }
 
@@ -490,6 +502,7 @@ private object DesktopLiquidShaderPool {
   }
 
   fun prewarmAsync(includeUltra: Boolean) {
+    if (shaderBroken) return
     val needNormal = warmedNormal.compareAndSet(false, true)
     val needUltra = includeUltra && warmedUltra.compareAndSet(false, true)
     if (!needNormal && !needUltra) return
@@ -530,7 +543,7 @@ private inline fun computeDesktopLightHalfVec(
 
 actual class WaterGlassShaderHolder {
   init {
-    SeasonalThemesConfig.refreshDateWindow()
+    runCatching { SeasonalThemesConfig.refreshDateWindow() }
     DesktopLiquidShaderPool.prewarmAsync(includeUltra = LiquidCapsuleConfig.ultraMode)
   }
 
@@ -556,7 +569,8 @@ actual class WaterGlassShaderHolder {
   actual val supportsRealBlur: Boolean = true
 
   actual val supportsFluidShader: Boolean
-    get() = DesktopLiquidShaderPool.getStandardFluidEffect(VISCOUS_FLUID_SKSL) != null
+    get() = !DesktopLiquidShaderPool.shaderBroken &&
+      DesktopLiquidShaderPool.getStandardFluidEffect(VISCOUS_FLUID_SKSL) != null
 
   actual fun buildRenderEffect(
     widthPx: Float,
@@ -629,7 +643,9 @@ actual class WaterGlassShaderHolder {
       return lastEffect
     }
 
-    val built: RenderEffect = if (ultraMode) {
+    val built: RenderEffect = if (DesktopLiquidShaderPool.shaderBroken) {
+      DesktopLiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
+    } else if (ultraMode) {
       DesktopLiquidShaderPool.getOrBuildUltraFluidEffect(
         widthPx = widthPx,
         heightPx = heightPx,
@@ -675,6 +691,7 @@ actual class WaterGlassShaderHolder {
           builder.uniform("halfVec2", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
           ImageFilter.makeRuntimeShader(builder, "content", blurFilter).asComposeRenderEffect()
         } catch (_: Throwable) {
+          DesktopLiquidShaderPool.shaderBroken = true
           blurFilter.asComposeRenderEffect()
         }
       } else {
@@ -730,7 +747,7 @@ actual class WaterGlassShaderHolder {
         return float2(clamp(macro * 0.55 + crystal * 0.62, 0.0, 1.0), (f1 - f2) * 0.5);
       }
 
-      half4 main(float2 fragCoord) {
+      float4 main(float2 fragCoord) {
         float2 halfSize = max(resolution * 0.5, float2(1.0));
         float r = min(cornerRadius, min(halfSize.x, halfSize.y));
         float2 pC = fragCoord - halfSize;
@@ -846,64 +863,60 @@ actual class WaterGlassShaderHolder {
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
         float2 baseCoord = fragCoord + refractVec;
 
-        half3 refracted;
+        float3 refracted;
         if (disp < 0.32) {
           refracted = content.eval(clamp(baseCoord, float2(0.0), maxCoord)).rgb;
         } else {
           float2 dispVec = N.xy * disp;
-          half rCh = content.eval(clamp(baseCoord + dispVec, float2(0.0), maxCoord)).r;
-          half gCh = content.eval(clamp(baseCoord, float2(0.0), maxCoord)).g;
-          half bCh = content.eval(clamp(baseCoord - dispVec, float2(0.0), maxCoord)).b;
-          refracted = half3(rCh, gCh, bCh);
+          float rCh = content.eval(clamp(baseCoord + dispVec, float2(0.0), maxCoord)).r;
+          float gCh = content.eval(clamp(baseCoord, float2(0.0), maxCoord)).g;
+          float bCh = content.eval(clamp(baseCoord - dispVec, float2(0.0), maxCoord)).b;
+          refracted = float3(rCh, gCh, bCh);
         }
 
-        half ndotv = half(clamp(N.z, 0.0, 1.0));
-        half oneMinusV = half(1.0) - ndotv;
-        half fresnel = half(0.04) + half(0.96) * (oneMinusV * oneMinusV * oneMinusV);
+        float ndotv = clamp(N.z, 0.0, 1.0);
+        float oneMinusV = 1.0 - ndotv;
+        float fresnel = 0.04 + 0.96 * (oneMinusV * oneMinusV * oneMinusV);
 
-        half envGrad = half(clamp(-Ry * 0.5 + 0.5, 0.0, 1.0));
-        half3 envColor = mix(half3(0.45, 0.58, 0.72), half3(1.0, 0.99, 0.98), envGrad);
+        float envGrad = clamp(-Ry * 0.5 + 0.5, 0.0, 1.0);
+        float3 envColor = mix(float3(0.45, 0.58, 0.72), float3(1.0, 0.99, 0.98), envGrad);
 
-        half h1 = half(max(0.0, dot(N, halfVec1)));
-        half h1_2 = h1 * h1;
-        half h1_4 = h1_2 * h1_2;
-        half h1_8 = h1_4 * h1_4;
-        half h1_16 = h1_8 * h1_8;
-        half specSharp = (h1_16 * h1_16) * h1_8 * h1_2;
-        half specBroad = h1_8 * h1;
+        float h1 = max(0.0, dot(N, halfVec1));
+        float h1_2 = h1 * h1;
+        float h1_4 = h1_2 * h1_2;
+        float h1_8 = h1_4 * h1_4;
+        float h1_16 = h1_8 * h1_8;
+        float specSharp = (h1_16 * h1_16) * h1_8 * h1_2;
+        float specBroad = h1_8 * h1;
 
-        half h2 = half(max(0.0, dot(N, halfVec2)));
-        half h2_2 = h2 * h2;
-        half h2_4 = h2_2 * h2_2;
-        half h2_8 = h2_4 * h2_4;
-        half specRim = (h2_8 * h2_8) * h2_4;
+        float h2 = max(0.0, dot(N, halfVec2));
+        float h2_2 = h2 * h2;
+        float h2_4 = h2_2 * h2_2;
+        float h2_8 = h2_4 * h2_4;
+        float specRim = (h2_8 * h2_8) * h2_4;
 
         float negLap = (24.0 * domeU * invEdge * invEdge) * domeWeight + swell * swellWeight * 0.018;
-        half caustic = half(clamp(negLap * 2.4, 0.0, 1.0) * (0.35 + energy * 0.65));
-        half depthShade = half(0.94 + 0.08 * clamp(hC * 0.5, 0.0, 1.0));
+        float caustic = clamp(negLap * 2.4, 0.0, 1.0) * (0.35 + energy * 0.65);
+        float depthShade = 0.94 + 0.08 * clamp(hC * 0.5, 0.0, 1.0);
 
-        half darkH = half(isDark);
-        half reflScale = mix(half(0.315), half(0.21), darkH);
-        half specScale = mix(half(0.435), half(0.33), darkH);
-        half causticScale = mix(half(0.112), half(0.075), darkH);
+        float reflScale = mix(0.315, 0.21, isDark);
+        float specScale = mix(0.435, 0.33, isDark);
+        float causticScale = mix(0.112, 0.075, isDark);
 
-        half3 color = refracted * depthShade;
+        float3 color = refracted * depthShade;
         color = mix(color, envColor, fresnel * reflScale);
-        color += half3(1.0, 0.99, 0.97) * (specSharp * specScale + specBroad * half(0.06));
-        color += half3(0.82, 0.92, 1.0) * (specRim * specScale * half(0.45) + caustic * causticScale);
+        color += float3(1.0, 0.99, 0.97) * (specSharp * specScale + specBroad * 0.06);
+        color += float3(0.82, 0.92, 1.0) * (specRim * specScale * 0.45 + caustic * causticScale);
 
         if (frost > 0.001) {
-          half fm = half(frostMask);
-          half fv = half(frostVein);
-          half fLvl = half(frost);
-          half3 iceCol = mix(half3(0.88, 0.95, 1.0), half3(0.66, 0.84, 0.98), darkH);
-          half3 crystalCol = mix(half3(0.97, 0.99, 1.0), half3(0.86, 0.95, 1.0), darkH);
-          half globalChill = fLvl * mix(half(0.06), half(0.09), darkH);
-          color = mix(color, iceCol, globalChill + fm * mix(half(0.42), half(0.36), darkH));
-          color += crystalCol * (fv * (half(0.28) + specSharp * half(0.45) + specBroad * half(0.18)));
+          float3 iceCol = mix(float3(0.88, 0.95, 1.0), float3(0.66, 0.84, 0.98), isDark);
+          float3 crystalCol = mix(float3(0.97, 0.99, 1.0), float3(0.86, 0.95, 1.0), isDark);
+          float globalChill = frost * mix(0.06, 0.09, isDark);
+          color = mix(color, iceCol, globalChill + frostMask * mix(0.42, 0.36, isDark));
+          color += crystalCol * (frostVein * (0.28 + specSharp * 0.45 + specBroad * 0.18));
         }
 
-        return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
+        return float4(clamp(color, float3(0.0), float3(1.0)), 1.0);
       }
     """
 
@@ -998,13 +1011,12 @@ actual class WaterGlassShaderHolder {
         return profile * (1.85 + sloshTilt * 0.52) + liquidSwell * (0.38 + 0.62 * profile) + sloshWave * profile;
       }
 
-      half3 thinFilmIridescence(float cosTheta, float phase) {
+      float3 thinFilmIridescence(float cosTheta, float phase) {
         float opd = 3.2 * cosTheta + phase * 0.42;
-        float3 irid = 0.5 + 0.5 * cos(6.28318 * (opd + float3(0.0, 0.33, 0.67)));
-        return half3(irid);
+        return 0.5 + 0.5 * cos(6.28318 * (opd + float3(0.0, 0.33, 0.67)));
       }
 
-      half4 main(float2 fragCoord) {
+      float4 main(float2 fragCoord) {
         float2 resolution = uGeom.xy;
         float cornerRadius = uGeom.z;
         float isDark = uGeom.w;
@@ -1248,7 +1260,7 @@ actual class WaterGlassShaderHolder {
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
         float2 baseCoord = fragCoord + refractShift;
 
-        half3 s0, s2, s3, s4, s6, spectral;
+        float3 s0, s2, s3, s4, s6, spectral;
         if (dispPx < 0.22) {
           s3 = content.eval(clamp(baseCoord, float2(0.0), maxCoord)).rgb;
           s0 = s3; s2 = s3; s4 = s3; s6 = s3;
@@ -1258,161 +1270,153 @@ actual class WaterGlassShaderHolder {
           s0 = content.eval(clamp(baseCoord + dispAxis, float2(0.0), maxCoord)).rgb;
           s3 = content.eval(clamp(baseCoord,            float2(0.0), maxCoord)).rgb;
           s6 = content.eval(clamp(baseCoord - dispAxis, float2(0.0), maxCoord)).rgb;
-          s2 = mix(s3, s0, half(0.35));
-          s4 = mix(s3, s6, half(0.35));
-          spectral = half3(
-            s0.r * half(0.70) + s3.r * half(0.30),
-            s0.g * half(0.18) + s3.g * half(0.64) + s6.g * half(0.18),
-            s3.b * half(0.30) + s6.b * half(0.70)
+          s2 = mix(s3, s0, 0.35);
+          s4 = mix(s3, s6, 0.35);
+          spectral = float3(
+            s0.r * 0.70 + s3.r * 0.30,
+            s0.g * 0.18 + s3.g * 0.64 + s6.g * 0.18,
+            s3.b * 0.30 + s6.b * 0.70
           );
         } else {
           float2 dispAxis = dispDir * dispPx;
           s0 = content.eval(clamp(baseCoord + dispAxis,        float2(0.0), maxCoord)).rgb;
-          half3 s1 = content.eval(clamp(baseCoord + dispAxis * 0.66, float2(0.0), maxCoord)).rgb;
+          float3 s1 = content.eval(clamp(baseCoord + dispAxis * 0.66, float2(0.0), maxCoord)).rgb;
           s2 = content.eval(clamp(baseCoord + dispAxis * 0.33, float2(0.0), maxCoord)).rgb;
           s3 = content.eval(clamp(baseCoord,                   float2(0.0), maxCoord)).rgb;
           s4 = content.eval(clamp(baseCoord - dispAxis * 0.33, float2(0.0), maxCoord)).rgb;
-          half3 s5 = content.eval(clamp(baseCoord - dispAxis * 0.66, float2(0.0), maxCoord)).rgb;
+          float3 s5 = content.eval(clamp(baseCoord - dispAxis * 0.66, float2(0.0), maxCoord)).rgb;
           s6 = content.eval(clamp(baseCoord - dispAxis,        float2(0.0), maxCoord)).rgb;
 
           spectral =
-            s0 * half3(0.38, 0.00, 0.00) +
-            s1 * half3(0.32, 0.14, 0.00) +
-            s2 * half3(0.20, 0.26, 0.00) +
-            s3 * half3(0.10, 0.34, 0.08) +
-            s4 * half3(0.00, 0.20, 0.26) +
-            s5 * half3(0.00, 0.06, 0.38) +
-            s6 * half3(0.00, 0.00, 0.28);
+            s0 * float3(0.38, 0.00, 0.00) +
+            s1 * float3(0.32, 0.14, 0.00) +
+            s2 * float3(0.20, 0.26, 0.00) +
+            s3 * float3(0.10, 0.34, 0.08) +
+            s4 * float3(0.00, 0.20, 0.26) +
+            s5 * float3(0.00, 0.06, 0.38) +
+            s6 * float3(0.00, 0.00, 0.28);
         }
 
-        half3 f1 = s3;
-        half3 f2 = s3;
-        half3 refracted = spectral;
+        float3 f1 = s3;
+        float3 f2 = s3;
+        float3 refracted = spectral;
         if (edgeMask > 0.001) {
           float2 tang = float2(-dispDir.y, dispDir.x);
           float2 frostVec = tang * ((5.5 + energy * 2.5 + (isFrozen ? frost * 2.0 : 0.0)) * edgeMask);
           f1 = content.eval(clamp(baseCoord + frostVec, float2(0.0), maxCoord)).rgb;
           f2 = content.eval(clamp(baseCoord - frostVec, float2(0.0), maxCoord)).rgb;
-          half3 frostedCenter = spectral * half(0.50) + (f1 + f2) * half(0.25);
-          refracted = mix(spectral, frostedCenter, half(edgeMask * 0.55));
+          float3 frostedCenter = spectral * 0.50 + (f1 + f2) * 0.25;
+          refracted = mix(spectral, frostedCenter, edgeMask * 0.55);
         }
 
-        half luma = dot(refracted, half3(0.299, 0.587, 0.114));
-        refracted = clamp(mix(half3(luma), refracted, half(isFrozen ? 1.18 : 1.15)), half3(0.0), half3(1.0));
+        float luma = dot(refracted, float3(0.299, 0.587, 0.114));
+        refracted = clamp(mix(float3(luma), refracted, isFrozen ? 1.18 : 1.15), float3(0.0), float3(1.0));
 
-        half3 bloomAvg = (s0 + s2 + s4 + s6 + f1 + f2) * half(0.1666);
-        half bloomLuma = dot(bloomAvg, half3(0.299, 0.587, 0.114));
-        half bloomMask = smoothstep(half(0.54), half(0.95), bloomLuma);
+        float3 bloomAvg = (s0 + s2 + s4 + s6 + f1 + f2) * 0.1666;
+        float bloomLuma = dot(bloomAvg, float3(0.299, 0.587, 0.114));
+        float bloomMask = smoothstep(0.54, 0.95, bloomLuma);
 
         float Ry = 2.0 * N.z * N.y;
         float ndotv = clamp(N.z, 0.0, 1.0);
         float omvF = max(1.0 - ndotv, 0.0001);
         float omv2 = omvF * omvF;
-        half fresnel = half(0.06 + 0.94 * mix(omv2 * sqrt(omvF), omv2 * omvF, 0.6));
+        float fresnel = 0.06 + 0.94 * mix(omv2 * sqrt(omvF), omv2 * omvF, 0.6);
 
-        half envPitch = half(clamp(-Ry * 0.55 + 0.5 + tilt.y * 0.48, 0.0, 1.0));
-        half envHorizon = half(exp2(-abs(Ry + tilt.y * 0.55) * 7.213475));
-        half3 skyCol = isFrozen
-          ? mix(half3(0.26, 0.54, 0.84), half3(0.96, 0.99, 1.0), envPitch)
-          : mix(half3(0.32, 0.52, 0.76), half3(1.0, 0.99, 0.97), envPitch);
-        half3 envColor = skyCol + half3(0.94, 0.99, 1.0) * (envHorizon * half(isFrozen ? 0.52 : 0.42));
+        float envPitch = clamp(-Ry * 0.55 + 0.5 + tilt.y * 0.48, 0.0, 1.0);
+        float envHorizon = exp2(-abs(Ry + tilt.y * 0.55) * 7.213475);
+        float3 skyCol = isFrozen
+          ? mix(float3(0.26, 0.54, 0.84), float3(0.96, 0.99, 1.0), envPitch)
+          : mix(float3(0.32, 0.52, 0.76), float3(1.0, 0.99, 0.97), envPitch);
+        float3 envColor = skyCol + float3(0.94, 0.99, 1.0) * (envHorizon * (isFrozen ? 0.52 : 0.42));
 
-        half h1 = half(max(0.0, dot(N, halfVec1)));
-        half h1_2 = h1 * h1;
-        half h1_4 = h1_2 * h1_2;
-        half h1_8 = h1_4 * h1_4;
-        half h1_16 = h1_8 * h1_8;
-        half specPinpoint = (h1_16 * h1_16) * h1_16 * h1_4 * h1_2;
-        half specMid = h1_8 * h1_2 * h1;
+        float h1 = max(0.0, dot(N, halfVec1));
+        float h1_2 = h1 * h1;
+        float h1_4 = h1_2 * h1_2;
+        float h1_8 = h1_4 * h1_4;
+        float h1_16 = h1_8 * h1_8;
+        float specPinpoint = (h1_16 * h1_16) * h1_16 * h1_4 * h1_2;
+        float specMid = h1_8 * h1_2 * h1;
 
-        half h2 = half(max(0.0, dot(N, halfVec2)));
-        half h2_2 = h2 * h2;
-        half h2_4 = h2_2 * h2_2;
-        half h2_8 = h2_4 * h2_4;
-        half specBack = (h2_8 * h2_8) * h2_4;
+        float h2 = max(0.0, dot(N, halfVec2));
+        float h2_2 = h2 * h2;
+        float h2_4 = h2_2 * h2_2;
+        float h2_8 = h2_4 * h2_4;
+        float specBack = (h2_8 * h2_8) * h2_4;
 
         float laplacian = hL + hR + hU + hD - 4.0 * hC;
         float cw1 = sin(fragCoord.x * 0.030 + flowPhase * 1.1 + N.x * 6.5 + tilt.x * 3.0);
         float cw2 = cos(fragCoord.y * 0.026 - flowPhase * 0.85 + N.y * 6.5 + tilt.y * 2.6);
-        half cn = half(max(0.0, 0.5 + 0.5 * cw1 * cw2));
-        half cn2 = cn * cn;
-        half causticNet = cn2 * cn * mix(half(1.0), cn, half(0.2));
-        half caustic = half(clamp(-laplacian * 4.2 + float(causticNet) * 0.48, 0.0, 1.0) * (0.55 + energy * 0.85));
+        float cn = max(0.0, 0.5 + 0.5 * cw1 * cw2);
+        float cn2 = cn * cn;
+        float causticNet = cn2 * cn * mix(1.0, cn, 0.2);
+        float caustic = clamp(-laplacian * 4.2 + causticNet * 0.48, 0.0, 1.0) * (0.55 + energy * 0.85);
 
-        half innerRimGlow = half(smoothstep(-14.0, -1.8, d) * (1.0 - smoothstep(-1.8, 0.6, d)));
-        half outerSpecularEdge = half(smoothstep(-4.5, -0.4, d) * (1.0 - smoothstep(-0.4, 0.6, d)));
-        half3 irid = thinFilmIridescence(ndotv, flowPhase * 0.8 + tilt.x * 2.8 + tilt.y * 1.9 + (p.x - p.y) * 0.0045);
+        float innerRimGlow = smoothstep(-14.0, -1.8, d) * (1.0 - smoothstep(-1.8, 0.6, d));
+        float outerSpecularEdge = smoothstep(-4.5, -0.4, d) * (1.0 - smoothstep(-0.4, 0.6, d));
+        float3 irid = thinFilmIridescence(ndotv, flowPhase * 0.8 + tilt.x * 2.8 + tilt.y * 1.9 + (p.x - p.y) * 0.0045);
 
-        half darkH = half(isDark);
-        half reflScale = mix(half(0.344), half(0.258), darkH);
-        half specScale = mix(half(0.582), half(0.504), darkH);
-        half causticScale = mix(half(0.172), half(0.135), darkH);
-        half iridScale = mix(half(0.110), half(0.092), darkH);
+        float reflScale = mix(0.344, 0.258, isDark);
+        float specScale = mix(0.582, 0.504, isDark);
+        float causticScale = mix(0.172, 0.135, isDark);
+        float iridScale = mix(0.110, 0.092, isDark);
 
-        half3 color = refracted;
-        color += bloomAvg * (bloomMask * mix(half(0.192), half(0.144), darkH));
+        float3 color = refracted;
+        color += bloomAvg * (bloomMask * mix(0.192, 0.144, isDark));
         color = mix(color, envColor, fresnel * reflScale);
-        color += irid * ((fresnel * half(0.7) + innerRimGlow * half(0.9)) * iridScale);
-        color += half3(1.0, 0.99, 0.97) * (specPinpoint * specScale + specMid * half(0.098));
-        color += half3(0.76, 0.92, 1.0) * (specBack * specScale * half(0.62) + caustic * causticScale);
-        color += mix(half3(1.0), irid, half(0.21)) * (outerSpecularEdge * mix(half(0.356), half(0.270), darkH));
+        color += irid * ((fresnel * 0.7 + innerRimGlow * 0.9) * iridScale);
+        color += float3(1.0, 0.99, 0.97) * (specPinpoint * specScale + specMid * 0.098);
+        color += float3(0.76, 0.92, 1.0) * (specBack * specScale * 0.62 + caustic * causticScale);
+        color += mix(float3(1.0), irid, 0.21) * (outerSpecularEdge * mix(0.356, 0.270, isDark));
 
         if (isFrozen) {
-          half fLvl = half(frost);
-          half fRidge = half(frozenRidge);
-          half fDeep = half(frozenDeep);
-          half fCrust = half(frozenEdgeCrust);
-
-          half3 glacialTint = mix(half3(0.84, 0.94, 1.0), half3(0.52, 0.78, 0.98), darkH);
-          half3 deepGlacial = mix(half3(0.72, 0.89, 1.0), half3(0.34, 0.62, 0.88), darkH);
-          color = mix(color, deepGlacial, fLvl * mix(half(0.06), half(0.10), darkH) + fDeep * mix(half(0.14), half(0.16), darkH));
-          color = mix(color, glacialTint, fCrust * mix(half(0.24), half(0.22), darkH));
+          float3 glacialTint = mix(float3(0.84, 0.94, 1.0), float3(0.52, 0.78, 0.98), isDark);
+          float3 deepGlacial = mix(float3(0.72, 0.89, 1.0), float3(0.34, 0.62, 0.88), isDark);
+          color = mix(color, deepGlacial, frost * mix(0.06, 0.10, isDark) + frozenDeep * mix(0.14, 0.16, isDark));
+          color = mix(color, glacialTint, frozenEdgeCrust * mix(0.24, 0.22, isDark));
 
           float tiltMag = clamp(length(tilt), 0.0, 1.35);
           float sweepPos = normXC * tilt.x + normY3.x * tilt.y;
-          half tiltWave = half(exp2(-abs(sweepPos - 0.12) * 3.4) * (0.28 + 0.92 * clamp(tiltMag * 1.15, 0.0, 1.0)));
+          float tiltWave = exp2(-abs(sweepPos - 0.12) * 3.4) * (0.28 + 0.92 * clamp(tiltMag * 1.15, 0.0, 1.0));
 
           float3 crystalN = normalize(float3(
             N.x + frozenFacetGrad.x * 1.55,
             N.y + frozenFacetGrad.y * 1.55,
             max(N.z, 0.24)
           ));
-          half ch1 = half(max(0.0, dot(crystalN, halfVec1)));
-          half ch2 = ch1 * ch1;
-          half ch4 = ch2 * ch2;
-          half ch8 = ch4 * ch4;
-          half ch16 = ch8 * ch8;
+          float ch1 = max(0.0, dot(crystalN, halfVec1));
+          float ch2 = ch1 * ch1;
+          float ch4 = ch2 * ch2;
+          float ch8 = ch4 * ch4;
+          float ch16 = ch8 * ch8;
 
-          half cb1 = half(max(0.0, dot(crystalN, halfVec2)));
-          half cb4 = (cb1 * cb1) * (cb1 * cb1);
-          half cb8 = cb4 * cb4;
+          float cb1 = max(0.0, dot(crystalN, halfVec2));
+          float cb4 = (cb1 * cb1) * (cb1 * cb1);
+          float cb8 = cb4 * cb4;
 
-          half3 opalBloom = mix(half3(0.82, 0.95, 1.0), irid * half(0.65) + half3(0.45, 0.52, 0.58), half(0.42));
-          half ridgeSpec = (ch16 * half(0.95) + cb8 * half(0.45)) * (half(0.55) + half(tiltMag) * half(0.80));
-          half broadBloom = (ch4 * half(0.30) + tiltWave * half(0.62) + bloomMask * half(0.22))
-            * (fRidge * half(0.85) + fDeep * half(0.42) + fCrust * half(0.35));
+          float3 opalBloom = mix(float3(0.82, 0.95, 1.0), irid * 0.65 + float3(0.45, 0.52, 0.58), 0.42);
+          float ridgeSpec = (ch16 * 0.95 + cb8 * 0.45) * (0.55 + tiltMag * 0.80);
+          float broadBloom = (ch4 * 0.30 + tiltWave * 0.62 + bloomMask * 0.22)
+            * (frozenRidge * 0.85 + frozenDeep * 0.42 + frozenEdgeCrust * 0.35);
 
-          color += half3(0.95, 0.99, 1.0) * (fRidge * (half(0.14) + ridgeSpec * half(0.75)));
-          color += (opalBloom + bloomAvg * half(0.30)) * (broadBloom * fLvl * mix(half(0.54), half(0.48), darkH));
+          color += float3(0.95, 0.99, 1.0) * (frozenRidge * (0.14 + ridgeSpec * 0.75));
+          color += (opalBloom + bloomAvg * 0.30) * (broadBloom * frost * mix(0.54, 0.48, isDark));
 
           if (crackHalo > 0.001) {
-            half cLine = half(crackLine);
-            half cHalo = half(crackHalo);
             float3 crackWallN = normalize(float3(crackNormal.x * 0.86, crackNormal.y * 0.86, 0.51));
-            half wDot1 = half(abs(dot(crackWallN, halfVec1)));
-            half wDot2 = half(abs(dot(crackWallN, halfVec2)));
-            half wallCatch = (wDot1 * wDot1 * wDot1 * wDot1) + (wDot2 * wDot2 * wDot2) * half(0.65);
-            half tiltFlare = half(0.62) + half(tiltMag) * half(0.95) + tiltWave * half(0.70);
+            float wDot1 = abs(dot(crackWallN, halfVec1));
+            float wDot2 = abs(dot(crackWallN, halfVec2));
+            float wallCatch = (wDot1 * wDot1 * wDot1 * wDot1) + (wDot2 * wDot2 * wDot2) * 0.65;
+            float tiltFlare = 0.62 + tiltMag * 0.95 + tiltWave * 0.70;
 
-            color *= half(1.0) - cLine * half(0.22);
-            half3 crackEdgeCol = mix(half3(0.96, 0.995, 1.0), irid * half(0.55) + half3(0.65, 0.72, 0.80), half(0.38));
-            color += crackEdgeCol * (cLine * (half(0.48) + wallCatch * half(0.85) * tiltFlare));
-            color += (opalBloom + half3(0.78, 0.94, 1.0) * half(0.35))
-              * (cHalo * (half(0.18) + wallCatch * half(0.58)) * tiltFlare);
+            color *= 1.0 - crackLine * 0.22;
+            float3 crackEdgeCol = mix(float3(0.96, 0.995, 1.0), irid * 0.55 + float3(0.65, 0.72, 0.80), 0.38);
+            color += crackEdgeCol * (crackLine * (0.48 + wallCatch * 0.85 * tiltFlare));
+            color += (opalBloom + float3(0.78, 0.94, 1.0) * 0.35)
+              * (crackHalo * (0.18 + wallCatch * 0.58) * tiltFlare);
           }
         }
 
-        return half4(clamp(color, half3(0.0), half3(1.0)), half(1.0));
+        return float4(clamp(color, float3(0.0), float3(1.0)), 1.0);
       }
     """
   }
@@ -1441,7 +1445,8 @@ actual class SettingsRimShaderHolder {
   private val halfVecBuf = FloatArray(3)
 
   actual val supportsRimShader: Boolean
-    get() = DesktopLiquidShaderPool.getStandardRimEffect(SETTINGS_RIM_REFLECTION_SKSL) != null
+    get() = !DesktopLiquidShaderPool.shaderBroken &&
+      DesktopLiquidShaderPool.getStandardRimEffect(SETTINGS_RIM_REFLECTION_SKSL) != null
 
   actual fun buildRimReflectionEffect(
     totalWidthPx: Float,
@@ -1461,6 +1466,7 @@ actual class SettingsRimShaderHolder {
     isDark: Float,
     ultraMode: Boolean
   ): RenderEffect? {
+    if (DesktopLiquidShaderPool.shaderBroken) return null
     if (totalWidthPx <= 1f || totalHeightPx <= 1f || cardWidthPx <= 1f || cardHeightPx <= 1f) return null
 
     if (!ultraMode && DesktopLiquidShaderPool.isUltraLoaded) {
@@ -1564,6 +1570,7 @@ actual class SettingsRimShaderHolder {
           builder.uniform("halfVec2", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
           ImageFilter.makeRuntimeShader(builder, "content", null).asComposeRenderEffect()
         } catch (_: Throwable) {
+          DesktopLiquidShaderPool.shaderBroken = true
           null
         }
       } else {
@@ -1609,26 +1616,26 @@ actual class SettingsRimShaderHolder {
       uniform float3 halfVec2;
       uniform float frost;
 
-      half3 sampleSafe(float2 coord, float2 maxCoord, half3 fallbackCol) {
-        half4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
-        half3 unpremul = s.rgb / max(s.a, half(0.001));
+      float3 sampleSafe(float2 coord, float2 maxCoord, float3 fallbackCol) {
+        float4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
+        float3 unpremul = s.rgb / max(s.a, 0.001);
         return mix(fallbackCol, unpremul, s.a);
       }
 
-      half4 main(float2 fragCoord) {
+      float4 main(float2 fragCoord) {
         float2 halfCard = max(cardSize * 0.5, float2(1.0));
         float2 p = fragCoord - (bleed + halfCard);
         float2 ap = abs(p);
 
         if (ap.x > halfCard.x + 1.0 || ap.y > halfCard.y + 1.0) {
-          return half4(0.0);
+          return float4(0.0);
         }
 
         float r = min(cornerRadius, min(halfCard.x, halfCard.y));
         float2 q = ap - halfCard + r;
 
         if ((q.x <= 0.0 || q.y <= 0.0) && ap.x < halfCard.x - rimWidth - 1.0 && ap.y < halfCard.y - rimWidth - 1.0) {
-          return half4(0.0);
+          return float4(0.0);
         }
 
         float2 mq = max(q, float2(0.0));
@@ -1640,7 +1647,7 @@ actual class SettingsRimShaderHolder {
         float rimMask = outerMask * innerMask;
 
         if (rimMask <= 0.002) {
-          return half4(0.0);
+          return float4(0.0);
         }
 
         float2 sgn = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
@@ -1667,22 +1674,21 @@ actual class SettingsRimShaderHolder {
         float2 sampleCenter = fragCoord + edgeN * (-d + reach) + viscousWarp;
 
         float2 maxCoord = max(resolution - float2(2.0), float2(1.0));
-        half darkH = half(isDark);
-        half3 dynPrimary = half3(primaryRgb);
-        half3 fallbackCol = mix(half3(0.95, 0.93, 0.92), half3(0.10, 0.11, 0.14), darkH);
-        fallbackCol = mix(fallbackCol, dynPrimary, half(0.18));
+        float3 dynPrimary = primaryRgb;
+        float3 fallbackCol = mix(float3(0.95, 0.93, 0.92), float3(0.10, 0.11, 0.14), isDark);
+        fallbackCol = mix(fallbackCol, dynPrimary, 0.18);
 
         float spread = 3.2 + (1.0 - rimT) * 4.2 + energy * 2.2;
         float2 tang = float2(-edgeN.y, edgeN.x);
         float2 diag1 = tang * spread + edgeN * (spread * 0.48);
         float2 diag2 = -tang * spread - edgeN * (spread * 0.36);
-        half3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
-        half3 c1 = sampleSafe(sampleCenter + diag1, maxCoord, fallbackCol);
-        half3 c2 = sampleSafe(sampleCenter + diag2, maxCoord, fallbackCol);
-        half3 reflected = c0 * half(0.44) + (c1 + c2) * half(0.28);
+        float3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
+        float3 c1 = sampleSafe(sampleCenter + diag1, maxCoord, fallbackCol);
+        float3 c2 = sampleSafe(sampleCenter + diag2, maxCoord, fallbackCol);
+        float3 reflected = c0 * 0.44 + (c1 + c2) * 0.28;
 
-        half luma = dot(reflected, half3(0.299, 0.587, 0.114));
-        reflected = clamp(mix(half3(luma), reflected, half(1.32)), half3(0.0), half3(1.0));
+        float luma = dot(reflected, float3(0.299, 0.587, 0.114));
+        reflected = clamp(mix(float3(luma), reflected, 1.32), float3(0.0), float3(1.0));
 
         float3 surfN = normalize(float3(
           edgeN.x * (0.48 + rimT * 0.52) + wave1 * 0.12,
@@ -1690,52 +1696,49 @@ actual class SettingsRimShaderHolder {
           1.0 - rimT * 0.52
         ));
 
-        half t1 = half(max(0.0, dot(surfN, halfVec1)));
-        half t2 = t1 * t1;
-        half t4 = t2 * t2;
-        half t8 = t4 * t4;
-        half specTop = (t8 * t8) * t8;
+        float t1 = max(0.0, dot(surfN, halfVec1));
+        float t2 = t1 * t1;
+        float t4 = t2 * t2;
+        float t8 = t4 * t4;
+        float specTop = (t8 * t8) * t8;
 
-        half b1 = half(max(0.0, dot(surfN, halfVec2)));
-        half b2 = b1 * b1;
-        half b4 = b2 * b2;
-        half b8 = b4 * b4;
-        half specBottom = (b8 * b8) * b2;
+        float b1 = max(0.0, dot(surfN, halfVec2));
+        float b2 = b1 * b1;
+        float b4 = b2 * b2;
+        float b8 = b4 * b4;
+        float specBottom = (b8 * b8) * b2;
 
-        half rimTH = half(rimT);
-        half fresnel = rimTH * half(sqrt(max(rimT, 0.0001)));
-        half hairline = half(smoothstep(-2.4, -0.35, d) * outerMask);
-        half rimMaskH = half(rimMask);
+        float fresnel = rimT * sqrt(max(rimT, 0.0001));
+        float hairline = smoothstep(-2.4, -0.35, d) * outerMask;
 
-        half3 tintedRefl = mix(reflected, dynPrimary, half(0.16) + half(0.08) * (half(1.0) - rimTH));
-        half3 specColor = mix(half3(1.0, 0.99, 0.98), dynPrimary, half(0.22));
-        half specPower = mix(half(0.41), half(0.315), darkH);
+        float3 tintedRefl = mix(reflected, dynPrimary, 0.16 + 0.08 * (1.0 - rimT));
+        float3 specColor = mix(float3(1.0, 0.99, 0.98), dynPrimary, 0.22);
+        float specPower = mix(0.41, 0.315, isDark);
 
-        half3 finalRgb = tintedRefl
-          + specColor * (specTop * specPower + specBottom * specPower * half(0.55))
-          + mix(half3(1.0), dynPrimary, half(0.32)) * (hairline * mix(half(0.225), half(0.165), darkH));
+        float3 finalRgb = tintedRefl
+          + specColor * (specTop * specPower + specBottom * specPower * 0.55)
+          + mix(float3(1.0), dynPrimary, 0.32) * (hairline * mix(0.225, 0.165, isDark));
 
-        half baseAlpha = mix(half(0.68), half(0.76), darkH);
-        half finalAlpha = clamp(
-          rimMaskH * (half(0.18) + fresnel * baseAlpha) + hairline * half(0.21) + (specTop + specBottom * half(0.5)) * rimMaskH * half(0.19),
-          half(0.0),
-          half(0.92)
+        float baseAlpha = mix(0.68, 0.76, isDark);
+        float finalAlpha = clamp(
+          rimMask * (0.18 + fresnel * baseAlpha) + hairline * 0.21 + (specTop + specBottom * 0.5) * rimMask * 0.19,
+          0.0,
+          0.92
         );
 
         if (frost > 0.001) {
           float2 fp = fragCoord * 0.14;
           float c1 = abs(sin(fp.x + cos(fp.y * 1.2)));
           float c2 = abs(sin(fp.x * 0.5 + fp.y * 0.866 - sin(fp.x * 0.866 - fp.y * 0.5)));
-          half iceGrain = half(clamp(1.0 - min(c1, c2), 0.0, 1.0));
-          half fLvl = half(frost);
-          half3 rimIce = mix(half3(0.90, 0.96, 1.0), half3(0.72, 0.88, 1.0), darkH);
-          finalRgb = mix(finalRgb, rimIce, fLvl * (half(0.24) + iceGrain * half(0.34)));
-          finalRgb += half3(0.95, 0.99, 1.0) * (hairline * iceGrain * fLvl * half(0.42));
-          finalAlpha = clamp(finalAlpha + rimMaskH * iceGrain * fLvl * half(0.16), half(0.0), half(0.96));
+          float iceGrain = clamp(1.0 - min(c1, c2), 0.0, 1.0);
+          float3 rimIce = mix(float3(0.90, 0.96, 1.0), float3(0.72, 0.88, 1.0), isDark);
+          finalRgb = mix(finalRgb, rimIce, frost * (0.24 + iceGrain * 0.34));
+          finalRgb += float3(0.95, 0.99, 1.0) * (hairline * iceGrain * frost * 0.42);
+          finalAlpha = clamp(finalAlpha + rimMask * iceGrain * frost * 0.16, 0.0, 0.96);
         }
 
-        finalRgb = clamp(finalRgb, half3(0.0), half3(1.0));
-        return half4(finalRgb * finalAlpha, finalAlpha);
+        finalRgb = clamp(finalRgb, float3(0.0), float3(1.0));
+        return float4(finalRgb * finalAlpha, finalAlpha);
       }
     """
 
@@ -1754,13 +1757,13 @@ actual class SettingsRimShaderHolder {
         return fract((p3.xx + p3.yz) * p3.zy);
       }
 
-      half3 sampleSafe(float2 coord, float2 maxCoord, half3 fallbackCol) {
-        half4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
-        half3 unpremul = s.rgb / max(s.a, half(0.001));
+      float3 sampleSafe(float2 coord, float2 maxCoord, float3 fallbackCol) {
+        float4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
+        float3 unpremul = s.rgb / max(s.a, 0.001);
         return mix(fallbackCol, unpremul, s.a);
       }
 
-      half4 main(float2 fragCoord) {
+      float4 main(float2 fragCoord) {
         float2 resolution = uBounds.xy;
         float2 cardSize = uBounds.zw;
         float2 bleed = uShape.xy;
@@ -1772,7 +1775,7 @@ actual class SettingsRimShaderHolder {
         float2 ap = abs(p);
 
         if (ap.x > halfCard.x + 1.0 || ap.y > halfCard.y + 1.0) {
-          return half4(0.0);
+          return float4(0.0);
         }
 
         float r = min(cornerRadius, min(halfCard.x, halfCard.y));
@@ -1780,7 +1783,7 @@ actual class SettingsRimShaderHolder {
         float2 q = ap - halfCard + r;
 
         if ((q.x <= 0.0 || q.y <= 0.0) && ap.x < halfCard.x - ultraRimWidth - 1.0 && ap.y < halfCard.y - ultraRimWidth - 1.0) {
-          return half4(0.0);
+          return float4(0.0);
         }
 
         float2 mq = max(q, float2(0.0));
@@ -1792,7 +1795,7 @@ actual class SettingsRimShaderHolder {
         float rimMask = outerMask * innerMask;
 
         if (rimMask <= 0.002) {
-          return half4(0.0);
+          return float4(0.0);
         }
 
         float flowPhase = uFluid.x;
@@ -1875,41 +1878,39 @@ actual class SettingsRimShaderHolder {
         float2 sampleCenter = fragCoord + edgeN * (-d + reach) + viscousWarp;
 
         float2 maxCoord = max(resolution - float2(2.0), float2(1.0));
-        half darkH = half(isDark);
-        half3 dynPrimary = half3(uPrimary);
-        half3 fallbackCol = mix(half3(0.95, 0.94, 0.93), half3(0.09, 0.11, 0.14), darkH);
-        fallbackCol = mix(fallbackCol, dynPrimary, half(0.22));
+        float3 dynPrimary = uPrimary;
+        float3 fallbackCol = mix(float3(0.95, 0.94, 0.93), float3(0.09, 0.11, 0.14), isDark);
+        fallbackCol = mix(fallbackCol, dynPrimary, 0.22);
 
         float spread = 4.0 + (1.0 - rimT) * 5.2 + energy * 3.0;
         float prismShift = 2.6 + rimT * 3.3 + energy * 2.0 + (isFrozen ? (frost * 1.4 + rimCrack * 4.5) : 0.0);
 
-        half3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
-        half3 cT1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
-        half3 cT2 = sampleSafe(sampleCenter - tang * spread, maxCoord, fallbackCol);
-        half3 cT3 = sampleSafe(sampleCenter + tang * (spread * 2.0), maxCoord, fallbackCol);
-        half3 cT4 = sampleSafe(sampleCenter - tang * (spread * 2.0), maxCoord, fallbackCol);
-        half3 cN1 = sampleSafe(sampleCenter + edgeN * (spread * 0.75), maxCoord, fallbackCol);
-        half3 cN2 = sampleSafe(sampleCenter - edgeN * (spread * 0.60), maxCoord, fallbackCol);
+        float3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
+        float3 cT1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
+        float3 cT2 = sampleSafe(sampleCenter - tang * spread, maxCoord, fallbackCol);
+        float3 cT3 = sampleSafe(sampleCenter + tang * (spread * 2.0), maxCoord, fallbackCol);
+        float3 cT4 = sampleSafe(sampleCenter - tang * (spread * 2.0), maxCoord, fallbackCol);
+        float3 cN1 = sampleSafe(sampleCenter + edgeN * (spread * 0.75), maxCoord, fallbackCol);
+        float3 cN2 = sampleSafe(sampleCenter - edgeN * (spread * 0.60), maxCoord, fallbackCol);
 
-        half rEdge = sampleSafe(sampleCenter + edgeN * prismShift, maxCoord, fallbackCol).r;
-        half bEdge = sampleSafe(sampleCenter - edgeN * prismShift, maxCoord, fallbackCol).b;
+        float rEdge = sampleSafe(sampleCenter + edgeN * prismShift, maxCoord, fallbackCol).r;
+        float bEdge = sampleSafe(sampleCenter - edgeN * prismShift, maxCoord, fallbackCol).b;
 
-        half3 reflected =
-          c0 * half(0.24) +
-          (cT1 + cT2) * half(0.16) +
-          (cT3 + cT4) * half(0.08) +
-          (cN1 + cN2) * half(0.14);
+        float3 reflected =
+          c0 * 0.24 +
+          (cT1 + cT2) * 0.16 +
+          (cT3 + cT4) * 0.08 +
+          (cN1 + cN2) * 0.14;
 
-        half rimTH = half(rimT);
-        half prismMix = half(0.19) + rimTH * half(0.35) + half(rimCrack * 0.35);
-        reflected = half3(
+        float prismMix = 0.19 + rimT * 0.35 + rimCrack * 0.35;
+        reflected = float3(
           mix(reflected.r, rEdge, prismMix),
           reflected.g,
           mix(reflected.b, bEdge, prismMix)
         );
 
-        half luma = dot(reflected, half3(0.299, 0.587, 0.114));
-        reflected = clamp(mix(half3(luma), reflected, half(1.36)), half3(0.0), half3(1.0));
+        float luma = dot(reflected, float3(0.299, 0.587, 0.114));
+        reflected = clamp(mix(float3(luma), reflected, 1.36), float3(0.0), float3(1.0));
 
         float3 surfN = normalize(float3(
           edgeN.x * (0.60 + rimT * 0.62) + w1 * (isFrozen ? 0.28 : 0.16) + rimCrackDir.x * rimCrack * 0.95,
@@ -1917,66 +1918,63 @@ actual class SettingsRimShaderHolder {
           1.0 - rimT * 0.62
         ));
 
-        half h1 = half(max(0.0, dot(surfN, halfVec1)));
-        half h1_2 = h1 * h1;
-        half h1_4 = h1_2 * h1_2;
-        half h1_8 = h1_4 * h1_4;
-        half h1_16 = h1_8 * h1_8;
-        half specSharp = (h1_16 * h1_16) * h1_2;
-        half specBroad = h1_8 * h1;
+        float h1 = max(0.0, dot(surfN, halfVec1));
+        float h1_2 = h1 * h1;
+        float h1_4 = h1_2 * h1_2;
+        float h1_8 = h1_4 * h1_4;
+        float h1_16 = h1_8 * h1_8;
+        float specSharp = (h1_16 * h1_16) * h1_2;
+        float specBroad = h1_8 * h1;
 
-        half h2 = half(max(0.0, dot(surfN, halfVec2)));
-        half h2_2 = h2 * h2;
-        half h2_4 = h2_2 * h2_2;
-        half h2_8 = h2_4 * h2_4;
-        half specBottom = (h2_8 * h2_8) * h2_2;
+        float h2 = max(0.0, dot(surfN, halfVec2));
+        float h2_2 = h2 * h2;
+        float h2_4 = h2_2 * h2_2;
+        float h2_8 = h2_4 * h2_4;
+        float specBottom = (h2_8 * h2_8) * h2_2;
 
         float iridPhase = (p.x * 0.012 + p.y * 0.012) + flowPhase * 0.65 + tilt.x * 3.0 + tilt.y * 1.8;
-        half3 rimIrid = half3(0.5 + 0.5 * cos(6.28318 * (iridPhase + float3(0.0, 0.33, 0.67))));
+        float3 rimIrid = 0.5 + 0.5 * cos(6.28318 * (iridPhase + float3(0.0, 0.33, 0.67)));
 
-        half fresnel = half(rimT * sqrt(sqrt(max(rimT, 0.0001))));
-        half hairline = half(smoothstep(-3.0, -0.3, d) * outerMask);
-        half rimMaskH = half(rimMask);
+        float fresnel = rimT * sqrt(sqrt(max(rimT, 0.0001)));
+        float hairline = smoothstep(-3.0, -0.3, d) * outerMask;
 
-        half3 tintedRefl = mix(reflected, dynPrimary, half(0.12) + half(0.06) * (half(1.0) - rimTH));
-        half3 specColor = mix(half3(1.0, 0.99, 0.98), dynPrimary, half(0.15));
-        half specPower = mix(half(0.71), half(0.585), darkH);
+        float3 tintedRefl = mix(reflected, dynPrimary, 0.12 + 0.06 * (1.0 - rimT));
+        float3 specColor = mix(float3(1.0, 0.99, 0.98), dynPrimary, 0.15);
+        float specPower = mix(0.71, 0.585, isDark);
 
-        half3 finalRgb = tintedRefl
-          + rimIrid * ((hairline * half(0.19) + rimMaskH * half(0.06)) * mix(half(0.85), half(0.75), darkH))
-          + specColor * (specSharp * specPower + specBroad * half(0.135) + specBottom * specPower * half(0.58))
-          + mix(half3(1.0), dynPrimary, half(0.24)) * (hairline * mix(half(0.34), half(0.255), darkH));
+        float3 finalRgb = tintedRefl
+          + rimIrid * ((hairline * 0.19 + rimMask * 0.06) * mix(0.85, 0.75, isDark))
+          + specColor * (specSharp * specPower + specBroad * 0.135 + specBottom * specPower * 0.58)
+          + mix(float3(1.0), dynPrimary, 0.24) * (hairline * mix(0.34, 0.255, isDark));
 
-        half baseAlpha = mix(half(0.82), half(0.88), darkH);
-        half finalAlpha = clamp(
-          rimMaskH * (half(0.24) + fresnel * baseAlpha) + hairline * half(0.30) + (specSharp + specBottom * half(0.5)) * rimMaskH * half(0.27),
-          half(0.0),
-          half(0.96)
+        float baseAlpha = mix(0.82, 0.88, isDark);
+        float finalAlpha = clamp(
+          rimMask * (0.24 + fresnel * baseAlpha) + hairline * 0.30 + (specSharp + specBottom * 0.5) * rimMask * 0.27,
+          0.0,
+          0.96
         );
 
         if (isFrozen) {
           float2 fpDeep = (fragCoord + tilt * 15.0 + edgeN * 6.0) * 0.095 + float2(w1, w2) * 1.1;
-          half iceVein = half(clamp(1.0 - abs(sin(fpDeep.x + cos(fpDeep.y * 1.15))), 0.0, 1.0));
-          half iceRidge = iceVein * iceVein;
+          float iceVein = clamp(1.0 - abs(sin(fpDeep.x + cos(fpDeep.y * 1.15))), 0.0, 1.0);
+          float iceRidge = iceVein * iceVein;
 
-          half fLvl = half(frost);
-          half tiltMagH = half(clamp(length(tilt), 0.0, 1.35));
-          half tiltBoost = half(0.55) + tiltMagH * half(0.90);
-          half rimBloom = (specSharp * half(0.65) + specBroad * half(0.48) + hairline * half(0.45)) * tiltBoost;
+          float tiltMagH = clamp(length(tilt), 0.0, 1.35);
+          float tiltBoost = 0.55 + tiltMagH * 0.90;
+          float rimBloom = (specSharp * 0.65 + specBroad * 0.48 + hairline * 0.45) * tiltBoost;
 
-          half3 glacialRim = mix(half3(0.86, 0.95, 1.0), half3(0.58, 0.82, 0.99), darkH);
-          finalRgb = mix(finalRgb, glacialRim, fLvl * (half(0.14) + iceRidge * half(0.22)));
-          finalRgb += mix(half3(0.94, 0.99, 1.0), rimIrid, half(0.36)) * (rimBloom * (half(0.35) + iceRidge * half(0.65)) * fLvl);
+          float3 glacialRim = mix(float3(0.86, 0.95, 1.0), float3(0.58, 0.82, 0.99), isDark);
+          finalRgb = mix(finalRgb, glacialRim, frost * (0.14 + iceRidge * 0.22));
+          finalRgb += mix(float3(0.94, 0.99, 1.0), rimIrid, 0.36) * (rimBloom * (0.35 + iceRidge * 0.65) * frost);
 
           if (rimCrack > 0.001) {
-            half rc = half(rimCrack);
-            finalRgb += mix(half3(0.98, 0.995, 1.0), rimIrid, half(0.30)) * (rc * (half(0.55) + tiltBoost * half(0.55)));
-            finalAlpha = clamp(finalAlpha + rimMaskH * rc * half(0.22), half(0.0), half(0.98));
+            finalRgb += mix(float3(0.98, 0.995, 1.0), rimIrid, 0.30) * (rimCrack * (0.55 + tiltBoost * 0.55));
+            finalAlpha = clamp(finalAlpha + rimMask * rimCrack * 0.22, 0.0, 0.98);
           }
         }
 
-        finalRgb = clamp(finalRgb, half3(0.0), half3(1.0));
-        return half4(finalRgb * finalAlpha, finalAlpha);
+        finalRgb = clamp(finalRgb, float3(0.0), float3(1.0));
+        return float4(finalRgb * finalAlpha, finalAlpha);
       }
     """
   }
