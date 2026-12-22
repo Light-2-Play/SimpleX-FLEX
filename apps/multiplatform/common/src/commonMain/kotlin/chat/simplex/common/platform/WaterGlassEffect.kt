@@ -23,15 +23,19 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.CompositingStrategy
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
@@ -61,6 +65,37 @@ object LiquidCapsuleConfig {
   @Volatile var crackIntensity: Float = 0f
   @Volatile var crackSeed: Float = 1.37f
   var crackVersion by mutableIntStateOf(0)
+
+  // Даунсэмплинг общего offscreen-буфера захвата фона
+  const val BACKDROP_SCALE_STANDARD = 0.35f // ~8.2x меньше RAM/VRAM
+  const val BACKDROP_SCALE_ULTRA = 0.50f    // 4x меньше RAM/VRAM при сохранении деталей преломления
+
+  fun backdropCaptureScale(ultraMode: Boolean): Float =
+    if (ultraMode) BACKDROP_SCALE_ULTRA else BACKDROP_SCALE_STANDARD
+
+  /**
+   * Адаптивный масштаб FBO-буфера для AGSL RenderEffect + Blur.
+   * Крупные модалки и высокие карточки настроек получают более агрессивный даунсэмплинг,
+   * а компактные иконки/кнопки остаются максимально чёткими.
+   */
+  fun resolveSurfaceScale(widthPx: Float, heightPx: Float, ultraMode: Boolean): Float {
+    val maxDim = maxOf(widthPx, heightPx)
+    val minDim = minOf(widthPx, heightPx)
+    val area = widthPx * heightPx
+    return if (ultraMode) {
+      when {
+        minDim <= 150f && maxDim <= 220f -> 0.78f
+        area >= 900_000f -> 0.52f
+        else -> 0.65f
+      }
+    } else {
+      when {
+        minDim <= 150f && maxDim <= 220f -> 0.65f
+        area >= 900_000f -> 0.38f
+        else -> 0.50f
+      }
+    }
+  }
 
   // Полный Liquid Capsule доступен на Android 13+ (API 33+, поддержка AGSL RuntimeShader).
   // На Android 12 и ниже используется Material 3 Expressive без захвата GraphicsLayer.
@@ -172,6 +207,8 @@ class ChatBackdropState(val layer: GraphicsLayer) {
 
   internal var recordedWidthPx: Int = 0
   internal var recordedHeightPx: Int = 0
+  internal var recordedScaleX: Float = 1f
+  internal var recordedScaleY: Float = 1f
 
   // Заморозка записи фона под открытой статичной модалкой:
   // после 1 свежего кадра переиспользует готовый GPU-слой без повторной перерисовки подложки
@@ -199,6 +236,23 @@ class ChatBackdropState(val layer: GraphicsLayer) {
 
   fun invalidateFrozenCapture() {
     hasRecordedFrame = false
+  }
+
+  /**
+   * Сжимает offscreen-буфер до 1x1 px, когда на экране нет потребителей стекла,
+   * чтобы сразу вернуть видеопамять/RAM системе.
+   */
+  fun releaseBackdropBuffer() {
+    if (!hasRecordedFrame && recordedWidthPx == 0 && recordedHeightPx == 0) return
+    hasRecordedFrame = false
+    recordedWidthPx = 0
+    recordedHeightPx = 0
+    recordedScaleX = 1f
+    recordedScaleY = 1f
+    runCatching {
+      layer.compositingStrategy = CompositingStrategy.Auto
+      layer.record(size = IntSize(1, 1)) {}
+    }
   }
 
   private var pendingScrollDeltaY: Float = 0f
@@ -312,6 +366,26 @@ fun rememberChatBackdropState(): ChatBackdropState {
   if (supportsFluid) {
     val imeInsets = WindowInsets.ime
     val density = LocalDensity.current
+
+    DisposableEffect(state) {
+      onDispose {
+        state.releaseBackdropBuffer()
+      }
+    }
+
+    // Освобождаем GPU-буфер фона, если все стеклянные потребители исчезли
+    LaunchedEffect(state) {
+      snapshotFlow { state.activeConsumers == 0 }
+        .distinctUntilChanged()
+        .collectLatest { isEmpty ->
+          if (isEmpty) {
+            delay(400L)
+            if (state.activeConsumers == 0) {
+              state.releaseBackdropBuffer()
+            }
+          }
+        }
+    }
 
     LaunchedEffect(state, imeInsets, density) {
       snapshotFlow { imeInsets.getBottom(density) }
@@ -430,6 +504,12 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
       val imeSync = state.imeChangeVersion
       @Suppress("UNUSED_VARIABLE")
       val settledSync = state.imeSettledTick
+      val ultraMode = LiquidCapsuleConfig.ultraModeState.value
+
+      // 1. Всегда рисуем основной контент экрана в 100% нативном разрешении без потерь чёткости
+      drawContent()
+
+      // 2. В отдельный даунсэмплированный offscreen-буфер записываем фон для стеклянных капсул
       if (
         state.activeConsumers > 0 &&
         BackdropCaptureLock.suspendCount == 0 &&
@@ -437,33 +517,49 @@ fun Modifier.captureChatBackdrop(state: ChatBackdropState?): Modifier {
         size.width > 0f &&
         size.height > 0f
       ) {
-        val w = size.width.roundToInt()
-        val h = size.height.roundToInt()
+        val w = size.width.roundToInt().coerceAtLeast(1)
+        val h = size.height.roundToInt().coerceAtLeast(1)
+        val targetScale = LiquidCapsuleConfig.backdropCaptureScale(ultraMode)
+        val scaledW = (w * targetScale).roundToInt().coerceAtLeast(1)
+        val scaledH = (h * targetScale).roundToInt().coerceAtLeast(1)
+
         val canReuseFrozen = state.freezeCapture &&
           state.hasRecordedFrame &&
           state.recordedWidthPx == w &&
           state.recordedHeightPx == h &&
-          state.layer.size.width > 0 &&
-          state.layer.size.height > 0
+          state.layer.size.width == scaledW &&
+          state.layer.size.height == scaledH
 
         if (!canReuseFrozen) {
+          val scaleX = scaledW.toFloat() / w.toFloat()
+          val scaleY = scaledH.toFloat() / h.toFloat()
           state.isRecording = true
           try {
-            state.layer.record {
-              this@drawWithContent.drawContent()
+            state.layer.compositingStrategy = CompositingStrategy.Offscreen
+            state.layer.record(size = IntSize(scaledW, scaledH)) {
+              // Возвращаем логический размер w×h в drawContext, чтобы модификаторы того же узла
+              // (например, .background(...)) заполняли весь кадр, а scale сжимал его ровно до scaledW×scaledH
+              val prevSize = drawContext.size
+              drawContext.size = Size(w.toFloat(), h.toFloat())
+              try {
+                scale(scaleX = scaleX, scaleY = scaleY, pivot = Offset.Zero) {
+                  this@drawWithContent.drawContent()
+                }
+              } finally {
+                drawContext.size = prevSize
+              }
             }
           } finally {
             state.isRecording = false
           }
           state.recordedWidthPx = w
           state.recordedHeightPx = h
+          state.recordedScaleX = scaleX
+          state.recordedScaleY = scaleY
           if (!state.hasRecordedFrame) {
             state.hasRecordedFrame = true
           }
         }
-        drawLayer(state.layer)
-      } else {
-        drawContent()
       }
     }
 }
@@ -540,6 +636,8 @@ fun LiquidGlassSurface(
     object {
       var coords: LayoutCoordinates? = null
       var lastPos: Offset = Offset.Zero
+      var fullW: Float = 0f
+      var fullH: Float = 0f
     }
   }
   var offsetTick by remember { mutableIntStateOf(0) }
@@ -623,18 +721,45 @@ fun LiquidGlassSurface(
       Box(
         modifier = Modifier
           .matchParentSize()
+          .layout { measurable, constraints ->
+            val fullW = constraints.maxWidth
+            val fullH = constraints.maxHeight
+            if (fullW <= 0 || fullH <= 0 || fullW == Constraints.Infinity || fullH == Constraints.Infinity) {
+              val p = measurable.measure(constraints)
+              coordsHolder.fullW = p.width.toFloat()
+              coordsHolder.fullH = p.height.toFloat()
+              layout(p.width, p.height) { p.place(0, 0) }
+            } else {
+              coordsHolder.fullW = fullW.toFloat()
+              coordsHolder.fullH = fullH.toFloat()
+              val s = LiquidCapsuleConfig.resolveSurfaceScale(fullW.toFloat(), fullH.toFloat(), ultraMode)
+              val sw = (fullW * s).roundToInt().coerceAtLeast(1)
+              val sh = (fullH * s).roundToInt().coerceAtLeast(1)
+              val p = measurable.measure(Constraints.fixed(sw, sh))
+              layout(fullW, fullH) { p.place(0, 0) }
+            }
+          }
           .graphicsLayer {
             @Suppress("UNUSED_VARIABLE")
             val frostSync = FrozenHolidayConfig.effectiveFrostLevel
             @Suppress("UNUSED_VARIABLE")
             val crackSync = LiquidCapsuleConfig.crackVersion
+            val fullW = coordsHolder.fullW.coerceAtLeast(size.width)
+            val fullH = coordsHolder.fullH.coerceAtLeast(size.height)
+            val sx = if (fullW > 1f) size.width / fullW else 1f
+            val sy = if (fullH > 1f) size.height / fullH else 1f
+            val uniformScale = minOf(sx, sy)
+
+            transformOrigin = TransformOrigin(0f, 0f)
+            scaleX = if (size.width > 1f) fullW / size.width else 1f
+            scaleY = if (size.height > 1f) fullH / size.height else 1f
             clip = true
             renderEffect = if (size.width > 1f && size.height > 1f) {
               shaderHolder.buildRenderEffect(
                 widthPx = size.width,
                 heightPx = size.height,
-                blurRadiusPx = blurRadiusPx,
-                cornerRadiusPx = cornerRadiusPx,
+                blurRadiusPx = (blurRadiusPx * uniformScale).coerceAtLeast(0.5f),
+                cornerRadiusPx = cornerRadiusPx * uniformScale,
                 flowPhase = backdropState.flowPhase,
                 inertia = backdropState.sloshOffsetY,
                 velocity = backdropState.sloshVelocityY,
@@ -657,14 +782,23 @@ fun LiquidGlassSurface(
             val layer = backdropState.layer
             if (!backdropState.isRecording && BackdropCaptureLock.suspendCount == 0 && recorded && layer.size.width > 0 && layer.size.height > 0) {
               drawRect(backdropBaseFill)
+              val fullW = coordsHolder.fullW.coerceAtLeast(size.width)
+              val fullH = coordsHolder.fullH.coerceAtLeast(size.height)
+              val sx = if (fullW > 1f) size.width / fullW else 1f
+              val sy = if (fullH > 1f) size.height / fullH else 1f
+              val layerScaleX = backdropState.recordedScaleX.coerceAtLeast(0.05f)
+              val layerScaleY = backdropState.recordedScaleY.coerceAtLeast(0.05f)
+
               val elemPos = coordsHolder.coords?.takeIf { it.isAttached }?.positionInWindow()
                 ?: coordsHolder.lastPos
               val rootPos = backdropState.rootCoords?.takeIf { it.isAttached }?.positionInWindow()
                 ?: backdropState.rootOffsetInWindow
               val dx = elemPos.x - rootPos.x
               val dy = elemPos.y - rootPos.y
-              translate(left = -dx, top = -dy) {
-                drawLayer(layer)
+              translate(left = -dx * sx, top = -dy * sy) {
+                scale(scaleX = sx / layerScaleX, scaleY = sy / layerScaleY, pivot = Offset.Zero) {
+                  drawLayer(layer)
+                }
               }
             }
           }
@@ -1202,12 +1336,18 @@ fun LiquidSettingsRimOverlay(
         val rimShaderHolder = remember { SettingsRimShaderHolder() }
         val totalW = cardW + bleedXPx * 2f
         val totalH = cardH + bleedYPx * 2f
+        val rimScale = LiquidCapsuleConfig.resolveSurfaceScale(totalW, totalH, ultraMode)
+        val sw = (totalW * rimScale).roundToInt().coerceAtLeast(1)
+        val sh = (totalH * rimScale).roundToInt().coerceAtLeast(1)
+        val sx = sw.toFloat() / totalW
+        val sy = sh.toFloat() / totalH
+        val uniformScale = minOf(sx, sy)
 
         Box(
           modifier = Modifier
             .size(
-              width = with(density) { totalW.toDp() },
-              height = with(density) { totalH.toDp() }
+              width = with(density) { sw.toDp() },
+              height = with(density) { sh.toDp() }
             )
             .graphicsLayer {
               @Suppress("UNUSED_VARIABLE")
@@ -1238,6 +1378,9 @@ fun LiquidSettingsRimOverlay(
               }
 
               alpha = 1f
+              transformOrigin = TransformOrigin(0f, 0f)
+              scaleX = totalW / sw.toFloat()
+              scaleY = totalH / sh.toFloat()
               translationX = relLeft - bleedXPx
               translationY = relTop - bleedYPx
               clip = true
@@ -1245,12 +1388,12 @@ fun LiquidSettingsRimOverlay(
                 rimShaderHolder.buildRimReflectionEffect(
                   totalWidthPx = size.width,
                   totalHeightPx = size.height,
-                  cardWidthPx = cardW,
-                  cardHeightPx = cardH,
-                  bleedXPx = bleedXPx,
-                  bleedYPx = bleedYPx,
-                  cornerRadiusPx = entry.cornerRadiusPx,
-                  rimWidthPx = entry.rimWidthPx,
+                  cardWidthPx = cardW * sx,
+                  cardHeightPx = cardH * sy,
+                  bleedXPx = bleedXPx * sx,
+                  bleedYPx = bleedYPx * sy,
+                  cornerRadiusPx = entry.cornerRadiusPx * uniformScale,
+                  rimWidthPx = entry.rimWidthPx * uniformScale,
                   flowPhase = flowPhase,
                   inertia = backdrop.sloshOffsetY,
                   energy = backdrop.fluidEnergy,
@@ -1288,8 +1431,12 @@ fun LiquidSettingsRimOverlay(
                   ?: backdrop.rootOffsetInWindow
                 val dx = (pos.x - bleedXPx) - rootPos.x
                 val dy = (pos.y - bleedYPx) - rootPos.y
-                translate(left = -dx, top = -dy) {
-                  drawLayer(layer)
+                val layerScaleX = backdrop.recordedScaleX.coerceAtLeast(0.05f)
+                val layerScaleY = backdrop.recordedScaleY.coerceAtLeast(0.05f)
+                translate(left = -dx * sx, top = -dy * sy) {
+                  scale(scaleX = sx / layerScaleX, scaleY = sy / layerScaleY, pivot = Offset.Zero) {
+                    drawLayer(layer)
+                  }
                 }
               }
             }
