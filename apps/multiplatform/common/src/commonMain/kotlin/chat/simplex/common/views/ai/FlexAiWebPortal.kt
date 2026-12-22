@@ -36,6 +36,7 @@ data class FlexWebAiConfig(
   val currentUrl: String = FlexWebAiSite.GEMINI.url,
   val activeProvider: AiProvider = AiProvider.GEMINI,
   val savedLinks: List<String> = emptyList(),
+  val openInAppOnDesktop: Boolean = true,
 ) {
   val displayHost: String
     get() = runCatching {
@@ -67,6 +68,14 @@ object FlexWebAiStore {
     }
   }
 
+  fun setOpenInAppOnDesktop(enabled: Boolean) {
+    ensureLoaded()
+    val updated = _configState.value.copy(openInAppOnDesktop = enabled)
+    _configState.value = updated
+    synchronized(lock) { saveLocked(updated) }
+  }
+
+  
   fun currentConfig(): FlexWebAiConfig {
     ensureLoaded()
     return _configState.value
@@ -155,11 +164,14 @@ object FlexWebAiStore {
       val provider = if (!providerId.isNullOrBlank()) AiProvider.fromId(providerId) else detectProviderFromUrl(url)
       val saved = (obj["savedLinks"] as? JsonArray).orEmpty()
         .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
-      _configState.value = FlexWebAiConfig(
+      val openInApp = (obj["openInAppOnDesktop"] as? JsonPrimitive)?.booleanOrNull ?: true
+        _configState.value = FlexWebAiConfig(
         currentUrl = url,
         activeProvider = provider,
-        savedLinks = saved
+        savedLinks = saved,
+        openInAppOnDesktop = openInApp
       )
+
     }
   }
 
@@ -169,6 +181,7 @@ object FlexWebAiStore {
         put("currentUrl", cfg.currentUrl)
         put("activeProvider", cfg.activeProvider.id)
         putJsonArray("savedLinks") {
+        put("openInAppOnDesktop", cfg.openInAppOnDesktop)
           cfg.savedLinks.forEach { add(JsonPrimitive(it)) }
         }
       }
