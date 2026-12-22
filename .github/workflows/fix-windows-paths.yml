@@ -14,24 +14,36 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Rename "ai " directories to "ai"
+      - name: Move files out of "ai " directories
         run: |
+          set -e
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if [ -d "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai " ]; then
-            git mv "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai " \
-                   "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai"
-          fi
+          fix_dir() {
+            SRC="$1"
+            DST="$2"
+            if [ -d "$SRC" ]; then
+              mkdir -p "$DST"
+              for f in "$SRC"/*; do
+                [ -e "$f" ] || continue
+                git mv "$f" "$DST/$(basename "$f")"
+              done
+            fi
+          }
 
-          if [ -d "apps/multiplatform/android/src/main/java/chat/simplex/app/ai " ]; then
-            git mv "apps/multiplatform/android/src/main/java/chat/simplex/app/ai " \
-                   "apps/multiplatform/android/src/main/java/chat/simplex/app/ai"
-          fi
+          fix_dir "apps/multiplatform/android/src/main/java/chat/simplex/app/ai " \
+                  "apps/multiplatform/android/src/main/java/chat/simplex/app/ai"
+
+          fix_dir "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai " \
+                  "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai"
+
+          echo "=== Checking for any remaining invalid Windows paths ==="
+          git ls-files | grep -E ' /| $' || echo "All paths are Windows-safe!"
 
           if ! git diff --cached --quiet; then
-            git commit -m "Fix trailing space in ai directories for Windows compatibility"
+            git commit -m "Fix trailing spaces in ai directories for Windows"
             git push origin HEAD
           else
-            echo "No directories with trailing spaces found."
+            echo "Nothing to commit."
           fi
