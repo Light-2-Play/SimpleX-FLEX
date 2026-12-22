@@ -242,7 +242,7 @@ class ChatBackdropState(val layer: GraphicsLayer) {
    * Сжимает offscreen-буфер до 1x1 px, когда на экране нет потребителей стекла,
    * чтобы сразу вернуть видеопамять/RAM системе.
    */
-  fun releaseBackdropBuffer() {
+   fun releaseBackdropBuffer() {
     if (!hasRecordedFrame && recordedWidthPx == 0 && recordedHeightPx == 0) return
     hasRecordedFrame = false
     recordedWidthPx = 0
@@ -251,7 +251,11 @@ class ChatBackdropState(val layer: GraphicsLayer) {
     recordedScaleY = 1f
     runCatching {
       layer.compositingStrategy = CompositingStrategy.Auto
-      layer.record(size = IntSize(1, 1)) {}
+      layer.record(
+        density = Density(1f),
+        layoutDirection = LayoutDirection.Ltr,
+        size = IntSize(1, 1)
+      ) {}
     }
   }
 
