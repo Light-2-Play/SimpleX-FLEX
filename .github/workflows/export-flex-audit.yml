@@ -1,0 +1,38 @@
+name: Export FLEX Audit Bundle
+
+on:
+  workflow_dispatch:
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect FLEX files & diff
+        run: |
+          git fetch https://github.com/simplex-chat/simplex-chat.git tag v7.1.10
+          mkdir -p /tmp/flex-audit/files
+
+          # Список всех файлов, добавленных или изменённых относительно v7.1.10
+          git diff --name-only --diff-filter=ACMRT v7.1.10 HEAD -- apps/multiplatform/ .github/workflows/ > /tmp/flex-audit/CHANGED_FILES.txt
+
+          while IFS= read -r f; do
+            [ -f "$f" ] && mkdir -p "/tmp/flex-audit/files/$(dirname "$f")" && cp "$f" "/tmp/flex-audit/files/$f"
+          done < /tmp/flex-audit/CHANGED_FILES.txt
+
+          # Обязательно кладём все build.gradle.kts и список desktopMain
+          for g in apps/multiplatform/build.gradle.kts apps/multiplatform/common/build.gradle.kts apps/multiplatform/android/build.gradle.kts apps/multiplatform/desktop/build.gradle.kts; do
+            [ -f "$g" ] && mkdir -p "/tmp/flex-audit/files/$(dirname "$g")" && cp "$g" "/tmp/flex-audit/files/$g"
+          done
+
+          find apps/multiplatform/common/src/desktopMain -maxdepth 5 > /tmp/flex-audit/DESKTOP_TREE.txt 2>/dev/null || true
+          grep -rn "import android\." apps/multiplatform/common/src/commonMain > /tmp/flex-audit/ANDROID_IMPORTS_IN_COMMON.txt 2>/dev/null || true
+          grep -rn "expect " apps/multiplatform/common/src/commonMain > /tmp/flex-audit/EXPECT_DECLARATIONS.txt 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flex-audit
+          path: /tmp/flex-audit/
