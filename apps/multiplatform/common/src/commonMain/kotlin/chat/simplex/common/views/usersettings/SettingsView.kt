@@ -43,6 +43,9 @@ import chat.simplex.common.views.usersettings.networkAndServers.NetworkAndServer
 import chat.simplex.res.*
 import java.io.File
 import chat.simplex.common.platform.getAppFilePath // Добавлен импорт для кэша
+import chat.simplex.common.views.ai.FlexAiChatView
+import chat.simplex.common.views.ai.FlexWebAiStore
+
 
 @Composable
 fun SettingsView(chatModel: ChatModel, setPerformLA: (Boolean) -> Unit, close: () -> Unit) {
@@ -886,6 +889,40 @@ fun FlexSettingsView() {
                 modifier = Modifier.padding(horizontal = DEFAULT_PADDING)
             )
 
+                        if (appPlatform.isDesktop) {
+                SectionDividerSpaced()
+                val webAiCfg = FlexWebAiStore.configState.value
+                LaunchedEffect(Unit) { FlexWebAiStore.ensureLoaded() }
+                SectionView(title = "AI CHAT") {
+                    SettingsActionItemWithContent(
+                        icon = painterResource(MR.images.ic_bolt),
+                        text = "Open AI Chat inside SimpleX FLEX",
+                        click = {
+                            FlexWebAiStore.setOpenInAppOnDesktop(!webAiCfg.openInAppOnDesktop)
+                        },
+                        iconColor = if (webAiCfg.openInAppOnDesktop) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+                    ) {
+                        LiquidSwitch(
+                            checked = webAiCfg.openInAppOnDesktop,
+                            onCheckedChange = { FlexWebAiStore.setOpenInAppOnDesktop(it) }
+                        )
+                    }
+                    SettingsActionItem(
+                        icon = painterResource(MR.images.ic_forum),
+                        text = "Launch Built-in AI Chat now",
+                        click = {
+                            ModalManager.fullscreen.showCustomModal { close ->
+                                FlexAiChatView(close = close)
+                            }
+                        }
+                    )
+                }
+                SectionTextFooter(
+                    "When enabled, clicking AI Chat opens the built-in AI Chat directly inside SimpleX FLEX. Right-click opens Web AI Portal."
+                )
+            }
+
+            
             SectionBottomSpacer()
         }
     }
