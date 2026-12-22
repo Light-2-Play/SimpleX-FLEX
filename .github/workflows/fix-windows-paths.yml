@@ -14,36 +14,32 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Move files out of "ai " directories
+      - name: Clean all Windows-invalid paths across repo
         run: |
           set -e
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          fix_dir() {
-            SRC="$1"
-            DST="$2"
-            if [ -d "$SRC" ]; then
-              mkdir -p "$DST"
-              for f in "$SRC"/*; do
-                [ -e "$f" ] || continue
-                git mv "$f" "$DST/$(basename "$f")"
-              done
-            fi
-          }
+          python3 - << 'EOF'
+          import os, subprocess
 
-          fix_dir "apps/multiplatform/android/src/main/java/chat/simplex/app/ai " \
-                  "apps/multiplatform/android/src/main/java/chat/simplex/app/ai"
-
-          fix_dir "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai " \
-                  "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai"
-
-          echo "=== Checking for any remaining invalid Windows paths ==="
-          git ls-files | grep -E ' /| $' || echo "All paths are Windows-safe!"
+          files = subprocess.check_output(['git', 'ls-files', '-z']).decode('utf-8').split('\0')
+          moved = 0
+          for f in files:
+              if not f:
+                  continue
+              clean_f = '/'.join(p.rstrip(' .') for p in f.split('/'))
+              if clean_f != f and clean_f:
+                  os.makedirs(os.path.dirname(clean_f) or '.', exist_ok=True)
+                  subprocess.run(['git', 'mv', '-f', f, clean_f], check=True)
+                  print(f"Fixed: {repr(f)} -> {repr(clean_f)}")
+                  moved += 1
+          print(f"Total fixed paths: {moved}")
+          EOF
 
           if ! git diff --cached --quiet; then
-            git commit -m "Fix trailing spaces in ai directories for Windows"
+            git commit -m "Normalize all Windows-invalid paths across repository"
             git push origin HEAD
           else
-            echo "Nothing to commit."
+            echo "All paths are already clean."
           fi
