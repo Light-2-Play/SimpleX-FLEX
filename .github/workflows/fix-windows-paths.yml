@@ -1,0 +1,37 @@
+name: Fix Windows Trailing Spaces
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Rename "ai " directories to "ai"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -d "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai " ]; then
+            git mv "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai " \
+                   "apps/multiplatform/common/src/commonMain/kotlin/chat/simplex/common/views/ai"
+          fi
+
+          if [ -d "apps/multiplatform/android/src/main/java/chat/simplex/app/ai " ]; then
+            git mv "apps/multiplatform/android/src/main/java/chat/simplex/app/ai " \
+                   "apps/multiplatform/android/src/main/java/chat/simplex/app/ai"
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Fix trailing space in ai directories for Windows compatibility"
+            git push origin HEAD
+          else
+            echo "No directories with trailing spaces found."
+          fi
