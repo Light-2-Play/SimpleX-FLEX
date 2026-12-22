@@ -19,6 +19,7 @@ import java.util.*
 import javax.imageio.ImageIO
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import chat.simplex.common.model.CryptoFile
 
 private val bStyle = SpanStyle(fontWeight = FontWeight.Bold)
 private val iStyle = SpanStyle(fontStyle = FontStyle.Italic)
@@ -37,10 +38,7 @@ private fun fontStyle(color: String) =
 
   actual fun processVideoIfNeeded(file: File): File = file
 
-actual fun saveImageFromUriPlatform(uri: URI): CryptoFile? {
-  val bitmap = getBitmapFromUri(uri) ?: return null
-  return saveImage(bitmap)
-}
+actual fun saveImageFromUriPlatform(uri: URI): CryptoFile? = saveImage(uri)
   
 actual fun escapedHtmlToAnnotatedString(text: String, density: Density): AnnotatedString = try {
   buildAnnotatedString {
