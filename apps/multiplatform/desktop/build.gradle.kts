@@ -72,14 +72,15 @@ compose {
           appCategory = "Messenger"
         }
         windows {
-          packageName = "SimpleX"
+          packageName = "SimpleX-FLEX"
           iconFile.set(project.file("src/jvmMain/resources/distribute/simplex.ico"))
           console = false
           perUserInstall = false
           dirChooser = true
           shortcut = true
-          upgradeUuid = "CC9EFBC8-AFFF-40D8-BB69-FCD7CE99EFB9"
+          upgradeUuid = "A7F3E210-9B4C-4D8E-8F1A-6C2D5E4B3A90"
         }
+
         macOS {
           packageName = "SimpleX"
           iconFile.set(project.file("src/jvmMain/resources/distribute/simplex.icns"))
@@ -121,10 +122,10 @@ compose {
             }
           }
         }
-        if (os.contains("mac") || os.contains("win")) {
-          packageName = "SimpleX"
+               if (os.contains("mac") || os.contains("win")) {
+          packageName = "SimpleX-FLEX"
         } else {
-          packageName = "simplex"
+          packageName = "simplex-flex"
         }
         // Packaging requires to have version like MAJOR.MINOR.PATCH
         var adjustedVersion = rootProject.extra["desktop.version_name"] as String
