@@ -174,10 +174,20 @@ jobs:
         run: |
           ./gradlew.bat :desktop:createDistributable -x cmakeBuildAndCopy -x cmakeBuild --no-daemon
 
-      - name: Package Portable ZIP
+          - name: Package Portable ZIP
         shell: pwsh
         run: |
           $appParent = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\release\main\app"
+          $exeDir = Join-Path $appParent "SimpleX-FLEX"
+          $resDir = Join-Path $exeDir "app\resources"
+
+          # Дублируем зависимые DLL в корень рядом с .exe для Windows DLL loader
+          if (Test-Path $resDir) {
+            Get-ChildItem -Path $resDir -Filter "*.dll" | ForEach-Object {
+              Copy-Item -Path $_.FullName -Destination $exeDir -Force
+            }
+          }
+
           $outDir = Join-Path $env:GITHUB_WORKSPACE "windows-artifacts"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
