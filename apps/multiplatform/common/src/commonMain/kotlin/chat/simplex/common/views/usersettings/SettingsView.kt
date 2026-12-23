@@ -115,7 +115,7 @@ fun SettingsLayout(
    // Вход в FLEX Settings через нативный модальный стек
     FlexSettingsEntryTile(onClick = showSettingsModal { FlexSettingsView() })
 
-    if (appPlatform == AppPlatform.ANDROID) {
+    if (appPlatform == AppPlatform.ANDROID || appPlatform.isDesktop) {
       CheckUpdatesSection()
       SectionDividerSpaced()
     }
@@ -1284,7 +1284,7 @@ private fun CheckUpdatesSection() {
           verticalAlignment = Alignment.CenterVertically
         ) {
           Text(
-            text = "Cached APK auto-deletes in 1 hour",
+            text = if (appPlatform.isAndroid) "Cached APK auto-deletes in 1 hour" else "Update package ready to install",
             color = MaterialTheme.colors.secondary,
             fontSize = 12.sp,
             modifier = Modifier.weight(1f)
@@ -1300,7 +1300,7 @@ private fun CheckUpdatesSection() {
               contentColor = MaterialTheme.colors.onPrimary
             )
           ) {
-            Text("Install APK")
+            Text(if (appPlatform.isAndroid) "Install APK" else "Install & Restart")
           }
         }
       }
