@@ -889,7 +889,7 @@ fun FlexSettingsView() {
                 modifier = Modifier.padding(horizontal = DEFAULT_PADDING)
             )
 
-                        if (appPlatform.isDesktop) {
+                   if (appPlatform.isDesktop) {
                 SectionDividerSpaced()
                 val webAiCfg = FlexWebAiStore.configState.value
                 LaunchedEffect(Unit) { FlexWebAiStore.ensureLoaded() }
@@ -919,6 +919,107 @@ fun FlexSettingsView() {
                 }
                 SectionTextFooter(
                     "When enabled, clicking AI Chat opens the built-in AI Chat directly inside SimpleX FLEX. Right-click opens Web AI Portal."
+                )
+            }
+
+                               if (appPlatform.isDesktop) {
+                SectionDividerSpaced()
+                LaunchedEffect(Unit) { FlexGpuConfig.refreshGpuInfo() }
+                val selectedApi = FlexGpuConfig.renderApiState.value
+                val selectedPriority = FlexGpuConfig.gpuPriorityState.value
+                val detectedGpus = FlexGpuConfig.detectedGpusState.value
+                val activeBackend = FlexGpuConfig.activeBackendState.value
+                val restartNeeded = FlexGpuConfig.restartRequiredState.value
+
+                SectionView(title = "GRAPHICS & GPU (INTEL / AMD / NVIDIA)") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = DEFAULT_PADDING, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = if (detectedGpus.isNotEmpty()) {
+                                "Detected: ${detectedGpus.joinToString(", ")}"
+                            } else {
+                                "Active Renderer: $activeBackend"
+                            },
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colors.onSurface
+                        )
+                        Text(
+                            text = "Renderer Backend ($activeBackend)",
+                            fontSize = 12.5.sp,
+                            color = MaterialTheme.colors.secondary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FlexGpuRenderApi.entries.forEach { api ->
+                                val isSelected = selectedApi == api
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(
+                                            if (isSelected) MaterialTheme.colors.primary
+                                            else lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.1f)
+                                        )
+                                        .clickable { FlexGpuConfig.setRenderApi(api) }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = api.label,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "GPU Adapter Priority",
+                            fontSize = 12.5.sp,
+                            color = MaterialTheme.colors.secondary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FlexGpuPriority.entries.forEach { prio ->
+                                val isSelected = selectedPriority == prio
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(
+                                            if (isSelected) MaterialTheme.colors.primary
+                                            else lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.1f)
+                                        )
+                                        .clickable { FlexGpuConfig.setGpuPriority(prio) }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = prio.label,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                SectionTextFooter(
+                    if (restartNeeded) {
+                        "Restart SimpleX FLEX to apply the new GPU backend settings."
+                    } else {
+                        "Hardware acceleration via Direct3D 12 or OpenGL is used for Liquid Capsule & Ultra shaders on Intel, AMD, and Nvidia GPUs."
+                    }
                 )
             }
 
