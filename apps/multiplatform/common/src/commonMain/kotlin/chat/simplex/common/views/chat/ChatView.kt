@@ -1272,12 +1272,31 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
                      if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
           MessagePortalSwitcherOverlay(controller = portalController)
         }
-        if (selectedChatItems.value == null && chatsCtx.contentTag != MsgContentTag.Report) {
+                if (selectedChatItems.value == null && chatsCtx.contentTag != MsgContentTag.Report) {
+          val isActiveAiTool = aiHelperController.stage == FlexAiHelperStage.ACTIVE_TOOL
           Box(
             modifier = Modifier
               .fillMaxWidth()
               .align(Alignment.BottomCenter)
-              .padding(bottom = composeViewHeight.value)
+              .statusBarsPadding()
+              .padding(top = 60.dp)
+              .then(
+                if (isActiveAiTool) {
+                  Modifier
+                    .imePadding()
+                    .navigationBarsPadding()
+                    .then(
+                      if (oneHandUI.value && chatBottomBar.value) {
+                        Modifier.padding(bottom = AppBarHeight * fontSizeSqrtMultiplier)
+                      } else {
+                        Modifier
+                      }
+                    )
+                    .padding(bottom = 6.dp)
+                } else {
+                  Modifier.padding(bottom = composeViewHeight.value)
+                }
+              )
           ) {
             FlexAiHelperAnchorBar(
               controller = aiHelperController,
@@ -1299,6 +1318,7 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
             )
           }
         }
+
         if (chatsCtx.secondaryContextFilter == null && chatInfo != null) {
           MessagePortalFlightOverlay(controller = portalController)
           MessagePortalScreenOverlay(
