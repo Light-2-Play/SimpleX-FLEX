@@ -1447,28 +1447,15 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-             if (showAiChatRow) {
+         if (showAiChatRow) {
         item(key = "flex_ai_chat_entry") {
-          val openNativeAi: () -> Unit = {
-            ModalManager.fullscreen.showCustomModal { close ->
-              FlexAiChatView(close = close)
-            }
-          }
           val openPrimary = {
             RichHaptics.perform(HapticPattern.CLICK)
-            if (appPlatform.isDesktop && webAiConfig.openInAppOnDesktop) {
-              openNativeAi()
-            } else {
-              launchFlexAiWebView()
-            }
+            openFlexAiSiteFlow(forcePicker = false)
           }
           val openSecondary = {
             RichHaptics.perform(HapticPattern.HEAVY_CLICK)
-            if (appPlatform.isDesktop && webAiConfig.openInAppOnDesktop) {
-              launchFlexAiWebView()
-            } else {
-              openNativeAi()
-            }
+            openFlexAiSiteFlow(forcePicker = true)
           }
           LiquidSettingsCard(
             modifier = Modifier
@@ -1488,6 +1475,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           }
         }
       }
+
 
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
 
