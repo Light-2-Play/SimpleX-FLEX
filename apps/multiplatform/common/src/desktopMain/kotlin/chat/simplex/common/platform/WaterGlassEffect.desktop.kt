@@ -2,16 +2,11 @@ package chat.simplex.common.platform
 
 import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.asComposeRenderEffect
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.ImageFilter
 import org.jetbrains.skia.RuntimeEffect
 import org.jetbrains.skia.RuntimeShaderBuilder
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -125,76 +120,182 @@ private class DesktopUltraFluidEffectCache {
   }
 }
 
-private object DesktopLiquidShaderPool {
-  @Volatile var shaderBroken: Boolean = false
-  @Volatile private var probeVerified = false
-  private var probeChecked = false
+private class DesktopUltraRimEffectCache {
+  private val mask = 15
+  private val size = 16
 
+  private val totalW = FloatArray(size)
+  private val totalH = FloatArray(size)
+  private val cardW = FloatArray(size)
+  private val cardH = FloatArray(size)
+  private val bleedX = FloatArray(size)
+  private val bleedY = FloatArray(size)
+  private val corner = FloatArray(size)
+  private val rimW = FloatArray(size)
+  private val phaseQ = IntArray(size) { Int.MIN_VALUE }
+  private val inertiaQ = IntArray(size)
+  private val energyQ = IntArray(size)
+  private val rgbPacked = IntArray(size)
+  private val darkBit = IntArray(size)
+  private val tiltXQ = IntArray(size)
+  private val tiltYQ = IntArray(size)
+  private val frostQ = IntArray(size)
+  private val crackQ = IntArray(size)
+  private val crackSeedQ = IntArray(size)
+  private val effects = arrayOfNulls<RenderEffect>(size)
+
+  private fun slotOf(tW: Float, tH: Float, cW: Float, cH: Float, cornerPx: Float, darkB: Int): Int {
+    var hash = tW.toBits() * 31 + tH.toBits()
+    hash = hash * 31 + cW.toBits()
+    hash = hash * 31 + cH.toBits()
+    hash = hash * 31 + cornerPx.toBits() + darkB
+    return (hash xor (hash ushr 16)) and mask
+  }
+
+  fun get(
+    tW: Float,
+    tH: Float,
+    cW: Float,
+    cH: Float,
+    bX: Float,
+    bY: Float,
+    cornerPx: Float,
+    rimPx: Float,
+    pQ: Int,
+    iQ: Int,
+    eQ: Int,
+    rgb: Int,
+    darkB: Int,
+    txQ: Int,
+    tyQ: Int,
+    fQ: Int,
+    cQ: Int,
+    csQ: Int
+  ): RenderEffect? {
+    val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
+    val cached = effects[idx] ?: return null
+    if (
+      totalW[idx] == tW &&
+      totalH[idx] == tH &&
+      cardW[idx] == cW &&
+      cardH[idx] == cH &&
+      bleedX[idx] == bX &&
+      bleedY[idx] == bY &&
+      corner[idx] == cornerPx &&
+      rimW[idx] == rimPx &&
+      phaseQ[idx] == pQ &&
+      inertiaQ[idx] == iQ &&
+      energyQ[idx] == eQ &&
+      rgbPacked[idx] == rgb &&
+      darkBit[idx] == darkB &&
+      tiltXQ[idx] == txQ &&
+      tiltYQ[idx] == tyQ &&
+      frostQ[idx] == fQ &&
+      crackQ[idx] == cQ &&
+      crackSeedQ[idx] == csQ
+    ) {
+      return cached
+    }
+    return null
+  }
+
+  fun put(
+    tW: Float,
+    tH: Float,
+    cW: Float,
+    cH: Float,
+    bX: Float,
+    bY: Float,
+    cornerPx: Float,
+    rimPx: Float,
+    pQ: Int,
+    iQ: Int,
+    eQ: Int,
+    rgb: Int,
+    darkB: Int,
+    txQ: Int,
+    tyQ: Int,
+    fQ: Int,
+    cQ: Int,
+    csQ: Int,
+    effect: RenderEffect
+  ) {
+    val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
+    totalW[idx] = tW
+    totalH[idx] = tH
+    cardW[idx] = cW
+    cardH[idx] = cH
+    bleedX[idx] = bX
+    bleedY[idx] = bY
+    corner[idx] = cornerPx
+    rimW[idx] = rimPx
+    phaseQ[idx] = pQ
+    inertiaQ[idx] = iQ
+    energyQ[idx] = eQ
+    rgbPacked[idx] = rgb
+    darkBit[idx] = darkB
+    tiltXQ[idx] = txQ
+    tiltYQ[idx] = tyQ
+    frostQ[idx] = fQ
+    crackQ[idx] = cQ
+    crackSeedQ[idx] = csQ
+    effects[idx] = effect
+  }
+
+  fun clear() {
+    for (i in 0 until size) {
+      phaseQ[i] = Int.MIN_VALUE
+      effects[i] = null
+    }
+  }
+}
+
+private object DesktopLiquidShaderPool {
   @Volatile private var stdFluidEffect: RuntimeEffect? = null
   @Volatile private var stdFluidAttempted = false
+  @Volatile var stdFluidFailed = false
+
+  @Volatile private var stdRimEffect: RuntimeEffect? = null
+  @Volatile private var stdRimAttempted = false
+  @Volatile var stdRimFailed = false
 
   @Volatile private var ultraFluidEffect: RuntimeEffect? = null
+  @Volatile var ultraFluidFailed = false
+
+  @Volatile private var ultraRimEffect: RuntimeEffect? = null
+  @Volatile var ultraRimFailed = false
+
   @Volatile private var ultraActive = false
 
   private val blurCache = AtomicReferenceArray<ImageFilter?>(129)
   private val ultraFluidEffectCache = DesktopUltraFluidEffectCache()
-
-  private val warmedNormal = AtomicBoolean(false)
-  private val warmedUltra = AtomicBoolean(false)
-  private val warmupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+  private val ultraRimEffectCache = DesktopUltraRimEffectCache()
 
   init {
-    checkShaderSafetyOnStartup()
+    // Чистим устаревший lock-файл от прошлых тестовых сборок, чтобы шейдеры не оставались заблокированными
+    runCatching {
+      val oldLock = File(File(getAppFilePath("flex_settings_dir")), "liquid_shader_probe.lock")
+      if (oldLock.exists()) oldLock.delete()
+    }
     LiquidCapsuleConfig.onUltraModeChanged = { enabled ->
-      if (enabled && !shaderBroken) {
-        prewarmAsync(includeUltra = true)
-      } else {
+      if (!enabled) {
         releaseUltra()
       }
     }
   }
 
-  private fun probeLockFile(): File? = runCatching {
-    val dir = File(getAppFilePath("flex_settings_dir"))
-    if (!dir.exists()) dir.mkdirs()
-    File(dir, "liquid_shader_probe.lock")
-  }.getOrNull()
-
-  private fun checkShaderSafetyOnStartup() {
-    if (probeChecked) return
-    probeChecked = true
-
-    val api = System.getProperty("skiko.renderApi", "").uppercase()
-    if (api.contains("SOFTWARE")) {
-      shaderBroken = true
-      return
-    }
-
-    val lock = probeLockFile()
-    if (lock != null && lock.exists()) {
-      // Предыдущий запуск упал во время компиляции/рендера SkSL — оставляем чистый GPU-блюр без SkSL
-      shaderBroken = true
-    }
-  }
-
-  fun beginShaderProbe() {
-    if (probeVerified || shaderBroken) return
-    runCatching { probeLockFile()?.writeText("probing") }
-  }
-
-  fun markShaderProbeSucceeded() {
-    if (probeVerified) return
-    probeVerified = true
-    runCatching { probeLockFile()?.delete() }
-  }
+  val isSoftwareRenderer: Boolean
+    get() = System.getProperty("skiko.renderApi", "").uppercase().contains("SOFTWARE")
 
   val isUltraLoaded: Boolean
-    get() = ultraActive || ultraFluidEffect != null
+    get() = ultraActive || ultraFluidEffect != null || ultraRimEffect != null
 
   fun releaseUltra() {
     ultraActive = false
     ultraFluidEffect = null
+    ultraRimEffect = null
     ultraFluidEffectCache.clear()
+    ultraRimEffectCache.clear()
   }
 
   fun blurKeyFor(radiusPx: Float): Int =
@@ -205,7 +306,7 @@ private object DesktopLiquidShaderPool {
     blurCache.get(clampedKey)?.let { return it }
     val r = clampedKey * 0.5f
     val sigma = (0.57735f * r + 0.5f).coerceAtLeast(1.0f)
-    // CLAMP вместо MIRROR: предотвращает падение D3D12-сэмплера внутри RuntimeShader
+    // CLAMP вместо MIRROR: стабильно работает на Intel, AMD и Nvidia в D3D12 и OpenGL
     val created = ImageFilter.makeBlur(sigma, sigma, FilterTileMode.CLAMP)
     return if (blurCache.compareAndSet(clampedKey, null, created)) {
       created
@@ -215,16 +316,15 @@ private object DesktopLiquidShaderPool {
   }
 
   fun getStandardFluidEffect(sksl: String): RuntimeEffect? {
-    if (shaderBroken) return null
+    if (stdFluidFailed || isSoftwareRenderer) return null
     if (stdFluidAttempted) return stdFluidEffect
     return synchronized(this) {
       if (!stdFluidAttempted) {
         stdFluidAttempted = true
-        beginShaderProbe()
         stdFluidEffect = try {
           RuntimeEffect.makeForShader(sksl)
         } catch (_: Throwable) {
-          shaderBroken = true
+          stdFluidFailed = true
           null
         }
       }
@@ -232,19 +332,52 @@ private object DesktopLiquidShaderPool {
     }
   }
 
+  fun getStandardRimEffect(sksl: String): RuntimeEffect? {
+    if (stdRimFailed || isSoftwareRenderer) return null
+    if (stdRimAttempted) return stdRimEffect
+    return synchronized(this) {
+      if (!stdRimAttempted) {
+        stdRimAttempted = true
+        stdRimEffect = try {
+          RuntimeEffect.makeForShader(sksl)
+        } catch (_: Throwable) {
+          stdRimFailed = true
+          null
+        }
+      }
+      stdRimEffect
+    }
+  }
+
   fun getUltraFluidEffect(ultraMode: Boolean, sksl: String): RuntimeEffect? {
-    if (!ultraMode || shaderBroken) {
-      if (isUltraLoaded) releaseUltra()
+    if (!ultraMode || ultraFluidFailed || isSoftwareRenderer) {
+      if (!ultraMode && isUltraLoaded) releaseUltra()
       return null
     }
     ultraActive = true
     ultraFluidEffect?.let { return it }
     return synchronized(this) {
       ultraFluidEffect ?: try {
-        beginShaderProbe()
         RuntimeEffect.makeForShader(sksl).also { ultraFluidEffect = it }
       } catch (_: Throwable) {
-        shaderBroken = true
+        ultraFluidFailed = true
+        null
+      }
+    }
+  }
+
+  fun getUltraRimEffect(ultraMode: Boolean, sksl: String): RuntimeEffect? {
+    if (!ultraMode || ultraRimFailed || isSoftwareRenderer) {
+      if (!ultraMode && isUltraLoaded) releaseUltra()
+      return null
+    }
+    ultraActive = true
+    ultraRimEffect?.let { return it }
+    return synchronized(this) {
+      ultraRimEffect ?: try {
+        RuntimeEffect.makeForShader(sksl).also { ultraRimEffect = it }
+      } catch (_: Throwable) {
+        ultraRimFailed = true
         null
       }
     }
@@ -275,7 +408,7 @@ private object DesktopLiquidShaderPool {
     crackQ: Int,
     crackSeedQ: Int
   ): RenderEffect? {
-    if (shaderBroken) return null
+    if (ultraFluidFailed || isSoftwareRenderer) return null
     val darkBit = if (isDark > 0.5f) 1 else 0
     ultraFluidEffectCache.get(
       widthPx, heightPx, cornerRadiusPx, blurKey,
@@ -292,37 +425,86 @@ private object DesktopLiquidShaderPool {
       builder.uniform("uFrozen", frost, crack, crackSeed, 0f)
       ImageFilter.makeRuntimeShader(builder, "content", blurFilter).asComposeRenderEffect()
     } catch (_: Throwable) {
-      shaderBroken = true
-      blurFilter.asComposeRenderEffect()
+      ultraFluidFailed = true
+      null
     }
 
-    ultraFluidEffectCache.put(
-      widthPx, heightPx, cornerRadiusPx, blurKey,
-      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ,
-      built
-    )
+    if (built != null) {
+      ultraFluidEffectCache.put(
+        widthPx, heightPx, cornerRadiusPx, blurKey,
+        phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ,
+        built
+      )
+    }
     return built
   }
 
-  fun prewarmAsync(includeUltra: Boolean) {
-    if (shaderBroken) return
-    val needNormal = warmedNormal.compareAndSet(false, true)
-    val needUltra = includeUltra && warmedUltra.compareAndSet(false, true)
-    if (!needNormal && !needUltra) return
+  fun getOrBuildUltraRimEffect(
+    totalWidthPx: Float,
+    totalHeightPx: Float,
+    cardWidthPx: Float,
+    cardHeightPx: Float,
+    bleedXPx: Float,
+    bleedYPx: Float,
+    cornerRadiusPx: Float,
+    rimWidthPx: Float,
+    flowPhase: Float,
+    inertia: Float,
+    energy: Float,
+    primaryR: Float,
+    primaryG: Float,
+    primaryB: Float,
+    isDark: Float,
+    tx: Float,
+    ty: Float,
+    frost: Float,
+    crack: Float,
+    crackSeed: Float,
+    phaseQ: Int,
+    inertiaQ: Int,
+    energyQ: Int,
+    tiltXQ: Int,
+    tiltYQ: Int,
+    frostQ: Int,
+    crackQ: Int,
+    crackSeedQ: Int
+  ): RenderEffect? {
+    if (ultraRimFailed || isSoftwareRenderer) return null
+    val darkBit = if (isDark > 0.5f) 1 else 0
+    val rgbPacked = ((primaryR * 255f).roundToInt().coerceIn(0, 255) shl 16) or
+      ((primaryG * 255f).roundToInt().coerceIn(0, 255) shl 8) or
+      (primaryB * 255f).roundToInt().coerceIn(0, 255)
 
-    warmupScope.launch {
-      runCatching {
-        getCachedBlurByKey(blurKeyFor(3f))
-        getCachedBlurByKey(blurKeyFor(6f))
-        getCachedBlurByKey(blurKeyFor(8.5f))
-        if (needNormal) {
-          getStandardFluidEffect(WaterGlassShaderHolder.VISCOUS_FLUID_SKSL)
-        }
-        if (needUltra && LiquidCapsuleConfig.ultraMode) {
-          getUltraFluidEffect(true, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_SKSL)
-        }
-      }
+    ultraRimEffectCache.get(
+      totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
+      bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
+      phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ
+    )?.let { return it }
+
+    val ultra = getUltraRimEffect(true, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_SKSL) ?: return null
+    val built = try {
+      val builder = RuntimeShaderBuilder(ultra)
+      builder.uniform("uBounds", totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx)
+      builder.uniform("uShape", bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
+      builder.uniform("uFluid", flowPhase, inertia, energy, isDark)
+      builder.uniform("uPrimary", primaryR, primaryG, primaryB)
+      builder.uniform("uTilt", tx, ty)
+      builder.uniform("uFrozen", frost, crack, crackSeed, 0f)
+      ImageFilter.makeRuntimeShader(builder, "content", null).asComposeRenderEffect()
+    } catch (_: Throwable) {
+      ultraRimFailed = true
+      null
     }
+
+    if (built != null) {
+      ultraRimEffectCache.put(
+        totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
+        bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
+        phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ,
+        built
+      )
+    }
+    return built
   }
 }
 
@@ -346,7 +528,7 @@ actual class WaterGlassShaderHolder {
   init {
     runCatching { SeasonalThemesConfig.refreshDateWindow() }
   }
-  
+
   private var lastEffect: RenderEffect? = null
   private var lastW = -1f
   private var lastH = -1f
@@ -363,15 +545,13 @@ actual class WaterGlassShaderHolder {
   private var lastFrostQ = Int.MIN_VALUE
   private var lastCrackQ = Int.MIN_VALUE
   private var lastCrackSeedQ = Int.MIN_VALUE
-  private var framesRendered = 0
 
   private val halfVecBuf = FloatArray(3)
 
   actual val supportsRealBlur: Boolean = true
 
   actual val supportsFluidShader: Boolean
-    get() = !DesktopLiquidShaderPool.shaderBroken &&
-      DesktopLiquidShaderPool.getStandardFluidEffect(VISCOUS_FLUID_SKSL) != null
+    get() = DesktopLiquidShaderPool.getStandardFluidEffect(VISCOUS_FLUID_SKSL) != null
 
   actual fun buildRenderEffect(
     widthPx: Float,
@@ -385,13 +565,7 @@ actual class WaterGlassShaderHolder {
     isDark: Float,
     ultraMode: Boolean
   ): RenderEffect? {
-    if (widthPx <= 1f || heightPx <= 1f) return null
-
-    if (framesRendered > 3) {
-      DesktopLiquidShaderPool.markShaderProbeSucceeded()
-    } else {
-      framesRendered++
-    }
+    if (!widthPx.isFinite() || !heightPx.isFinite() || widthPx <= 2f || heightPx <= 2f) return null
 
     if (!ultraMode && DesktopLiquidShaderPool.isUltraLoaded) {
       DesktopLiquidShaderPool.releaseUltra()
@@ -450,9 +624,8 @@ actual class WaterGlassShaderHolder {
       return lastEffect
     }
 
-    val built: RenderEffect = if (DesktopLiquidShaderPool.shaderBroken) {
-      DesktopLiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
-    } else if (ultraMode) {
+    val blurFilter = DesktopLiquidShaderPool.getCachedBlurByKey(blurKey)
+    val ultraBuilt: RenderEffect? = if (ultraMode) {
       DesktopLiquidShaderPool.getOrBuildUltraFluidEffect(
         widthPx = widthPx,
         heightPx = heightPx,
@@ -477,9 +650,10 @@ actual class WaterGlassShaderHolder {
         frostQ = frostQ,
         crackQ = crackQ,
         crackSeedQ = crackSeedQ
-      ) ?: DesktopLiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
-    } else {
-      val blurFilter = DesktopLiquidShaderPool.getCachedBlurByKey(blurKey)
+      )
+    } else null
+
+    val built: RenderEffect = ultraBuilt ?: run {
       val fluid = DesktopLiquidShaderPool.getStandardFluidEffect(VISCOUS_FLUID_SKSL)
       if (fluid != null) {
         try {
@@ -498,7 +672,7 @@ actual class WaterGlassShaderHolder {
           builder.uniform("halfVec2", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
           ImageFilter.makeRuntimeShader(builder, "content", blurFilter).asComposeRenderEffect()
         } catch (_: Throwable) {
-          DesktopLiquidShaderPool.shaderBroken = true
+          DesktopLiquidShaderPool.stdFluidFailed = true
           blurFilter.asComposeRenderEffect()
         }
       } else {
@@ -1230,9 +1404,29 @@ actual class WaterGlassShaderHolder {
 }
 
 actual class SettingsRimShaderHolder {
-  // На Desktop отключено: ImageFilter.makeRuntimeShader(..., null) падает в Skia D3D12
-  // при частичном клиппинге карточек в LazyColumn; карточки используют градиентный ободок из LiquidSettingsCard.
-  actual val supportsRimShader: Boolean = false
+  private var lastEffect: RenderEffect? = null
+  private var lastTotalW = -1f
+  private var lastTotalH = -1f
+  private var lastCardW = -1f
+  private var lastCardH = -1f
+  private var lastPhaseQ = Int.MIN_VALUE
+  private var lastInertiaQ = Int.MIN_VALUE
+  private var lastEnergyQ = Int.MIN_VALUE
+  private var lastR = -1f
+  private var lastG = -1f
+  private var lastB = -1f
+  private var lastDark = -1f
+  private var lastUltra = false
+  private var lastTiltXQ = Int.MIN_VALUE
+  private var lastTiltYQ = Int.MIN_VALUE
+  private var lastFrostQ = Int.MIN_VALUE
+  private var lastCrackQ = Int.MIN_VALUE
+  private var lastCrackSeedQ = Int.MIN_VALUE
+
+  private val halfVecBuf = FloatArray(3)
+
+  actual val supportsRimShader: Boolean
+    get() = DesktopLiquidShaderPool.getStandardRimEffect(SETTINGS_RIM_REFLECTION_SKSL) != null
 
   actual fun buildRimReflectionEffect(
     totalWidthPx: Float,
@@ -1251,5 +1445,524 @@ actual class SettingsRimShaderHolder {
     primaryB: Float,
     isDark: Float,
     ultraMode: Boolean
-  ): RenderEffect? = null
+  ): RenderEffect? {
+    if (
+      !totalWidthPx.isFinite() || !totalHeightPx.isFinite() ||
+      !cardWidthPx.isFinite() || !cardHeightPx.isFinite() ||
+      totalWidthPx <= 2f || totalHeightPx <= 2f || cardWidthPx <= 2f || cardHeightPx <= 2f
+    ) {
+      return null
+    }
+
+    if (!ultraMode && DesktopLiquidShaderPool.isUltraLoaded) {
+      DesktopLiquidShaderPool.releaseUltra()
+    }
+
+    val tx = if (ultraMode) LiquidCapsuleConfig.tiltX else 0f
+    val ty = if (ultraMode) LiquidCapsuleConfig.tiltY else 0f
+    val frost = FrozenHolidayConfig.effectiveFrostLevel
+    val isFrozenUltra = ultraMode && frost > 0.001f
+
+    val effPhase = if (isFrozenUltra) 2.35f else flowPhase
+    val effInertia = if (isFrozenUltra) inertia * 0.06f else inertia
+    val effEnergy = if (isFrozenUltra) energy * 0.05f else energy
+    val crack = if (isFrozenUltra) LiquidCapsuleConfig.crackIntensity else 0f
+    val crackSeed = if (crack > 0.001f) LiquidCapsuleConfig.crackSeed else 0f
+
+    val phaseScale = if (ultraMode) 128f else 64f
+    val phaseQ = (effPhase * phaseScale).roundToInt()
+    val inertiaQ = (effInertia * 128f).roundToInt()
+    val energyQ = (effEnergy * 128f).roundToInt()
+    val tiltXQ = (tx * 128f).roundToInt()
+    val tiltYQ = (ty * 128f).roundToInt()
+    val frostQ = (frost * 64f).roundToInt()
+    val crackQ = (crack * 64f).roundToInt()
+    val crackSeedQ = (crackSeed * 100f).roundToInt()
+
+    if (
+      lastEffect != null &&
+      lastTotalW == totalWidthPx &&
+      lastTotalH == totalHeightPx &&
+      lastCardW == cardWidthPx &&
+      lastCardH == cardHeightPx &&
+      lastPhaseQ == phaseQ &&
+      lastInertiaQ == inertiaQ &&
+      lastEnergyQ == energyQ &&
+      lastR == primaryR &&
+      lastG == primaryG &&
+      lastB == primaryB &&
+      lastDark == isDark &&
+      lastUltra == ultraMode &&
+      lastTiltXQ == tiltXQ &&
+      lastTiltYQ == tiltYQ &&
+      lastFrostQ == frostQ &&
+      lastCrackQ == crackQ &&
+      lastCrackSeedQ == crackSeedQ
+    ) {
+      return lastEffect
+    }
+
+    val ultraBuilt: RenderEffect? = if (ultraMode) {
+      DesktopLiquidShaderPool.getOrBuildUltraRimEffect(
+        totalWidthPx = totalWidthPx,
+        totalHeightPx = totalHeightPx,
+        cardWidthPx = cardWidthPx,
+        cardHeightPx = cardHeightPx,
+        bleedXPx = bleedXPx,
+        bleedYPx = bleedYPx,
+        cornerRadiusPx = cornerRadiusPx,
+        rimWidthPx = rimWidthPx,
+        flowPhase = effPhase,
+        inertia = effInertia,
+        energy = effEnergy,
+        primaryR = primaryR,
+        primaryG = primaryG,
+        primaryB = primaryB,
+        isDark = isDark,
+        tx = tx,
+        ty = ty,
+        frost = frost,
+        crack = crack,
+        crackSeed = crackSeed,
+        phaseQ = phaseQ,
+        inertiaQ = inertiaQ,
+        energyQ = energyQ,
+        tiltXQ = tiltXQ,
+        tiltYQ = tiltYQ,
+        frostQ = frostQ,
+        crackQ = crackQ,
+        crackSeedQ = crackSeedQ
+      )
+    } else null
+
+    val built: RenderEffect? = ultraBuilt ?: run {
+      val effect = DesktopLiquidShaderPool.getStandardRimEffect(SETTINGS_RIM_REFLECTION_SKSL)
+      if (effect != null) {
+        try {
+          val builder = RuntimeShaderBuilder(effect)
+          builder.uniform("resolution", totalWidthPx, totalHeightPx)
+          builder.uniform("cardSize", cardWidthPx, cardHeightPx)
+          builder.uniform("bleed", bleedXPx, bleedYPx)
+          builder.uniform("cornerRadius", cornerRadiusPx)
+          builder.uniform("rimWidth", rimWidthPx)
+          builder.uniform("flowPhase", flowPhase)
+          builder.uniform("inertia", inertia)
+          builder.uniform("energy", energy)
+          builder.uniform("primaryRgb", primaryR, primaryG, primaryB)
+          builder.uniform("isDark", isDark)
+          builder.uniform("frost", frost)
+          computeDesktopLightHalfVec(-0.32f, -0.74f + inertia * 0.22f, 0.85f, halfVecBuf)
+          builder.uniform("halfVec1", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
+          computeDesktopLightHalfVec(0.36f, 0.76f - inertia * 0.20f, 0.72f, halfVecBuf)
+          builder.uniform("halfVec2", halfVecBuf[0], halfVecBuf[1], halfVecBuf[2])
+          ImageFilter.makeRuntimeShader(builder, "content", null).asComposeRenderEffect()
+        } catch (_: Throwable) {
+          DesktopLiquidShaderPool.stdRimFailed = true
+          null
+        }
+      } else {
+        null
+      }
+    }
+
+    lastTotalW = totalWidthPx
+    lastTotalH = totalHeightPx
+    lastCardW = cardWidthPx
+    lastCardH = cardHeightPx
+    lastPhaseQ = phaseQ
+    lastInertiaQ = inertiaQ
+    lastEnergyQ = energyQ
+    lastR = primaryR
+    lastG = primaryG
+    lastB = primaryB
+    lastDark = isDark
+    lastUltra = ultraMode
+    lastTiltXQ = tiltXQ
+    lastTiltYQ = tiltYQ
+    lastFrostQ = frostQ
+    lastCrackQ = crackQ
+    lastCrackSeedQ = crackSeedQ
+    lastEffect = built
+    return built
+  }
+
+  companion object {
+    internal const val SETTINGS_RIM_REFLECTION_SKSL = """
+      uniform shader content;
+      uniform float2 resolution;
+      uniform float2 cardSize;
+      uniform float2 bleed;
+      uniform float cornerRadius;
+      uniform float rimWidth;
+      uniform float flowPhase;
+      uniform float inertia;
+      uniform float energy;
+      uniform float3 primaryRgb;
+      uniform float isDark;
+      uniform float3 halfVec1;
+      uniform float3 halfVec2;
+      uniform float frost;
+
+      float3 sampleSafe(float2 coord, float2 maxCoord, float3 fallbackCol) {
+        float4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
+        float3 unpremul = s.rgb / max(s.a, 0.001);
+        return mix(fallbackCol, unpremul, s.a);
+      }
+
+      float4 main(float2 fragCoord) {
+        float2 halfCard = max(cardSize * 0.5, float2(1.0));
+        float2 p = fragCoord - (bleed + halfCard);
+        float2 ap = abs(p);
+
+        if (ap.x > halfCard.x + 1.0 || ap.y > halfCard.y + 1.0) {
+          return float4(0.0);
+        }
+
+        float r = min(cornerRadius, min(halfCard.x, halfCard.y));
+        float2 q = ap - halfCard + r;
+
+        if ((q.x <= 0.0 || q.y <= 0.0) && ap.x < halfCard.x - rimWidth - 1.0 && ap.y < halfCard.y - rimWidth - 1.0) {
+          return float4(0.0);
+        }
+
+        float2 mq = max(q, float2(0.0));
+        float lenQ = length(mq);
+        float d = min(max(q.x, q.y), 0.0) + lenQ - r;
+
+        float outerMask = 1.0 - smoothstep(-0.75, 0.75, d);
+        float innerMask = smoothstep(-rimWidth, -rimWidth * 0.08, d);
+        float rimMask = outerMask * innerMask;
+
+        if (rimMask <= 0.002) {
+          return float4(0.0);
+        }
+
+        float2 sgn = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
+        float2 edgeN;
+        if (q.x > 0.0 && q.y > 0.0) {
+          edgeN = (sgn * q) / max(lenQ, 0.0001);
+        } else if (q.x > q.y) {
+          edgeN = float2(sgn.x, 0.0);
+        } else {
+          edgeN = float2(0.0, sgn.y);
+        }
+
+        float rimT = clamp(1.0 + d / max(rimWidth, 1.0), 0.0, 1.0);
+
+        float wave1 = sin(fragCoord.x * 0.042 + flowPhase * 0.9) * cos(fragCoord.y * 0.035 - flowPhase * 0.65);
+        float wave2 = cos(fragCoord.x * 0.026 - fragCoord.y * 0.032 + flowPhase * 0.55);
+        float2 viscousWarp = float2(
+          wave1 * (2.2 + energy * 4.5),
+          wave2 * (1.8 + energy * 3.8) - inertia * 10.0
+        );
+
+        float verticalEmphasis = 0.42 + 0.58 * abs(edgeN.y);
+        float reach = (14.0 + rimT * 26.0) * verticalEmphasis;
+        float2 sampleCenter = fragCoord + edgeN * (-d + reach) + viscousWarp;
+
+        float2 maxCoord = max(resolution - float2(2.0), float2(1.0));
+        float3 dynPrimary = primaryRgb;
+        float3 fallbackCol = mix(float3(0.95, 0.93, 0.92), float3(0.10, 0.11, 0.14), isDark);
+        fallbackCol = mix(fallbackCol, dynPrimary, 0.18);
+
+        float spread = 3.2 + (1.0 - rimT) * 4.2 + energy * 2.2;
+        float2 tang = float2(-edgeN.y, edgeN.x);
+        float2 diag1 = tang * spread + edgeN * (spread * 0.48);
+        float2 diag2 = -tang * spread - edgeN * (spread * 0.36);
+        float3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
+        float3 c1 = sampleSafe(sampleCenter + diag1, maxCoord, fallbackCol);
+        float3 c2 = sampleSafe(sampleCenter + diag2, maxCoord, fallbackCol);
+        float3 reflected = c0 * 0.44 + (c1 + c2) * 0.28;
+
+        float luma = dot(reflected, float3(0.299, 0.587, 0.114));
+        reflected = clamp(mix(float3(luma), reflected, 1.32), float3(0.0), float3(1.0));
+
+        float3 surfN = normalize(float3(
+          edgeN.x * (0.48 + rimT * 0.52) + wave1 * 0.12,
+          edgeN.y * (0.48 + rimT * 0.52) + wave2 * 0.12,
+          1.0 - rimT * 0.52
+        ));
+
+        float t1 = max(0.0, dot(surfN, halfVec1));
+        float t2 = t1 * t1;
+        float t4 = t2 * t2;
+        float t8 = t4 * t4;
+        float specTop = (t8 * t8) * t8;
+
+        float b1 = max(0.0, dot(surfN, halfVec2));
+        float b2 = b1 * b1;
+        float b4 = b2 * b2;
+        float b8 = b4 * b4;
+        float specBottom = (b8 * b8) * b2;
+
+        float fresnel = rimT * sqrt(max(rimT, 0.0001));
+        float hairline = smoothstep(-2.4, -0.35, d) * outerMask;
+
+        float3 tintedRefl = mix(reflected, dynPrimary, 0.16 + 0.08 * (1.0 - rimT));
+        float3 specColor = mix(float3(1.0, 0.99, 0.98), dynPrimary, 0.22);
+        float specPower = mix(0.41, 0.315, isDark);
+
+        float3 finalRgb = tintedRefl
+          + specColor * (specTop * specPower + specBottom * specPower * 0.55)
+          + mix(float3(1.0), dynPrimary, 0.32) * (hairline * mix(0.225, 0.165, isDark));
+
+        float baseAlpha = mix(0.68, 0.76, isDark);
+        float finalAlpha = clamp(
+          rimMask * (0.18 + fresnel * baseAlpha) + hairline * 0.21 + (specTop + specBottom * 0.5) * rimMask * 0.19,
+          0.0,
+          0.92
+        );
+
+        if (frost > 0.001) {
+          float2 fp = fragCoord * 0.14;
+          float c1 = abs(sin(fp.x + cos(fp.y * 1.2)));
+          float c2 = abs(sin(fp.x * 0.5 + fp.y * 0.866 - sin(fp.x * 0.866 - fp.y * 0.5)));
+          float iceGrain = clamp(1.0 - min(c1, c2), 0.0, 1.0);
+          float3 rimIce = mix(float3(0.90, 0.96, 1.0), float3(0.72, 0.88, 1.0), isDark);
+          finalRgb = mix(finalRgb, rimIce, frost * (0.24 + iceGrain * 0.34));
+          finalRgb += float3(0.95, 0.99, 1.0) * (hairline * iceGrain * frost * 0.42);
+          finalAlpha = clamp(finalAlpha + rimMask * iceGrain * frost * 0.16, 0.0, 0.96);
+        }
+
+        finalRgb = clamp(finalRgb, float3(0.0), float3(1.0));
+        return float4(finalRgb * finalAlpha, finalAlpha);
+      }
+    """
+
+    internal const val LIQUID_CAPSULE_ULTRA_RIM_SKSL = """
+      uniform shader content;
+      uniform float4 uBounds;
+      uniform float4 uShape;
+      uniform float4 uFluid;
+      uniform float3 uPrimary;
+      uniform float2 uTilt;
+      uniform float4 uFrozen;
+
+      float2 hash22(float2 p) {
+        float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.xx + p3.yz) * p3.zy);
+      }
+
+      float3 sampleSafe(float2 coord, float2 maxCoord, float3 fallbackCol) {
+        float4 s = content.eval(clamp(coord, float2(1.0), maxCoord));
+        float3 unpremul = s.rgb / max(s.a, 0.001);
+        return mix(fallbackCol, unpremul, s.a);
+      }
+
+      float4 main(float2 fragCoord) {
+        float2 resolution = uBounds.xy;
+        float2 cardSize = uBounds.zw;
+        float2 bleed = uShape.xy;
+        float cornerRadius = uShape.z;
+        float rimWidth = uShape.w;
+
+        float2 halfCard = max(cardSize * 0.5, float2(1.0));
+        float2 p = fragCoord - (bleed + halfCard);
+        float2 ap = abs(p);
+
+        if (ap.x > halfCard.x + 1.0 || ap.y > halfCard.y + 1.0) {
+          return float4(0.0);
+        }
+
+        float r = min(cornerRadius, min(halfCard.x, halfCard.y));
+        float ultraRimWidth = rimWidth * 1.65;
+        float2 q = ap - halfCard + r;
+
+        if ((q.x <= 0.0 || q.y <= 0.0) && ap.x < halfCard.x - ultraRimWidth - 1.0 && ap.y < halfCard.y - ultraRimWidth - 1.0) {
+          return float4(0.0);
+        }
+
+        float2 mq = max(q, float2(0.0));
+        float lenQ = length(mq);
+        float d = min(max(q.x, q.y), 0.0) + lenQ - r;
+
+        float outerMask = 1.0 - smoothstep(-0.75, 0.75, d);
+        float innerMask = smoothstep(-ultraRimWidth, -ultraRimWidth * 0.05, d);
+        float rimMask = outerMask * innerMask;
+
+        if (rimMask <= 0.002) {
+          return float4(0.0);
+        }
+
+        float flowPhase = uFluid.x;
+        float inertia = uFluid.y;
+        float energy = uFluid.z;
+        float isDark = uFluid.w;
+        float2 tilt = uTilt;
+        float frost = uFrozen.x;
+        float crack = uFrozen.y;
+        float crackSeed = uFrozen.z;
+        bool isFrozen = frost > 0.001;
+
+        float3 l1 = normalize(float3(-0.34 + tilt.x * 0.90, -0.74 + inertia * 0.30 + tilt.y * 0.76, 0.80));
+        float3 halfVec1 = normalize(l1 + float3(0.0, 0.0, 1.0));
+        float3 l2 = normalize(float3(0.38 - tilt.x * 0.76, 0.76 - inertia * 0.25 - tilt.y * 0.66, 0.68));
+        float3 halfVec2 = normalize(l2 + float3(0.0, 0.0, 1.0));
+
+        float2 sgn = float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
+        float2 edgeN;
+        if (q.x > 0.0 && q.y > 0.0) {
+          edgeN = (sgn * q) / max(lenQ, 0.0001);
+        } else if (q.x > q.y) {
+          edgeN = float2(sgn.x, 0.0);
+        } else {
+          edgeN = float2(0.0, sgn.y);
+        }
+        float2 tang = float2(-edgeN.y, edgeN.x);
+
+        float rimT = clamp(1.0 + d / max(ultraRimWidth, 1.0), 0.0, 1.0);
+
+        float waveTiltMult = isFrozen ? 0.0 : 1.0;
+        float4 rimWaves = sin(float4(
+          fragCoord.x * 0.046 + flowPhase * 1.05 + tilt.x * 2.4 * waveTiltMult,
+          fragCoord.y * 0.038 - flowPhase * 0.78 + tilt.y * 2.1 * waveTiltMult + 1.5707963,
+          fragCoord.x * 0.030 - fragCoord.y * 0.036 + flowPhase * 0.70 + 1.5707963,
+          fragCoord.x * 0.085 + fragCoord.y * 0.068 - flowPhase * 1.35
+        ));
+        float w1 = rimWaves.x * rimWaves.y;
+        float w2 = rimWaves.z;
+        float w3 = rimWaves.w * 0.45;
+        float2 viscousWarp = float2(
+          (w1 + w3 * 0.5) * (isFrozen ? (5.2 + frost * 3.0) : (4.0 + energy * 7.0)) + tilt.x * 13.0 * waveTiltMult,
+          (w2 + w3 * 0.5) * (isFrozen ? (4.2 + frost * 2.6) : (3.2 + energy * 6.0)) - inertia * 16.0 + tilt.y * 11.0 * waveTiltMult
+        );
+
+        float rimCrack = 0.0;
+        float2 rimCrackDir = edgeN;
+        if (isFrozen && crack > 0.001) {
+          float2 cp = fragCoord * 0.022 + float2(w1, w2) * 0.35;
+          float2 cn = floor(cp);
+          float2 cf = fract(cp);
+          float2 sv = float2(crackSeed * 2.1, crackSeed * 3.7);
+          float cd1 = 8.0;
+          float cd2 = 8.0;
+          float2 cr1 = float2(0.0);
+          float2 cr2 = float2(0.0);
+          for (int j = -1; j <= 1; j++) {
+            for (int i = -1; i <= 1; i++) {
+              float2 cg = float2(float(i), float(j));
+              float2 co = hash22(cn + cg + sv);
+              float2 crv = cg + (0.14 + 0.72 * co) - cf;
+              float cdd = dot(crv, crv);
+              if (cdd < cd1) {
+                cd2 = cd1; cr2 = cr1;
+                cd1 = cdd; cr1 = crv;
+              } else if (cdd < cd2) {
+                cd2 = cdd; cr2 = crv;
+              }
+            }
+          }
+          float2 cdiff = cr2 - cr1;
+          rimCrackDir = cdiff / max(length(cdiff), 0.0001);
+          float cEdge = dot(0.5 * (cr1 + cr2), rimCrackDir);
+          rimCrack = (1.0 - smoothstep(0.0, 0.045 + crack * 0.025, cEdge)) * crack;
+          viscousWarp += rimCrackDir * (rimCrack * 10.5);
+        }
+
+        float verticalEmphasis = 0.48 + 0.52 * abs(edgeN.y);
+        float reach = (18.0 + rimT * 36.0) * verticalEmphasis;
+        float2 sampleCenter = fragCoord + edgeN * (-d + reach) + viscousWarp;
+
+        float2 maxCoord = max(resolution - float2(2.0), float2(1.0));
+        float3 dynPrimary = uPrimary;
+        float3 fallbackCol = mix(float3(0.95, 0.94, 0.93), float3(0.09, 0.11, 0.14), isDark);
+        fallbackCol = mix(fallbackCol, dynPrimary, 0.22);
+
+        float spread = 4.0 + (1.0 - rimT) * 5.2 + energy * 3.0;
+        float prismShift = 2.6 + rimT * 3.3 + energy * 2.0 + (isFrozen ? (frost * 1.4 + rimCrack * 4.5) : 0.0);
+
+        float3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
+        float3 cT1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
+        float3 cT2 = sampleSafe(sampleCenter - tang * spread, maxCoord, fallbackCol);
+        float3 cT3 = sampleSafe(sampleCenter + tang * (spread * 2.0), maxCoord, fallbackCol);
+        float3 cT4 = sampleSafe(sampleCenter - tang * (spread * 2.0), maxCoord, fallbackCol);
+        float3 cN1 = sampleSafe(sampleCenter + edgeN * (spread * 0.75), maxCoord, fallbackCol);
+        float3 cN2 = sampleSafe(sampleCenter - edgeN * (spread * 0.60), maxCoord, fallbackCol);
+
+        float rEdge = sampleSafe(sampleCenter + edgeN * prismShift, maxCoord, fallbackCol).r;
+        float bEdge = sampleSafe(sampleCenter - edgeN * prismShift, maxCoord, fallbackCol).b;
+
+        float3 reflected =
+          c0 * 0.24 +
+          (cT1 + cT2) * 0.16 +
+          (cT3 + cT4) * 0.08 +
+          (cN1 + cN2) * 0.14;
+
+        float prismMix = 0.19 + rimT * 0.35 + rimCrack * 0.35;
+        reflected = float3(
+          mix(reflected.r, rEdge, prismMix),
+          reflected.g,
+          mix(reflected.b, bEdge, prismMix)
+        );
+
+        float luma = dot(reflected, float3(0.299, 0.587, 0.114));
+        reflected = clamp(mix(float3(luma), reflected, 1.36), float3(0.0), float3(1.0));
+
+        float3 surfN = normalize(float3(
+          edgeN.x * (0.60 + rimT * 0.62) + w1 * (isFrozen ? 0.28 : 0.16) + rimCrackDir.x * rimCrack * 0.95,
+          edgeN.y * (0.60 + rimT * 0.62) + w2 * (isFrozen ? 0.28 : 0.16) + rimCrackDir.y * rimCrack * 0.95,
+          1.0 - rimT * 0.62
+        ));
+
+        float h1 = max(0.0, dot(surfN, halfVec1));
+        float h1_2 = h1 * h1;
+        float h1_4 = h1_2 * h1_2;
+        float h1_8 = h1_4 * h1_4;
+        float h1_16 = h1_8 * h1_8;
+        float specSharp = (h1_16 * h1_16) * h1_2;
+        float specBroad = h1_8 * h1;
+
+        float h2 = max(0.0, dot(surfN, halfVec2));
+        float h2_2 = h2 * h2;
+        float h2_4 = h2_2 * h2_2;
+        float h2_8 = h2_4 * h2_4;
+        float specBottom = (h2_8 * h2_8) * h2_2;
+
+        float iridPhase = (p.x * 0.012 + p.y * 0.012) + flowPhase * 0.65 + tilt.x * 3.0 + tilt.y * 1.8;
+        float3 rimIrid = 0.5 + 0.5 * cos(6.28318 * (iridPhase + float3(0.0, 0.33, 0.67)));
+
+        float fresnel = rimT * sqrt(sqrt(max(rimT, 0.0001)));
+        float hairline = smoothstep(-3.0, -0.3, d) * outerMask;
+
+        float3 tintedRefl = mix(reflected, dynPrimary, 0.12 + 0.06 * (1.0 - rimT));
+        float3 specColor = mix(float3(1.0, 0.99, 0.98), dynPrimary, 0.15);
+        float specPower = mix(0.71, 0.585, isDark);
+
+        float3 finalRgb = tintedRefl
+          + rimIrid * ((hairline * 0.19 + rimMask * 0.06) * mix(0.85, 0.75, isDark))
+          + specColor * (specSharp * specPower + specBroad * 0.135 + specBottom * specPower * 0.58)
+          + mix(float3(1.0), dynPrimary, 0.24) * (hairline * mix(0.34, 0.255, isDark));
+
+        float baseAlpha = mix(0.82, 0.88, isDark);
+        float finalAlpha = clamp(
+          rimMask * (0.24 + fresnel * baseAlpha) + hairline * 0.30 + (specSharp + specBottom * 0.5) * rimMask * 0.27,
+          0.0,
+          0.96
+        );
+
+        if (isFrozen) {
+          float2 fpDeep = (fragCoord + tilt * 15.0 + edgeN * 6.0) * 0.095 + float2(w1, w2) * 1.1;
+          float iceVein = clamp(1.0 - abs(sin(fpDeep.x + cos(fpDeep.y * 1.15))), 0.0, 1.0);
+          float iceRidge = iceVein * iceVein;
+
+          float tiltMagH = clamp(length(tilt), 0.0, 1.35);
+          float tiltBoost = 0.55 + tiltMagH * 0.90;
+          float rimBloom = (specSharp * 0.65 + specBroad * 0.48 + hairline * 0.45) * tiltBoost;
+
+          float3 glacialRim = mix(float3(0.86, 0.95, 1.0), float3(0.58, 0.82, 0.99), isDark);
+          finalRgb = mix(finalRgb, glacialRim, frost * (0.14 + iceRidge * 0.22));
+          finalRgb += mix(float3(0.94, 0.99, 1.0), rimIrid, 0.36) * (rimBloom * (0.35 + iceRidge * 0.65) * frost);
+
+          if (rimCrack > 0.001) {
+            finalRgb += mix(float3(0.98, 0.995, 1.0), rimIrid, 0.30) * (rimCrack * (0.55 + tiltBoost * 0.55));
+            finalAlpha = clamp(finalAlpha + rimMask * rimCrack * 0.22, 0.0, 0.98);
+          }
+        }
+
+        finalRgb = clamp(finalRgb, float3(0.0), float3(1.0));
+        return float4(finalRgb * finalAlpha, finalAlpha);
+      }
+    """
+  }
 }
