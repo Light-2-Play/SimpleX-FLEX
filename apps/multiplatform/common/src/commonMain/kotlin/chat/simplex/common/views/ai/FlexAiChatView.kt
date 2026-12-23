@@ -106,9 +106,41 @@ private fun resolveAttachmentOption(vararg keywords: String): AttachmentOption? 
   return candidates.values.firstOrNull()
 }
 
+private fun resolveCleanAiBadgeName(
+  currentUrl: String,
+  displayHost: String,
+  provider: AiProvider,
+): String {
+  val normalizedHost = displayHost.trim().lowercase().removePrefix("www.")
+  val matchedSite = FlexWebAiSite.entries.firstOrNull { site ->
+    currentUrl.equals(site.url, ignoreCase = true) ||
+      (normalizedHost.isNotEmpty() && site.url.lowercase().contains(normalizedHost))
+  }
+  if (matchedSite != null) {
+    return matchedSite.label.substringBefore(" (").trim()
+  }
+
+  val fromHost = when {
+    normalizedHost.contains("gemini.google") -> "Gemini"
+    normalizedHost.contains("aistudio.google") -> "AI Studio"
+    normalizedHost.contains("chatgpt") || normalizedHost.contains("openai") -> "ChatGPT"
+    normalizedHost.contains("claude.ai") || normalizedHost.contains("anthropic") -> "Claude"
+    normalizedHost.contains("deepseek") -> "DeepSeek"
+    normalizedHost.contains("perplexity") -> "Perplexity"
+    normalizedHost.contains("grok") || normalizedHost.contains("x.ai") -> "Grok"
+    normalizedHost.contains("qwen") -> "Qwen"
+    normalizedHost.contains("mistral") -> "Mistral"
+    normalizedHost.contains("duck.ai") -> "Duck.ai"
+    normalizedHost.isNotEmpty() -> normalizedHost.substringBefore('.').replaceFirstChar { it.uppercase() }
+    else -> ""
+  }
+  if (fromHost.isNotBlank()) return fromHost
+  return if (provider == AiProvider.CUSTOM) "Web AI" else provider.shortName
+}
+
 /**
- * Карточка «AI Chat» в списке чатов (рядом с Private Notes)
- * Отображает логотип и сайт активного Web AI-провайдера из FlexWebAiStore.
+ * Карточка «AI Chat» в списке чатов:
+ * название «AI Chat» + аккуратная капсула с названием выбранного ИИ без дублирования и URL.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -116,7 +148,7 @@ fun FlexAiChatListRow(
   onClick: () -> Unit,
   onLongClick: (() -> Unit)? = null,
 ) {
-    LaunchedEffect(Unit) {
+  LaunchedEffect(Unit) {
     FlexWebAiStore.ensureLoaded()
     FlexAiServiceChoicePrefs.ensureLoaded()
   }
@@ -124,6 +156,9 @@ fun FlexAiChatListRow(
   val isChosen = FlexAiServiceChoicePrefs.chosenState.value
   val provider = webCfg.activeProvider
   val accent = provider.brandAccentColor()
+  val badgeLabel = remember(webCfg.currentUrl, webCfg.displayHost, provider) {
+    resolveCleanAiBadgeName(webCfg.currentUrl, webCfg.displayHost, provider)
+  }
 
   Row(
     modifier = Modifier
@@ -138,43 +173,53 @@ fun FlexAiChatListRow(
   ) {
     AiProviderAvatarBadge(provider = provider, size = 48.dp)
 
-    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+    Column(
+      modifier = Modifier.weight(1f),
+      verticalArrangement = Arrangement.Center
+    ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-       Text(
-        text = if (isChosen) "${provider.displayName} • ${webCfg.displayHost}" else "Tap to choose AI service",
-        fontSize = 14.sp,
-        color = MaterialTheme.colors.secondary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
-
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(accent.copy(alpha = 0.16f))
-            .padding(horizontal = 7.dp, vertical = 2.dp)
-        ) {
-          Text(
-            text = provider.shortName,
-            color = accent,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1
-          )
+        Text(
+          text = "AI Chat",
+          fontWeight = FontWeight.SemiBold,
+          fontSize = 16.sp,
+          color = MaterialTheme.colors.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+        if (isChosen) {
+          Box(
+            modifier = Modifier
+              .clip(RoundedCornerShape(percent = 50))
+              .background(accent.copy(alpha = 0.16f))
+              .border(0.75.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(percent = 50))
+              .padding(horizontal = 9.dp, vertical = 2.5.dp)
+          ) {
+            Text(
+              text = badgeLabel,
+              color = accent,
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
         }
       }
 
-      Text(
-        text = "${provider.displayName} • ${webCfg.displayHost}",
-        fontSize = 14.sp,
-        color = MaterialTheme.colors.secondary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
+      if (!isChosen) {
+        Spacer(Modifier.height(2.dp))
+        Text(
+          text = "Tap to choose AI service",
+          fontSize = 13.5.sp,
+          color = MaterialTheme.colors.secondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+      }
     }
   }
 }
