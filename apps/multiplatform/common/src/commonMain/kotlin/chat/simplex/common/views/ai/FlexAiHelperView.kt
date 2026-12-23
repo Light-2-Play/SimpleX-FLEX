@@ -19,12 +19,15 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
@@ -32,6 +35,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,13 +47,102 @@ import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
-import androidx.compose.ui.composed
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.layout.positionInWindow
 
+private const val LOCAL_AI_CHUNK_LIMIT = 900
+
+private data class LocalAiTextChunk(
+  val text: String,
+  val trailingSeparator: String,
+)
+
+private data class ChunkedOrthographyDisplay(
+  val correctedText: String,
+  val summary: String,
+  val hasChanges: Boolean,
+)
+
+private fun splitTextForLocalAi(raw: String, maxChunkChars: Int = LOCAL_AI_CHUNK_LIMIT): List<LocalAiTextChunk> {
+  val trimmed = raw.trim()
+  if (trimmed.isEmpty()) return emptyList()
+  if (trimmed.length <= maxChunkChars) return listOf(LocalAiTextChunk(trimmed, ""))
+
+  val paragraphs = trimmed.split(Regex("\\n{2,}"))
+  val chunks = mutableListOf<LocalAiTextChunk>()
+  val current = StringBuilder()
+
+  fun flushCurrent(sep: String) {
+    if (current.isNotEmpty()) {
+      chunks.add(LocalAiTextChunk(current.toString().trim(), sep))
+      current.clear()
+    }
+  }
+
+  for ((pIndex, paraRaw) in paragraphs.withIndex()) {
+    val para = paraRaw.trim()
+    if (para.isEmpty()) continue
+    val isLastPara = pIndex == paragraphs.lastIndex
+    val paraSep = if (isLastPara) "" else "\n\n"
+
+    if (para.length <= maxChunkChars) {
+      if (current.isNotEmpty() && current.length + 2 + para.length > maxChunkChars) {
+        flushCurrent("\n\n")
+      }
+      if (current.isNotEmpty()) current.append("\n\n")
+      current.append(para)
+      if (isLastPara) flushCurrent("")
+    } else {
+      flushCurrent("\n\n")
+      val subParts = splitOversizedParagraph(para, maxChunkChars)
+      subParts.forEachIndexed { sIdx, part ->
+        val sep = if (sIdx < subParts.lastIndex) " " else paraSep
+        chunks.add(LocalAiTextChunk(part, sep))
+      }
+    }
+  }
+  if (current.isNotEmpty()) flushCurrent("")
+  return chunks
+}
+
+private fun splitOversizedParagraph(paragraph: String, maxChunkChars: Int): List<String> {
+  val result = mutableListOf<String>()
+  var start = 0
+  val len = paragraph.length
+  while (start < len) {
+    val endLimit = (start + maxChunkChars).coerceAtMost(len)
+    if (endLimit == len) {
+      val tail = paragraph.substring(start, len).trim()
+      if (tail.isNotEmpty()) result.add(tail)
+      break
+    }
+    val window = paragraph.substring(start, endLimit)
+    val minCut = (maxChunkChars * 0.45f).roundToInt()
+    val newlineCut = window.lastIndexOf('\n')
+    val sentenceCut = maxOf(
+      window.lastIndexOf(". "),
+      window.lastIndexOf("! "),
+      window.lastIndexOf("? "),
+      window.lastIndexOf(".\n"),
+      window.lastIndexOf("!\n"),
+      window.lastIndexOf("?\n")
+    )
+    val spaceCut = window.lastIndexOf(' ')
+    val cutOffset = when {
+      sentenceCut >= minCut -> sentenceCut + 1
+      newlineCut >= minCut -> newlineCut + 1
+      spaceCut >= minCut -> spaceCut
+      else -> window.length
+    }
+    val piece = paragraph.substring(start, start + cutOffset).trim()
+    if (piece.isNotEmpty()) result.add(piece)
+    start += cutOffset
+    while (start < len && paragraph[start].isWhitespace()) start++
+  }
+  return result
+}
 
 enum class FlexAiHelperTool {
   WRITING_ASSISTANT,
@@ -135,7 +230,6 @@ fun Modifier.dismissAiHelperOnOutsideTap(controller: FlexAiHelperController): Mo
       }
     }
 }
-
 
 @Composable
 fun rememberFlexAiHelperController(chatId: String): FlexAiHelperController {
@@ -341,7 +435,7 @@ fun FlexAiHelperAnchorBar(
         AiHelperMenuButton(
           icon = rememberAiWritingAssistantPainter(),
           title = "AI Writing Assistant",
-          subtitle = "Rewrite tone, style or clarity completely offline",
+          subtitle = "Write or rewrite short & long texts offline",
           accent = accent,
           onClick = {
             RichHaptics.perform(HapticPattern.CLICK)
@@ -352,7 +446,7 @@ fun FlexAiHelperAnchorBar(
         AiHelperMenuButton(
           icon = rememberAiOrthographyPainter(),
           title = "Orthography Checker",
-          subtitle = "Fix spelling, grammar & punctuation on-device",
+          subtitle = "Fix spelling, grammar & punctuation (supports long texts)",
           accent = accent,
           onClick = {
             RichHaptics.perform(HapticPattern.CLICK)
@@ -363,7 +457,7 @@ fun FlexAiHelperAnchorBar(
     }
   }
 
-  // 3. Активный локальный инструмент над строкой ввода
+  // 3. Активный локальный инструмент
   AnimatedVisibility(
     visible = controller.stage == FlexAiHelperStage.ACTIVE_TOOL && controller.activeTool != null,
     enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
@@ -448,6 +542,8 @@ private fun LocalToolPanelHeader(
   title: String,
   modelLabel: String,
   accent: Color,
+  expanded: Boolean,
+  onToggleExpand: () -> Unit,
   onOpenModels: () -> Unit,
   onBack: () -> Unit,
   onClose: () -> Unit,
@@ -477,8 +573,77 @@ private fun LocalToolPanelHeader(
         Text("Local • $modelLabel", fontSize = 11.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
       }
     }
-    IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
-      Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary, modifier = Modifier.size(17.dp))
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+      Box(
+        modifier = Modifier
+          .clip(RoundedCornerShape(10.dp))
+          .background(MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+          .clickable {
+            RichHaptics.perform(HapticPattern.TICK)
+            onToggleExpand()
+          }
+          .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        Text(
+          text = if (expanded) "Compact" else "Expand",
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Medium,
+          color = accent
+        )
+      }
+      IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+        Icon(painterResource(MR.images.ic_close), null, tint = MaterialTheme.colors.secondary, modifier = Modifier.size(17.dp))
+      }
+    }
+  }
+}
+
+@Composable
+private fun TextEditorToolbarRow(
+  label: String,
+  charCount: Int,
+  accent: Color,
+  onPaste: () -> Unit,
+  onClear: () -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween
+  ) {
+    Text(
+      text = if (charCount > 0) "$label • $charCount chars" else label,
+      fontSize = 11.5.sp,
+      fontWeight = FontWeight.Medium,
+      color = MaterialTheme.colors.secondary
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+      Text(
+        text = "Paste",
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = accent,
+        modifier = Modifier
+          .clip(RoundedCornerShape(8.dp))
+          .clickable(onClick = onPaste)
+          .padding(horizontal = 6.dp, vertical = 2.dp)
+      )
+      if (charCount > 0) {
+        Text(
+          text = "Clear",
+          fontSize = 11.5.sp,
+          fontWeight = FontWeight.Medium,
+          color = MaterialTheme.colors.secondary,
+          modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClear)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+      }
     }
   }
 }
@@ -494,34 +659,80 @@ private fun LocalWritingAssistantPanel(
   onApply: (String) -> Unit,
 ) {
   val scope = rememberCoroutineScope()
+  val clipboard = LocalClipboardManager.current
+  var expanded by remember { mutableStateOf(draftText.length > 240) }
+  var workingText by remember(draftText) { mutableStateOf(draftText) }
   var selectedStyle by remember { mutableStateOf<AiWritingStyle?>(AiWritingStyle.POLISHED) }
   var customNote by remember { mutableStateOf("") }
   var resultText by remember { mutableStateOf<String?>(null) }
   var errorText by remember { mutableStateOf<String?>(null) }
+  var progressNote by remember { mutableStateOf<String?>(null) }
   var loading by remember { mutableStateOf(false) }
   var job by remember { mutableStateOf<Job?>(null) }
 
   DisposableEffect(Unit) { onDispose { job?.cancel() } }
 
   fun runRewrite() {
+    val src = workingText.trim()
+    val note = customNote.trim()
+    if (src.isEmpty() && note.isEmpty()) return
+
     job?.cancel()
     loading = true
     errorText = null
+    progressNote = null
     job = scope.launch {
-      val res = FlexLocalAiManager.rewriteWithStyleLocal(draftText, selectedStyle, customNote)
-      loading = false
-      res.onSuccess {
-        resultText = it
-        RichHaptics.perform(HapticPattern.SUCCESS)
-      }.onFailure {
-        errorText = it.message ?: "Local rewrite failed"
-        RichHaptics.perform(HapticPattern.ERROR)
+      try {
+        if (src.length <= LOCAL_AI_CHUNK_LIMIT) {
+          progressNote = "Running locally on-device..."
+          val res = FlexLocalAiManager.rewriteWithStyleLocal(src, selectedStyle, note)
+          res.onSuccess {
+            resultText = it
+            RichHaptics.perform(HapticPattern.SUCCESS)
+          }.onFailure { err ->
+            if (err !is CancellationException) {
+              errorText = err.message ?: "Local rewrite failed"
+              RichHaptics.perform(HapticPattern.ERROR)
+            }
+          }
+        } else {
+          val chunks = splitTextForLocalAi(src, LOCAL_AI_CHUNK_LIMIT)
+          val combined = StringBuilder()
+          var failed: Throwable? = null
+          for ((idx, chunk) in chunks.withIndex()) {
+            progressNote = "Processing part ${idx + 1} / ${chunks.size}..."
+            val res = FlexLocalAiManager.rewriteWithStyleLocal(chunk.text, selectedStyle, note)
+            val chunkOut = res.getOrElse { err ->
+              failed = err
+              break
+            }
+            combined.append(chunkOut.trim())
+            if (idx < chunks.lastIndex) {
+              combined.append(chunk.trailingSeparator)
+            }
+            resultText = combined.toString()
+          }
+          if (failed != null) {
+            if (failed !is CancellationException) {
+              errorText = failed?.message ?: "Local rewrite failed"
+              RichHaptics.perform(HapticPattern.ERROR)
+            }
+          } else {
+            RichHaptics.perform(HapticPattern.SUCCESS)
+          }
+        }
+      } finally {
+        loading = false
+        progressNote = null
       }
     }
   }
 
   LiquidGlassSurface(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 8.dp, vertical = 4.dp)
+      .heightIn(max = if (expanded) 640.dp else 440.dp),
     shape = RoundedCornerShape(24.dp),
     cornerRadius = 24.dp,
     blurRadius = 8.dp
@@ -530,74 +741,170 @@ private fun LocalWritingAssistantPanel(
       modifier = Modifier.fillMaxWidth().padding(12.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-      LocalToolPanelHeader("AI Writing Assistant", activeModelName, accent, onOpenModels, onBack, onClose)
+      LocalToolPanelHeader(
+        title = "AI Writing Assistant",
+        modelLabel = activeModelName,
+        accent = accent,
+        expanded = expanded,
+        onToggleExpand = { expanded = !expanded },
+        onOpenModels = onOpenModels,
+        onBack = onBack,
+        onClose = onClose
+      )
 
-      Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+      // Прокручиваемая рабочая область (шапка и кнопки снизу всегда остаются на экране)
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .weight(1f, fill = false)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        AiWritingStyle.entries.forEach { style ->
-          val active = selectedStyle == style
-          Box(
-            modifier = Modifier
-              .clip(RoundedCornerShape(percent = 50))
-              .background(if (active) accent.copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
-              .clickable {
-                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                selectedStyle = style
-                if (draftText.isNotBlank() && !loading) runRewrite()
-              }
-              .padding(horizontal = 11.dp, vertical = 6.dp)
-          ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          AiWritingStyle.entries.forEach { style ->
+            val active = selectedStyle == style
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(percent = 50))
+                .background(if (active) accent.copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+                .clickable {
+                  RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                  selectedStyle = style
+                  if (workingText.isNotBlank() && workingText.length <= LOCAL_AI_CHUNK_LIMIT && !loading) {
+                    runRewrite()
+                  }
+                }
+                .padding(horizontal = 11.dp, vertical = 6.dp)
+            ) {
+              Text(
+                text = style.label,
+                fontSize = 12.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (active) accent else MaterialTheme.colors.onSurface
+              )
+            }
+          }
+        }
+
+        TextEditorToolbarRow(
+          label = "Text",
+          charCount = workingText.length,
+          accent = accent,
+          onPaste = {
+            clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let { pasted ->
+              workingText = if (workingText.isBlank()) pasted else "$workingText\n$pasted"
+            }
+          },
+          onClear = { workingText = "" }
+        )
+
+        OutlinedTextField(
+          value = workingText,
+          onValueChange = { workingText = it },
+          placeholder = { Text("Write or paste your message (supports large texts)...") },
+          singleLine = false,
+          maxLines = if (expanded) 10 else 5,
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 68.dp, max = if (expanded) 210.dp else 128.dp)
+        )
+
+        OutlinedTextField(
+          value = customNote,
+          onValueChange = { customNote = it },
+          placeholder = {
             Text(
-              text = style.label,
-              fontSize = 12.5.sp,
-              fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-              color = if (active) accent else MaterialTheme.colors.onSurface
+              if (workingText.isBlank()) "Or write a prompt: what should local AI write?"
+              else "Optional instruction (e.g. shorter / formal / keep structure)"
             )
+          },
+          singleLine = false,
+          maxLines = if (expanded) 5 else 3,
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp, max = if (expanded) 128.dp else 88.dp)
+        )
+
+        if (loading) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
+            Text(progressNote ?: "Running locally on-device...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
+          }
+        }
+
+        if (errorText != null) {
+          Text(errorText!!, fontSize = 12.5.sp, color = MaterialTheme.colors.error)
+        }
+
+        if (resultText != null) {
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "Result • ${resultText!!.length} chars",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = accent
+              )
+              Text(
+                text = "Copy",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                modifier = Modifier
+                  .clip(RoundedCornerShape(8.dp))
+                  .clickable {
+                    clipboard.setText(AnnotatedString(resultText!!))
+                    showToast("Copied")
+                  }
+                  .padding(horizontal = 6.dp, vertical = 2.dp)
+              )
+            }
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp, max = if (expanded) 240.dp else 160.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(accent.copy(alpha = 0.10f))
+                .verticalScroll(rememberScrollState())
+                .padding(10.dp)
+            ) {
+              SelectionContainer {
+                Text(resultText!!, fontSize = 14.sp, color = MaterialTheme.colors.onSurface)
+              }
+            }
           }
         }
       }
 
-      OutlinedTextField(
-        value = customNote,
-        onValueChange = { customNote = it },
-        placeholder = { Text(if (draftText.isBlank()) "What message should local AI write?" else "Optional instruction (e.g. shorter / warmer)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-
-      if (loading) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-          Text("Running locally on-device...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
-        }
-      }
-
-      if (errorText != null) {
-        Text(errorText!!, fontSize = 12.5.sp, color = MaterialTheme.colors.error)
-      }
-
-      if (resultText != null) {
-        Box(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(accent.copy(alpha = 0.10f))
-            .padding(10.dp)
-        ) {
-          Text(resultText!!, fontSize = 14.sp, color = MaterialTheme.colors.onSurface)
-        }
-      }
-
       Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(
-          onClick = { runRewrite() },
-          enabled = !loading && (draftText.isNotBlank() || customNote.isNotBlank()),
-          shape = RoundedCornerShape(14.dp),
-          modifier = Modifier.weight(1f)
-        ) {
-          Text(if (resultText == null) "Generate" else "Retry")
+        if (loading) {
+          OutlinedButton(
+            onClick = {
+              job?.cancel()
+              loading = false
+              progressNote = null
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f)
+          ) {
+            Text("Stop", color = MaterialTheme.colors.error)
+          }
+        } else {
+          OutlinedButton(
+            onClick = { runRewrite() },
+            enabled = workingText.isNotBlank() || customNote.isNotBlank(),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f)
+          ) {
+            Text(if (resultText == null) "Generate" else "Retry")
+          }
         }
         if (resultText != null) {
           Button(
@@ -628,26 +935,91 @@ private fun LocalOrthographyCheckerPanel(
   onApply: (String) -> Unit,
 ) {
   val scope = rememberCoroutineScope()
-  var result by remember { mutableStateOf<AiOrthographyResult?>(null) }
+  val clipboard = LocalClipboardManager.current
+  var expanded by remember { mutableStateOf(draftText.length > 240) }
+  var workingText by remember(draftText) { mutableStateOf(draftText) }
+  var result by remember { mutableStateOf<ChunkedOrthographyDisplay?>(null) }
   var errorText by remember { mutableStateOf<String?>(null) }
+  var progressNote by remember { mutableStateOf<String?>(null) }
   var loading by remember { mutableStateOf(false) }
+  var job by remember { mutableStateOf<Job?>(null) }
+
+  DisposableEffect(Unit) { onDispose { job?.cancel() } }
 
   fun runCheck() {
-    if (draftText.isBlank()) {
-      errorText = "Type a message in the input bar first."
+    val src = workingText.trim()
+    if (src.isEmpty()) {
+      errorText = "Write or paste text to check first."
       return
     }
+    job?.cancel()
     loading = true
     errorText = null
-    scope.launch {
-      val res = FlexLocalAiManager.checkOrthographyLocal(draftText)
-      loading = false
-      res.onSuccess {
-        result = it
-        RichHaptics.perform(HapticPattern.SUCCESS)
-      }.onFailure {
-        errorText = it.message ?: "Local check failed"
-        RichHaptics.perform(HapticPattern.ERROR)
+    progressNote = null
+    job = scope.launch {
+      try {
+        if (src.length <= LOCAL_AI_CHUNK_LIMIT) {
+          progressNote = "Checking offline on-device..."
+          val res = FlexLocalAiManager.checkOrthographyLocal(src)
+          res.onSuccess { r ->
+            result = ChunkedOrthographyDisplay(
+              correctedText = r.correctedText,
+              summary = r.summary,
+              hasChanges = r.hasChanges
+            )
+            RichHaptics.perform(HapticPattern.SUCCESS)
+          }.onFailure { err ->
+            if (err !is CancellationException) {
+              errorText = err.message ?: "Local check failed"
+              RichHaptics.perform(HapticPattern.ERROR)
+            }
+          }
+        } else {
+          val chunks = splitTextForLocalAi(src, LOCAL_AI_CHUNK_LIMIT)
+          val combined = StringBuilder()
+          var anyChanges = false
+          var changedParts = 0
+          var failed: Throwable? = null
+
+          for ((idx, chunk) in chunks.withIndex()) {
+            progressNote = "Checking part ${idx + 1} / ${chunks.size}..."
+            val res = FlexLocalAiManager.checkOrthographyLocal(chunk.text)
+            val r = res.getOrElse { err ->
+              failed = err
+              break
+            }
+            if (r.hasChanges) {
+              anyChanges = true
+              changedParts++
+            }
+            combined.append(r.correctedText.trim())
+            if (idx < chunks.lastIndex) {
+              combined.append(chunk.trailingSeparator)
+            }
+            result = ChunkedOrthographyDisplay(
+              correctedText = combined.toString(),
+              summary = if (idx < chunks.lastIndex) {
+                "Checked ${idx + 1} / ${chunks.size} parts..."
+              } else if (anyChanges) {
+                "Checked ${chunks.size} parts • Fixed issues in $changedParts"
+              } else {
+                "Checked ${chunks.size} parts • No issues found"
+              },
+              hasChanges = anyChanges
+            )
+          }
+          if (failed != null) {
+            if (failed !is CancellationException) {
+              errorText = failed?.message ?: "Local check failed"
+              RichHaptics.perform(HapticPattern.ERROR)
+            }
+          } else {
+            RichHaptics.perform(HapticPattern.SUCCESS)
+          }
+        }
+      } finally {
+        loading = false
+        progressNote = null
       }
     }
   }
@@ -659,7 +1031,10 @@ private fun LocalOrthographyCheckerPanel(
   }
 
   LiquidGlassSurface(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 8.dp, vertical = 4.dp)
+      .heightIn(max = if (expanded) 640.dp else 440.dp),
     shape = RoundedCornerShape(24.dp),
     cornerRadius = 24.dp,
     blurRadius = 8.dp
@@ -668,48 +1043,129 @@ private fun LocalOrthographyCheckerPanel(
       modifier = Modifier.fillMaxWidth().padding(12.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-      LocalToolPanelHeader("Orthography Checker", activeModelName, accent, onOpenModels, onBack, onClose)
+      LocalToolPanelHeader(
+        title = "Orthography Checker",
+        modelLabel = activeModelName,
+        accent = accent,
+        expanded = expanded,
+        onToggleExpand = { expanded = !expanded },
+        onOpenModels = onOpenModels,
+        onBack = onBack,
+        onClose = onClose
+      )
 
-      if (loading) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-          Text("Checking offline on-device...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
-        }
-      }
-
-      if (errorText != null) {
-        Text(errorText!!, fontSize = 12.5.sp, color = MaterialTheme.colors.error)
-      }
-
-      result?.let { r ->
-        Text(
-          text = r.summary,
-          fontSize = 12.5.sp,
-          fontWeight = FontWeight.Medium,
-          color = if (r.hasChanges) accent else SimplexGreen
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .weight(1f, fill = false)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        TextEditorToolbarRow(
+          label = "Text to check",
+          charCount = workingText.length,
+          accent = accent,
+          onPaste = {
+            clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let { pasted ->
+              workingText = if (workingText.isBlank()) pasted else "$workingText\n$pasted"
+            }
+          },
+          onClear = {
+            workingText = ""
+            result = null
+          }
         )
-        Box(
+
+        OutlinedTextField(
+          value = workingText,
+          onValueChange = { workingText = it },
+          placeholder = { Text("Write or paste text to check spelling & grammar...") },
+          singleLine = false,
+          maxLines = if (expanded) 10 else 5,
           modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colors.onSurface.copy(alpha = 0.06f))
-            .padding(10.dp)
-        ) {
-          Text(r.correctedText, fontSize = 14.sp, color = MaterialTheme.colors.onSurface)
+            .heightIn(min = 68.dp, max = if (expanded) 210.dp else 128.dp)
+        )
+
+        if (loading) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
+            Text(progressNote ?: "Checking offline on-device...", fontSize = 13.sp, color = MaterialTheme.colors.secondary)
+          }
+        }
+
+        if (errorText != null) {
+          Text(errorText!!, fontSize = 12.5.sp, color = MaterialTheme.colors.error)
+        }
+
+        result?.let { r ->
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text(
+              text = r.summary,
+              fontSize = 12.5.sp,
+              fontWeight = FontWeight.Medium,
+              color = if (r.hasChanges) accent else SimplexGreen,
+              modifier = Modifier.weight(1f)
+            )
+            Text(
+              text = "Copy",
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              color = accent,
+              modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable {
+                  clipboard.setText(AnnotatedString(r.correctedText))
+                  showToast("Copied")
+                }
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+          }
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(min = 56.dp, max = if (expanded) 240.dp else 160.dp)
+              .clip(RoundedCornerShape(14.dp))
+              .background(MaterialTheme.colors.onSurface.copy(alpha = 0.06f))
+              .verticalScroll(rememberScrollState())
+              .padding(10.dp)
+          ) {
+            SelectionContainer {
+              Text(r.correctedText, fontSize = 14.sp, color = MaterialTheme.colors.onSurface)
+            }
+          }
         }
       }
 
       Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(
-          onClick = { runCheck() },
-          enabled = !loading && draftText.isNotBlank(),
-          shape = RoundedCornerShape(14.dp),
-          modifier = Modifier.weight(1f)
-        ) {
-          Text("Recheck")
+        if (loading) {
+          OutlinedButton(
+            onClick = {
+              job?.cancel()
+              loading = false
+              progressNote = null
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f)
+          ) {
+            Text("Stop", color = MaterialTheme.colors.error)
+          }
+        } else {
+          OutlinedButton(
+            onClick = { runCheck() },
+            enabled = workingText.isNotBlank(),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f)
+          ) {
+            Text(if (result == null) "Check" else "Recheck")
+          }
         }
         val fixed = result
-        if (fixed != null && fixed.hasChanges) {
+        if (fixed != null && (fixed.hasChanges || fixed.correctedText != draftText)) {
           Button(
             onClick = {
               RichHaptics.perform(HapticPattern.SUCCESS)
@@ -719,7 +1175,7 @@ private fun LocalOrthographyCheckerPanel(
             colors = ButtonDefaults.buttonColors(backgroundColor = accent, contentColor = Color.White),
             modifier = Modifier.weight(1.2f)
           ) {
-            Text("Apply Fix")
+            Text(if (fixed.hasChanges) "Apply Fix" else "Apply")
           }
         }
       }
@@ -959,7 +1415,7 @@ fun FlexLocalAiModelsModal(onDismiss: () -> Unit) {
                         RichHaptics.perform(HapticPattern.SUCCESS)
                         showToast("${preset.displayName} ready!")
                       }.onFailure { err ->
-                        if (err !is kotlinx.coroutines.CancellationException) {
+                        if (err !is CancellationException) {
                           errorText = err.message ?: "Download failed"
                           RichHaptics.perform(HapticPattern.ERROR)
                         }
