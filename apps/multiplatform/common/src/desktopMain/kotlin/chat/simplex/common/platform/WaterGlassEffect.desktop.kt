@@ -345,9 +345,8 @@ private inline fun computeDesktopLightHalfVec(
 actual class WaterGlassShaderHolder {
   init {
     runCatching { SeasonalThemesConfig.refreshDateWindow() }
-    DesktopLiquidShaderPool.prewarmAsync(includeUltra = LiquidCapsuleConfig.ultraMode)
   }
-
+  
   private var lastEffect: RenderEffect? = null
   private var lastW = -1f
   private var lastH = -1f
