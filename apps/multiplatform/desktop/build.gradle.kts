@@ -74,7 +74,7 @@ compose {
          windows {
           packageName = "SimpleX-FLEX"
           iconFile.set(project.file("src/jvmMain/resources/distribute/simplex.ico"))
-          console = true
+          console = false
           perUserInstall = false
           dirChooser = true
           shortcut = true
