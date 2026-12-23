@@ -24,7 +24,7 @@ import kotlinx.coroutines.*
 import java.io.File
 
 fun main(args: Array<String>) {
-    chat.simplex.common.platform.FlexGpuConfig.applyStartupSystemProperties()
+  chat.simplex.common.platform.FlexGpuConfig.applyStartupSystemProperties()
   try {
     val link = linkFromArgs(args)
     if (!acquireSingleInstance(link)) return
@@ -41,6 +41,7 @@ fun main(args: Array<String>) {
     runMigrations()
     setupUpdateChecker()
     initApp()
+    AppUpdater.initBackgroundChecks()
     registerLinkSchemes()
     tmpDir.deleteRecursively()
     tmpDir.mkdir()
