@@ -444,10 +444,28 @@ fun EndPartOfScreen() {
 // Spec: spec/client/navigation.md#DesktopScreen
 @Composable
 fun DesktopScreen(userPickerState: MutableStateFlow<AnimatedViewState>) {
+  val userPickerBackdropState = rememberChatBackdropState()
+  val userPickerValue by userPickerState.collectAsState()
+  val isUserPickerActive = userPickerValue != AnimatedViewState.GONE
+  val isLightTheme = MaterialTheme.colors.isLight
+  LaunchedEffect(isUserPickerActive, isLightTheme) {
+    userPickerBackdropState.freezeCapture = isUserPickerActive
+    userPickerBackdropState.invalidateFrozenCapture()
+  }
+
   Box(Modifier.width(DEFAULT_START_MODAL_WIDTH * fontSizeSqrtMultiplier)) {
-    StartPartOfScreen(userPickerState)
-    tryOrShowError("UserPicker", error = {}) {
-      UserPicker(chatModel, userPickerState, setPerformLA = AppLock::setPerformLA)
+    Box(
+      Modifier
+        .fillMaxSize()
+        .captureChatBackdrop(if (isUserPickerActive) userPickerBackdropState else null)
+        .background(MaterialTheme.colors.background)
+    ) {
+      StartPartOfScreen(userPickerState)
+    }
+    CompositionLocalProvider(LocalChatBackdrop provides userPickerBackdropState) {
+      tryOrShowError("UserPicker", error = {}) {
+        UserPicker(chatModel, userPickerState, setPerformLA = AppLock::setPerformLA)
+      }
     }
   }
   Box(Modifier.widthIn(max = DEFAULT_START_MODAL_WIDTH * fontSizeSqrtMultiplier)) {
@@ -465,7 +483,7 @@ fun DesktopScreen(userPickerState: MutableStateFlow<AnimatedViewState>) {
       EndPartOfScreen()
     }
   }
-  if (userPickerState.collectAsState().value.isVisible() || (ModalManager.start.hasModalsOpen && !ModalManager.center.hasModalsOpen)) {
+  if (userPickerValue.isVisible() || (ModalManager.start.hasModalsOpen && !ModalManager.center.hasModalsOpen)) {
     Box(
       Modifier
         .fillMaxSize()
@@ -481,6 +499,7 @@ fun DesktopScreen(userPickerState: MutableStateFlow<AnimatedViewState>) {
   VerticalDivider(Modifier.padding(start = DEFAULT_START_MODAL_WIDTH * fontSizeSqrtMultiplier))
   ModalManager.fullscreen.showInView()
 }
+
 
 @Composable
 private fun SwitchingUsersView() {
