@@ -22,6 +22,9 @@ import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import androidx.compose.foundation.background
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 
 @Composable
 actual fun UserPickerUsersSection(
@@ -88,14 +91,16 @@ actual fun UserPickerUsersSection(
 
 @Composable
 actual fun PlatformUserPicker(modifier: Modifier, pickerState: MutableStateFlow<AnimatedViewState>, content: @Composable () -> Unit) {
+  val state by pickerState.collectAsState()
   AnimatedVisibility(
-    visible = pickerState.value.isVisible(),
+    visible = state.isVisible(),
     enter = fadeIn(),
     exit = fadeOut()
   ) {
     Box(
       Modifier
         .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.16f))
         .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = { pickerState.value = AnimatedViewState.HIDING }),
       contentAlignment = Alignment.TopStart
     ) {
