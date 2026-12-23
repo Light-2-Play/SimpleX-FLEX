@@ -1746,18 +1746,21 @@ fun BoxScope.ChatInfoToolbar(
           ChatInfoToolbarTitle(chatInfo, previewOnClick = chatInfo !is ChatInfo.Local)
         }
 
-        // 3. Острова кнопок («Поиск», «Звонок», «Меню»)
+              // 3. Острова кнопок («Поиск», «Звонок», «Меню»)
         barButtons.forEach { actionButton ->
           LiquidGlassSurface(
-            modifier = Modifier.size(48.dp),
+            modifier = Modifier
+              .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+              .height(48.dp),
             shape = RoundedCornerShape(percent = 50),
             cornerRadius = 24.dp,
             contentAlignment = Alignment.Center
           ) {
-            Row { actionButton() }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              actionButton()
+            }
           }
         }
-      }
     }
   }
 
