@@ -151,8 +151,7 @@ fun UserPicker(
       lerp(Color(0xFF0A141C), primary, 0.14f).copy(alpha = 0.30f)
     }
   }
-
-    val sheetShape = remember(oneHandUI.value) {
+  val sheetShape = remember(oneHandUI.value) {
     if (appPlatform.isDesktop && !oneHandUI.value) {
       RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)
     } else {
@@ -161,13 +160,10 @@ fun UserPicker(
   }
   val sheetCornerRadius = if (appPlatform.isDesktop && !oneHandUI.value) 28.dp else 32.dp
 
-
-  // Убран лишний .height(IntrinsicSize.Min) на всей шторке — он вызывал двойной проход
-  // измерения всех элементов в портрете; перенесён строго на альбомный Row с VerticalDivider.
   PlatformUserPicker(
     modifier = Modifier
       .fillMaxWidth()
-      .then(if (newChat.isVisible()) Modifier.shadow(14.dp, shape = USER_PICKER_SHEET_SHAPE, clip = false) else Modifier),
+      .then(if (newChat.isVisible()) Modifier.shadow(14.dp, shape = sheetShape, clip = false) else Modifier),
     pickerState = userPickerState
   ) {
     val showCustomModal: (@Composable (ModalData.(ChatModel, () -> Unit) -> Unit)) -> () -> Unit = remember(chatModel) {
@@ -259,7 +255,7 @@ fun UserPicker(
           }
         }
       }
-
+    }
 
     @Composable
     fun SecondSection() {
@@ -689,7 +685,6 @@ private fun UserPickerLiquidPill(
     )
   }
 
-  // Один drawBehind вместо двух .background() узлов на каждую капсулу
   Box(
     modifier = modifier
       .clip(shape)
