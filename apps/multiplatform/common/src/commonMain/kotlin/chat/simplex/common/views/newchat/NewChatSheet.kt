@@ -46,6 +46,10 @@ import kotlinx.coroutines.flow.filter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.text.style.TextOverflow
+
+private const val FLEX_FORK_CONTACT_URI =
+  "https://smp15.simplex.im/a#Bff1fHubt8TbTPQAWJnq6R-kMzROAwXOobA33k-OGLc"
 
 
 @Composable
@@ -301,6 +305,16 @@ private fun ModalData.NewChatSheetLayout(
   )
 
   var floatingSearchHeight by remember { mutableStateOf(64.dp) }
+    val showFlexForkCard = remember(searchText.value.text, searchShowingSimplexLink.value) {
+    val q = searchText.value.text.trim().lowercase()
+    !searchShowingSimplexLink.value && (
+      q.isEmpty() ||
+        "ask me about flex fork".contains(q) ||
+        "flex".contains(q) ||
+        "fork".contains(q)
+    )
+  }
+
   val showFloatingSearch by remember {
     derivedStateOf {
       val atStart = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 40
@@ -413,7 +427,7 @@ private fun ModalData.NewChatSheetLayout(
 
   @Composable
   fun NoFilteredContactsItem() {
-    if (filteredContactChats.isEmpty() && allChats.isNotEmpty()) {
+    if (filteredContactChats.isEmpty() && allChats.isNotEmpty() && !showFlexForkCard) {
       Column(sectionModifier.fillMaxSize().padding(DEFAULT_PADDING)) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
           Text(
@@ -424,6 +438,7 @@ private fun ModalData.NewChatSheetLayout(
       }
     }
   }
+
 
   @Composable
   fun OneHandLazyColumn() {
@@ -439,6 +454,24 @@ private fun ModalData.NewChatSheetLayout(
       item {
         DeletedChatsItem(actionButtonsOriginal.asReversed())
       }
+            if (showFlexForkCard) {
+        item(key = "flex_fork_pinned_chat") {
+          AskFlexForkPinnedCard(
+            cardColor = cardColor,
+            onClick = {
+              withBGApi {
+                planAndConnect(
+                  chatModel.remoteHostId(),
+                  FLEX_FORK_CONTACT_URI,
+                  close = { ModalManager.start.closeModals() },
+                  cleanup = null,
+                )
+              }
+            }
+          )
+        }
+      }
+
       item {
         if (filteredContactChats.isNotEmpty() && searchText.value.text.isEmpty()) {
           Box(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)) {
@@ -500,6 +533,26 @@ private fun ModalData.NewChatSheetLayout(
       item {
         DeletedChatsItem(actionButtonsOriginal)
       }
+
+      if (showFlexForkCard) {
+        item(key = "flex_fork_pinned_chat") {
+          AskFlexForkPinnedCard(
+            cardColor = cardColor,
+            onClick = {
+              withBGApi {
+                planAndConnect(
+                  chatModel.remoteHostId(),
+                  FLEX_FORK_CONTACT_URI,
+                  close = { ModalManager.start.closeModals() },
+                  cleanup = null,
+                )
+              }
+            }
+          )
+        }
+      }
+
+      
       item {
         if (filteredContactChats.isNotEmpty() && searchText.value.text.isEmpty()) {
           Box(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)) {
@@ -686,6 +739,100 @@ private fun NewChatButton(
     }
   }
 }
+
+@Composable
+private fun AskFlexForkPinnedCard(
+  cardColor: Color,
+  onClick: () -> Unit,
+) {
+  val primary = MaterialTheme.colors.primary
+  val interactionSource = remember { MutableInteractionSource() }
+
+  LiquidSettingsCard(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 10.dp, vertical = 4.dp)
+      .expressivePress(interactionSource = interactionSource, targetScale = 0.975f),
+    cornerRadius = 22.dp,
+    rimWidth = 8.dp,
+    backgroundColor = cardColor
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .clickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+        ) {
+          RichHaptics.perform(HapticPattern.CLICK)
+          onClick()
+        }
+        .padding(horizontal = 14.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+      Box(
+        modifier = Modifier
+          .size(44.dp)
+          .clip(RoundedCornerShape(percent = 50))
+          .background(primary.copy(alpha = 0.16f))
+          .border(1.dp, primary.copy(alpha = 0.35f), RoundedCornerShape(percent = 50)),
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          painter = painterResource(MR.images.ic_forum),
+          contentDescription = "Ask me about FLEX Fork",
+          tint = primary,
+          modifier = Modifier.size(22.dp)
+        )
+      }
+
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Text(
+            text = "Ask me about FLEX Fork",
+            color = MaterialTheme.colors.onSurface,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 15.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+          )
+          Box(
+            modifier = Modifier
+              .clip(RoundedCornerShape(percent = 50))
+              .background(primary.copy(alpha = 0.15f))
+              .border(0.75.dp, primary.copy(alpha = 0.32f), RoundedCornerShape(percent = 50))
+              .padding(horizontal = 8.dp, vertical = 2.dp)
+          ) {
+            Text(
+              text = "Pinned",
+              color = primary,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1
+            )
+          }
+        }
+
+        Text(
+          text = "Chat with FLEX Fork creator",
+          color = MaterialTheme.colors.secondary,
+          fontSize = 13.sp,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+      }
+    }
+  }
+}
+
 
 @Composable
 private fun ContactsSearchBar(
