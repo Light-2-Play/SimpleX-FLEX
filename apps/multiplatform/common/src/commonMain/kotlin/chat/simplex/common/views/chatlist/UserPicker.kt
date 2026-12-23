@@ -152,6 +152,16 @@ fun UserPicker(
     }
   }
 
+    val sheetShape = remember(oneHandUI.value) {
+    if (appPlatform.isDesktop && !oneHandUI.value) {
+      RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)
+    } else {
+      USER_PICKER_SHEET_SHAPE
+    }
+  }
+  val sheetCornerRadius = if (appPlatform.isDesktop && !oneHandUI.value) 28.dp else 32.dp
+
+
   // Убран лишний .height(IntrinsicSize.Min) на всей шторке — он вызывал двойной проход
   // измерения всех элементов в портрете; перенесён строго на альбомный Row с VerticalDivider.
   PlatformUserPicker(
@@ -237,11 +247,19 @@ fun UserPicker(
           )
         }
       } else if (currentUser != null) {
-        SectionItemView({ onUserClicked(currentUser) }, 80.dp, padding = PaddingValues(start = 16.dp, end = DEFAULT_PADDING), disabled = stopped) {
-          ProfilePreview(currentUser.profile, iconColor = iconColor, stopped = stopped, badge = currentUser.profile.localBadge)
+        UserPickerLiquidPill(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+          cornerRadius = 24.dp,
+          highlighted = true
+        ) {
+          SectionItemView({ onUserClicked(currentUser) }, 80.dp, padding = PaddingValues(start = 16.dp, end = DEFAULT_PADDING), disabled = stopped) {
+            ProfilePreview(currentUser.profile, iconColor = iconColor, stopped = stopped, badge = currentUser.profile.localBadge)
+          }
         }
       }
-    }
+
 
     @Composable
     fun SecondSection() {
@@ -356,8 +374,8 @@ fun UserPicker(
 
     LiquidGlassSurface(
       modifier = Modifier.fillMaxWidth(),
-      shape = USER_PICKER_SHEET_SHAPE,
-      cornerRadius = 32.dp,
+      shape = sheetShape,
+      cornerRadius = sheetCornerRadius,
       blurRadius = 11.dp,
       tintColor = sheetLiquidTint,
       useBackdrop = isSheetActive
