@@ -24,6 +24,7 @@ import kotlinx.coroutines.*
 import java.io.File
 
 fun main(args: Array<String>) {
+    chat.simplex.common.platform.FlexGpuConfig.applyStartupSystemProperties()
   try {
     val link = linkFromArgs(args)
     if (!acquireSingleInstance(link)) return
