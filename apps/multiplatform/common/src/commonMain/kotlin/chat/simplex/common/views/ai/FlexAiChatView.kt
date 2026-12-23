@@ -116,10 +116,12 @@ fun FlexAiChatListRow(
   onClick: () -> Unit,
   onLongClick: (() -> Unit)? = null,
 ) {
-  LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
     FlexWebAiStore.ensureLoaded()
+    FlexAiServiceChoicePrefs.ensureLoaded()
   }
   val webCfg = FlexWebAiStore.configState.value
+  val isChosen = FlexAiServiceChoicePrefs.chosenState.value
   val provider = webCfg.activeProvider
   val accent = provider.brandAccentColor()
 
@@ -142,14 +144,14 @@ fun FlexAiChatListRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
       ) {
-        Text(
-          text = "AI Chat",
-          fontWeight = FontWeight.SemiBold,
-          fontSize = 16.sp,
-          color = MaterialTheme.colors.onSurface,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis
-        )
+       Text(
+        text = if (isChosen) "${provider.displayName} • ${webCfg.displayHost}" else "Tap to choose AI service",
+        fontSize = 14.sp,
+        color = MaterialTheme.colors.secondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+
         Box(
           modifier = Modifier
             .clip(RoundedCornerShape(percent = 50))
