@@ -1746,7 +1746,7 @@ fun BoxScope.ChatInfoToolbar(
           ChatInfoToolbarTitle(chatInfo, previewOnClick = chatInfo !is ChatInfo.Local)
         }
 
-              // 3. Острова кнопок («Поиск», «Звонок», «Меню»)
+             // 3. Острова кнопок («Поиск», «Звонок», «Меню»)
         barButtons.forEach { actionButton ->
           LiquidGlassSurface(
             modifier = Modifier
@@ -1761,8 +1761,12 @@ fun BoxScope.ChatInfoToolbar(
             }
           }
         }
+      }
     }
   }
+
+  // Динамический тональный контейнер для выпадающих меню (M3 Menu)
+
 
   // Динамический тональный контейнер для выпадающих меню (M3 Menu)
  val menuTopOffset = 58.dp
@@ -1887,7 +1891,7 @@ fun BoxScope.ChatInfoToolbar(
             })
           }
         }
-        if (oneHandUI.value && chatBottomBar.value) {
+       if (oneHandUI.value && chatBottomBar.value) {
           callMenuItems.asReversed().forEach { it() }
         } else {
           callMenuItems.forEach { it() }
@@ -1896,8 +1900,9 @@ fun BoxScope.ChatInfoToolbar(
     }
   }
 }// 4. закрывает саму функцию fun BoxScope.ChatInfoToolbar(...)
-  
+
 fun subscriberCountStr(count: Long): String =
+
   if (count == 1L) String.format(generalGetString(MR.strings.channel_subscriber_count_singular), count)
   else String.format(generalGetString(MR.strings.channel_subscriber_count_plural), count)
 
