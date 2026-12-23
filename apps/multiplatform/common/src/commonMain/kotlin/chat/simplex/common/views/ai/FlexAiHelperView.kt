@@ -699,19 +699,22 @@ private fun LocalWritingAssistantPanel(
           val chunks = splitTextForLocalAi(src, LOCAL_AI_CHUNK_LIMIT)
           val combined = StringBuilder()
           var failed: Throwable? = null
-          for ((idx, chunk) in chunks.withIndex()) {
+                    for ((idx, chunk) in chunks.withIndex()) {
             progressNote = "Processing part ${idx + 1} / ${chunks.size}..."
             val res = FlexLocalAiManager.rewriteWithStyleLocal(chunk.text, selectedStyle, note)
-            val chunkOut = res.getOrElse { err ->
+            val err = res.exceptionOrNull()
+            if (err != null) {
               failed = err
               break
             }
+            val chunkOut = res.getOrNull().orEmpty()
             combined.append(chunkOut.trim())
             if (idx < chunks.lastIndex) {
               combined.append(chunk.trailingSeparator)
             }
             resultText = combined.toString()
           }
+
           if (failed != null) {
             if (failed !is CancellationException) {
               errorText = failed?.message ?: "Local rewrite failed"
@@ -981,13 +984,15 @@ private fun LocalOrthographyCheckerPanel(
           var changedParts = 0
           var failed: Throwable? = null
 
-          for ((idx, chunk) in chunks.withIndex()) {
+                   for ((idx, chunk) in chunks.withIndex()) {
             progressNote = "Checking part ${idx + 1} / ${chunks.size}..."
             val res = FlexLocalAiManager.checkOrthographyLocal(chunk.text)
-            val r = res.getOrElse { err ->
+            val err = res.exceptionOrNull()
+            if (err != null) {
               failed = err
               break
             }
+            val r = res.getOrNull() ?: break
             if (r.hasChanges) {
               anyChanges = true
               changedParts++
@@ -1008,6 +1013,7 @@ private fun LocalOrthographyCheckerPanel(
               hasChanges = anyChanges
             )
           }
+
           if (failed != null) {
             if (failed !is CancellationException) {
               errorText = failed?.message ?: "Local check failed"
