@@ -44,6 +44,14 @@ compose {
       if (os.contains("mac")) {
         jvmArgs += "--add-exports=java.desktop/com.apple.eawt.event=ALL-UNNAMED"
       }
+	        if (os.contains("win")) {
+        jvmArgs += listOf(
+          "-Dskiko.gpu.priority=auto",
+          "-Dskiko.directx.gpu.priority=auto",
+          "-Dskiko.vsync.enabled=true"
+        )
+      }
+
       nativeDistributions {
         copyright = "(c) 2020-2026 SimpleX Chat"
         // For debugging via VisualVM
@@ -57,9 +65,10 @@ compose {
         // fails to start with "Failed to launch JVM" when assistive technologies are enabled
         // in the system (see #4146). Packages are always built on the target OS, so only
         // the Windows build needs to bundle it.
-        if (os.contains("win")) {
-          modules("jdk.accessibility")
+       if (os.contains("win")) {
+          modules("jdk.accessibility", "java.management")
         }
+
         //includeAllModules = true
         outputBaseDir.set(project.file("../release"))
         appResourcesRootDir.set(project.file("../build/links"))
