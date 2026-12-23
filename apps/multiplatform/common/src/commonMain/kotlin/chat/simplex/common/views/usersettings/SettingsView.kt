@@ -43,7 +43,8 @@ import chat.simplex.common.views.usersettings.networkAndServers.NetworkAndServer
 import chat.simplex.res.*
 import java.io.File
 import chat.simplex.common.platform.getAppFilePath // Добавлен импорт для кэша
-import chat.simplex.common.views.ai.FlexAiChatView
+import chat.simplex.common.views.ai.FlexAiServiceChoicePrefs
+import chat.simplex.common.views.ai.openFlexAiSiteFlow
 import chat.simplex.common.views.ai.FlexWebAiStore
 
 
@@ -883,44 +884,43 @@ fun FlexSettingsView() {
             }
 
 
-            SectionDividerSpaced()
-
-            ThemesSettingsCard(
-                modifier = Modifier.padding(horizontal = DEFAULT_PADDING)
-            )
-
-                   if (appPlatform.isDesktop) {
-                SectionDividerSpaced()
-                val webAiCfg = FlexWebAiStore.configState.value
-                LaunchedEffect(Unit) { FlexWebAiStore.ensureLoaded() }
-                SectionView(title = "AI CHAT") {
-                    SettingsActionItemWithContent(
-                        icon = painterResource(MR.images.ic_bolt),
-                        text = "Open AI Chat inside SimpleX FLEX",
-                        click = {
-                            FlexWebAiStore.setOpenInAppOnDesktop(!webAiCfg.openInAppOnDesktop)
-                        },
-                        iconColor = if (webAiCfg.openInAppOnDesktop) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
-                    ) {
-                        LiquidSwitch(
-                            checked = webAiCfg.openInAppOnDesktop,
-                            onCheckedChange = { FlexWebAiStore.setOpenInAppOnDesktop(it) }
-                        )
-                    }
-                    SettingsActionItem(
-                        icon = painterResource(MR.images.ic_forum),
-                        text = "Launch Built-in AI Chat now",
-                        click = {
-                            ModalManager.fullscreen.showCustomModal { close ->
-                                FlexAiChatView(close = close)
-                            }
-                        }
+                       SectionDividerSpaced()
+            val webAiCfg = FlexWebAiStore.configState.value
+            val aiServiceChosen = FlexAiServiceChoicePrefs.chosenState.value
+            LaunchedEffect(Unit) {
+                FlexWebAiStore.ensureLoaded()
+                FlexAiServiceChoicePrefs.ensureLoaded()
+            }
+            SectionView(title = "AI CHAT") {
+                SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_forum),
+                    text = "AI Service",
+                    click = { openFlexAiSiteFlow(forcePicker = true) },
+                    iconColor = MaterialTheme.colors.primary
+                ) {
+                    Text(
+                        text = if (aiServiceChosen) webAiCfg.activeProvider.displayName else "Choose...",
+                        fontSize = 13.5.sp,
+                        color = MaterialTheme.colors.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                SectionTextFooter(
-                    "When enabled, clicking AI Chat opens the built-in AI Chat directly inside SimpleX FLEX. Right-click opens Web AI Portal."
+                SettingsActionItem(
+                    icon = painterResource(MR.images.ic_bolt),
+                    text = "Open AI Website",
+                    click = { openFlexAiSiteFlow(forcePicker = false) }
                 )
             }
+            SectionTextFooter(
+                if (aiServiceChosen) {
+                    "Active site: ${webAiCfg.displayHost}. Tap AI Service above or long-press / right-click AI Chat in the chat list to switch."
+                } else {
+                    "AI Chat opens your chosen AI website directly inside SimpleX FLEX. Select a service once and change it anytime."
+                }
+            )
+
 
                                if (appPlatform.isDesktop) {
                 SectionDividerSpaced()
