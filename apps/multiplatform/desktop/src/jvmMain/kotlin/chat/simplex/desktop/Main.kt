@@ -22,6 +22,11 @@ import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.onboarding.OnboardingStage
 import kotlinx.coroutines.*
 import java.io.File
+import java.awt.KeyEventPostProcessor
+import java.awt.KeyboardFocusManager
+import java.awt.event.KeyEvent
+import javax.swing.MenuSelectionManager
+
 
 fun main(args: Array<String>) {
   chat.simplex.common.platform.FlexGpuConfig.applyStartupSystemProperties()
@@ -49,7 +54,8 @@ fun main(args: Array<String>) {
     tmpDir.deleteOnExit()
     // installOpenUriHandler and showApp stay inside the try: whichever touches AWT first makes the process's
     // first AWT init, a known startup failure cause (#4146); later crashes go to showApp's WindowExceptionHandler.
-    if (desktopPlatform.isMac()) installOpenUriHandler()
+      if (desktopPlatform.isMac()) installOpenUriHandler()
+    installWindowsAltLayoutFix()
     return showApp()
   } catch (e: Throwable) {
     showStartupError(e) // the jpackage launcher otherwise hides the error behind "Failed to launch JVM" (#4146)
@@ -119,3 +125,34 @@ private fun windowsLoadRequiredLibs(libsTmpDir: File, vlcDir: File) {
     System.load(File(vlcDir, it).absolutePath)
   }
 }
+
+private fun installWindowsAltLayoutFix() {
+  if (desktopPlatform != DesktopPlatform.WINDOWS_X86_64) return
+  var nonModifierPressedWithAlt = false
+  KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventPostProcessor(
+    KeyEventPostProcessor { e ->
+      when (e.id) {
+        KeyEvent.KEY_PRESSED -> {
+          if (e.keyCode == KeyEvent.VK_ALT) {
+            nonModifierPressedWithAlt = false
+          } else if (e.isAltDown && e.keyCode != KeyEvent.VK_SHIFT && e.keyCode != KeyEvent.VK_CONTROL) {
+            nonModifierPressedWithAlt = true
+          }
+          false
+        }
+        KeyEvent.KEY_RELEASED -> {
+          if (e.keyCode == KeyEvent.VK_ALT && !nonModifierPressedWithAlt) {
+            // Compose уже получил снятие Alt, а до Swing AltProcessor событие не доходит — фокус остаётся в поле ввода
+            MenuSelectionManager.defaultManager().clearSelectedPath()
+            e.consume()
+            true
+          } else {
+            false
+          }
+        }
+        else -> false
+      }
+    }
+  )
+}
+
