@@ -1335,7 +1335,6 @@ private fun AiChatOnboardingCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
-            AiProviderLogoMark(provider = p, size = 15.dp)
             Text(
               text = p.shortName,
               fontSize = 12.5.sp,
@@ -1833,7 +1832,6 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-              AiProviderLogoMark(provider = p, size = 14.dp)
               Text(
                 text = p.shortName + if (hasKey) " ●" else "",
                 fontSize = 12.5.sp,
