@@ -67,8 +67,8 @@ object LiquidCapsuleConfig {
   var crackVersion by mutableIntStateOf(0)
 
   // Даунсэмплинг общего offscreen-буфера захвата фона
-  const val BACKDROP_SCALE_STANDARD = 0.35f // ~8.2x меньше RAM/VRAM
-   const val BACKDROP_SCALE_ULTRA = 0.58f    // 4x меньше RAM/VRAM при сохранении деталей преломления
+   const val BACKDROP_SCALE_STANDARD = 0.30f // ~11.1x меньше RAM/VRAM — оптимально для 4GB / Mali-G52
+  const val BACKDROP_SCALE_ULTRA = 0.58f    // ~3x меньше RAM/VRAM, чистые детали в преломлении кромки
 
   fun backdropCaptureScale(ultraMode: Boolean): Float =
     if (ultraMode) BACKDROP_SCALE_ULTRA else BACKDROP_SCALE_STANDARD
@@ -78,7 +78,7 @@ object LiquidCapsuleConfig {
    * Крупные модалки и высокие карточки настроек получают более агрессивный даунсэмплинг,
    * а компактные иконки/кнопки остаются максимально чёткими.
    */
-   fun resolveSurfaceScale(widthPx: Float, heightPx: Float, ultraMode: Boolean): Float {
+      fun resolveSurfaceScale(widthPx: Float, heightPx: Float, ultraMode: Boolean): Float {
     val maxDim = maxOf(widthPx, heightPx)
     val minDim = minOf(widthPx, heightPx)
     val area = widthPx * heightPx
@@ -91,12 +91,16 @@ object LiquidCapsuleConfig {
       }
     } else {
       when {
-        minDim <= 150f && maxDim <= 220f -> 0.65f
-        area >= 900_000f -> 0.38f
-        else -> 0.50f
+        minDim <= 170f && maxDim <= 240f -> 0.52f
+        minDim <= 220f -> 0.42f
+        area >= 600_000f -> 0.30f
+        else -> 0.38f
       }
     }
   }
+
+
+
 
 
   // Полный Liquid Capsule доступен на Android 13+ (API 33+, поддержка AGSL RuntimeShader).
@@ -466,16 +470,19 @@ fun rememberChatBackdropState(): ChatBackdropState {
               currentVel = 0f
               currentEnergy = 0f
             }
+             val isFrozenIdle = FrozenHolidayConfig.effectiveFrostLevel > 0.001f
             val minCommitGapNanos = if (isIdle && wasIdle) {
               when {
+                isFrozenIdle && !LiquidCapsuleConfig.ultraMode -> 250_000_000L
                 state.isImeOpen && LiquidCapsuleConfig.ultraMode -> 66_000_000L
-                state.isImeOpen -> 120_000_000L
+                state.isImeOpen -> 160_000_000L
                 LiquidCapsuleConfig.ultraMode -> 20_000_000L
-                else -> 60_000_000L
+                else -> 95_000_000L
               }
             } else {
               0L
             }
+
 
             if (minCommitGapNanos == 0L || (frameTimeNanos - lastCommitNanos) >= minCommitGapNanos) {
               lastCommitNanos = frameTimeNanos
@@ -1315,8 +1322,10 @@ fun LiquidSettingsRimOverlay(
   val isLight = MaterialTheme.colors.isLight
   val isDarkFloat = if (isLight) 0f else 1f
   val primary = MaterialTheme.colors.primary
+  
+  val bleedXDp = if (ultraMode) 14.dp else 8.dp
+  val bleedYDp = if (ultraMode) 46.dp else 20.dp
 
-  val bleedXDp = if (ultraMode) 14.dp else 10.dp
   val bleedYDp = if (ultraMode) 46.dp else 26.dp
   val bleedXPx = with(density) { bleedXDp.toPx() }
   val bleedYPx = with(density) { bleedYDp.toPx() }
