@@ -87,6 +87,10 @@ object TemporaryContentManager {
   }
   private val lock = Any()
 
+  @Volatile private var activeScopeRemoteHostId: Long? = null
+  private val pendingDeletedStoryIds = mutableSetOf<String>()
+  private val dirtyReactionStoryIds = mutableSetOf<String>()
+
   private fun getStorageDir(): File {
     val dir = File(getAppFilePath("temporary_content"))
     if (!dir.exists()) {
@@ -95,8 +99,10 @@ object TemporaryContentManager {
     return dir
   }
 
-  private val metadataFile: File
-    get() = File(getStorageDir(), "metadata.json")
+  private fun metadataFileForScope(rhId: Long? = activeScopeRemoteHostId): File {
+    val name = if (rhId == null) "metadata.json" else "remote_${rhId}_metadata.json"
+    return File(getStorageDir(), name)
+  }
 
   private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -110,6 +116,33 @@ object TemporaryContentManager {
         purgeExpired()
       }
     }
+  }
+
+  fun currentScopeRemoteHostId(): Long? = activeScopeRemoteHostId
+
+  fun switchScope(remoteHostId: Long?): Boolean {
+    synchronized(lock) {
+      if (activeScopeRemoteHostId == remoteHostId) return false
+      activeScopeRemoteHostId = remoteHostId
+      pendingDeletedStoryIds.clear()
+      dirtyReactionStoryIds.clear()
+      _items.value = emptyList()
+      loadMetadataFromDiskLocked()
+      purgeExpiredLocked()
+      return true
+    }
+  }
+
+  fun consumePendingDeletedIds(): Set<String> = synchronized(lock) {
+    val copy = pendingDeletedStoryIds.toSet()
+    pendingDeletedStoryIds.clear()
+    copy
+  }
+
+  fun consumeDirtyReactionStoryIds(): Set<String> = synchronized(lock) {
+    val copy = dirtyReactionStoryIds.toSet()
+    dirtyReactionStoryIds.clear()
+    copy
   }
 
   fun addContentFromFilePath(
@@ -298,6 +331,107 @@ object TemporaryContentManager {
     }
   }
 
+  /**
+   * Регистрирует сторис, пришедшую через синхронизацию Use with Desktop (свои и контактов).
+   */
+  fun upsertSyncedStory(
+    storyId: String,
+    authorContactId: Long?,
+    authorDisplayName: String?,
+    decryptedFile: File,
+    previewBase64: String?,
+    mediaType: TemporaryMediaType,
+    durationHours: Float,
+    createdAtMillis: Long,
+    expiresAtMillis: Long,
+    caption: String,
+    audience: TemporaryAudience,
+    allowReactions: Boolean,
+    reactions: List<StoryReaction>,
+  ) {
+    try {
+      if (!decryptedFile.exists() || decryptedFile.length() <= 512L) return
+      if (expiresAtMillis <= System.currentTimeMillis()) {
+        runCatching { decryptedFile.delete() }
+        return
+      }
+
+      if (!previewBase64.isNullOrBlank()) {
+        runCatching {
+          val cleanBase64 = previewBase64.substringAfter(",").trim()
+          if (cleanBase64.isNotEmpty()) {
+            val thumbFile = File("${decryptedFile.absolutePath}_thumb.jpg")
+            if (!thumbFile.exists() || thumbFile.length() == 0L) {
+              val decoded = java.util.Base64.getDecoder().decode(cleanBase64)
+              if (decoded.isNotEmpty()) thumbFile.writeBytes(decoded)
+            }
+          }
+        }
+      }
+
+      synchronized(lock) {
+        val existing = _items.value.firstOrNull { it.id == storyId }
+        val mergedReactions = if (existing != null && existing.reactions.isNotEmpty()) {
+          (existing.reactions + reactions).distinctBy { it.senderContactId to it.emoji }
+        } else {
+          reactions
+        }
+        val newItem = TemporaryContentItem(
+          id = storyId,
+          authorContactId = authorContactId,
+          authorDisplayName = authorDisplayName,
+          filePath = decryptedFile.absolutePath,
+          mediaType = mediaType,
+          createdAtMillis = createdAtMillis,
+          durationHours = durationHours,
+          expiresAtMillis = expiresAtMillis,
+          caption = caption,
+          audience = audience,
+          allowReactions = allowReactions,
+          reactions = mergedReactions,
+          loadedByContactIds = existing?.loadedByContactIds ?: emptySet(),
+          sentToContactIds = existing?.sentToContactIds ?: emptySet(),
+          targetContactIds = existing?.targetContactIds ?: emptySet()
+        )
+        val currentList = _items.value.toMutableList()
+        currentList.removeAll { it.id == storyId }
+        currentList.add(0, newItem)
+        _items.value = currentList.toList()
+        saveMetadataToDiskLocked()
+      }
+    } catch (e: Exception) {
+      Log.e(TAG, "upsertSyncedStory error: ${e.message}")
+    }
+  }
+
+  fun mergeSyncedReactions(storyId: String, syncedReactions: List<StoryReaction>) {
+    synchronized(lock) {
+      val currentList = _items.value.toMutableList()
+      val idx = currentList.indexOfFirst { it.id == storyId }
+      if (idx == -1) return
+      val item = currentList[idx]
+      if (item.reactions == syncedReactions) return
+      currentList[idx] = item.copy(reactions = syncedReactions)
+      _items.value = currentList.toList()
+      saveMetadataToDiskLocked()
+    }
+  }
+
+  fun removeContentFromSync(id: String) {
+    synchronized(lock) {
+      val current = _items.value
+      val item = current.firstOrNull { it.id == id } ?: return
+      try {
+        val f = File(item.filePath)
+        if (f.exists()) f.delete()
+        val thumb = File("${item.filePath}_thumb.jpg")
+        if (thumb.exists()) thumb.delete()
+      } catch (_: Exception) {}
+      _items.value = current.filter { it.id != id }.toList()
+      saveMetadataToDiskLocked()
+    }
+  }
+
   fun markStorySentTo(storyId: String, contactIds: Set<Long>) {
     if (contactIds.isEmpty()) return
     synchronized(lock) {
@@ -345,6 +479,7 @@ object TemporaryContentManager {
       }
       currentList[index] = item.copy(reactions = updatedReactions)
       _items.value = currentList.toList()
+      dirtyReactionStoryIds.add(storyId)
       saveMetadataToDiskLocked()
       return added
     }
@@ -382,6 +517,7 @@ object TemporaryContentManager {
       }
       currentList[index] = item.copy(reactions = updatedReactions)
       _items.value = currentList.toList()
+      dirtyReactionStoryIds.add(storyId)
       saveMetadataToDiskLocked()
       return true
     }
@@ -398,35 +534,40 @@ object TemporaryContentManager {
         if (thumb.exists()) thumb.delete()
       } catch (_: Exception) {}
       _items.value = current.filter { it.id != id }.toList()
+      pendingDeletedStoryIds.add(id)
       saveMetadataToDiskLocked()
     }
   }
 
   fun purgeExpired() {
     synchronized(lock) {
-      val now = System.currentTimeMillis()
-      val currentItems = _items.value.toMutableList()
-      val expiredItems = currentItems.filter { now >= it.expiresAtMillis }
+      purgeExpiredLocked()
+    }
+  }
 
-      if (expiredItems.isNotEmpty()) {
-        expiredItems.forEach { item ->
-          try {
-            File(item.filePath).delete()
-            File("${item.filePath}_thumb.jpg").delete()
-          } catch (_: Exception) {}
-        }
+  private fun purgeExpiredLocked() {
+    val now = System.currentTimeMillis()
+    val currentItems = _items.value.toMutableList()
+    val expiredItems = currentItems.filter { now >= it.expiresAtMillis }
 
-        currentItems.removeAll(expiredItems)
-        _items.value = currentItems
-        saveMetadataToDiskLocked()
+    if (expiredItems.isNotEmpty()) {
+      expiredItems.forEach { item ->
+        try {
+          File(item.filePath).delete()
+          File("${item.filePath}_thumb.jpg").delete()
+        } catch (_: Exception) {}
       }
+
+      currentItems.removeAll(expiredItems)
+      _items.value = currentItems
+      saveMetadataToDiskLocked()
     }
   }
 
   private fun saveMetadataToDiskLocked() {
     try {
       val text = json.encodeToString(_items.value)
-      val target = metadataFile
+      val target = metadataFileForScope()
       val tmp = File(target.parentFile, "${target.name}.tmp")
       tmp.writeText(text)
       if (!tmp.renameTo(target)) {
@@ -440,18 +581,23 @@ object TemporaryContentManager {
 
   private fun loadMetadataFromDisk() {
     synchronized(lock) {
-      try {
-        if (metadataFile.exists()) {
-          val text = metadataFile.readText()
-          val list = json.decodeFromString<List<TemporaryContentItem>>(text)
-          _items.value = list.filter {
-            val f = File(it.filePath)
-            f.exists() && f.length() > 512L
-          }
+      loadMetadataFromDiskLocked()
+    }
+  }
+
+  private fun loadMetadataFromDiskLocked() {
+    try {
+      val f = metadataFileForScope()
+      if (f.exists()) {
+        val text = f.readText()
+        val list = json.decodeFromString<List<TemporaryContentItem>>(text)
+        _items.value = list.filter {
+          val mediaFile = File(it.filePath)
+          mediaFile.exists() && mediaFile.length() > 512L
         }
-      } catch (e: Exception) {
-        Log.e(TAG, "loadMetadataFromDisk error: ${e.message}")
       }
+    } catch (e: Exception) {
+      Log.e(TAG, "loadMetadataFromDisk error: ${e.message}")
     }
   }
 
