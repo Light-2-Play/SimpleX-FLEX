@@ -10,6 +10,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -27,7 +29,7 @@ import java.net.URL
 enum class LocalAiBackendPref(val id: String, val label: String) {
   AUTO("auto", "Auto (GPU → CPU)"),
   CPU("cpu", "CPU (XNNPACK)"),
-  GPU("gpu", "GPU (OpenCL)");
+  GPU("gpu", "GPU (OpenCL / Vulkan)");
 
   companion object {
     fun fromId(id: String?): LocalAiBackendPref = entries.firstOrNull { it.id == id } ?: AUTO
@@ -41,6 +43,7 @@ data class LocalAiModelPreset(
   val sizeLabel: String,
   val description: String,
   val downloadUrl: String,
+  val desktopGgufSearchQuery: String = "",
 )
 
 data class LocalAiInstalledModel(
@@ -70,6 +73,7 @@ data class FlexLocalAiConfig(
 
 expect object FlexLocalAiRuntime {
   val isSupported: Boolean
+  val supportsNativeAudio: Boolean
   val activeBackendName: String
 
   suspend fun generate(
@@ -80,10 +84,28 @@ expect object FlexLocalAiRuntime {
     temperature: Double,
   ): String
 
+  suspend fun generateWithAudio(
+    modelPath: String,
+    backendPref: LocalAiBackendPref,
+    systemPrompt: String,
+    userPrompt: String,
+    wavFilePath: String,
+    temperature: Double,
+  ): String
+
   suspend fun unload()
 }
 
+private data class DesktopGgufResolution(
+  val modelFileName: String,
+  val modelUrl: String,
+  val mmprojFileName: String? = null,
+  val mmprojUrl: String? = null,
+)
+
 object FlexLocalAiManager {
+  const val GEMMA4_E2B_PRESET_ID = "gemma4-e2b"
+
   private const val CONFIG_FILE = "flex_local_ai_config.json"
   private const val MODELS_DIR = "flex_local_ai_models"
   private const val MAX_AUTO_RESUME_ATTEMPTS = 15
@@ -95,15 +117,17 @@ object FlexLocalAiManager {
       fileName = "Qwen3-0.6B.litertlm",
       sizeLabel = "~610 MB",
       description = "Ultra-fast & light. Best for instant orthography checks and short rewrites.",
-      downloadUrl = "https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B.litertlm"
+      downloadUrl = "https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B.litertlm",
+      desktopGgufSearchQuery = "Qwen3-0.6B-GGUF"
     ),
     LocalAiModelPreset(
-      id = "gemma4-e2b",
-      displayName = "Gemma 4 E2B (Recommended)",
+      id = GEMMA4_E2B_PRESET_ID,
+      displayName = "Gemma 4 E2B (Plus)",
       fileName = "gemma-4-E2B-it.litertlm",
       sizeLabel = "~2.6 GB",
-      description = "Great Russian & English quality for tone rewriting and grammar.",
-      downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+      description = "Best Russian & English quality for Voice to Text Enhanced, tone rewriting & grammar.",
+      downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+      desktopGgufSearchQuery = "gemma-4-E2B-it-GGUF"
     ),
     LocalAiModelPreset(
       id = "gemma4-e4b",
@@ -111,7 +135,8 @@ object FlexLocalAiManager {
       fileName = "gemma-4-E4B-it.litertlm",
       sizeLabel = "~3.65 GB",
       description = "Maximum on-device writing & nuance quality (needs 8+ GB RAM).",
-      downloadUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm"
+      downloadUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+      desktopGgufSearchQuery = "gemma-4-E4B-it-GGUF"
     ),
   )
 
@@ -139,6 +164,9 @@ object FlexLocalAiManager {
   private var activeDownloadJob: Job? = null
   @Volatile private var activeDownloadConn: HttpURLConnection? = null
 
+  fun gemma4E2bPreset(): LocalAiModelPreset =
+    presets.first { it.id == GEMMA4_E2B_PRESET_ID }
+
   fun ensureLoaded() {
     if (loaded) return
     synchronized(lock) {
@@ -162,13 +190,76 @@ object FlexLocalAiManager {
     return dir
   }
 
+  fun isPresetInstalled(preset: LocalAiModelPreset): LocalAiInstalledModel? {
+    ensureLoaded()
+    val installed = _installedModels.value
+    installed.firstOrNull { it.fileName.equals(preset.fileName, ignoreCase = true) }?.let { return it }
+    if (appPlatform.isDesktop) {
+      val key = preset.id.lowercase()
+      return installed.firstOrNull { m ->
+        val n = m.fileName.lowercase()
+        when (key) {
+          GEMMA4_E2B_PRESET_ID -> n.contains("gemma") && n.contains("4") && n.contains("e2b")
+          "gemma4-e4b" -> n.contains("gemma") && n.contains("4") && n.contains("e4b")
+          "qwen3-0.6b" -> n.contains("qwen3") && n.contains("0.6b")
+          else -> false
+        }
+      }
+    }
+    return null
+  }
+
+  fun findGemma4E2bModel(): LocalAiInstalledModel? = isPresetInstalled(gemma4E2bPreset())
+
+  fun findAudioProjectorFor(modelPath: String): File? {
+    val modelFile = File(modelPath)
+    val dir = modelFile.parentFile ?: return null
+    val base = modelFile.nameWithoutExtension.lowercase()
+    val mmprojFiles = dir.listFiles()?.filter { f ->
+      f.isFile && f.length() > 1024L &&
+        f.name.lowercase().endsWith(".gguf") &&
+        f.name.lowercase().contains("mmproj")
+    }.orEmpty()
+    if (mmprojFiles.isEmpty()) return null
+    return mmprojFiles.firstOrNull { f ->
+      val fn = f.name.lowercase()
+      (base.contains("e2b") && fn.contains("e2b")) ||
+        (base.contains("e4b") && fn.contains("e4b")) ||
+        (base.contains("gemma") && fn.contains("gemma"))
+    } ?: mmprojFiles.first()
+  }
+
   fun partialDownloadBytes(preset: LocalAiModelPreset): Long {
-    val part = File(modelsDir(), "${preset.fileName}.part")
-    return if (part.exists() && part.isFile) part.length() else 0L
+    val directPart = File(modelsDir(), "${preset.fileName}.part")
+    if (directPart.exists() && directPart.isFile) return directPart.length()
+    if (appPlatform.isDesktop) {
+      val parts = modelsDir().listFiles()?.filter { f ->
+        f.isFile && f.name.endsWith(".part", ignoreCase = true) && matchesPresetName(f.name, preset.id)
+      }.orEmpty()
+      return parts.maxOfOrNull { it.length() } ?: 0L
+    }
+    return 0L
   }
 
   fun clearPartialDownload(preset: LocalAiModelPreset) {
     runCatching { File(modelsDir(), "${preset.fileName}.part").delete() }
+    if (appPlatform.isDesktop) {
+      modelsDir().listFiles()?.forEach { f ->
+        if (f.isFile && f.name.endsWith(".part", ignoreCase = true) && matchesPresetName(f.name, preset.id)) {
+          runCatching { f.delete() }
+        }
+      }
+    }
+  }
+
+  private fun matchesPresetName(fileName: String, presetId: String): Boolean {
+    val n = fileName.lowercase()
+    return when (presetId) {
+      GEMMA4_E2B_PRESET_ID -> n.contains("gemma") && n.contains("e2b")
+      "gemma4-e4b" -> n.contains("gemma") && n.contains("e4b")
+      "qwen3-0.6b" -> n.contains("qwen3") && n.contains("0.6b")
+      else -> false
+    }
   }
 
   fun activeModel(): LocalAiInstalledModel? {
@@ -238,174 +329,58 @@ object FlexLocalAiManager {
   /**
    * Устойчивая загрузка с HTTP Range (206), автодокачкой при обрывах
    * и ограничением скорости, чтобы не перегружать роутер и VPN.
+   * На Android качает .litertlm, на Windows автоматически резолвит GGUF (+ mmproj если есть).
    */
   suspend fun downloadPreset(preset: LocalAiModelPreset): Result<LocalAiInstalledModel> = withContext(Dispatchers.IO) {
     val currentJob = currentCoroutineContext()[Job]
     activeDownloadJob = currentJob
-    val targetFile = File(modelsDir(), preset.fileName)
-    val tmpFile = File(modelsDir(), "${preset.fileName}.part")
 
     runCatching {
-      var attempt = 0
-      var knownTotalBytes = -1L
-
       try {
-        while (currentCoroutineContext().isActive) {
-          val existingBytes = if (tmpFile.exists()) tmpFile.length() else 0L
-          if (knownTotalBytes > 0L && existingBytes >= knownTotalBytes) {
-            break
+        val (targetFileName, downloadUrl, mmprojPair) = if (appPlatform.isDesktop && preset.desktopGgufSearchQuery.isNotBlank()) {
+          withContext(Dispatchers.Main) {
+            _downloadProgress.value = LocalAiDownloadProgress(
+              presetId = preset.id,
+              fileName = preset.displayName,
+              downloadedBytes = 0L,
+              totalBytes = -1L,
+              statusNote = "Finding GGUF build on HuggingFace..."
+            )
           }
+          val resolved = resolveDesktopGgufFromHuggingFace(preset.desktopGgufSearchQuery)
+            ?: error("Could not locate GGUF for ${preset.displayName}. You can also drop a .gguf file into ${modelsDir().absolutePath}.")
+          Triple(
+            resolved.modelFileName,
+            resolved.modelUrl,
+            if (resolved.mmprojFileName != null && resolved.mmprojUrl != null) resolved.mmprojFileName to resolved.mmprojUrl else null
+          )
+        } else {
+          Triple(preset.fileName, preset.downloadUrl, null)
+        }
 
-          try {
-            val (conn, code) = openDownloadConnection(preset.downloadUrl, existingBytes)
-            activeDownloadConn = conn
-            try {
-              if (code == 416) {
-                // Range Not Satisfiable: проверяем, вдруг файл уже скачан полностью
-                val totalFrom416 = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
-                if (totalFrom416 > 0L && existingBytes >= totalFrom416) {
-                  knownTotalBytes = totalFrom416
-                  break
-                }
-                // Иначе локальный .part не совпадает с сервером — начинаем заново
-                tmpFile.delete()
-                knownTotalBytes = -1L
-                attempt++
-                if (attempt > MAX_AUTO_RESUME_ATTEMPTS) error("HTTP 416: Range mismatch.")
-                continue
-              }
+        val targetFile = downloadSingleFileWithResume(
+          presetId = preset.id,
+          fileName = targetFileName,
+          url = downloadUrl
+        )
 
-              val isResume = code == 206 && existingBytes > 0L
-              val startOffset = if (isResume) existingBytes else 0L
-              val contentLen = conn.contentLengthLong
-              val rangeTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
-              val expectedTotal = when {
-                rangeTotal > 0L -> rangeTotal
-                contentLen > 0L -> startOffset + contentLen
-                knownTotalBytes > 0L -> knownTotalBytes
-                else -> -1L
-              }
-              if (expectedTotal > 0L) knownTotalBytes = expectedTotal
-
-              var downloaded = startOffset
-              var lastUiUpdateMs = 0L
-              var windowStartNs = System.nanoTime()
-              var bytesInWindow = 0L
-
-              withContext(Dispatchers.Main) {
-                _downloadProgress.value = LocalAiDownloadProgress(
-                  presetId = preset.id,
-                  fileName = preset.fileName,
-                  downloadedBytes = downloaded,
-                  totalBytes = expectedTotal,
-                  statusNote = if (isResume) "Resuming..." else ""
-                )
-              }
-
-              BufferedInputStream(conn.inputStream, 16 * 1024).use { input ->
-                FileOutputStream(tmpFile, isResume).use { output ->
-                  val buf = ByteArray(16 * 1024)
-                  while (currentCoroutineContext().isActive) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    output.write(buf, 0, read)
-                    downloaded += read
-                    bytesInWindow += read
-
-                    // Сбрасываем счётчик ретраев, как только пошли реальные данные
-                    if (attempt > 0 && bytesInWindow >= 64 * 1024) {
-                      attempt = 0
-                    }
-
-                    // Плавное ограничение скорости (окна по ~50 мс) — роутер и VPN не захлёбываются
-                    val limitMBs = _configState.value.downloadSpeedLimitMBs
-                    if (limitMBs > 0) {
-                      val limitBytesPerSec = limitMBs.toLong() * 1024L * 1024L
-                      val windowChunk = (limitBytesPerSec / 20L).coerceAtLeast(32 * 1024L)
-                      if (bytesInWindow >= windowChunk) {
-                        val expectedNs = (bytesInWindow * 1_000_000_000L) / limitBytesPerSec
-                        val elapsedNs = System.nanoTime() - windowStartNs
-                        val sleepMs = (expectedNs - elapsedNs) / 1_000_000L
-                        if (sleepMs > 0L) {
-                          delay(sleepMs.coerceAtMost(500L))
-                        }
-                        windowStartNs = System.nanoTime()
-                        bytesInWindow = 0L
-                      }
-                    }
-
-                    val now = System.currentTimeMillis()
-                    if (now - lastUiUpdateMs >= 250L) {
-                      lastUiUpdateMs = now
-                      val snap = downloaded
-                      val tot = expectedTotal
-                      withContext(Dispatchers.Main) {
-                        _downloadProgress.value = LocalAiDownloadProgress(
-                          presetId = preset.id,
-                          fileName = preset.fileName,
-                          downloadedBytes = snap,
-                          totalBytes = tot,
-                          statusNote = ""
-                        )
-                      }
-                    }
-                  }
-                  output.flush()
-                }
-              }
-
-              if (!currentCoroutineContext().isActive) {
-                throw CancellationException()
-              }
-
-              // Поток закрылся раньше, чем пришли все байты (тихий unexpected end of stream)
-              if (expectedTotal > 0L && downloaded < expectedTotal) {
-                throw IOException("Stream ended early ($downloaded / $expectedTotal bytes)")
-              }
-
-              // Загрузка завершена полностью
-              break
-            } finally {
-              runCatching { conn.disconnect() }
-              if (activeDownloadConn === conn) activeDownloadConn = null
-            }
-          } catch (ce: CancellationException) {
-            throw ce
-          } catch (ioe: IOException) {
-            if (!currentCoroutineContext().isActive) throw CancellationException()
-            attempt++
-            if (attempt > MAX_AUTO_RESUME_ATTEMPTS) {
-              error("Download paused after $MAX_AUTO_RESUME_ATTEMPTS retries (${ioe.message ?: "connection dropped"}). Tap Resume to continue.")
-            }
-            val savedNow = if (tmpFile.exists()) tmpFile.length() else 0L
-            val backoffMs = (2000L + attempt * 500L).coerceAtMost(5000L)
-            withContext(Dispatchers.Main) {
-              _downloadProgress.value = LocalAiDownloadProgress(
-                presetId = preset.id,
-                fileName = preset.fileName,
-                downloadedBytes = savedNow,
-                totalBytes = knownTotalBytes,
-                statusNote = "Connection dropped — resuming ($attempt/$MAX_AUTO_RESUME_ATTEMPTS)..."
-              )
-            }
-            delay(backoffMs)
+        // Если для Windows найдена аудио/мультимодальная проекция mmproj — скачиваем и её (ошибка не критична)
+        if (mmprojPair != null && currentCoroutineContext().isActive) {
+          runCatching {
+            downloadSingleFileWithResume(
+              presetId = preset.id,
+              fileName = mmprojPair.first,
+              url = mmprojPair.second
+            )
           }
         }
 
-        if (!currentCoroutineContext().isActive) {
-          throw CancellationException()
+        synchronized(lock) {
+          scanInstalledModelsLocked()
         }
-
-        val finalLen = tmpFile.length()
-        if (!tmpFile.exists() || finalLen < 1024L || (knownTotalBytes > 0L && finalLen < knownTotalBytes)) {
-          error("Incomplete download ($finalLen / $knownTotalBytes bytes). Tap Resume to finish.")
-        }
-
-        if (targetFile.exists()) targetFile.delete()
-        if (!tmpFile.renameTo(targetFile)) {
-          tmpFile.copyTo(targetFile, overwrite = true)
-          tmpFile.delete()
-        }
+        selectModel(targetFile.absolutePath)
+        _installedModels.value.firstOrNull { it.filePath == targetFile.absolutePath }
+          ?: LocalAiInstalledModel(targetFile.name, targetFile.absolutePath, preset.displayName, targetFile.length())
       } finally {
         runCatching { activeDownloadConn?.disconnect() }
         activeDownloadConn = null
@@ -414,13 +389,223 @@ object FlexLocalAiManager {
           if (activeDownloadJob == currentJob) activeDownloadJob = null
         }
       }
+    }
+  }
 
-      synchronized(lock) {
-        scanInstalledModelsLocked()
+  private suspend fun downloadSingleFileWithResume(
+    presetId: String,
+    fileName: String,
+    url: String,
+  ): File {
+    val targetFile = File(modelsDir(), fileName)
+    val tmpFile = File(modelsDir(), "$fileName.part")
+    var attempt = 0
+    var knownTotalBytes = -1L
+
+    while (currentCoroutineContext().isActive) {
+      val existingBytes = if (tmpFile.exists()) tmpFile.length() else 0L
+      if (knownTotalBytes > 0L && existingBytes >= knownTotalBytes) {
+        break
       }
-      selectModel(targetFile.absolutePath)
-      _installedModels.value.firstOrNull { it.filePath == targetFile.absolutePath }
-        ?: LocalAiInstalledModel(targetFile.name, targetFile.absolutePath, preset.displayName, targetFile.length())
+
+      try {
+        val (conn, code) = openDownloadConnection(url, existingBytes)
+        activeDownloadConn = conn
+        try {
+          if (code == 416) {
+            val totalFrom416 = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+            if (totalFrom416 > 0L && existingBytes >= totalFrom416) {
+              knownTotalBytes = totalFrom416
+              break
+            }
+            tmpFile.delete()
+            knownTotalBytes = -1L
+            attempt++
+            if (attempt > MAX_AUTO_RESUME_ATTEMPTS) error("HTTP 416: Range mismatch.")
+            continue
+          }
+
+          val isResume = code == 206 && existingBytes > 0L
+          val startOffset = if (isResume) existingBytes else 0L
+          val contentLen = conn.contentLengthLong
+          val rangeTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+          val expectedTotal = when {
+            rangeTotal > 0L -> rangeTotal
+            contentLen > 0L -> startOffset + contentLen
+            knownTotalBytes > 0L -> knownTotalBytes
+            else -> -1L
+          }
+          if (expectedTotal > 0L) knownTotalBytes = expectedTotal
+
+          var downloaded = startOffset
+          var lastUiUpdateMs = 0L
+          var windowStartNs = System.nanoTime()
+          var bytesInWindow = 0L
+
+          withContext(Dispatchers.Main) {
+            _downloadProgress.value = LocalAiDownloadProgress(
+              presetId = presetId,
+              fileName = fileName,
+              downloadedBytes = downloaded,
+              totalBytes = expectedTotal,
+              statusNote = if (isResume) "Resuming..." else ""
+            )
+          }
+
+          BufferedInputStream(conn.inputStream, 16 * 1024).use { input ->
+            FileOutputStream(tmpFile, isResume).use { output ->
+              val buf = ByteArray(16 * 1024)
+              while (currentCoroutineContext().isActive) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                output.write(buf, 0, read)
+                downloaded += read
+                bytesInWindow += read
+
+                if (attempt > 0 && bytesInWindow >= 64 * 1024) {
+                  attempt = 0
+                }
+
+                val limitMBs = _configState.value.downloadSpeedLimitMBs
+                if (limitMBs > 0) {
+                  val limitBytesPerSec = limitMBs.toLong() * 1024L * 1024L
+                  val windowChunk = (limitBytesPerSec / 20L).coerceAtLeast(32 * 1024L)
+                  if (bytesInWindow >= windowChunk) {
+                    val expectedNs = (bytesInWindow * 1_000_000_000L) / limitBytesPerSec
+                    val elapsedNs = System.nanoTime() - windowStartNs
+                    val sleepMs = (expectedNs - elapsedNs) / 1_000_000L
+                    if (sleepMs > 0L) {
+                      delay(sleepMs.coerceAtMost(500L))
+                    }
+                    windowStartNs = System.nanoTime()
+                    bytesInWindow = 0L
+                  }
+                }
+
+                val now = System.currentTimeMillis()
+                if (now - lastUiUpdateMs >= 250L) {
+                  lastUiUpdateMs = now
+                  val snap = downloaded
+                  val tot = expectedTotal
+                  withContext(Dispatchers.Main) {
+                    _downloadProgress.value = LocalAiDownloadProgress(
+                      presetId = presetId,
+                      fileName = fileName,
+                      downloadedBytes = snap,
+                      totalBytes = tot,
+                      statusNote = ""
+                    )
+                  }
+                }
+              }
+              output.flush()
+            }
+          }
+
+          if (!currentCoroutineContext().isActive) {
+            throw CancellationException()
+          }
+
+          if (expectedTotal > 0L && downloaded < expectedTotal) {
+            throw IOException("Stream ended early ($downloaded / $expectedTotal bytes)")
+          }
+          break
+        } finally {
+          runCatching { conn.disconnect() }
+          if (activeDownloadConn === conn) activeDownloadConn = null
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (ioe: IOException) {
+        if (!currentCoroutineContext().isActive) throw CancellationException()
+        attempt++
+        if (attempt > MAX_AUTO_RESUME_ATTEMPTS) {
+          error("Download paused after $MAX_AUTO_RESUME_ATTEMPTS retries (${ioe.message ?: "connection dropped"}). Tap Resume to continue.")
+        }
+        val savedNow = if (tmpFile.exists()) tmpFile.length() else 0L
+        val backoffMs = (2000L + attempt * 500L).coerceAtMost(5000L)
+        withContext(Dispatchers.Main) {
+          _downloadProgress.value = LocalAiDownloadProgress(
+            presetId = presetId,
+            fileName = fileName,
+            downloadedBytes = savedNow,
+            totalBytes = knownTotalBytes,
+            statusNote = "Connection dropped — resuming ($attempt/$MAX_AUTO_RESUME_ATTEMPTS)..."
+          )
+        }
+        delay(backoffMs)
+      }
+    }
+
+    if (!currentCoroutineContext().isActive) {
+      throw CancellationException()
+    }
+
+    val finalLen = tmpFile.length()
+    if (!tmpFile.exists() || finalLen < 1024L || (knownTotalBytes > 0L && finalLen < knownTotalBytes)) {
+      error("Incomplete download ($finalLen / $knownTotalBytes bytes). Tap Resume to finish.")
+    }
+
+    if (targetFile.exists()) targetFile.delete()
+    if (!tmpFile.renameTo(targetFile)) {
+      tmpFile.copyTo(targetFile, overwrite = true)
+      tmpFile.delete()
+    }
+    return targetFile
+  }
+
+  private fun resolveDesktopGgufFromHuggingFace(searchQuery: String): DesktopGgufResolution? {
+    val encoded = java.net.URLEncoder.encode(searchQuery, "UTF-8")
+    val searchUrl = "https://huggingface.co/api/models?search=$encoded&sort=downloads&direction=-1&limit=10"
+    val body = httpGetJsonString(searchUrl) ?: return null
+    val models = runCatching { localJson.parseToJsonElement(body) as? JsonArray }.getOrNull() ?: return null
+
+    for (el in models) {
+      val obj = el.asLocalObj() ?: continue
+      val repoId = obj["id"].asLocalStr() ?: continue
+      val gated = (obj["gated"] as? JsonPrimitive)?.contentOrNull
+      if (gated == "true" || gated == "manual" || gated == "auto") continue
+
+      val treeBody = httpGetJsonString("https://huggingface.co/api/models/$repoId/tree/main") ?: continue
+      val files = runCatching { localJson.parseToJsonElement(treeBody) as? JsonArray }.getOrNull() ?: continue
+      val ggufNames = files.mapNotNull { it.asLocalObj()?.get("path").asLocalStr() }
+        .filter { it.endsWith(".gguf", ignoreCase = true) && !it.contains("/") }
+
+      val mainModel = ggufNames.firstOrNull { !it.lowercase().contains("mmproj") && it.lowercase().contains("q4_k_m") }
+        ?: ggufNames.firstOrNull { !it.lowercase().contains("mmproj") && it.lowercase().contains("q4_k_s") }
+        ?: ggufNames.firstOrNull { !it.lowercase().contains("mmproj") && it.lowercase().contains("q4") }
+        ?: ggufNames.firstOrNull { !it.lowercase().contains("mmproj") && it.lowercase().contains("q5_k_m") }
+        ?: ggufNames.firstOrNull { !it.lowercase().contains("mmproj") }
+        ?: continue
+
+      val mmproj = ggufNames.firstOrNull { it.lowercase().contains("mmproj") && it.lowercase().contains("f16") }
+        ?: ggufNames.firstOrNull { it.lowercase().contains("mmproj") && it.lowercase().contains("bf16") }
+        ?: ggufNames.firstOrNull { it.lowercase().contains("mmproj") }
+
+      val baseUrl = "https://huggingface.co/$repoId/resolve/main"
+      return DesktopGgufResolution(
+        modelFileName = mainModel,
+        modelUrl = "$baseUrl/$mainModel",
+        mmprojFileName = mmproj,
+        mmprojUrl = mmproj?.let { "$baseUrl/$it" }
+      )
+    }
+    return null
+  }
+
+  private fun httpGetJsonString(urlStr: String): String? {
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+      connectTimeout = 15_000
+      readTimeout = 20_000
+      setRequestProperty("User-Agent", "SimpleX-FLEX/LocalAI")
+      setRequestProperty("Accept", "application/json")
+    }
+    return try {
+      if (conn.responseCode in 200..299) {
+        conn.inputStream.bufferedReader().use { it.readText() }
+      } else null
+    } finally {
+      conn.disconnect()
     }
   }
 
@@ -435,7 +620,6 @@ object FlexLocalAiManager {
         connectTimeout = 20_000
         readTimeout = 30_000
         setRequestProperty("User-Agent", "SimpleX-FLEX/LocalAI")
-        // Отключаем gzip и keep-alive, чтобы не ломался Content-Length и не подвисали битые сокеты
         setRequestProperty("Accept-Encoding", "identity")
         setRequestProperty("Connection", "close")
         if (rangeStartBytes > 0L) {
@@ -470,13 +654,17 @@ object FlexLocalAiManager {
   }
 
   /**
-   * Импорт уже скачанного .litertlm файла с устройства пользователя
+   * Импорт уже скачанного .litertlm / .gguf файла с устройства пользователя
    */
   suspend fun importLocalModelUri(uri: URI): Result<LocalAiInstalledModel> = withContext(Dispatchers.IO) {
     runCatching {
       val name = resolveFileName(uri).orEmpty().ifBlank { "custom_model_${System.currentTimeMillis()}.litertlm" }
-      if (!name.endsWith(".litertlm", ignoreCase = true) && !name.endsWith(".task", ignoreCase = true)) {
-        error("Select a .litertlm model file.")
+      if (
+        !name.endsWith(".litertlm", ignoreCase = true) &&
+        !name.endsWith(".task", ignoreCase = true) &&
+        !name.endsWith(".gguf", ignoreCase = true)
+      ) {
+        error("Select a .litertlm or .gguf model file.")
       }
       val outFile = File(modelsDir(), name)
       val input = openStreamForUri(uri) ?: error("Cannot open selected model file.")
@@ -492,6 +680,78 @@ object FlexLocalAiManager {
   }
 
   // =========================================================================
+  // VOICE TO TEXT ENHANCED (GEMMA 4 E2B PLUS: ПРЯМОЕ АУДИО + УЛУЧШЕНИЕ ТЕКСТА)
+  // =========================================================================
+  suspend fun transcribeAudioWithGemma4(wavFilePath: String): Result<String> {
+    ensureLoaded()
+    if (!FlexLocalAiRuntime.isSupported || !FlexLocalAiRuntime.supportsNativeAudio) {
+      return Result.failure(UnsupportedOperationException("Direct audio input is not active on this runtime."))
+    }
+    val model = findGemma4E2bModel()
+      ?: return Result.failure(IllegalStateException("Gemma 4 E2B (Plus) is not downloaded."))
+
+    val sysPrompt =
+      "You are an accurate speech-to-text transcriber in a private messenger. " +
+        "Transcribe the spoken audio verbatim in the exact language spoken, with natural punctuation and capitalization. " +
+        "Return ONLY the transcribed text — no explanations, no prefixes, no quotes. " +
+        "If there is no intelligible speech, return [No speech detected]."
+
+    val userPrompt = "Transcribe this voice message accurately."
+
+    return runCatching {
+      val raw = FlexLocalAiRuntime.generateWithAudio(
+        modelPath = model.filePath,
+        backendPref = _configState.value.backendPref,
+        systemPrompt = sysPrompt,
+        userPrompt = userPrompt,
+        wavFilePath = wavFilePath,
+        temperature = 0.1
+      )
+      _isModelLoadedInRam.value = true
+      stripModelArtifacts(raw).ifBlank { "[No speech detected]" }
+    }
+  }
+
+  suspend fun enhanceVoiceTranscriptLocal(
+    rawTranscript: String,
+    preferredModelPath: String? = null,
+  ): Result<String> {
+    ensureLoaded()
+    if (!FlexLocalAiRuntime.isSupported) {
+      return Result.failure(IllegalStateException("Local AI runtime is unavailable."))
+    }
+    val model = preferredModelPath?.takeIf { it.isNotBlank() && File(it).exists() }?.let { p ->
+      _installedModels.value.firstOrNull { it.filePath == p }
+        ?: LocalAiInstalledModel(File(p).name, p, File(p).nameWithoutExtension, File(p).length())
+    } ?: findGemma4E2bModel()
+      ?: activeModel()
+      ?: return Result.failure(IllegalStateException("Install Gemma 4 E2B (Plus) or another local model first."))
+
+    val cleanRaw = rawTranscript.trim()
+    if (cleanRaw.isEmpty() || cleanRaw == "[No speech detected]") {
+      return Result.success(cleanRaw)
+    }
+
+    val sysPrompt =
+      "You are a speech-to-text post-processor. " +
+        "Fix punctuation, capitalization, paragraph breaks, and obvious speech-recognition typos using context. " +
+        "Preserve the exact original language, meaning, and speaker's wording. " +
+        "Do NOT summarize, translate, or add commentary. Return ONLY the cleaned transcript."
+
+    return runCatching {
+      val raw = FlexLocalAiRuntime.generate(
+        modelPath = model.filePath,
+        backendPref = _configState.value.backendPref,
+        systemPrompt = sysPrompt,
+        userPrompt = cleanRaw,
+        temperature = 0.15
+      )
+      _isModelLoadedInRam.value = true
+      stripModelArtifacts(raw).ifBlank { cleanRaw }
+    }
+  }
+
+  // =========================================================================
   // ЛОКАЛЬНЫЕ ФУНКЦИИ ДЛЯ AI HELPER (БЕЗ ИНТЕРНЕТА И БЕЗ API-ЛИМИТОВ)
   // =========================================================================
   suspend fun rewriteWithStyleLocal(
@@ -501,10 +761,10 @@ object FlexLocalAiManager {
   ): Result<String> {
     ensureLoaded()
     if (!FlexLocalAiRuntime.isSupported) {
-      return Result.failure(IllegalStateException("On-device LiteRT-LM runtime is available on Android."))
+      return Result.failure(IllegalStateException("Local AI runtime is unavailable on this platform."))
     }
     val model = activeModel()
-      ?: return Result.failure(IllegalStateException("Download or select a local .litertlm model first."))
+      ?: return Result.failure(IllegalStateException("Download or select a local AI model first."))
 
     val cleanDraft = draftText.trim()
     val custom = customInstruction.trim()
@@ -545,10 +805,10 @@ object FlexLocalAiManager {
   suspend fun checkOrthographyLocal(draftText: String): Result<AiOrthographyResult> {
     ensureLoaded()
     if (!FlexLocalAiRuntime.isSupported) {
-      return Result.failure(IllegalStateException("On-device LiteRT-LM runtime is available on Android."))
+      return Result.failure(IllegalStateException("Local AI runtime is unavailable on this platform."))
     }
     val model = activeModel()
-      ?: return Result.failure(IllegalStateException("Download or select a local .litertlm model first."))
+      ?: return Result.failure(IllegalStateException("Download or select a local AI model first."))
 
     val cleanDraft = draftText.trim()
     if (cleanDraft.isEmpty()) {
@@ -593,6 +853,8 @@ object FlexLocalAiManager {
     var text = raw.trim()
     text = text.replace(Regex("(?s)<think>.*?</think>"), "")
     text = text.replace(Regex("(?s)<thought>.*?</thought>"), "")
+    text = text.replace("<end_of_turn>", "")
+    text = text.replace("<|im_end|>", "")
     text = text.trim()
     if (text.length >= 2 && text.startsWith("\"") && text.endsWith("\"") && !text.startsWith("{\"")) {
       text = text.substring(1, text.length - 1).trim()
@@ -609,14 +871,19 @@ object FlexLocalAiManager {
   private fun scanInstalledModelsLocked() {
     val dir = modelsDir()
     val files = dir.listFiles()?.filter { f ->
+      val lower = f.name.lowercase()
       f.isFile && f.length() > 1024L && (
-        f.name.endsWith(".litertlm", ignoreCase = true) ||
-          f.name.endsWith(".task", ignoreCase = true)
+        lower.endsWith(".litertlm") ||
+          lower.endsWith(".task") ||
+          (appPlatform.isDesktop && lower.endsWith(".gguf") && !lower.contains("mmproj"))
         )
     }.orEmpty().sortedBy { it.name.lowercase() }
 
     val list = files.map { f ->
-      val preset = presets.firstOrNull { it.fileName.equals(f.name, ignoreCase = true) }
+      val preset = presets.firstOrNull { p ->
+        p.fileName.equals(f.name, ignoreCase = true) ||
+          (appPlatform.isDesktop && matchesPresetName(f.name, p.id))
+      }
       LocalAiInstalledModel(
         fileName = f.name,
         filePath = f.absolutePath,
@@ -705,6 +972,6 @@ object FlexLocalAiManager {
   }
 }
 
-private fun kotlinx.serialization.json.JsonElement?.asLocalObj(): JsonObject? = this as? JsonObject
-private fun kotlinx.serialization.json.JsonElement?.asLocalStr(): String? = (this as? JsonPrimitive)?.contentOrNull
-private fun kotlinx.serialization.json.JsonElement?.asLocalInt(): Int? = (this as? JsonPrimitive)?.intOrNull
+private fun JsonElement?.asLocalObj(): JsonObject? = this as? JsonObject
+private fun JsonElement?.asLocalStr(): String? = (this as? JsonPrimitive)?.contentOrNull
+private fun JsonElement?.asLocalInt(): Int? = (this as? JsonPrimitive)?.intOrNull
