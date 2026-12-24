@@ -383,7 +383,14 @@ private fun DesktopEmbeddedWebAiScreen(close: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
           ) {
-            AiProviderAvatarBadge(provider = provider, size = 26.dp)
+          FlexAiLiquidCapsuleBadge(
+  height = 26.dp,
+  minWidth = 38.dp,
+  horizontalPadding = 8.dp,
+  fontSize = 11.5.sp,
+  letterSpacing = 0.8.sp,
+  blurRadius = 4.5.dp
+)
             Column(modifier = Modifier.weight(1f)) {
               Text(
                 text = provider.displayName,
@@ -524,7 +531,14 @@ private fun DesktopEmbeddedWebAiScreen(close: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
           ) {
-            AiProviderAvatarBadge(provider = provider, size = 54.dp)
+            FlexAiLiquidCapsuleBadge(
+  height = 54.dp,
+  minWidth = 96.dp,
+  horizontalPadding = 22.dp,
+  fontSize = 22.sp,
+  letterSpacing = 1.8.sp,
+  blurRadius = 7.dp
+)
             Text(
               text = "Could not embed browser inside window",
               fontSize = 16.sp,
