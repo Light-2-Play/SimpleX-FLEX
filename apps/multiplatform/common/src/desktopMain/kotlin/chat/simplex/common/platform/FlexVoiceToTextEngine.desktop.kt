@@ -239,12 +239,15 @@ actual object FlexVoicePlatformEngine {
     }
   }
 
-  private fun ensureSherpaOfflineBinary(): File {
+   private fun ensureSherpaOfflineBinary(): File {
     val dir = runtimeDir()
     findSherpaOfflineExe(dir)?.let { return it }
 
     synchronized(runtimeLock) {
       findSherpaOfflineExe(dir)?.let { return it }
+
+      // Чистим папку от остатков прошлых неудачных распаковок (например, -lib архива)
+      dir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
 
       val releasesBody = httpGetText(SHERPA_RELEASES_API)
         ?: error("Unable to reach GitHub API to download Windows sherpa-onnx runtime.")
@@ -263,13 +266,39 @@ actual object FlexVoicePlatformEngine {
           val url = (obj["browser_download_url"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
           val lower = name.lowercase()
           val isArchive = lower.endsWith(".tar.bz2") || lower.endsWith(".zip")
-          if (isArchive && lower.contains("win-x64") && !lower.contains("jni") && !lower.contains("java")) {
+          val isLibOnly = lower.endsWith("-lib.tar.bz2") || lower.endsWith("-lib.zip") || lower.contains("-c-api")
+          val isBinding = lower.contains("jni") || lower.contains("java") || lower.contains("csharp") ||
+            lower.contains("python") || lower.contains("node") || lower.contains("go-")
+          if (isArchive && lower.contains("win-x64") && !isLibOnly && !isBinding) {
             name to url
           } else null
         }
-        val best = candidates.firstOrNull { it.first.lowercase().contains("static") && !it.first.lowercase().contains("cuda") }
-          ?: candidates.firstOrNull { !it.first.lowercase().contains("cuda") && !it.first.lowercase().contains("directml") }
-          ?: candidates.firstOrNull()
+
+        val cpuCandidates = candidates.filter { (name, _) ->
+          val l = name.lowercase()
+          !l.contains("cuda") && !l.contains("directml") && !l.contains("dml")
+        }.ifEmpty { candidates }
+
+        val best =
+          cpuCandidates.firstOrNull { (n, _) ->
+            val l = n.lowercase()
+            l.contains("shared") && l.contains("mt-release") && l.contains("no-tts")
+          }
+            ?: cpuCandidates.firstOrNull { (n, _) ->
+              val l = n.lowercase()
+              l.contains("shared") && l.contains("no-tts")
+            }
+            ?: cpuCandidates.firstOrNull { (n, _) ->
+              val l = n.lowercase()
+              l.contains("static") && l.contains("mt-release") && l.contains("no-tts")
+            }
+            ?: cpuCandidates.firstOrNull { (n, _) ->
+              val l = n.lowercase()
+              l.contains("static") && l.contains("no-tts")
+            }
+            ?: cpuCandidates.firstOrNull { (n, _) -> n.lowercase().contains("shared") }
+            ?: cpuCandidates.firstOrNull()
+
         if (best != null) {
           chosenName = best.first
           chosenUrl = best.second
@@ -277,8 +306,9 @@ actual object FlexVoicePlatformEngine {
         }
       }
 
-      val url = chosenUrl ?: error("No Windows x64 sherpa-onnx binary archive found in GitHub releases.")
-      val archiveFile = File(dir, chosenName ?: "sherpa_win.tar.bz2")
+      val url = chosenUrl ?: error("No Windows x64 sherpa-onnx executable archive found in GitHub releases.")
+      val archiveName = chosenName ?: "sherpa_win.tar.bz2"
+      val archiveFile = File(dir, archiveName)
       downloadBinary(url, archiveFile)
 
       try {
@@ -289,15 +319,16 @@ actual object FlexVoicePlatformEngine {
           val proc = ProcessBuilder("tar.exe", "-xf", archiveFile.absolutePath, "-C", dir.absolutePath)
             .redirectErrorStream(true)
             .start()
+          val tarOut = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
           val ok = proc.waitFor(120, TimeUnit.SECONDS) && proc.exitValue() == 0
-          if (!ok) error("Failed to extract ${archiveFile.name} using Windows tar.exe.")
+          if (!ok) error("Failed to extract $archiveName using Windows tar.exe: ${tarOut.takeLast(200)}")
         }
       } finally {
         runCatching { archiveFile.delete() }
       }
 
       return findSherpaOfflineExe(dir)
-        ?: error("sherpa-onnx-offline.exe not found inside extracted runtime.")
+        ?: error("sherpa-onnx-offline.exe not found inside extracted $archiveName.")
     }
   }
 
@@ -318,11 +349,21 @@ actual object FlexVoicePlatformEngine {
       "--num-threads=$threads",
       wavFile.absolutePath
     )
-    val proc = ProcessBuilder(cmd).apply {
+    val pb = ProcessBuilder(cmd).apply {
       directory(exe.parentFile)
       redirectErrorStream(true)
-    }.start()
+    }
+    // Добавляем bin/ и lib/ в PATH, чтобы shared-сборка гарантированно находила onnxruntime.dll и sherpa-onnx DLL
+    val env = pb.environment()
+    val pathKey = env.keys.firstOrNull { it.equals("PATH", ignoreCase = true) } ?: "PATH"
+    val extraDirs = listOfNotNull(
+      exe.parentFile?.absolutePath,
+      exe.parentFile?.parentFile?.let { File(it, "lib") }?.takeIf { it.exists() }?.absolutePath
+    )
+    val existingPath = env[pathKey].orEmpty()
+    env[pathKey] = (extraDirs + existingPath).filter { it.isNotBlank() }.joinToString(File.pathSeparator)
 
+    val proc = pb.start()
     val output = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
     val finished = proc.waitFor(120, TimeUnit.SECONDS)
     if (!finished) {
@@ -330,8 +371,13 @@ actual object FlexVoicePlatformEngine {
       error("Whisper transcription timed out.")
     }
 
-    return parseSherpaOfflineOutput(output, wavFile.absolutePath)
+    val parsed = parseSherpaOfflineOutput(output, wavFile.absolutePath)
+    if (proc.exitValue() != 0 && parsed.isBlank()) {
+      error("Whisper engine error (exit ${proc.exitValue()}): ${output.trim().takeLast(260)}")
+    }
+    return parsed
   }
+
 
   private fun parseSherpaOfflineOutput(rawOutput: String, wavPath: String): String {
     val lines = rawOutput.lines().map { it.trim() }.filter { it.isNotEmpty() }
