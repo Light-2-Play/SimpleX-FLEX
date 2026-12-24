@@ -12,7 +12,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import chat.simplex.common.platform.TemporaryMediaType
-import chat.simplex.common.platform.getBitmapFromUri
+import chat.simplex.common.views.helpers.getBitmapFromUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
