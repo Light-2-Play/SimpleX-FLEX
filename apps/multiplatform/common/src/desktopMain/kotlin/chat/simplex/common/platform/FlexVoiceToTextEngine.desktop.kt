@@ -22,7 +22,8 @@ import java.util.zip.ZipInputStream
 actual object FlexVoicePlatformEngine {
   private const val MODELS_ROOT = "flex_voice_models"
   private const val RUNTIME_ROOT = "flex_voice_runtime"
-  private const val SHERPA_RELEASES_API = "[https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=8](https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=8)"
+  private const val SHERPA_RELEASES_API = "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=8"
+
 
   private val json = Json { ignoreUnknownKeys = true }
   private val runtimeLock = Any()
