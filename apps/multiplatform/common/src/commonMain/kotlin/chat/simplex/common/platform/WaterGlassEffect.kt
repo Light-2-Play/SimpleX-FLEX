@@ -1323,10 +1323,8 @@ fun LiquidSettingsRimOverlay(
   val isDarkFloat = if (isLight) 0f else 1f
   val primary = MaterialTheme.colors.primary
   
-  val bleedXDp = if (ultraMode) 14.dp else 8.dp
+    val bleedXDp = if (ultraMode) 14.dp else 8.dp
   val bleedYDp = if (ultraMode) 46.dp else 20.dp
-
-  val bleedYDp = if (ultraMode) 46.dp else 26.dp
   val bleedXPx = with(density) { bleedXDp.toPx() }
   val bleedYPx = with(density) { bleedYDp.toPx() }
 
