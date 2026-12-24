@@ -762,25 +762,27 @@ fun FlexSettingsView() {
         ColumnWithScrollBar {
             AppBarTitle("FLEX Settings")
 
-            SectionView(title = "SECURITY") {
-                SettingsActionItemWithContent(
-                    icon = painterResource(MR.images.ic_security),
-                    text = "USB Panic",
-                    click = {
-                        val next = !usbPanicEnabled.value
-                        toggleUsbPanic(next)
-                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
-                    },
-                    iconColor = MaterialTheme.colors.primary.copy(alpha = 0.85f)
-                ) {
-                    DefaultSwitch(
-                        checked = usbPanicEnabled.value,
-                        onCheckedChange = { newVal -> toggleUsbPanic(newVal) }
-                    )
+                      if (appPlatform.isAndroid) {
+                SectionView(title = "SECURITY") {
+                    SettingsActionItemWithContent(
+                        icon = painterResource(MR.images.ic_security),
+                        text = "USB Panic",
+                        click = {
+                            val next = !usbPanicEnabled.value
+                            toggleUsbPanic(next)
+                            runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                        },
+                        iconColor = MaterialTheme.colors.primary.copy(alpha = 0.85f)
+                    ) {
+                        DefaultSwitch(
+                            checked = usbPanicEnabled.value,
+                            onCheckedChange = { newVal -> toggleUsbPanic(newVal) }
+                        )
+                    }
                 }
-            }
 
-            SectionDividerSpaced()
+                SectionDividerSpaced()
+            }
 
             SectionView(title = "CALLS & AUDIO") {
                 SettingsActionItemWithContent(
