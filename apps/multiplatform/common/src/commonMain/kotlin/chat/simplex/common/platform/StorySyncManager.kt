@@ -5,8 +5,28 @@ import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+
+@Serializable
+private data class SyncedStoryWireMeta(
+  val id: String,
+  val authorContactId: Long? = null,
+  val authorDisplayName: String? = null,
+  val mediaType: TemporaryMediaType,
+  val createdAtMillis: Long,
+  val durationHours: Float,
+  val expiresAtMillis: Long,
+  val caption: String = "",
+  val audience: TemporaryAudience = TemporaryAudience.CONTACTS,
+  val allowReactions: Boolean = true,
+  val reactions: List<StoryReaction> = emptyList(),
+)
 
 object StorySyncManager {
   const val STORY_TAG_PREFIX = "[STORY:"
@@ -21,6 +41,13 @@ object StorySyncManager {
   private const val PORTAL_UNSHARE_TAG_PREFIX = "[STORY:PORTAL_UNSHARE:"
   private const val PORTAL_CLEAR_TAG = "[STORY:PORTAL_CLEAR]"
 
+  // Скрытые служебные теги для синхронизации Use with Desktop (в ChatInfo.Local)
+  private const val SYNC_PORTAL_TAG_PREFIX = "[STORY:SYNC_PORTAL:"
+  private const val SYNC_TC_TAG_PREFIX = "[STORY:SYNC_TC:"
+  private const val SYNC_TC_DEL_TAG_PREFIX = "[STORY:SYNC_TC_DEL:"
+  private const val SYNC_TC_REACT_TAG_PREFIX = "[STORY:SYNC_TC_REACT:"
+  private const val PORTAL_CHUNK_SIZE = 5500
+
   // Валидное минимальное JPEG-превью 1x1 на случай, если у видео/фото не удалось построить миниатюру
   private const val FALLBACK_JPEG_PREVIEW =
     "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA="
@@ -29,6 +56,12 @@ object StorySyncManager {
   private const val DOWNLOAD_RETRY_COOLDOWN_MS = 15_000L
   private const val MAX_EXTRACT_ATTEMPTS = 3
   private const val FULL_SWEEP_INTERVAL_MS = 30_000L
+  private const val LOCAL_SYNC_INTERVAL_MS = 3_500L
+
+  private val syncJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+  }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val scanMutex = Mutex()
@@ -44,6 +77,15 @@ object StorySyncManager {
   private val activeTransferChatIds = ConcurrentHashMap.newKeySet<String>()
   private val lastChatSignatures = ConcurrentHashMap<String, String>()
   @Volatile private var lastFullSweepMs: Long = 0L
+
+  // Состояние Use with Desktop синхронизации (сбрасывается при смене хоста)
+  @Volatile private var lastLocalSyncMs: Long = 0L
+  @Volatile private var lastAppliedPortalSyncRev: Long = 0L
+  @Volatile private var lastPushedPortalDirtyVersion: Long = -1L
+  private val syncedStoryRetryCount = ConcurrentHashMap<String, Int>()
+  private val appliedStoryDeleteIds = ConcurrentHashMap.newKeySet<String>()
+  private val appliedStoryReactRev = ConcurrentHashMap<String, Long>()
+  private val mirroringStoryIds = ConcurrentHashMap.newKeySet<String>()
 
   // Антиспам: защита от повторной публикации, повторных LOADED, утечки Private Share и частых кликов по реакциям
   private val publishingStoryIds = ConcurrentHashMap.newKeySet<String>()
@@ -94,6 +136,7 @@ object StorySyncManager {
   fun startBackgroundObserver(chatModel: ChatModel) {
     observerJob?.cancel()
     lastFullSweepMs = 0L
+    lastLocalSyncMs = 0L
     observerJob = scope.launch {
       while (isActive) {
         try {
@@ -114,21 +157,40 @@ object StorySyncManager {
     scanAndProcessStories(chatModel, user, forceFullScan = true)
   }
 
+  private fun ensureActiveHostScope(chatModel: ChatModel) {
+    val activeRhId = chatModel.remoteHostId()
+    val portalSwitched = MessagePortalManager.switchScope(activeRhId)
+    val tcSwitched = TemporaryContentManager.switchScope(activeRhId)
+    if (portalSwitched || tcSwitched) {
+      lastAppliedPortalSyncRev = 0L
+      lastPushedPortalDirtyVersion = -1L
+      lastLocalSyncMs = 0L
+      syncedStoryRetryCount.clear()
+      appliedStoryDeleteIds.clear()
+      appliedStoryReactRev.clear()
+      mirroringStoryIds.clear()
+      lastChatSignatures.clear()
+    }
+  }
+
   private suspend fun scanAndProcessStories(
     chatModel: ChatModel,
     user: User,
     forceFullScan: Boolean
   ) = scanMutex.withLock {
+    ensureActiveHostScope(chatModel)
+
     val now = System.currentTimeMillis()
     val doFullSweep = forceFullScan || (now - lastFullSweepMs >= FULL_SWEEP_INTERVAL_MS)
     if (doFullSweep) {
       lastFullSweepMs = now
     }
 
+    val activeRhId = chatModel.remoteHostId()
     val openChatId = chatModel.chatId.value
     val chats = chatModel.chats.value.filter {
       val ci = it.chatInfo
-      ci is ChatInfo.Direct && ci.contact.active
+      it.remoteHostId == activeRhId && ci is ChatInfo.Direct && ci.contact.active
     }
 
     for (chat in chats) {
@@ -156,10 +218,16 @@ object StorySyncManager {
         chat.chatItems
       }.filter { it.meta.itemDeleted == null }
 
+      val isRemoteHostSession = chat.remoteHostId != null
       var chatHasPendingTransfer = false
 
       fun cleanupServiceItem(serviceItem: ChatItem) {
         val ageMs = now - serviceItem.meta.createdAt.toEpochMilliseconds()
+        // Если мы на Desktop по Use with Desktop, даём телефону 8 сек на штатную обработку и зеркалирование
+        if (isRemoteHostSession && !serviceItem.chatDir.sent && ageMs in 0L..8000L) {
+          chatHasPendingTransfer = true
+          return
+        }
         val delayMs = if (serviceItem.chatDir.sent && ageMs in 0L..1499L) 1500L - ageMs else 0L
         if (delayMs > 0L) {
           chatHasPendingTransfer = true
@@ -354,7 +422,9 @@ object StorySyncManager {
         if (existingFile.exists() && existingFile.length() > 64L) {
           HdGifAvatarManager.registerGifAvatar(key, existingFile, contactId = directContact.contactId)
           importedItemIds.add(item.id)
-          removeStoryItemFromChat(chatModel, chat, item)
+          if (!isRemoteHostSession) {
+            removeStoryItemFromChat(chatModel, chat, item)
+          }
           continue
         }
 
@@ -377,7 +447,7 @@ object StorySyncManager {
           }
           is CIFileStatus.RcvComplete -> {
             val destFile = HdGifAvatarManager.targetFileForKey(key)
-            val extracted = extractDecryptedFile(ciFile, destFile, minBytes = 65L)
+            val extracted = extractDecryptedFile(ciFile, destFile, minBytes = 65L, isRemoteHost = isRemoteHostSession)
             if (extracted && destFile.exists() && destFile.length() in 65L..(MAX_GIF_AVATAR_BYTES + 65536L)) {
               val header = try {
                 destFile.inputStream().use { ByteArray(6).apply { it.read(this) } }
@@ -390,13 +460,15 @@ object StorySyncManager {
                 destFile.delete()
               }
               markItemFinished(item.id)
-              removeStoryItemFromChat(chatModel, chat, item)
+              if (!isRemoteHostSession) {
+                removeStoryItemFromChat(chatModel, chat, item)
+              }
             } else {
               val tries = (extractRetryCount[item.id] ?: 0) + 1
               extractRetryCount[item.id] = tries
               if (tries >= MAX_EXTRACT_ATTEMPTS) {
                 markItemFinished(item.id)
-                removeStoryItemFromChat(chatModel, chat, item)
+                if (!isRemoteHostSession) removeStoryItemFromChat(chatModel, chat, item)
               } else {
                 chatHasPendingTransfer = true
               }
@@ -406,7 +478,7 @@ object StorySyncManager {
           is CIFileStatus.RcvError,
           is CIFileStatus.Invalid -> {
             markItemFinished(item.id)
-            removeStoryItemFromChat(chatModel, chat, item)
+            if (!isRemoteHostSession) removeStoryItemFromChat(chatModel, chat, item)
           }
           else -> {}
         }
@@ -423,6 +495,10 @@ object StorySyncManager {
           !txt.startsWith(PORTAL_SHARE_TAG_PREFIX) &&
           !txt.startsWith(PORTAL_UNSHARE_TAG_PREFIX) &&
           !txt.startsWith(PORTAL_CLEAR_TAG) &&
+          !txt.startsWith(SYNC_PORTAL_TAG_PREFIX) &&
+          !txt.startsWith(SYNC_TC_TAG_PREFIX) &&
+          !txt.startsWith(SYNC_TC_DEL_TAG_PREFIX) &&
+          !txt.startsWith(SYNC_TC_REACT_TAG_PREFIX) &&
           !importedItemIds.contains(item.id)
       }
 
@@ -459,7 +535,6 @@ object StorySyncManager {
               removeStoryItemFromChat(chatModel, chat, item)
             }
             null -> {
-              // Защита от гонки: если статус файла ещё не подгрузился — не удаляем первые 60 сек
               if (ageMs > 60_000L) {
                 markItemFinished(item.id)
                 removeStoryItemFromChat(chatModel, chat, item)
@@ -477,14 +552,14 @@ object StorySyncManager {
         // Если входящая сторис уже истекла — не качаем и не шлём LOADED
         if (expiresAtMs <= now) {
           markItemFinished(item.id)
-          removeStoryItemFromChat(chatModel, chat, item)
+          if (!isRemoteHostSession) removeStoryItemFromChat(chatModel, chat, item)
           continue
         }
 
         val existing = TemporaryContentManager.items.value.firstOrNull { it.id == storyId }
         if (existing != null && File(existing.filePath).length() > 512L) {
           markItemFinished(item.id)
-          removeStoryItemFromChat(chatModel, chat, item)
+          if (!isRemoteHostSession) removeStoryItemFromChat(chatModel, chat, item)
           continue
         }
 
@@ -494,7 +569,7 @@ object StorySyncManager {
           is CIFileStatus.RcvAborted -> {
             if (ciFile.expired) {
               markItemFinished(item.id)
-              removeStoryItemFromChat(chatModel, chat, item)
+              if (!isRemoteHostSession) removeStoryItemFromChat(chatModel, chat, item)
             } else {
               chatHasPendingTransfer = true
               requestDownloadThrottled(chatModel, chat, user, item.id, ciFile.fileId)
@@ -506,6 +581,13 @@ object StorySyncManager {
             chatHasPendingTransfer = true
           }
           is CIFileStatus.RcvComplete -> {
+            // При Use with Desktop даём телефону 8 сек, чтобы он сам обработал и положил в ChatInfo.Local
+            val ageMs = now - item.meta.createdAt.toEpochMilliseconds()
+            if (isRemoteHostSession && ageMs in 0L..8000L) {
+              chatHasPendingTransfer = true
+              continue
+            }
+
             val caption = rawText.substringAfter("]", "").trim()
             val isVideo = item.content.msgContent is MsgContent.MCVideo ||
               ciFile.fileName.endsWith(".mp4", ignoreCase = true)
@@ -521,7 +603,7 @@ object StorySyncManager {
             val targetDir = File(getAppFilePath("temporary_content")).apply { if (!exists()) mkdirs() }
             val destFile = File(targetDir, "$storyId.$ext")
 
-            val extractedOk = extractDecryptedFile(ciFile, destFile, minBytes = 513L)
+            val extractedOk = extractDecryptedFile(ciFile, destFile, minBytes = 513L, isRemoteHost = isRemoteHostSession)
 
             if (extractedOk && destFile.exists() && destFile.length() > 512L) {
               markItemFinished(item.id)
@@ -539,18 +621,19 @@ object StorySyncManager {
                 allowReactions = allowReactions
               )
 
-              // Шлём подтверждение загрузки строго 1 раз за жизнь сторис (без спама при перезапуске)
               if (allowReactions && chat.chatInfo.sendMsgEnabled && markLoadedAckSent(storyId)) {
                 sendTechnicalMessage(chatModel, chat, "$LOADED_TAG_PREFIX$senderStoryId]")
               }
-              removeStoryItemFromChat(chatModel, chat, item)
+              if (!isRemoteHostSession) {
+                removeStoryItemFromChat(chatModel, chat, item)
+              }
             } else {
               val tries = (extractRetryCount[item.id] ?: 0) + 1
               extractRetryCount[item.id] = tries
               if (tries >= MAX_EXTRACT_ATTEMPTS) {
                 Log.e(TAG, "Failed to extract story file after $tries attempts: ${ciFile.fileName}")
                 markItemFinished(item.id)
-                removeStoryItemFromChat(chatModel, chat, item)
+                if (!isRemoteHostSession) removeStoryItemFromChat(chatModel, chat, item)
               } else {
                 chatHasPendingTransfer = true
               }
@@ -560,7 +643,7 @@ object StorySyncManager {
           is CIFileStatus.RcvError,
           is CIFileStatus.Invalid -> {
             markItemFinished(item.id)
-            removeStoryItemFromChat(chatModel, chat, item)
+            if (!isRemoteHostSession) removeStoryItemFromChat(chatModel, chat, item)
           }
           else -> {}
         }
@@ -572,6 +655,428 @@ object StorySyncManager {
         activeTransferChatIds.remove(chat.id)
       }
     }
+
+    // 6. СИНХРОНИЗАЦИЯ PORTAL И TEMPORARY CONTENT ДЛЯ USE WITH DESKTOP (ЧЕРЕЗ CHATINFO.LOCAL)
+    if (forceFullScan || (now - lastLocalSyncMs >= LOCAL_SYNC_INTERVAL_MS) ||
+      MessagePortalManager.currentDirtyVersion() != lastPushedPortalDirtyVersion
+    ) {
+      lastLocalSyncMs = now
+      syncPortalAndStoriesViaLocalNotes(chatModel, activeRhId, now)
+    }
+  }
+
+  // =========================================================================
+  // USE WITH DESKTOP SYNC (PORTAL + TEMPORARY CONTENT ЧЕРЕЗ CHATINFO.LOCAL)
+  // =========================================================================
+  private suspend fun syncPortalAndStoriesViaLocalNotes(
+    chatModel: ChatModel,
+    activeRhId: Long?,
+    now: Long
+  ) {
+    val localChat = chatModel.chats.value.firstOrNull { chat ->
+      chat.chatInfo is ChatInfo.Local && chat.remoteHostId == activeRhId
+    } ?: return
+
+    val items = try {
+      val chatData = chatModel.controller.apiGetChat(
+        localChat.remoteHostId,
+        localChat.chatInfo.chatType,
+        localChat.chatInfo.apiId,
+        null,
+        null,
+        ChatPagination.Initial(60)
+      )
+      chatData?.first?.chatItems ?: localChat.chatItems
+    } catch (_: Exception) {
+      return
+    }.filter { it.meta.itemDeleted == null }
+
+    // --- A. PORTAL SYNC ---
+    syncPortalInLocalChat(chatModel, localChat, items)
+
+    // --- B. TEMPORARY CONTENT SYNC ---
+    syncTemporaryContentInLocalChat(chatModel, localChat, items, now)
+  }
+
+  private suspend fun syncPortalInLocalChat(
+    chatModel: ChatModel,
+    localChat: Chat,
+    items: List<ChatItem>,
+  ) {
+    // Формат чанка: [STORY:SYNC_PORTAL:v1|<rev>|<idx>/<total>|<gzipBase64Chunk>]
+    data class PortalChunkItem(val chatItem: ChatItem, val rev: Long, val idx: Int, val total: Int, val chunk: String)
+
+    val parsedChunks = items.mapNotNull { item ->
+      val txt = item.content.text
+      if (!txt.startsWith(SYNC_PORTAL_TAG_PREFIX)) return@mapNotNull null
+      val body = txt.substringAfter(SYNC_PORTAL_TAG_PREFIX).substringBefore("]")
+      val parts = body.split("|", limit = 4)
+      if (parts.size < 4 || parts[0] != "v1") return@mapNotNull null
+      val rev = parts[1].toLongOrNull() ?: return@mapNotNull null
+      val idxTotal = parts[2].split("/")
+      if (idxTotal.size != 2) return@mapNotNull null
+      val idx = idxTotal[0].toIntOrNull() ?: return@mapNotNull null
+      val total = idxTotal[1].toIntOrNull() ?: return@mapNotNull null
+      PortalChunkItem(item, rev, idx, total, parts[3])
+    }
+
+    val byRev = parsedChunks.groupBy { it.rev }
+    val completeRevs = byRev.filter { (_, list) ->
+      val total = list.firstOrNull()?.total ?: 0
+      total > 0 && list.map { it.idx }.toSet().size == total
+    }
+    val latestRev = completeRevs.keys.maxOrNull()
+
+    // Удаляем устаревшие снимки Portal (оставляем только последний полный)
+    if (latestRev != null) {
+      parsedChunks.filter { it.rev < latestRev }.forEach { old ->
+        deleteLocalSyncItem(chatModel, localChat, old.chatItem)
+      }
+    }
+
+    var shouldPushLocal = false
+
+    if (latestRev != null && latestRev > lastAppliedPortalSyncRev) {
+      val ordered = completeRevs[latestRev]!!.sortedBy { it.idx }
+      val combined = ordered.joinToString("") { it.chunk }
+      val snapshot = MessagePortalManager.decodeSyncSnapshotCompressed(combined)
+      if (snapshot != null) {
+        lastAppliedPortalSyncRev = latestRev
+        val needsPushBack = MessagePortalManager.mergeRemoteSnapshot(snapshot)
+        if (!needsPushBack) {
+          lastPushedPortalDirtyVersion = MessagePortalManager.currentDirtyVersion()
+        } else {
+          shouldPushLocal = true
+        }
+      }
+    }
+
+    val currentDirty = MessagePortalManager.currentDirtyVersion()
+    val hasRemoteSnapshot = latestRev != null
+    val initialPushNeeded = !hasRemoteSnapshot && MessagePortalManager.hasAnyData() && lastPushedPortalDirtyVersion != currentDirty
+    val localChanged = lastPushedPortalDirtyVersion >= 0L && currentDirty != lastPushedPortalDirtyVersion
+
+    if (shouldPushLocal || initialPushNeeded || localChanged) {
+      val snapshot = MessagePortalManager.exportSyncSnapshot()
+      val encoded = MessagePortalManager.encodeSyncSnapshotCompressed(snapshot) ?: return
+      val rev = maxOf(snapshot.revision, (latestRev ?: 0L) + 1L)
+      val chunks = encoded.chunked(PORTAL_CHUNK_SIZE).ifEmpty { listOf("") }
+      val total = chunks.size
+
+      val composed = chunks.mapIndexed { idx, chunk ->
+        ComposedMessage(
+          fileSource = null,
+          quotedItemId = null,
+          msgContent = MsgContent.MCText("${SYNC_PORTAL_TAG_PREFIX}v1|$rev|$idx/$total|$chunk]"),
+          mentions = emptyMap()
+        )
+      }
+
+      try {
+        val sent = chatModel.controller.apiSendMessages(
+          rh = localChat.remoteHostId,
+          type = localChat.chatInfo.chatType,
+          id = localChat.chatInfo.apiId,
+          scope = localChat.chatInfo.groupChatScope(),
+          sendAsGroup = localChat.chatInfo.sendAsGroup,
+          live = false,
+          ttl = null,
+          sign = false,
+          composedMessages = composed
+        )
+        if (!sent.isNullOrEmpty()) {
+          lastAppliedPortalSyncRev = rev
+          lastPushedPortalDirtyVersion = currentDirty
+          // Чистим предыдущую версию снимка, чтобы в ChatInfo.Local всегда лежал только 1 актуальный
+          parsedChunks.forEach { old ->
+            deleteLocalSyncItem(chatModel, localChat, old.chatItem)
+          }
+        }
+      } catch (e: Exception) {
+        Log.e(TAG, "syncPortalInLocalChat push error: ${e.message}")
+      }
+    }
+  }
+
+  private suspend fun syncTemporaryContentInLocalChat(
+    chatModel: ChatModel,
+    localChat: Chat,
+    items: List<ChatItem>,
+    now: Long,
+  ) {
+    val isRemoteHost = localChat.remoteHostId != null
+
+    // 1. Обработка удалений сторис: [STORY:SYNC_TC_DEL:<storyId>|<ts>]
+    val delItems = items.filter { it.content.text.startsWith(SYNC_TC_DEL_TAG_PREFIX) }
+    val remoteDeletedIds = mutableSetOf<String>()
+    for (delItem in delItems) {
+      val body = delItem.content.text.substringAfter(SYNC_TC_DEL_TAG_PREFIX).substringBefore("]")
+      val parts = body.split("|")
+      val storyId = parts.getOrNull(0)?.trim().orEmpty()
+      val delTs = parts.getOrNull(1)?.toLongOrNull() ?: delItem.meta.createdAt.toEpochMilliseconds()
+      if (storyId.isNotEmpty()) {
+        remoteDeletedIds.add(storyId)
+        if (appliedStoryDeleteIds.add(storyId)) {
+          TemporaryContentManager.removeContentFromSync(storyId)
+        }
+      }
+      if (now - delTs > 24L * 3600_000L) {
+        deleteLocalSyncItem(chatModel, localChat, delItem)
+      }
+    }
+
+    // 2. Обработка синхронизированных реакций: [STORY:SYNC_TC_REACT:<storyId>|<rev>|<b64JsonReactions>]
+    val reactItems = items.filter { it.content.text.startsWith(SYNC_TC_REACT_TAG_PREFIX) }
+    val latestReactByStory = mutableMapOf<String, Pair<Long, ChatItem>>()
+    for (rItem in reactItems) {
+      val body = rItem.content.text.substringAfter(SYNC_TC_REACT_TAG_PREFIX).substringBefore("]")
+      val parts = body.split("|", limit = 3)
+      if (parts.size < 3) continue
+      val storyId = parts[0]
+      val rev = parts[1].toLongOrNull() ?: continue
+      val prev = latestReactByStory[storyId]
+      if (prev == null || rev > prev.first) {
+        if (prev != null) deleteLocalSyncItem(chatModel, localChat, prev.second)
+        latestReactByStory[storyId] = rev to rItem
+      } else {
+        deleteLocalSyncItem(chatModel, localChat, rItem)
+      }
+    }
+
+    latestReactByStory.forEach { (storyId, pair) ->
+      val (rev, rItem) = pair
+      if (rev > (appliedStoryReactRev[storyId] ?: 0L)) {
+        val body = rItem.content.text.substringAfter(SYNC_TC_REACT_TAG_PREFIX).substringBefore("]")
+        val b64 = body.split("|", limit = 3).getOrNull(2).orEmpty()
+        runCatching {
+          val decoded = String(Base64.getUrlDecoder().decode(b64), Charsets.UTF_8)
+          val reactions = syncJson.decodeFromString<List<StoryReaction>>(decoded)
+          TemporaryContentManager.mergeSyncedReactions(storyId, reactions)
+          appliedStoryReactRev[storyId] = rev
+        }
+      }
+    }
+
+    // 3. Чтение зеркал активных сторис: [STORY:SYNC_TC:<b64JsonMeta>]
+    val mirroredStoryItems = mutableMapOf<String, MutableList<ChatItem>>()
+    val tcItems = items.filter { it.content.text.startsWith(SYNC_TC_TAG_PREFIX) }
+
+    for (tcItem in tcItems) {
+      val b64 = tcItem.content.text.substringAfter(SYNC_TC_TAG_PREFIX).substringBefore("]").trim()
+      val meta = runCatching {
+        val decoded = String(Base64.getUrlDecoder().decode(b64), Charsets.UTF_8)
+        syncJson.decodeFromString<SyncedStoryWireMeta>(decoded)
+      }.getOrNull()
+
+      if (meta == null || meta.expiresAtMillis <= now || meta.id in remoteDeletedIds) {
+        deleteLocalSyncItem(chatModel, localChat, tcItem)
+        continue
+      }
+
+      mirroredStoryItems.getOrPut(meta.id) { mutableListOf() }.add(tcItem)
+
+      val existing = TemporaryContentManager.items.value.firstOrNull { it.id == meta.id }
+      if (existing != null && File(existing.filePath).length() > 512L) {
+        if (meta.reactions.isNotEmpty() && existing.reactions.isEmpty()) {
+          TemporaryContentManager.mergeSyncedReactions(meta.id, meta.reactions)
+        }
+        continue
+      }
+
+      val retries = syncedStoryRetryCount[meta.id] ?: 0
+      if (retries >= MAX_EXTRACT_ATTEMPTS) continue
+
+      val ciFile = tcItem.file ?: continue
+      val ext = if (meta.mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
+      val dir = File(getAppFilePath("temporary_content")).apply { if (!exists()) mkdirs() }
+      val filePrefix = if (localChat.remoteHostId == null) "" else "rh${localChat.remoteHostId}_"
+      val destFile = File(dir, "${filePrefix}${meta.id}.$ext")
+
+      val previewBase64 = when (val content = tcItem.content.msgContent) {
+        is MsgContent.MCVideo -> content.image
+        is MsgContent.MCImage -> content.image
+        else -> null
+      }
+
+      val extracted = extractDecryptedFile(ciFile, destFile, minBytes = 513L, isRemoteHost = isRemoteHost)
+      if (extracted && destFile.exists() && destFile.length() > 512L) {
+        syncedStoryRetryCount.remove(meta.id)
+        TemporaryContentManager.upsertSyncedStory(
+          storyId = meta.id,
+          authorContactId = meta.authorContactId,
+          authorDisplayName = meta.authorDisplayName,
+          decryptedFile = destFile,
+          previewBase64 = previewBase64,
+          mediaType = meta.mediaType,
+          durationHours = meta.durationHours,
+          createdAtMillis = meta.createdAtMillis,
+          expiresAtMillis = meta.expiresAtMillis,
+          caption = meta.caption,
+          audience = meta.audience,
+          allowReactions = meta.allowReactions,
+          reactions = meta.reactions,
+        )
+      } else {
+        syncedStoryRetryCount[meta.id] = retries + 1
+      }
+    }
+
+    // Удаляем дубликаты зеркал, если вдруг попало больше 1 на один storyId
+    mirroredStoryItems.forEach { (_, list) ->
+      if (list.size > 1) {
+        list.drop(1).forEach { dup -> deleteLocalSyncItem(chatModel, localChat, dup) }
+      }
+    }
+
+    // 4. Отправляем локальные удаления сторис в ChatInfo.Local
+    val deletedLocally = TemporaryContentManager.consumePendingDeletedIds()
+    for (delId in deletedLocally) {
+      appliedStoryDeleteIds.add(delId)
+      mirroredStoryItems[delId]?.forEach { oldMirror ->
+        deleteLocalSyncItem(chatModel, localChat, oldMirror)
+      }
+      latestReactByStory[delId]?.second?.let { oldReact ->
+        deleteLocalSyncItem(chatModel, localChat, oldReact)
+      }
+      runCatching {
+        chatModel.controller.apiSendMessages(
+          rh = localChat.remoteHostId,
+          type = localChat.chatInfo.chatType,
+          id = localChat.chatInfo.apiId,
+          scope = localChat.chatInfo.groupChatScope(),
+          sendAsGroup = localChat.chatInfo.sendAsGroup,
+          live = false,
+          ttl = null,
+          sign = false,
+          composedMessages = listOf(
+            ComposedMessage(
+              fileSource = null,
+              quotedItemId = null,
+              msgContent = MsgContent.MCText("$SYNC_TC_DEL_TAG_PREFIX$delId|$now]"),
+              mentions = emptyMap()
+            )
+          )
+        )
+      }
+    }
+
+    // 5. Зеркалируем активные локальные сторис (на телефоне-хосте), которых ещё нет в ChatInfo.Local
+    if (!isRemoteHost) {
+      val activeLocalStories = TemporaryContentManager.items.value.filter { it.expiresAtMillis > now }
+      for (story in activeLocalStories) {
+        if (mirroredStoryItems.containsKey(story.id)) continue
+        if (story.id in remoteDeletedIds) continue
+        if (!mirroringStoryIds.add(story.id)) continue
+
+        try {
+          val mediaFile = File(story.filePath)
+          if (!mediaFile.exists() || mediaFile.length() <= 512L) continue
+
+          val meta = SyncedStoryWireMeta(
+            id = story.id,
+            authorContactId = story.authorContactId,
+            authorDisplayName = story.authorDisplayName,
+            mediaType = story.mediaType,
+            createdAtMillis = story.createdAtMillis,
+            durationHours = story.durationHours,
+            expiresAtMillis = story.expiresAtMillis,
+            caption = story.caption,
+            audience = story.audience,
+            allowReactions = story.allowReactions,
+            reactions = story.reactions,
+          )
+          val b64Meta = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(syncJson.encodeToString(meta).toByteArray(Charsets.UTF_8))
+
+          val (previewBase64, durationSec) = generateSmallPreviewAndDuration(mediaFile, mediaFile, story.mediaType)
+          val ext = if (story.mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
+          val localFileName = "tcsync_${System.currentTimeMillis()}_${story.id.hashCode().toUInt()}.$ext"
+          val appFile = File(getAppFilePath(localFileName))
+          mediaFile.copyTo(appFile, overwrite = true)
+
+          val cryptoFile = if (chatModel.controller.appPrefs.privacyEncryptLocalFiles.get()) {
+            val encFile = File(getAppFilePath("enc_${appFile.name}"))
+            val args = encryptCryptoFile(appFile.absolutePath, encFile.absolutePath)
+            appFile.delete()
+            CryptoFile(encFile.name, args)
+          } else {
+            CryptoFile.plain(appFile.name)
+          }
+
+          val taggedText = "$SYNC_TC_TAG_PREFIX$b64Meta]"
+          val msgContent = if (story.mediaType == TemporaryMediaType.VIDEO) {
+            MsgContent.MCVideo(text = taggedText, image = previewBase64, duration = durationSec)
+          } else {
+            MsgContent.MCImage(text = taggedText, image = previewBase64)
+          }
+
+          val sent = chatModel.controller.apiSendMessages(
+            rh = localChat.remoteHostId,
+            type = localChat.chatInfo.chatType,
+            id = localChat.chatInfo.apiId,
+            scope = localChat.chatInfo.groupChatScope(),
+            sendAsGroup = localChat.chatInfo.sendAsGroup,
+            live = false,
+            ttl = null,
+            sign = false,
+            composedMessages = listOf(
+              ComposedMessage(
+                fileSource = cryptoFile,
+                quotedItemId = null,
+                msgContent = msgContent,
+                mentions = emptyMap()
+              )
+            )
+          )
+          if (sent.isNullOrEmpty()) {
+            removeFile(cryptoFile.filePath)
+          }
+        } catch (e: Exception) {
+          Log.e(TAG, "mirrorStoryToLocalChat error (${story.id}): ${e.message}")
+        } finally {
+          mirroringStoryIds.remove(story.id)
+        }
+      }
+    }
+
+    // 6. Синхронизируем изменённые реакции по сторис в обе стороны
+    val dirtyReactions = TemporaryContentManager.consumeDirtyReactionStoryIds()
+    for (storyId in dirtyReactions) {
+      val story = TemporaryContentManager.items.value.firstOrNull { it.id == storyId } ?: continue
+      val rev = maxOf((appliedStoryReactRev[storyId] ?: 0L) + 1L, now)
+      val b64 = Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(syncJson.encodeToString(story.reactions).toByteArray(Charsets.UTF_8))
+      runCatching {
+        val sent = chatModel.controller.apiSendMessages(
+          rh = localChat.remoteHostId,
+          type = localChat.chatInfo.chatType,
+          id = localChat.chatInfo.apiId,
+          scope = localChat.chatInfo.groupChatScope(),
+          sendAsGroup = localChat.chatInfo.sendAsGroup,
+          live = false,
+          ttl = null,
+          sign = false,
+          composedMessages = listOf(
+            ComposedMessage(
+              fileSource = null,
+              quotedItemId = null,
+              msgContent = MsgContent.MCText("$SYNC_TC_REACT_TAG_PREFIX$storyId|$rev|$b64]"),
+              mentions = emptyMap()
+            )
+          )
+        )
+        if (!sent.isNullOrEmpty()) {
+          appliedStoryReactRev[storyId] = rev
+          latestReactByStory[storyId]?.second?.let { oldReact ->
+            deleteLocalSyncItem(chatModel, localChat, oldReact)
+          }
+        }
+      }
+    }
+  }
+
+  private fun deleteLocalSyncItem(chatModel: ChatModel, localChat: Chat, item: ChatItem) {
+    removeStoryItemFromChat(chatModel, localChat, item, delayDbDeleteMs = 0L)
   }
 
   private fun markItemFinished(itemId: Long) {
@@ -629,9 +1134,10 @@ object StorySyncManager {
         )
       } else {
         val originalStoryId = item.id.removePrefix("story_${authorId}_")
+        val activeRh = chatModel.remoteHostId()
         val targetChat = chatModel.chats.value.firstOrNull { chat ->
           val ci = chat.chatInfo
-          ci is ChatInfo.Direct && ci.contact.contactId == authorId && ci.contact.active && ci.sendMsgEnabled
+          chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.contact.contactId == authorId && ci.contact.active && ci.sendMsgEnabled
         } ?: return@launch
 
         sendTechnicalMessage(chatModel, targetChat, "$REACT_TAG_PREFIX$originalStoryId|$emoji|$addedFlag]")
@@ -655,10 +1161,12 @@ object StorySyncManager {
     val safeName = reactorName.replace("|", " ").replace("]", "")
     val addedFlag = if (added) "1" else "0"
     val payloadText = "$PUBLIC_REACT_TAG_PREFIX$originalStoryId|$reactorKey|$safeName|$emoji|$addedFlag]"
+    val activeRh = chatModel.remoteHostId()
 
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-      ci is ChatInfo.Direct &&
+      chat.remoteHostId == activeRh &&
+        ci is ChatInfo.Direct &&
         ci.contact.contactId in loadedContacts &&
         (story.audience != TemporaryAudience.PRIVATE_SHARE || ci.contact.contactId in story.targetContactIds) &&
         ci.contact.contactId != excludeContactId &&
@@ -711,6 +1219,15 @@ object StorySyncManager {
     }
     val candidates = buildList {
       if (!helperPath.isNullOrBlank()) add(helperPath)
+      val loadedSourcePath = try {
+        getLoadedFileSource(ciFile)?.filePath
+      } catch (_: Exception) {
+        null
+      }
+      if (!loadedSourcePath.isNullOrBlank()) {
+        add(loadedSourcePath)
+        add(getAppFilePath(loadedSourcePath))
+      }
       val sourcePath = ciFile.fileSource?.filePath
       if (!sourcePath.isNullOrBlank()) {
         add(sourcePath)
@@ -727,9 +1244,24 @@ object StorySyncManager {
       .firstOrNull { it.exists() && it.length() > 0L }
   }
 
-  private fun extractDecryptedFile(ciFile: CIFile, destFile: File, minBytes: Long): Boolean {
+  private suspend fun extractDecryptedFile(
+    ciFile: CIFile,
+    destFile: File,
+    minBytes: Long,
+    isRemoteHost: Boolean = false
+  ): Boolean {
     return try {
-      val srcFile = resolveSourceFileOnDisk(ciFile) ?: return false
+      var srcFile = resolveSourceFileOnDisk(ciFile)
+      if (srcFile == null && (isRemoteHost || chatModel.connectedToRemote())) {
+        try {
+          ciFile.loadRemoteFile(true)
+        } catch (e: Exception) {
+          Log.e(TAG, "loadRemoteFile error (${ciFile.fileName}): ${e.message}")
+        }
+        srcFile = resolveSourceFileOnDisk(ciFile)
+      }
+      if (srcFile == null) return false
+
       val cryptoArgs = getLoadedFileSource(ciFile)?.cryptoArgs ?: ciFile.fileSource?.cryptoArgs
 
       if (destFile.exists()) destFile.delete()
@@ -781,7 +1313,6 @@ object StorySyncManager {
         } catch (e: Exception) {
           Log.e(TAG, "Failed to delete technical story item from DB: ${e.message}")
         }
-        // Повторно убираем из UI после удаления из БД, чтобы события SndSent / ChatItemUpdated не возвращали пузырь
         withContext(Dispatchers.Main) {
           try {
             chatModel.chatsContext.removeChatItem(chat.remoteHostId, chat.chatInfo, item)
@@ -819,9 +1350,10 @@ object StorySyncManager {
       return@withContext
     }
 
+    val activeRh = chatModel.remoteHostId()
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-      if (ci !is ChatInfo.Direct) return@filter false
+      if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct) return@filter false
       if (knownRecipients.isNotEmpty() && ci.contact.contactId !in knownRecipients) return@filter false
       ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
     }
@@ -831,7 +1363,7 @@ object StorySyncManager {
     }
   }
 
- suspend fun publishAndBroadcastStoryWithProgress(
+  suspend fun publishAndBroadcastStoryWithProgress(
     file: File,
     item: TemporaryContentItem,
     videoOptions: TemporaryVideoExportOptions = TemporaryVideoExportOptions(),
@@ -857,9 +1389,10 @@ object StorySyncManager {
         privateStoryIdsCache.add(item.id)
       }
 
+      val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-        if (ci !is ChatInfo.Direct) return@filter false
+        if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct) return@filter false
         val contact = ci.contact
 
         when (item.audience) {
@@ -875,7 +1408,6 @@ object StorySyncManager {
         contact.active && contact.ready && !contact.chatDeleted && !ci.chatDeleted && ci.sendMsgEnabled
       }
 
-      // Конвертируем видео всегда (даже если получателей 0, чтобы локальное "My Content" совпадало с выбранными настройками)
       val uploadFile = if (item.mediaType == TemporaryMediaType.VIDEO) {
         val result = prepareTemporaryVideoForUpload(file, videoOptions) { pct ->
           val label = if (videoOptions.colorMode == TemporaryVideoColorMode.SDR) {
@@ -991,7 +1523,7 @@ object StorySyncManager {
       try { processedVideoFile?.delete() } catch (_: Exception) {}
     }
   }
- 
+
   private suspend fun generateSmallPreviewAndDuration(
     file: File,
     originalFile: File,
@@ -1036,9 +1568,11 @@ object StorySyncManager {
   fun broadcastGifAvatar(chatModel: ChatModel, gifFile: File, avatarKey: String, staticPreviewBase64: String) {
     if (!gifFile.exists() || gifFile.length() <= 64L || gifFile.length() > MAX_GIF_AVATAR_BYTES + 65536L) return
     scope.launch {
+      val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-        ci is ChatInfo.Direct &&
+        chat.remoteHostId == activeRh &&
+          ci is ChatInfo.Direct &&
           ci.contact.active &&
           ci.contact.ready &&
           ci.contact.sndReady &&
@@ -1099,9 +1633,10 @@ object StorySyncManager {
 
   fun broadcastGifAvatarDeletion(chatModel: ChatModel) {
     scope.launch {
+      val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-        ci is ChatInfo.Direct && ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
       }
       recipients.forEach { chat ->
         sendTechnicalMessage(chatModel, chat, AVATAR_GIF_DELETE_TAG)
@@ -1114,9 +1649,10 @@ object StorySyncManager {
     MessagePortalManager.markSharedByMe(chatInfo.id, entry)
     val encoded = MessagePortalManager.encodeSharedWirePayload(entry) ?: return
     scope.launch {
+      val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
-        ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
       } ?: return@launch
       sendTechnicalMessage(chatModel, targetChat, "$PORTAL_SHARE_TAG_PREFIX$encoded]")
     }
@@ -1126,9 +1662,10 @@ object StorySyncManager {
     if (chatInfo !is ChatInfo.Direct) return
     MessagePortalManager.unmarkSharedByMe(chatInfo.id, shareId)
     scope.launch {
+      val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
-        ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
       } ?: return@launch
       sendTechnicalMessage(chatModel, targetChat, "$PORTAL_UNSHARE_TAG_PREFIX$shareId]")
     }
@@ -1138,9 +1675,10 @@ object StorySyncManager {
     if (chatInfo !is ChatInfo.Direct) return
     MessagePortalManager.clearSharedByMeForChat(chatInfo.id)
     scope.launch {
+      val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
-        ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
       } ?: return@launch
       sendTechnicalMessage(chatModel, targetChat, PORTAL_CLEAR_TAG)
     }
