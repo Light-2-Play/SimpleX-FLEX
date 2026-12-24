@@ -2159,11 +2159,15 @@ fun TemporaryContentStoryViewer(
           }
         }
 
-        Box(Modifier.fillMaxSize().captureChatBackdrop(storyBackdropState)) {
+               Box(Modifier.fillMaxSize().captureChatBackdrop(storyBackdropState)) {
           if (currentItem.mediaType == TemporaryMediaType.VIDEO) {
             val videoPlayer = LocalStoryVideoPlayer.current
-            if (videoPlayer != null && isFileReady) {
-              videoPlayer(currentItem.filePath, Modifier.fillMaxSize())
+            if (isFileReady) {
+              if (videoPlayer != null) {
+                videoPlayer(currentItem.filePath, Modifier.fillMaxSize())
+              } else {
+                PlatformStoryMediaView(currentItem.filePath, TemporaryMediaType.VIDEO, Modifier.fillMaxSize())
+              }
             } else {
               Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = Color.White)
@@ -2171,8 +2175,12 @@ fun TemporaryContentStoryViewer(
             }
           } else {
             val imageViewer = LocalStoryImageViewer.current
-            if (imageViewer != null && isFileReady) {
-              imageViewer(currentItem.filePath, Modifier.fillMaxSize())
+            if (isFileReady) {
+              if (imageViewer != null) {
+                imageViewer(currentItem.filePath, Modifier.fillMaxSize())
+              } else {
+                PlatformStoryMediaView(currentItem.filePath, TemporaryMediaType.PHOTO, Modifier.fillMaxSize())
+              }
             } else {
               Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = Color.White)
@@ -2180,6 +2188,7 @@ fun TemporaryContentStoryViewer(
             }
           }
         }
+
 
         Box(
           modifier = Modifier
@@ -2987,12 +2996,19 @@ private fun loadStoryThumbnailSafe(filePath: String): ImageBitmap? {
   return try {
     val thumbFile = File("${filePath}_thumb.jpg")
     val targetFile = if (thumbFile.exists() && thumbFile.length() > 0) thumbFile else File(filePath)
+    if (!targetFile.exists() || targetFile.length() == 0L) return null
 
-    if (targetFile.exists() && targetFile.length() in 1..900_000L) {
+    if (targetFile.length() in 1..900_000L && !targetFile.name.endsWith(".mp4", ignoreCase = true)) {
       val bytes = targetFile.readBytes()
       val base64Str = java.util.Base64.getEncoder().encodeToString(bytes)
-      base64ToBitmap(base64Str)
-    } else null
+      base64ToBitmap(base64Str)?.let { return it }
+    }
+
+    if (targetFile.name.endsWith(".mp4", ignoreCase = true)) {
+      getBitmapFromVideo(targetFile.toURI(), withAlertOnException = false).preview
+    } else {
+      getBitmapFromUri(targetFile.toURI(), withAlertOnException = false)
+    }
   } catch (_: Exception) {
     null
   }
