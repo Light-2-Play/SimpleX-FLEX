@@ -61,9 +61,9 @@ enum class FlexVoiceModelType(
     )
     GEMMA4_E2B_PLUS -> emptyList()
   }
-
+  
   fun whisperDownloadUrl(fileName: String): String =
-    "[https://huggingface.co/csukuangfj/sherpa-onnx-whisper-$id/resolve/main/$fileName](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-$id/resolve/main/$fileName)"
+    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-$id/resolve/main/$fileName"
 
   companion object {
     fun fromId(id: String?): FlexVoiceModelType =
