@@ -16,7 +16,7 @@ import java.util.zip.ZipInputStream
 
 actual object FlexLocalAiRuntime {
   private const val RUNTIME_DIR = "flex_local_ai_runtime"
-  private const val LLAMA_RELEASES_API = "[https://api.github.com/repos/ggml-org/llama.cpp/releases/latest](https://api.github.com/repos/ggml-org/llama.cpp/releases/latest)"
+  private const val LLAMA_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 
   private val json = Json { ignoreUnknownKeys = true }
   private val runtimeLock = Any()
