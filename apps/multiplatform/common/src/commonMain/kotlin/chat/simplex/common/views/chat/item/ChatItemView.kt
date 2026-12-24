@@ -45,7 +45,22 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 
 val LocalVoiceTranscriptionWidget = staticCompositionLocalOf<@Composable (ChatItem) -> Unit> {
-  { /* Пустышка для Desktop/iOS */ }
+  { cItem ->
+    val fileMeta = cItem.file
+    val fileSource = if (fileMeta != null) getLoadedFileSource(fileMeta) else null
+    if (fileSource != null) {
+      chat.simplex.common.views.ai.FlexVoiceTranscriptionBox(
+        fileSource = fileSource,
+        isSent = cItem.chatDir.sent,
+        modifier = Modifier.padding(
+          start = if (cItem.chatDir.sent) 8.dp else 12.dp,
+          end = if (cItem.chatDir.sent) 12.dp else 8.dp,
+          top = 2.dp,
+          bottom = 4.dp
+        )
+      )
+    }
+  }
 }
 
 private val msgRectMaxRadius = 26.dp
