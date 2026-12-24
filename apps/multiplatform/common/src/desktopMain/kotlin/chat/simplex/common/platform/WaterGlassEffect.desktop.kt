@@ -899,7 +899,7 @@ actual class WaterGlassShaderHolder {
       }
     """
 
-    internal const val LIQUID_CAPSULE_ULTRA_SKSL = """
+       internal const val LIQUID_CAPSULE_ULTRA_SKSL = """
       uniform shader content;
       uniform float4 uGeom;
       uniform float4 uFluid;
@@ -925,7 +925,7 @@ actual class WaterGlassShaderHolder {
       }
 
       float4 evalFrozenLiquidCrystal(float2 coord, float2 flowDir, float fluidHeight) {
-        float2 warped = coord * 0.048 + flowDir * 5.2 + float2(fluidHeight * 0.85, -fluidHeight * 0.65);
+        float2 warped = coord * 0.048 + flowDir * 5.6 + float2(fluidHeight * 0.90, -fluidHeight * 0.70);
         float4 s1 = sin(float4(
           warped.x * 1.15 + cos(warped.y * 1.25),
           warped.x * 0.58 + warped.y * 1.00 - sin(warped.x * 0.92 - warped.y * 0.54),
@@ -937,7 +937,7 @@ actual class WaterGlassShaderHolder {
         float r3 = 1.0 - abs(s1.z);
         float mainVein = max(r1 * r1, max(r2 * r2, r3 * r3));
 
-        float2 fine = coord * 0.145 + float2(s1.y, s1.z) * 1.45 + flowDir * 3.4;
+        float2 fine = coord * 0.145 + float2(s1.y, s1.z) * 1.45 + flowDir * 3.6;
         float4 s2 = sin(float4(
           fine.x * 1.10 + fine.y * 0.62,
           fine.x * 0.54 - fine.y * 1.22 + 1.5707963,
@@ -952,8 +952,8 @@ actual class WaterGlassShaderHolder {
         float density = clamp(mainVein * 0.48 + facetSharp * 0.44, 0.0, 1.0);
 
         float2 facetGrad = float2(
-          (s1.x - s1.y) * 0.55 + (f1 - f2) * 0.85,
-          (s1.z - s1.x) * 0.55 + (f3 - f1) * 0.85
+          (s1.x - s1.y) * 0.58 + (f1 - f2) * 0.92,
+          (s1.z - s1.x) * 0.58 + (f3 - f1) * 0.92
         );
         return float4(density, facetGrad.x, facetGrad.y, ridge);
       }
@@ -1049,9 +1049,9 @@ actual class WaterGlassShaderHolder {
         float pW3y = -flowPhase * 0.72;
 
         float invYScale = 0.018 / (1.0 + energy * 0.28);
-        float warpAmp = (isFrozen ? (0.74 + frost * 0.26) : (0.46 + energy * 0.38));
-        float oct3Amp = (isFrozen ? (0.14 + frost * 0.14) : (0.05 + energy * 0.14));
-        float swellAmp = (isFrozen ? (0.68 + frost * 0.44) : (0.30 + energy * 0.85));
+        float warpAmp = (isFrozen ? (0.78 + frost * 0.28) : (0.46 + energy * 0.38));
+        float oct3Amp = (isFrozen ? (0.16 + frost * 0.14) : (0.05 + energy * 0.14));
+        float swellAmp = (isFrozen ? (0.82 + frost * 0.52) : (0.30 + energy * 0.85));
         float invHalfX = 1.0 / max(halfSize.x, 1.0);
         float invHalfY = 1.0 / max(halfSize.y, 1.0);
         float sloshYSlope = inertia * 1.05 + velocity * 0.18 + tilt.y * 0.40 * fluidTiltMult;
@@ -1104,6 +1104,7 @@ actual class WaterGlassShaderHolder {
         float frozenRidge = 0.0;
         float frozenDeep = 0.0;
         float frozenEdgeCrust = 0.0;
+        float frozenRimProx = 0.0;
         float2 frozenFacetGrad = float2(0.0);
 
         float crackLine = 0.0;
@@ -1117,17 +1118,19 @@ actual class WaterGlassShaderHolder {
           float4 fDeep = evalFrozenLiquidCrystal(fragCoord * 0.86 + deepParallax, fluidGrad * 0.85, hC);
 
           float2 qCorner = abs(p) - halfSize + r;
-          float cornerStress = (qCorner.x > 0.0 && qCorner.y > 0.0) ? 0.24 : 0.0;
-          float rimProximity = clamp(1.0 + d / mix(bevel * 1.2, bevel * 3.4, frost), 0.0, 1.0);
+          float rimProximity = clamp(1.0 + d / mix(bevel * 0.80, bevel * 1.70, frost), 0.0, 1.0);
+          float edgeIceMask = rimProximity * rimProximity;
+          float cornerStress = (qCorner.x > 0.0 && qCorner.y > 0.0) ? (0.30 * rimProximity) : 0.0;
+          frozenRimProx = rimProximity;
 
-          float bodyPresence = 0.36 + 0.64 * rimProximity + cornerStress;
-          frozenRidge = smoothstep(0.42 - frost * 0.18, 0.90, fTop.w * bodyPresence + abs(hC - 1.5) * 0.16);
-          frozenDeep = smoothstep(0.45 - frost * 0.16, 0.92, fDeep.x * (0.45 + 0.55 * rimProximity));
-          frozenEdgeCrust = smoothstep(0.55 - frost * 0.32, 0.95, rimProximity + fTop.x * 0.36 + cornerStress)
-                          * smoothstep(0.0, 0.10, rimProximity);
+          frozenRidge = smoothstep(0.46 - frost * 0.14, 0.92, fTop.w * (0.20 + 0.80 * rimProximity + cornerStress) + abs(hC - 1.42) * 0.10)
+                      * (0.14 + 0.86 * rimProximity);
+          frozenDeep = smoothstep(0.54 - frost * 0.12, 0.94, fDeep.x * (0.10 + 0.90 * edgeIceMask)) * rimProximity;
+          frozenEdgeCrust = smoothstep(0.60 - frost * 0.24, 0.95, edgeIceMask + fTop.x * 0.34 + cornerStress)
+                          * smoothstep(0.0, 0.16, rimProximity);
 
-          frozenFacetGrad = fTop.yz * (0.62 * (0.35 + 0.65 * frozenRidge)) + fDeep.yz * (0.30 * frozenDeep);
-          grad += frozenFacetGrad * (0.048 * (0.50 + 0.50 * frost));
+          frozenFacetGrad = fTop.yz * (0.88 * (0.22 + 0.78 * rimProximity)) + fDeep.yz * (0.38 * frozenDeep);
+          grad += frozenFacetGrad * (0.098 * (0.45 + 0.55 * frost));
 
           if (crack > 0.001) {
             float2 sHash1 = hash22(float2(crackSeed * 3.17, 1.73));
@@ -1207,9 +1210,10 @@ actual class WaterGlassShaderHolder {
           }
         }
 
-        float2 nXY = float2(-grad.x * 22.0 + inner3D.x, -grad.y * 22.0 + inner3D.y);
+        float normalGain = isFrozen ? 26.5 : 22.0;
+        float2 nXY = float2(-grad.x * normalGain + inner3D.x, -grad.y * normalGain + inner3D.y);
         if (isFrozen) {
-          nXY += shardMicroTilt + crackNormal * (crackLine * 1.85 + crackHalo * 0.45);
+          nXY += shardMicroTilt + crackNormal * (crackLine * 1.95 + crackHalo * 0.48);
         }
         float3 N = normalize(float3(nXY.x, nXY.y, 1.0));
 
@@ -1218,13 +1222,16 @@ actual class WaterGlassShaderHolder {
         float2 Txy = snellK * N.xy;
         float negTz = 0.64935065 - snellK * N.z;
 
-        float slabDepth = bevel * (0.62 + 1.38 * edgeRim) + 4.5 * innerDomeZ + 7.5 * clamp(hC * 0.45, 0.0, 1.0) + energy * (bevel * 0.58);
+        float slabDepth = (isFrozen ? bevel * (0.88 + 1.92 * edgeRim) : bevel * (0.62 + 1.38 * edgeRim))
+          + (isFrozen ? 6.5 : 4.5) * innerDomeZ
+          + (isFrozen ? 11.0 : 7.5) * clamp(hC * 0.45, 0.0, 1.0)
+          + energy * (bevel * 0.58);
         float2 refractShift = (Txy / max(negTz, 0.28)) * slabDepth + tilt * (bevel * 0.24 * edgeRim + 2.4 * innerDomeZ + 1.0);
 
         if (isFrozen) {
-          refractShift += frozenFacetGrad * (9.0 * (0.45 + 0.55 * frost));
+          refractShift += frozenFacetGrad * (17.5 * (0.45 + 0.55 * frost) * (0.28 + 0.72 * frozenRimProx));
           if (crackHalo > 0.001) {
-            refractShift += crackNormal * ((crackLine * 14.0 + crackHalo * 4.5) * (0.55 + 0.45 * crack));
+            refractShift += crackNormal * ((crackLine * 17.5 + crackHalo * 5.2) * (0.55 + 0.45 * crack));
           }
         }
 
@@ -1235,8 +1242,8 @@ actual class WaterGlassShaderHolder {
         float rimDispMask = 0.03 + 0.97 * edgeRim * edgeRim;
         float dispPx = prismStrength * (bevel * 0.16 + energy * bevel * 0.11) * rimDispMask;
         if (isFrozen) {
-          dispPx += (frozenRidge * 2.6 + frozenDeep * 0.9) * (0.50 + 0.50 * frost);
-          dispPx += crackLine * 6.5 + crackHalo * 2.0;
+          dispPx += (frozenRidge * 4.2 + frozenDeep * 1.5) * (0.45 + 0.55 * frost) * (0.24 + 0.76 * frozenRimProx);
+          dispPx += crackLine * 7.5 + crackHalo * 2.2;
         }
 
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
@@ -1284,11 +1291,11 @@ actual class WaterGlassShaderHolder {
         float3 refracted = spectral;
         if (edgeMask > 0.001) {
           float2 tang = float2(-dispDir.y, dispDir.x);
-          float2 frostVec = tang * ((1.8 + energy * 1.4 + (isFrozen ? frost * 1.6 : 0.0)) * edgeMask);
+          float2 frostVec = tang * ((isFrozen ? (0.75 + energy * 0.8) : (1.8 + energy * 1.4)) * edgeMask);
           f1 = content.eval(clamp(baseCoord + frostVec, float2(0.0), maxCoord)).rgb;
           f2 = content.eval(clamp(baseCoord - frostVec, float2(0.0), maxCoord)).rgb;
           float3 frostedCenter = spectral * 0.64 + (f1 + f2) * 0.18;
-          refracted = mix(spectral, frostedCenter, edgeMask * 0.36);
+          refracted = mix(spectral, frostedCenter, edgeMask * (isFrozen ? 0.12 : 0.36));
         }
 
         float luma = dot(refracted, float3(0.299, 0.587, 0.114));
@@ -1309,7 +1316,7 @@ actual class WaterGlassShaderHolder {
         float3 skyCol = isFrozen
           ? mix(float3(0.26, 0.54, 0.84), float3(0.96, 0.99, 1.0), envPitch)
           : mix(float3(0.32, 0.52, 0.76), float3(1.0, 0.99, 0.97), envPitch);
-        float3 envColor = skyCol + float3(0.94, 0.99, 1.0) * (envHorizon * (isFrozen ? 0.46 : 0.34));
+        float3 envColor = skyCol + float3(0.94, 0.99, 1.0) * (envHorizon * (isFrozen ? 0.42 : 0.34));
 
         float h1 = max(0.0, dot(N, halfVec1));
         float h1_2 = h1 * h1;
@@ -1353,19 +1360,23 @@ actual class WaterGlassShaderHolder {
         color += mix(float3(1.0), irid, 0.14) * (outerSpecularEdge * mix(0.28, 0.22, isDark));
 
         if (isFrozen) {
-          float3 glacialTint = mix(float3(0.84, 0.94, 1.0), float3(0.52, 0.78, 0.98), isDark);
-          float3 deepGlacial = mix(float3(0.72, 0.89, 1.0), float3(0.34, 0.62, 0.88), isDark);
-          color = mix(color, deepGlacial, frost * mix(0.06, 0.10, isDark) + frozenDeep * mix(0.14, 0.16, isDark));
-          color = mix(color, glacialTint, frozenEdgeCrust * mix(0.24, 0.22, isDark));
+          float fRim2 = frozenRimProx * frozenRimProx;
+
+          color = mix(color, bloomAvg, frozenEdgeCrust * frost * 0.32);
+
+          float3 glacialTint = mix(float3(0.86, 0.95, 1.0), float3(0.56, 0.80, 0.98), isDark);
+          float3 deepGlacial = mix(float3(0.76, 0.91, 1.0), float3(0.36, 0.64, 0.88), isDark);
+          color = mix(color, deepGlacial, frost * mix(0.015, 0.025, isDark) + frozenDeep * mix(0.09, 0.12, isDark));
+          color = mix(color, glacialTint, frozenEdgeCrust * frost * mix(0.28, 0.24, isDark));
 
           float tiltMag = clamp(length(tilt), 0.0, 1.35);
           float sweepPos = normXC * tilt.x + normY3.x * tilt.y;
           float tiltWave = exp2(-abs(sweepPos - 0.12) * 3.4) * (0.28 + 0.92 * clamp(tiltMag * 1.15, 0.0, 1.0));
 
           float3 crystalN = normalize(float3(
-            N.x + frozenFacetGrad.x * 1.55,
-            N.y + frozenFacetGrad.y * 1.55,
-            max(N.z, 0.24)
+            N.x + frozenFacetGrad.x * 1.95,
+            N.y + frozenFacetGrad.y * 1.95,
+            max(N.z, 0.22)
           ));
           float ch1 = max(0.0, dot(crystalN, halfVec1));
           float ch2 = ch1 * ch1;
@@ -1377,13 +1388,14 @@ actual class WaterGlassShaderHolder {
           float cb4 = (cb1 * cb1) * (cb1 * cb1);
           float cb8 = cb4 * cb4;
 
-          float3 opalBloom = mix(float3(0.82, 0.95, 1.0), irid * 0.65 + float3(0.45, 0.52, 0.58), 0.42);
-          float ridgeSpec = (ch16 * 0.95 + cb8 * 0.45) * (0.55 + tiltMag * 0.80);
-          float broadBloom = (ch4 * 0.30 + tiltWave * 0.62 + bloomMask * 0.22)
-            * (frozenRidge * 0.85 + frozenDeep * 0.42 + frozenEdgeCrust * 0.35);
+          float3 opalBloom = mix(float3(0.84, 0.96, 1.0), irid * 0.62 + float3(0.48, 0.54, 0.60), 0.38);
+          float ridgeSpec = (ch16 * 1.05 + cb8 * 0.52) * (0.58 + tiltMag * 0.85);
+          float broadBloom = (ch4 * 0.24 + tiltWave * 0.55 + bloomMask * 0.18)
+            * (frozenRidge * 0.65 + frozenDeep * 0.32 + frozenEdgeCrust * 0.58)
+            * (0.14 + 0.86 * fRim2);
 
-          color += float3(0.95, 0.99, 1.0) * (frozenRidge * (0.14 + ridgeSpec * 0.75));
-          color += (opalBloom + bloomAvg * 0.30) * (broadBloom * frost * mix(0.54, 0.48, isDark));
+          color += float3(0.96, 0.995, 1.0) * (frozenRidge * (0.03 + ridgeSpec * 0.88));
+          color += (opalBloom + bloomAvg * 0.26) * (broadBloom * frost * mix(0.46, 0.42, isDark));
 
           if (crackHalo > 0.001) {
             float3 crackWallN = normalize(float3(crackNormal.x * 0.86, crackNormal.y * 0.86, 0.51));
@@ -1392,11 +1404,11 @@ actual class WaterGlassShaderHolder {
             float wallCatch = (wDot1 * wDot1 * wDot1 * wDot1) + (wDot2 * wDot2 * wDot2) * 0.65;
             float tiltFlare = 0.62 + tiltMag * 0.95 + tiltWave * 0.70;
 
-            color *= 1.0 - crackLine * 0.22;
+            color *= 1.0 - crackLine * 0.26;
             float3 crackEdgeCol = mix(float3(0.96, 0.995, 1.0), irid * 0.55 + float3(0.65, 0.72, 0.80), 0.38);
-            color += crackEdgeCol * (crackLine * (0.48 + wallCatch * 0.85 * tiltFlare));
+            color += crackEdgeCol * (crackLine * (0.46 + wallCatch * 0.90 * tiltFlare));
             color += (opalBloom + float3(0.78, 0.94, 1.0) * 0.35)
-              * (crackHalo * (0.18 + wallCatch * 0.58) * tiltFlare);
+              * (crackHalo * (0.14 + wallCatch * 0.52) * tiltFlare);
           }
         }
 
@@ -1732,7 +1744,7 @@ actual class SettingsRimShaderHolder {
       }
     """
 
-    internal const val LIQUID_CAPSULE_ULTRA_RIM_SKSL = """
+        internal const val LIQUID_CAPSULE_ULTRA_RIM_SKSL = """
       uniform shader content;
       uniform float4 uBounds;
       uniform float4 uShape;
@@ -1827,8 +1839,8 @@ actual class SettingsRimShaderHolder {
         float w2 = rimWaves.z;
         float w3 = rimWaves.w * 0.45;
         float2 viscousWarp = float2(
-          (w1 + w3 * 0.5) * (isFrozen ? (5.2 + frost * 3.0) : (4.0 + energy * 7.0)) + tilt.x * 13.0 * waveTiltMult,
-          (w2 + w3 * 0.5) * (isFrozen ? (4.2 + frost * 2.6) : (3.2 + energy * 6.0)) - inertia * 16.0 + tilt.y * 11.0 * waveTiltMult
+          (w1 + w3 * 0.5) * (isFrozen ? (6.8 + frost * 4.2) : (4.0 + energy * 7.0)) + tilt.x * 13.0 * waveTiltMult,
+          (w2 + w3 * 0.5) * (isFrozen ? (5.6 + frost * 3.6) : (3.2 + energy * 6.0)) - inertia * 16.0 + tilt.y * 11.0 * waveTiltMult
         );
 
         float rimCrack = 0.0;
@@ -1860,7 +1872,7 @@ actual class SettingsRimShaderHolder {
           rimCrackDir = cdiff / max(length(cdiff), 0.0001);
           float cEdge = dot(0.5 * (cr1 + cr2), rimCrackDir);
           rimCrack = (1.0 - smoothstep(0.0, 0.045 + crack * 0.025, cEdge)) * crack;
-          viscousWarp += rimCrackDir * (rimCrack * 10.5);
+          viscousWarp += rimCrackDir * (rimCrack * 12.5);
         }
 
         float verticalEmphasis = 0.48 + 0.52 * abs(edgeN.y);
@@ -1873,7 +1885,7 @@ actual class SettingsRimShaderHolder {
         fallbackCol = mix(fallbackCol, dynPrimary, 0.22);
 
         float spread = 4.0 + (1.0 - rimT) * 5.2 + energy * 3.0;
-        float prismShift = 1.6 + rimT * 1.9 + energy * 1.2 + (isFrozen ? (frost * 1.2 + rimCrack * 3.8) : 0.0);
+        float prismShift = 1.6 + rimT * 1.9 + energy * 1.2 + (isFrozen ? (frost * 1.9 + rimCrack * 4.4) : 0.0);
 
         float3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
         float3 cT1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
@@ -1892,7 +1904,7 @@ actual class SettingsRimShaderHolder {
           (cT3 + cT4) * 0.08 +
           (cN1 + cN2) * 0.14;
 
-        float prismMix = 0.10 + rimT * rimT * 0.26 + rimCrack * 0.35;
+        float prismMix = 0.10 + rimT * rimT * 0.28 + rimCrack * 0.38;
         reflected = float3(
           mix(reflected.r, rEdge, prismMix),
           reflected.g,
@@ -1903,8 +1915,8 @@ actual class SettingsRimShaderHolder {
         reflected = clamp(mix(float3(luma), reflected, 1.36), float3(0.0), float3(1.0));
 
         float3 surfN = normalize(float3(
-          edgeN.x * (0.60 + rimT * 0.62) + w1 * (isFrozen ? 0.28 : 0.16) + rimCrackDir.x * rimCrack * 0.95,
-          edgeN.y * (0.60 + rimT * 0.62) + w2 * (isFrozen ? 0.28 : 0.16) + rimCrackDir.y * rimCrack * 0.95,
+          edgeN.x * (0.60 + rimT * 0.62) + w1 * (isFrozen ? 0.34 : 0.16) + rimCrackDir.x * rimCrack * 0.95,
+          edgeN.y * (0.60 + rimT * 0.62) + w2 * (isFrozen ? 0.34 : 0.16) + rimCrackDir.y * rimCrack * 0.95,
           1.0 - rimT * 0.62
         ));
 
@@ -1948,14 +1960,15 @@ actual class SettingsRimShaderHolder {
           float2 fpDeep = (fragCoord + tilt * 15.0 + edgeN * 6.0) * 0.095 + float2(w1, w2) * 1.1;
           float iceVein = clamp(1.0 - abs(sin(fpDeep.x + cos(fpDeep.y * 1.15))), 0.0, 1.0);
           float iceRidge = iceVein * iceVein;
+          float outerBias = rimT * rimT;
 
           float tiltMagH = clamp(length(tilt), 0.0, 1.35);
           float tiltBoost = 0.55 + tiltMagH * 0.90;
-          float rimBloom = (specSharp * 0.65 + specBroad * 0.48 + hairline * 0.45) * tiltBoost;
+          float rimBloom = (specSharp * 0.75 + specBroad * 0.42 + hairline * 0.48) * tiltBoost;
 
           float3 glacialRim = mix(float3(0.86, 0.95, 1.0), float3(0.58, 0.82, 0.99), isDark);
-          finalRgb = mix(finalRgb, glacialRim, frost * (0.14 + iceRidge * 0.22));
-          finalRgb += mix(float3(0.94, 0.99, 1.0), rimIrid, 0.36) * (rimBloom * (0.35 + iceRidge * 0.65) * frost);
+          finalRgb = mix(finalRgb, glacialRim, frost * (0.05 + iceRidge * 0.18) * outerBias);
+          finalRgb += mix(float3(0.94, 0.99, 1.0), rimIrid, 0.34) * (rimBloom * (0.20 + iceRidge * 0.80) * outerBias * frost);
 
           if (rimCrack > 0.001) {
             finalRgb += mix(float3(0.98, 0.995, 1.0), rimIrid, 0.30) * (rimCrack * (0.55 + tiltBoost * 0.55));
