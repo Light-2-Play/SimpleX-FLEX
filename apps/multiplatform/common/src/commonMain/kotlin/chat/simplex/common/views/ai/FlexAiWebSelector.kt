@@ -145,24 +145,37 @@ fun FlexAiServicePickerContent(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween
     ) {
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = if (isFirstChoice) "Choose AI Service" else "Change AI Service",
-          fontSize = 18.sp,
-          fontWeight = FontWeight.Bold,
-          color = MaterialTheme.colors.onSurface
+      Row(
+        modifier = Modifier.weight(1f),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
+        FlexAiLiquidCapsuleBadge(
+          height = 32.dp,
+          minWidth = 46.dp,
+          horizontalPadding = 10.dp,
+          fontSize = 13.sp,
+          letterSpacing = 1.sp
         )
-        Text(
-          text = if (isFirstChoice) {
-            "Selected once — you can switch anytime later"
-          } else {
-            "Current: ${cfg.activeProvider.displayName} • ${cfg.displayHost}"
-          },
-          fontSize = 12.5.sp,
-          color = MaterialTheme.colors.secondary,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis
-        )
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = if (isFirstChoice) "Choose AI Service" else "Change AI Service",
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colors.onSurface
+          )
+          Text(
+            text = if (isFirstChoice) {
+              "Selected once — you can switch anytime later"
+            } else {
+              "Current: ${cfg.activeProvider.displayName} • ${cfg.displayHost}"
+            },
+            fontSize = 12.5.sp,
+            color = MaterialTheme.colors.secondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+        }
       }
       IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
         Icon(painterResource(MR.images.ic_close), contentDescription = "Close", tint = MaterialTheme.colors.secondary)
@@ -196,11 +209,10 @@ fun FlexAiServicePickerContent(
               FlexAiServiceChoicePrefs.markChosen()
               onSelected(updated.currentUrl)
             }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 11.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-          AiProviderAvatarBadge(provider = site.provider, size = 36.dp)
           Column(modifier = Modifier.weight(1f)) {
             Text(
               text = site.label,
