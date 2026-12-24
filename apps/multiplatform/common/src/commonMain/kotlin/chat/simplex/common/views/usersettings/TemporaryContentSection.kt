@@ -2992,7 +2992,7 @@ fun AllStoriesFeedView(close: () -> Unit) {
   }
 }
 
-private fun loadStoryThumbnailSafe(filePath: String): ImageBitmap? {
+private suspend fun loadStoryThumbnailSafe(filePath: String): ImageBitmap? {
   return try {
     val thumbFile = File("${filePath}_thumb.jpg")
     val targetFile = if (thumbFile.exists() && thumbFile.length() > 0) thumbFile else File(filePath)
