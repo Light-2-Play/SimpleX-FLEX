@@ -198,6 +198,19 @@ class MainActivity: FragmentActivity() {
 
     MediaQualityManager.init(applicationContext)
 
+        FlexAndroidVoiceHooks.transcribeWhisper = { fileSource, modelId ->
+      val mType = if (modelId == "base") {
+        chat.simplex.app.ai.WhisperModelType.BASE
+      } else {
+        chat.simplex.app.ai.WhisperModelType.TINY
+      }
+      chat.simplex.app.ai.VoiceTranscriptionManager.getTranscriber(applicationContext).transcribe(fileSource, mType)
+    }
+    FlexAndroidVoiceHooks.decodeTo16kMonoPcm = { fileSource ->
+      chat.simplex.app.ai.AudioDecoder.decodeTo16kMonoSamples(fileSource)
+    }
+
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       getMonetPalette = { isDark ->
         if (isDark) {
@@ -278,22 +291,11 @@ class MainActivity: FragmentActivity() {
 }
     enableEdgeToEdge()
 
-    setContent {
+      setContent {
       CompositionLocalProvider(
-        LocalVoiceTranscriptionWidget provides { cItem ->
-          val fileMeta = cItem.file
-          val fileSource = if (fileMeta != null) getLoadedFileSource(fileMeta) else null
-          if (fileSource != null) {
-            chat.simplex.app.ai.VoiceTranscriptionBox(
-              fileSource = fileSource,
-              isSent = cItem.chatDir.sent,
-              modifier = androidx.compose.ui.Modifier.padding(
-                start = if (cItem.chatDir.sent) 8.dp else 12.dp,
-                end = if (cItem.chatDir.sent) 12.dp else 8.dp,
-                top = 2.dp,
-                bottom = 4.dp
-              )
-            )
+        LocalStoryVideoPlayer provides { filePath: String, modifier: androidx.compose.ui.Modifier ->
+          androidx.compose.runtime.key(filePath) {
+            StoryHdrVideoPlayer(filePath = filePath, modifier = modifier)
           }
         },
         LocalStoryVideoPlayer provides { filePath: String, modifier: androidx.compose.ui.Modifier ->
