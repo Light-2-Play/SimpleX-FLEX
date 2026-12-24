@@ -58,6 +58,11 @@ import kotlinx.datetime.Clock
 import java.io.File
 import java.net.URI
 import kotlin.math.roundToInt
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+
 
 private fun resolveAttachmentOption(vararg keywords: String): AttachmentOption? {
   val clazz = AttachmentOption::class.java
@@ -144,6 +149,129 @@ private fun resolveCleanAiBadgeName(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+fun FlexAiLiquidCapsuleBadge(
+  modifier: Modifier = Modifier,
+  height: Dp = 48.dp,
+  minWidth: Dp = height,
+  horizontalPadding: Dp = 12.dp,
+  fontSize: TextUnit = 17.sp,
+  letterSpacing: TextUnit = 1.2.sp,
+  blurRadius: Dp = 6.dp,
+  accentColor: Color = MaterialTheme.colors.primary,
+) {
+  val isLight = MaterialTheme.colors.isLight
+  val dynamic = LocalFlexDynamicPalette.current
+  val hasLiveBackdrop = LocalChatBackdrop.current != null
+  val tertiaryAccent = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary
+    ?: lerp(accentColor, if (isLight) Color(0xFF5B6BFF) else Color(0xFF9EE7FF), 0.35f)
+
+  val capsuleShape = RoundedCornerShape(percent = 50)
+  val cornerRadius = height / 2f
+
+  val glassTint = remember(isLight, accentColor, hasLiveBackdrop, dynamic) {
+    if (dynamic != null) {
+      val base = if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
+      lerp(base, if (isLight) dynamic.primaryContainer else accentColor, if (isLight) 0.24f else 0.28f)
+        .copy(alpha = if (hasLiveBackdrop) (if (isLight) 0.44f else 0.48f) else (if (isLight) 0.92f else 0.88f))
+    } else if (isLight) {
+      lerp(Color(0xFFF3FAFF), accentColor, 0.18f)
+        .copy(alpha = if (hasLiveBackdrop) 0.44f else 0.92f)
+    } else {
+      lerp(Color(0xFF0A141C), accentColor, 0.26f)
+        .copy(alpha = if (hasLiveBackdrop) 0.48f else 0.90f)
+    }
+  }
+
+  val sheenBrush = remember(isLight, accentColor, tertiaryAccent) {
+    Brush.linearGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.62f),
+          accentColor.copy(alpha = 0.10f),
+          tertiaryAccent.copy(alpha = 0.18f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.20f),
+          accentColor.copy(alpha = 0.16f),
+          tertiaryAccent.copy(alpha = 0.22f)
+        )
+      }
+    )
+  }
+
+  val rimBrush = remember(isLight, accentColor, tertiaryAccent) {
+    Brush.linearGradient(
+      colors = if (isLight) {
+        listOf(
+          Color.White.copy(alpha = 0.95f),
+          accentColor.copy(alpha = 0.42f),
+          tertiaryAccent.copy(alpha = 0.48f)
+        )
+      } else {
+        listOf(
+          Color.White.copy(alpha = 0.48f),
+          accentColor.copy(alpha = 0.52f),
+          tertiaryAccent.copy(alpha = 0.36f)
+        )
+      }
+    )
+  }
+
+  val textBrush = remember(isLight, accentColor, tertiaryAccent) {
+    Brush.linearGradient(
+      colors = if (isLight) {
+        listOf(
+          accentColor,
+          lerp(accentColor, tertiaryAccent, 0.55f),
+          lerp(accentColor, Color.Black, 0.18f)
+        )
+      } else {
+        listOf(
+          Color.White,
+          lerp(Color.White, accentColor, 0.45f),
+          lerp(accentColor, tertiaryAccent, 0.50f)
+        )
+      }
+    )
+  }
+
+  LiquidGlassSurface(
+    modifier = modifier,
+    shape = capsuleShape,
+    cornerRadius = cornerRadius,
+    blurRadius = blurRadius,
+    tintColor = glassTint,
+    contentColor = accentColor,
+    contentAlignment = Alignment.Center
+  ) {
+    Box(
+      modifier = Modifier
+        .height(height)
+        .widthIn(min = minWidth)
+        .clip(capsuleShape)
+        .background(sheenBrush)
+        .border(width = 1.dp, brush = rimBrush, shape = capsuleShape)
+        .padding(horizontal = horizontalPadding),
+      contentAlignment = Alignment.Center
+    ) {
+      Text(
+        text = "AI",
+        style = TextStyle(
+          brush = textBrush,
+          fontSize = fontSize,
+          fontWeight = FontWeight.ExtraBold,
+          letterSpacing = letterSpacing
+        ),
+        maxLines = 1,
+        softWrap = false
+      )
+    }
+  }
+}
+
+
+@Composable
 fun FlexAiChatListRow(
   onClick: () -> Unit,
   onLongClick: (() -> Unit)? = null,
@@ -171,7 +299,13 @@ fun FlexAiChatListRow(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(12.dp)
   ) {
-    AiProviderAvatarBadge(provider = provider, size = 48.dp)
+    FlexAiLiquidCapsuleBadge(
+  height = 48.dp,
+  minWidth = 48.dp,
+  horizontalPadding = 10.dp,
+  fontSize = 17.sp,
+  letterSpacing = 1.2.sp
+)
 
     Column(
       modifier = Modifier.weight(1f),
@@ -611,7 +745,14 @@ fun FlexAiChatView(close: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            AiProviderLogoMark(provider = cfg.activeProvider, size = 20.dp)
+            FlexAiLiquidCapsuleBadge(
+              height = 26.dp,
+               minWidth = 36.dp,
+              horizontalPadding = 8.dp,
+             fontSize = 11.5.sp,
+             letterSpacing = 0.8.sp,
+             blurRadius = 4.5.dp
+          )
             Column(modifier = Modifier.weight(1f)) {
               Text(
                 text = "AI Chat",
@@ -1138,7 +1279,14 @@ private fun AiChatOnboardingCard(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-      AiProviderAvatarBadge(provider = selectedProvider, size = 60.dp)
+     FlexAiLiquidCapsuleBadge(
+  height = 56.dp,
+  minWidth = 104.dp,
+  horizontalPadding = 24.dp,
+  fontSize = 24.sp,
+  letterSpacing = 2.sp,
+  blurRadius = 8.dp
+)
       Text(
         text = "Connect Any AI Provider",
         fontSize = 19.sp,
@@ -1254,7 +1402,14 @@ private fun BoxScope.AiChatEmptyWelcome(
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(12.dp)
   ) {
-    AiProviderAvatarBadge(provider = cfg.activeProvider, size = 64.dp)
+  FlexAiLiquidCapsuleBadge(
+      height = 60.dp,
+      minWidth = 114.dp,
+      horizontalPadding = 26.dp,
+      fontSize = 26.sp,
+     letterSpacing = 2.2.sp,
+     blurRadius = 8.5.dp
+   )
     Text(
       text = cfg.activeProvider.displayName,
       fontSize = 20.sp,
@@ -1338,7 +1493,14 @@ private fun AiChatMessageBubble(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-          AiProviderLogoMark(provider = provider, size = 13.dp)
+        FlexAiLiquidCapsuleBadge(
+  height = 18.dp,
+  minWidth = 26.dp,
+  horizontalPadding = 6.dp,
+  fontSize = 9.5.sp,
+  letterSpacing = 0.6.sp,
+  blurRadius = 3.dp
+)
           Text(
             text = msg.modelUsed,
             fontSize = 11.sp,
@@ -1619,7 +1781,14 @@ fun FlexAiConfigModal(onDismiss: () -> Unit) {
           verticalAlignment = Alignment.CenterVertically
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AiProviderAvatarBadge(provider = editingProvider, size = 32.dp)
+           FlexAiLiquidCapsuleBadge(
+  height = 32.dp,
+  minWidth = 48.dp,
+  horizontalPadding = 12.dp,
+  fontSize = 13.5.sp,
+  letterSpacing = 1.sp,
+  blurRadius = 5.5.dp
+)
             Text("AI API Keys & Settings", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.onSurface)
           }
           IconButton(onClick = onDismiss) {
@@ -2110,7 +2279,6 @@ fun FlexAiModelPickerModal(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-              AiProviderLogoMark(provider = p, size = 14.dp)
               Text(
                 text = p.shortName + if (configured) " ●" else "",
                 fontSize = 12.5.sp,
