@@ -163,7 +163,7 @@ actual object FlexVoicePlatformEngine {
     }
   }
 
-  private fun resolvePlainAudioFile(fileSource: CryptoFile): Pair<File, Boolean> {
+   private fun resolvePlainAudioFile(fileSource: CryptoFile): Pair<File, Boolean> {
     val rawFile = File(fileSource.filePath).takeIf { it.exists() }
       ?: File(getAppFilePath(fileSource.filePath))
 
@@ -174,75 +174,96 @@ actual object FlexVoicePlatformEngine {
       return rawFile to false
     }
 
-    val ext = rawFile.extension.ifBlank { "m4a" }
-    val tmpPlain = File.createTempFile("flex_voice_plain_", ".$ext")
-
-    // 1. Пробуем нативные функции расшифровки SimpleX через рефлексию
-    if (tryDecryptCryptoFileReflective(fileSource, rawFile, tmpPlain, cryptoArgs) &&
-      tmpPlain.exists() && tmpPlain.length() > 16L
-    ) {
-      return tmpPlain to true
+    // 1. Встроенные методы самого CryptoFile (chat.simplex.common.model.CryptoFile)
+    tryCallCryptoFileMemberDecrypt(fileSource)?.let { decryptedFile ->
+      return decryptedFile to false
     }
 
-    // 2. Прямая расшифровка AES-256-GCM / AES-256-CTR по fileKey + fileNonce
-    if (tryDecryptDirectJca(rawFile, tmpPlain, cryptoArgs) &&
+    // 2. Прямой вызов chat.simplex.common.model.CryptoFileKt.decryptCryptoFile(...)
+    val ext = rawFile.extension.ifBlank { "m4a" }
+    val tmpPlain = File(System.getProperty("java.io.tmpdir"), "flex_voice_plain_${System.nanoTime()}.$ext")
+    if (tryCallDecryptCryptoFile(fileSource, rawFile, tmpPlain, cryptoArgs) &&
       tmpPlain.exists() && tmpPlain.length() > 16L
     ) {
       return tmpPlain to true
     }
 
     runCatching { tmpPlain.delete() }
-    return rawFile to false
+    val diag = collectDecryptMethodDiagnostics(fileSource)
+    error("Failed to decrypt ${rawFile.name}. Available methods: $diag")
   }
 
-  private fun hasRecognizableAudioHeader(file: File): Boolean {
-    if (!file.exists() || file.length() < 12L) return false
-    val head = ByteArray(16)
-    val read = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
-    if (read < 8) return false
-    // MP4 / M4A / 3GP: ....ftyp
-    if (head[4] == 'f'.code.toByte() && head[5] == 't'.code.toByte() &&
-      head[6] == 'y'.code.toByte() && head[7] == 'p'.code.toByte()
-    ) return true
-    // WAV: RIFF....WAVE
-    if (head[0] == 'R'.code.toByte() && head[1] == 'I'.code.toByte() &&
-      head[2] == 'F'.code.toByte() && head[3] == 'F'.code.toByte()
-    ) return true
-    // OGG / Opus: OggS
-    if (head[0] == 'O'.code.toByte() && head[1] == 'g'.code.toByte() &&
-      head[2] == 'g'.code.toByte() && head[3] == 'S'.code.toByte()
-    ) return true
-    // FLAC: fLaC
-    if (head[0] == 'f'.code.toByte() && head[1] == 'L'.code.toByte() &&
-      head[2] == 'a'.code.toByte() && head[3] == 'C'.code.toByte()
-    ) return true
-    // MP3 ID3 or ADTS/MPEG frame sync
-    if (head[0] == 'I'.code.toByte() && head[1] == 'D'.code.toByte() && head[2] == '3'.code.toByte()) return true
-    val b0 = head[0].toInt() and 0xFF
-    val b1 = head[1].toInt() and 0xFF
-    if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) return true
-    // WebM / Matroska
-    if (b0 == 0x1A && b1 == 0x45 && (head[2].toInt() and 0xFF) == 0xDF && (head[3].toInt() and 0xFF) == 0xA3) return true
-    // AMR
-    if (head[0] == '#'.code.toByte() && head[1] == '!'.code.toByte() && head[2] == 'A'.code.toByte()) return true
-    return false
+  private fun tryCallCryptoFileMemberDecrypt(fileSource: CryptoFile): File? {
+    val cls = fileSource.javaClass
+    val preferredNames = listOf("decryptedGetOrCreate", "decryptToTmpFile")
+
+    for (targetName in preferredNames) {
+      // 1) Прямой вызов без параметров
+      cls.methods.firstOrNull {
+        it.name == targetName && it.parameterCount == 0 && !java.lang.reflect.Modifier.isStatic(it.modifiers)
+      }?.let { m ->
+        val res = runCatching { m.invoke(fileSource) }.getOrNull()
+        extractExistingFile(res)?.let { return it }
+      }
+
+      // 2) Kotlin $default-метод (подставляет все значения параметров по умолчанию)
+      cls.methods.firstOrNull {
+        it.name == "${targetName}\$default" &&
+          java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+          it.parameterCount >= 3 &&
+          it.parameterTypes[0].isAssignableFrom(cls)
+      }?.let { m ->
+        val res = runCatching {
+          val pTypes = m.parameterTypes
+          val defaultParamCount = pTypes.size - 3
+          val args = arrayOfNulls<Any>(pTypes.size)
+          args[0] = fileSource
+          for (i in 1..defaultParamCount) {
+            args[i] = defaultJvmValue(pTypes[i])
+          }
+          args[pTypes.size - 2] = (1 shl defaultParamCount) - 1
+          args[pTypes.size - 1] = null
+          m.invoke(null, *args)
+        }.getOrNull()
+        extractExistingFile(res)?.let { return it }
+      }
+
+      // 3) Вызов с 1 аргументом (Boolean или File-директория)
+      cls.methods.filter {
+        it.name == targetName && it.parameterCount == 1 && !java.lang.reflect.Modifier.isStatic(it.modifiers)
+      }.forEach { m ->
+        val p0 = m.parameterTypes[0]
+        val arg: Any? = when {
+          p0 == Boolean::class.javaPrimitiveType || p0 == java.lang.Boolean::class.java -> true
+          p0 == File::class.java -> File(System.getProperty("java.io.tmpdir"))
+          else -> null
+        }
+        if (arg != null) {
+          val res = runCatching { m.invoke(fileSource, arg) }.getOrNull()
+          extractExistingFile(res)?.let { return it }
+        }
+      }
+    }
+    return null
   }
 
-  private fun tryDecryptCryptoFileReflective(
+  private fun tryCallDecryptCryptoFile(
     fileSource: CryptoFile,
     rawFile: File,
     tmpPlain: File,
     cryptoArgs: Any,
   ): Boolean {
+    val keyStr = extractStringProp(cryptoArgs, "fileKey", "key")
+    val nonceStr = extractStringProp(cryptoArgs, "fileNonce", "nonce", "iv")
+
     val classNames = listOf(
-      "chat.simplex.common.platform.Cryptor",
+      "chat.simplex.common.model.CryptoFileKt",
+      "chat.simplex.common.model.ChatModelKt",
       "chat.simplex.common.platform.CryptorKt",
       "chat.simplex.common.platform.FilesKt",
-      "chat.simplex.common.platform.Files_desktopKt",
-      "chat.simplex.common.helpers.Cryptor",
-      "chat.simplex.common.helpers.CryptorKt",
-      "chat.simplex.common.helpers.FilesKt"
+      "chat.simplex.common.platform.Files_desktopKt"
     )
+
     for (clsName in classNames) {
       val cls = runCatching { Class.forName(clsName) }.getOrNull() ?: continue
       val receiver = runCatching {
@@ -250,51 +271,49 @@ actual object FlexVoicePlatformEngine {
       }.getOrNull()
 
       for (m in cls.methods) {
-        if (!m.name.contains("decrypt", ignoreCase = true)) continue
+        if (!m.name.contains("decrypt", ignoreCase = true) || m.name.contains("\$default")) continue
         val p = m.parameterTypes
+        val targetReceiver = if (java.lang.reflect.Modifier.isStatic(m.modifiers)) null else receiver
+
         val ok = runCatching {
           when {
             p.size == 3 && p[0] == String::class.java && p[1].isInstance(cryptoArgs) && p[2] == String::class.java -> {
-              m.invoke(receiver, rawFile.absolutePath, cryptoArgs, tmpPlain.absolutePath)
+              m.invoke(targetReceiver, rawFile.absolutePath, cryptoArgs, tmpPlain.absolutePath)
               tmpPlain.exists() && tmpPlain.length() > 16L
             }
             p.size == 3 && p[0] == String::class.java && p[1] == String::class.java && p[2].isInstance(cryptoArgs) -> {
-              m.invoke(receiver, rawFile.absolutePath, tmpPlain.absolutePath, cryptoArgs)
+              m.invoke(targetReceiver, rawFile.absolutePath, tmpPlain.absolutePath, cryptoArgs)
+              tmpPlain.exists() && tmpPlain.length() > 16L
+            }
+            p.size == 3 && p[0].isInstance(cryptoArgs) && p[1] == String::class.java && p[2] == String::class.java -> {
+              m.invoke(targetReceiver, cryptoArgs, rawFile.absolutePath, tmpPlain.absolutePath)
               tmpPlain.exists() && tmpPlain.length() > 16L
             }
             p.size == 3 && p[0] == File::class.java && p[1].isInstance(cryptoArgs) && p[2] == File::class.java -> {
-              m.invoke(receiver, rawFile, cryptoArgs, tmpPlain)
+              m.invoke(targetReceiver, rawFile, cryptoArgs, tmpPlain)
               tmpPlain.exists() && tmpPlain.length() > 16L
             }
             p.size == 3 && p[0] == File::class.java && p[1] == File::class.java && p[2].isInstance(cryptoArgs) -> {
-              m.invoke(receiver, rawFile, tmpPlain, cryptoArgs)
-              tmpPlain.exists() && tmpPlain.length() > 16L
-            }
-            p.size == 3 && InputStream::class.java.isAssignableFrom(p[0]) && p[1].isInstance(cryptoArgs) && OutputStream::class.java.isAssignableFrom(p[2]) -> {
-              rawFile.inputStream().use { ins ->
-                tmpPlain.outputStream().use { outs ->
-                  m.invoke(receiver, ins, cryptoArgs, outs)
-                }
-              }
-              tmpPlain.exists() && tmpPlain.length() > 16L
-            }
-            p.size == 2 && p[0].isInstance(fileSource) && p[1] == File::class.java -> {
-              m.invoke(receiver, fileSource, tmpPlain)
+              m.invoke(targetReceiver, rawFile, tmpPlain, cryptoArgs)
               tmpPlain.exists() && tmpPlain.length() > 16L
             }
             p.size == 2 && p[0].isInstance(fileSource) && p[1] == String::class.java -> {
-              m.invoke(receiver, fileSource, tmpPlain.absolutePath)
+              m.invoke(targetReceiver, fileSource, tmpPlain.absolutePath)
               tmpPlain.exists() && tmpPlain.length() > 16L
             }
-            p.size == 2 && InputStream::class.java.isAssignableFrom(p[0]) && p[1].isInstance(cryptoArgs) &&
-              InputStream::class.java.isAssignableFrom(m.returnType) -> {
-              rawFile.inputStream().use { ins ->
-                val decStream = m.invoke(receiver, ins, cryptoArgs) as? InputStream ?: return@runCatching false
-                decStream.use { ds ->
-                  tmpPlain.outputStream().use { outs -> ds.copyTo(outs) }
-                }
-              }
+            p.size == 2 && p[0].isInstance(fileSource) && p[1] == File::class.java -> {
+              m.invoke(targetReceiver, fileSource, tmpPlain)
               tmpPlain.exists() && tmpPlain.length() > 16L
+            }
+            p.size == 4 && p.all { it == String::class.java } && keyStr != null && nonceStr != null -> {
+              runCatching { m.invoke(targetReceiver, rawFile.absolutePath, tmpPlain.absolutePath, keyStr, nonceStr) }
+              if (tmpPlain.exists() && tmpPlain.length() > 16L && hasRecognizableAudioHeader(tmpPlain)) {
+                true
+              } else {
+                runCatching { tmpPlain.delete() }
+                runCatching { m.invoke(targetReceiver, rawFile.absolutePath, keyStr, nonceStr, tmpPlain.absolutePath) }
+                tmpPlain.exists() && tmpPlain.length() > 16L && hasRecognizableAudioHeader(tmpPlain)
+              }
             }
             else -> false
           }
@@ -305,38 +324,62 @@ actual object FlexVoicePlatformEngine {
     return false
   }
 
-  private fun tryDecryptDirectJca(rawFile: File, tmpPlain: File, cryptoArgs: Any): Boolean {
-    val keyStr = extractStringProp(cryptoArgs, "fileKey", "key") ?: return false
-    val nonceStr = extractStringProp(cryptoArgs, "fileNonce", "nonce", "iv") ?: return false
-    val keyBytes = decodeBase64Flexible(keyStr) ?: return false
-    val nonceBytes = decodeBase64Flexible(nonceStr) ?: return false
-    val cipherBytes = runCatching { rawFile.readBytes() }.getOrNull() ?: return false
-    if (cipherBytes.size <= 16) return false
+  private fun extractExistingFile(result: Any?): File? = when (result) {
+    is File -> result.takeIf { it.exists() && it.length() > 16L }
+    is String -> File(result).takeIf { it.exists() && it.length() > 16L }
+    else -> null
+  }
 
-    // 1. AES-GCM (с проверкой тега аутентификации)
-    val gcmOk = runCatching {
-      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, nonceBytes))
-      val plain = cipher.doFinal(cipherBytes)
-      tmpPlain.writeBytes(plain)
-      true
-    }.getOrDefault(false)
-    if (gcmOk && tmpPlain.length() > 16L) return true
+  private fun defaultJvmValue(type: Class<*>): Any? = when (type) {
+    Boolean::class.javaPrimitiveType -> false
+    Int::class.javaPrimitiveType -> 0
+    Long::class.javaPrimitiveType -> 0L
+    Float::class.javaPrimitiveType -> 0f
+    Double::class.javaPrimitiveType -> 0.0
+    Byte::class.javaPrimitiveType -> 0.toByte()
+    Short::class.javaPrimitiveType -> 0.toShort()
+    Char::class.javaPrimitiveType -> 0.toChar()
+    else -> null
+  }
 
-    // 2. AES-CTR (принимаем только если расшифрованный заголовок совпадает с аудиоформатом)
-    val ctrOk = runCatching {
-      val iv16 = if (nonceBytes.size == 16) nonceBytes else ByteArray(16).also {
-        nonceBytes.copyInto(it, 0, 0, minOf(nonceBytes.size, 16))
+  private fun collectDecryptMethodDiagnostics(fileSource: CryptoFile): String {
+    val parts = mutableListOf<String>()
+    fileSource.javaClass.methods
+      .filter { it.name.contains("decrypt", ignoreCase = true) }
+      .forEach { m ->
+        parts.add("CryptoFile.${m.name}(${m.parameterTypes.joinToString { it.simpleName }}):${m.returnType.simpleName}")
       }
-      val cipher = Cipher.getInstance("AES/CTR/NoPadding")
-      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv16))
-      val plain = cipher.doFinal(cipherBytes)
-      tmpPlain.writeBytes(plain)
-      hasRecognizableAudioHeader(tmpPlain)
-    }.getOrDefault(false)
-    if (ctrOk) return true
+    runCatching { Class.forName("chat.simplex.common.model.CryptoFileKt") }.getOrNull()?.methods
+      ?.filter { it.name.contains("decrypt", ignoreCase = true) }
+      ?.forEach { m ->
+        parts.add("CryptoFileKt.${m.name}(${m.parameterTypes.joinToString { it.simpleName }}):${m.returnType.simpleName}")
+      }
+    return parts.ifEmpty { listOf("none") }.joinToString("; ")
+  }
 
-    runCatching { tmpPlain.delete() }
+  private fun hasRecognizableAudioHeader(file: File): Boolean {
+    if (!file.exists() || file.length() < 12L) return false
+    val head = ByteArray(16)
+    val read = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+    if (read < 8) return false
+    if (head[4] == 'f'.code.toByte() && head[5] == 't'.code.toByte() &&
+      head[6] == 'y'.code.toByte() && head[7] == 'p'.code.toByte()
+    ) return true
+    if (head[0] == 'R'.code.toByte() && head[1] == 'I'.code.toByte() &&
+      head[2] == 'F'.code.toByte() && head[3] == 'F'.code.toByte()
+    ) return true
+    if (head[0] == 'O'.code.toByte() && head[1] == 'g'.code.toByte() &&
+      head[2] == 'g'.code.toByte() && head[3] == 'S'.code.toByte()
+    ) return true
+    if (head[0] == 'f'.code.toByte() && head[1] == 'L'.code.toByte() &&
+      head[2] == 'a'.code.toByte() && head[3] == 'C'.code.toByte()
+    ) return true
+    if (head[0] == 'I'.code.toByte() && head[1] == 'D'.code.toByte() && head[2] == '3'.code.toByte()) return true
+    val b0 = head[0].toInt() and 0xFF
+    val b1 = head[1].toInt() and 0xFF
+    if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) return true
+    if (b0 == 0x1A && b1 == 0x45 && (head[2].toInt() and 0xFF) == 0xDF && (head[3].toInt() and 0xFF) == 0xA3) return true
+    if (head[0] == '#'.code.toByte() && head[1] == '!'.code.toByte() && head[2] == 'A'.code.toByte()) return true
     return false
   }
 
@@ -345,17 +388,18 @@ actual object FlexVoicePlatformEngine {
       val getter = "get${name.replaceFirstChar { it.uppercase() }}"
       runCatching {
         val m = obj.javaClass.methods.firstOrNull { it.name == getter && it.parameterCount == 0 }
-        val v = m?.invoke(obj) as? String
-        if (!v.isNullOrBlank()) return v
+        val v = m?.invoke(obj)
+        if (v is String && v.isNotBlank()) return v
       }
       runCatching {
         val f = obj.javaClass.getDeclaredField(name).apply { isAccessible = true }
-        val v = f.get(obj) as? String
-        if (!v.isNullOrBlank()) return v
+        val v = f.get(obj)
+        if (v is String && v.isNotBlank()) return v
       }
     }
     return null
   }
+
 
   private fun decodeBase64Flexible(raw: String): ByteArray? {
     val clean = raw.trim()
