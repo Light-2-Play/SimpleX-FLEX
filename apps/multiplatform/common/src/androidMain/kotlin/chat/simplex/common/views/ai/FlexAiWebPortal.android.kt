@@ -11,7 +11,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -46,9 +45,6 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import chat.simplex.common.platform.AiProvider
 import chat.simplex.common.platform.androidAppContext
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 
 actual fun launchFlexAiWebView(initialUrl: String?) {
   FlexWebAiStore.ensureLoaded()
@@ -73,7 +69,6 @@ class FlexAiWebActivity : Activity() {
   private lateinit var rootLayout: LinearLayout
   private lateinit var webView: WebView
   private lateinit var progressBar: ProgressBar
-  private lateinit var logoView: NativeAiLogoBadgeView
   private lateinit var titleText: TextView
   private lateinit var subtitleText: TextView
 
@@ -107,7 +102,6 @@ class FlexAiWebActivity : Activity() {
       )
     }
 
-    // Системные отступы (status bar + navigation bar + клавиатура IME)
     rootLayout.setOnApplyWindowInsetsListener { v, insets ->
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
@@ -143,7 +137,7 @@ class FlexAiWebActivity : Activity() {
     }
     topBar.addView(backBtn)
 
-    // Центральная капсула: логотип активного AI + название + ссылка (нажатие открывает ввод ссылки и выбор провайдера)
+    // Центральная капсула: Liquid Capsule «AI» + название + ссылка
     val addressPill = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -156,15 +150,15 @@ class FlexAiWebActivity : Activity() {
       setOnClickListener { showLinkAndProviderDialog() }
     }
 
-    logoView = NativeAiLogoBadgeView(this).apply {
-      layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+    val aiCapsuleBadge = NativeAiLiquidCapsuleView(this, isDarkMode).apply {
+      layoutParams = LinearLayout.LayoutParams(dp(40), dp(28))
     }
-    addressPill.addView(logoView)
+    addressPill.addView(aiCapsuleBadge)
 
     val textCol = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-        marginStart = dp(9)
+        marginStart = dp(10)
       }
     }
 
@@ -214,7 +208,7 @@ class FlexAiWebActivity : Activity() {
     }
     rootLayout.addView(progressBar)
 
-    // 3. Полноценный нативный WebView (weight=1f, MATCH_PARENT, аппаратное ускорение)
+    // 3. Полноценный нативный WebView
     webView = WebView(this).apply {
       layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -269,7 +263,6 @@ class FlexAiWebActivity : Activity() {
       mediaPlaybackRequiresUserGesture = false
       mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
       cacheMode = WebSettings.LOAD_DEFAULT
-      // Чистим маркеры WebView ("; wv" и "Version/x.x"), чтобы Google / Cloudflare / ChatGPT не блокировали вход
       userAgentString = userAgentString
         .replace("; wv", "")
         .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
@@ -299,7 +292,6 @@ class FlexAiWebActivity : Activity() {
         runCatching { CookieManager.getInstance().flush() }
         if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
           val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
-          // Не перезаписываем активного провайдера на OAuth-страницах авторизации (accounts.google.com и т.д.)
           val isAuthPage = host.contains("accounts.google") ||
             host.contains("auth0") ||
             host.contains("login.microsoftonline") ||
@@ -334,7 +326,6 @@ class FlexAiWebActivity : Activity() {
         isUserGesture: Boolean,
         resultMsg: Message?
       ): Boolean {
-        // Перехватываем всплывающие окна (например, OAuth вход) и открываем URL в этом же WebView
         val tempWebView = WebView(this@FlexAiWebActivity)
         tempWebView.webViewClient = object : WebViewClient() {
           override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
@@ -381,14 +372,12 @@ class FlexAiWebActivity : Activity() {
   }
 
   private fun updateHeaderUi(cfg: FlexWebAiConfig) {
-    logoView.setProvider(cfg.activeProvider)
     titleText.text = cfg.activeProvider.displayName
     subtitleText.text = cfg.displayHost
   }
 
   private fun showLinkAndProviderDialog() {
     val cfg = FlexWebAiStore.currentConfig()
-    var chosenProviderOverride: AiProvider? = null
 
     val scroll = ScrollView(this)
     val container = LinearLayout(this).apply {
@@ -431,8 +420,8 @@ class FlexAiWebActivity : Activity() {
     urlRow.addView(pasteBtn)
     container.addView(urlRow)
 
-    // Секция 1: Быстрый выбор сайта AI-провайдера
-    container.addView(sectionLabel("AI Providers"))
+    // Секция 1: Быстрый выбор сайта AI-сервиса (без логотипов)
+    container.addView(sectionLabel("AI Services"))
     val presetsScroll = HorizontalScrollView(this).apply {
       isHorizontalScrollBarEnabled = false
     }
@@ -442,17 +431,6 @@ class FlexAiWebActivity : Activity() {
     presetsScroll.addView(presetsRow)
     container.addView(presetsScroll)
 
-    // Секция 2: Выбор логотипа для кастомной ссылки (если вставлен прокси/зеркало)
-    container.addView(sectionLabel("Logo Override (for custom links)"))
-    val logosScroll = HorizontalScrollView(this).apply {
-      isHorizontalScrollBarEnabled = false
-    }
-    val logosRow = LinearLayout(this).apply {
-      orientation = LinearLayout.HORIZONTAL
-    }
-    logosScroll.addView(logosRow)
-    container.addView(logosScroll)
-
     val dialog = AlertDialog.Builder(this)
       .setTitle("AI Website Link")
       .setView(scroll)
@@ -460,7 +438,7 @@ class FlexAiWebActivity : Activity() {
         val raw = urlInput.text?.toString().orEmpty()
         val updated = FlexWebAiStore.setActiveUrl(
           rawUrl = raw,
-          providerOverride = chosenProviderOverride,
+          providerOverride = null,
           addToSaved = true
         )
         updateHeaderUi(updated)
@@ -470,7 +448,7 @@ class FlexAiWebActivity : Activity() {
       .create()
 
     FlexWebAiSite.entries.forEach { site ->
-      val chip = createSiteChip(site.label, site.provider) {
+      val chip = createSiteChip(site.label) {
         val updated = FlexWebAiStore.setActiveUrl(site.url, providerOverride = site.provider, addToSaved = false)
         updateHeaderUi(updated)
         webView.loadUrl(updated.currentUrl)
@@ -479,24 +457,7 @@ class FlexAiWebActivity : Activity() {
       presetsRow.addView(chip)
     }
 
-    val logoViews = ArrayList<Pair<AiProvider, LinearLayout>>()
-    AiProvider.entries.forEach { provider ->
-      val chip = createSiteChip(provider.shortName, provider) {
-        chosenProviderOverride = provider
-        logoViews.forEach { (p, view) ->
-          val active = p == provider
-          view.background = roundDrawable(
-            if (active) Color.argb(60, Color.red(providerAccentColor(p)), Color.green(providerAccentColor(p)), Color.blue(providerAccentColor(p)))
-            else Color.argb(26, 128, 128, 128),
-            dp(18).toFloat()
-          )
-        }
-      }
-      logoViews.add(provider to chip)
-      logosRow.addView(chip)
-    }
-
-    // Секция 3: Сохранённые пользовательские ссылки
+    // Секция 2: Сохранённые пользовательские ссылки
     if (cfg.savedLinks.isNotEmpty()) {
       container.addView(sectionLabel("Saved Links"))
       cfg.savedLinks.forEach { savedUrl ->
@@ -505,16 +466,12 @@ class FlexAiWebActivity : Activity() {
           gravity = Gravity.CENTER_VERTICAL
           setPadding(dp(4), dp(6), dp(4), dp(6))
         }
-        val badge = NativeAiLogoBadgeView(this).apply {
-          setProvider(FlexWebAiStore.detectProviderFromUrl(savedUrl))
-          layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
-        }
         val label = TextView(this).apply {
           text = savedUrl
           setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
           maxLines = 1
           ellipsize = TextUtils.TruncateAt.END
-          setPadding(dp(8), 0, dp(8), 0)
+          setPadding(dp(4), 0, dp(8), 0)
           layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
           setOnClickListener {
             val updated = FlexWebAiStore.setActiveUrl(savedUrl)
@@ -532,7 +489,6 @@ class FlexAiWebActivity : Activity() {
             savedRow.visibility = View.GONE
           }
         }
-        savedRow.addView(badge)
         savedRow.addView(label)
         savedRow.addView(delBtn)
         container.addView(savedRow)
@@ -549,29 +505,19 @@ class FlexAiWebActivity : Activity() {
     setPadding(0, dp(12), 0, dp(6))
   }
 
-  private fun createSiteChip(label: String, provider: AiProvider, onClick: () -> Unit): LinearLayout {
-    return LinearLayout(this).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-      background = roundDrawable(Color.argb(26, 128, 128, 128), dp(18).toFloat())
-      setPadding(dp(8), dp(6), dp(11), dp(6))
+  private fun createSiteChip(label: String, onClick: () -> Unit): TextView {
+    return TextView(this).apply {
+      text = label
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+      setTypeface(Typeface.DEFAULT_BOLD)
+      background = roundDrawable(Color.argb(30, 128, 128, 128), dp(18).toFloat())
+      setPadding(dp(12), dp(7), dp(12), dp(7))
       layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.WRAP_CONTENT,
         LinearLayout.LayoutParams.WRAP_CONTENT
       ).apply {
         marginEnd = dp(8)
       }
-      val icon = NativeAiLogoBadgeView(this@FlexAiWebActivity).apply {
-        setProvider(provider)
-        layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
-      }
-      val tv = TextView(this@FlexAiWebActivity).apply {
-        text = label
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        setPadding(dp(6), 0, 0, 0)
-      }
-      addView(icon)
-      addView(tv)
       setOnClickListener { onClick() }
     }
   }
@@ -661,197 +607,90 @@ class FlexAiWebActivity : Activity() {
   }
 }
 
-private fun providerAccentColor(provider: AiProvider): Int = when (provider) {
-  AiProvider.OPENAI -> Color.parseColor("#10A37F")
-  AiProvider.GEMINI -> Color.parseColor("#4285F4")
-  AiProvider.ANTHROPIC -> Color.parseColor("#D97757")
-  AiProvider.DEEPSEEK -> Color.parseColor("#4D6BFE")
-  AiProvider.OPENROUTER -> Color.parseColor("#6366F1")
-  AiProvider.XAI -> Color.parseColor("#1B2028")
-  AiProvider.GROQ -> Color.parseColor("#F55036")
-  AiProvider.MISTRAL -> Color.parseColor("#FF7000")
-  AiProvider.PERPLEXITY -> Color.parseColor("#20808D")
-  AiProvider.CUSTOM -> Color.parseColor("#7C4DFF")
-}
-
 /**
- * Нативный View с векторным логотипом выбранного AI-провайдера (совпадает с FlexAiIcons.kt)
+ * Нативная стеклянная капсула «AI» в стиле Liquid Capsule для верхней панели WebView
  */
-private class NativeAiLogoBadgeView(context: Context) : View(context) {
-  private var provider: AiProvider = AiProvider.GEMINI
-  private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-  private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    style = Paint.Style.FILL
-    color = Color.WHITE
-  }
-  private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    style = Paint.Style.STROKE
-    color = Color.WHITE
-    strokeCap = Paint.Cap.ROUND
-    strokeJoin = Paint.Join.ROUND
-  }
-  private val path = Path()
+private class NativeAiLiquidCapsuleView(
+  context: Context,
+  private val isDarkMode: Boolean,
+) : View(context) {
+  private val density = context.resources.displayMetrics.density
   private val rectF = RectF()
 
-  fun setProvider(p: AiProvider) {
-    if (provider != p) {
-      provider = p
-      invalidate()
-    }
+  private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.FILL
+    color = if (isDarkMode) Color.parseColor("#D9162534") else Color.parseColor("#EBF4FF")
+  }
+  private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.FILL
+  }
+  private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeWidth = (1.1f * density).coerceAtLeast(1.5f)
+  }
+  private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    textAlign = Paint.Align.CENTER
+    letterSpacing = 0.08f
+  }
+
+  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    super.onSizeChanged(w, h, oldw, oldh)
+    if (w <= 0 || h <= 0) return
+    val wf = w.toFloat()
+    val hf = h.toFloat()
+
+    sheenPaint.shader = LinearGradient(
+      0f, 0f, wf, hf,
+      if (isDarkMode) {
+        intArrayOf(Color.argb(52, 255, 255, 255), Color.argb(38, 102, 178, 255), Color.argb(52, 158, 231, 255))
+      } else {
+        intArrayOf(Color.argb(165, 255, 255, 255), Color.argb(30, 66, 133, 244), Color.argb(48, 91, 107, 255))
+      },
+      null,
+      Shader.TileMode.CLAMP
+    )
+
+    rimPaint.shader = LinearGradient(
+      0f, 0f, wf, hf,
+      if (isDarkMode) {
+        intArrayOf(Color.argb(128, 255, 255, 255), Color.argb(135, 138, 180, 248), Color.argb(95, 158, 231, 255))
+      } else {
+        intArrayOf(Color.argb(240, 255, 255, 255), Color.argb(115, 66, 133, 244), Color.argb(125, 91, 107, 255))
+      },
+      null,
+      Shader.TileMode.CLAMP
+    )
+
+    textPaint.textSize = (hf * 0.48f).coerceAtLeast(11f * density)
+    textPaint.shader = LinearGradient(
+      0f, 0f, wf, hf,
+      if (isDarkMode) {
+        intArrayOf(Color.WHITE, Color.parseColor("#CBE4FF"), Color.parseColor("#9EE7FF"))
+      } else {
+        intArrayOf(Color.parseColor("#1A73E8"), Color.parseColor("#4F5BFF"), Color.parseColor("#163970"))
+      },
+      null,
+      Shader.TileMode.CLAMP
+    )
   }
 
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
     val w = width.toFloat()
     val h = height.toFloat()
-    val cx = w / 2f
-    val cy = h / 2f
-    val outerR = minOf(w, h) / 2f
-    if (outerR <= 0f) return
+    if (w <= 0f || h <= 0f) return
 
-    bgPaint.shader = when (provider) {
-      AiProvider.GEMINI -> LinearGradient(
-        0f, 0f, w, h,
-        intArrayOf(Color.parseColor("#1A73E8"), Color.parseColor("#8E54E9"), Color.parseColor("#D96570")),
-        null,
-        Shader.TileMode.CLAMP
-      )
-      AiProvider.XAI -> LinearGradient(
-        0f, 0f, w, h,
-        Color.parseColor("#111418"),
-        Color.parseColor("#2B313B"),
-        Shader.TileMode.CLAMP
-      )
-      else -> {
-        val c = providerAccentColor(provider)
-        LinearGradient(0f, 0f, w, h, c, c, Shader.TileMode.CLAMP)
-      }
-    }
-    canvas.drawCircle(cx, cy, outerR, bgPaint)
+    val inset = rimPaint.strokeWidth / 2f
+    rectF.set(inset, inset, w - inset, h - inset)
+    val r = h / 2f
 
-    val r = outerR * 0.62f
-    val sw = (r * 0.17f).coerceAtLeast(1.8f)
-    strokePaint.strokeWidth = sw
-    path.reset()
+    canvas.drawRoundRect(rectF, r, r, basePaint)
+    canvas.drawRoundRect(rectF, r, r, sheenPaint)
+    canvas.drawRoundRect(rectF, r, r, rimPaint)
 
-    when (provider) {
-      AiProvider.GEMINI -> {
-        val outer = r * 0.96f
-        val ctrl = r * 0.18f
-        path.moveTo(cx, cy - outer)
-        path.quadTo(cx + ctrl, cy - ctrl, cx + outer, cy)
-        path.quadTo(cx + ctrl, cy + ctrl, cx, cy + outer)
-        path.quadTo(cx - ctrl, cy + ctrl, cx - outer, cy)
-        path.quadTo(cx - ctrl, cy - ctrl, cx, cy - outer)
-        path.close()
-        canvas.drawPath(path, fillPaint)
-      }
-
-      AiProvider.OPENAI -> {
-        val petalR = r * 0.44f
-        val orbitR = r * 0.42f
-        for (i in 0 until 6) {
-          val rad = (i * 60.0) * PI / 180.0
-          canvas.drawCircle(cx + (cos(rad) * orbitR).toFloat(), cy + (sin(rad) * orbitR).toFloat(), petalR, strokePaint)
-        }
-      }
-
-      AiProvider.ANTHROPIC -> {
-        strokePaint.strokeWidth = sw * 1.1f
-        for (i in 0 until 12) {
-          val rad = (i * 30.0) * PI / 180.0
-          val len = if (i % 2 == 0) r * 0.92f else r * 0.66f
-          canvas.drawLine(
-            cx + (cos(rad) * r * 0.15f).toFloat(),
-            cy + (sin(rad) * r * 0.15f).toFloat(),
-            cx + (cos(rad) * len).toFloat(),
-            cy + (sin(rad) * len).toFloat(),
-            strokePaint
-          )
-        }
-      }
-
-      AiProvider.DEEPSEEK -> {
-        strokePaint.strokeWidth = sw * 1.2f
-        path.moveTo(cx - r * 0.85f, cy + r * 0.15f)
-        path.cubicTo(cx - r * 0.65f, cy - r * 0.72f, cx + r * 0.35f, cy - r * 0.72f, cx + r * 0.72f, cy - r * 0.05f)
-        path.cubicTo(cx + r * 0.90f, cy + r * 0.32f, cx + r * 0.55f, cy + r * 0.76f, cx - r * 0.05f, cy + r * 0.68f)
-        path.cubicTo(cx - r * 0.45f, cy + r * 0.62f, cx - r * 0.68f, cy + r * 0.42f, cx - r * 0.85f, cy + r * 0.15f)
-        path.close()
-        canvas.drawPath(path, strokePaint)
-        canvas.drawCircle(cx + r * 0.18f, cy - r * 0.06f, r * 0.13f, fillPaint)
-      }
-
-      AiProvider.XAI -> {
-        strokePaint.strokeWidth = sw * 1.25f
-        canvas.drawCircle(cx, cy, r * 0.76f, strokePaint)
-        strokePaint.strokeWidth = sw * 1.4f
-        canvas.drawLine(cx - r * 0.68f, cy + r * 0.68f, cx + r * 0.84f, cy - r * 0.84f, strokePaint)
-      }
-
-      AiProvider.OPENROUTER -> {
-        val lx = cx - r * 0.68f
-        val rx = cx + r * 0.62f
-        val mx = cx - r * 0.05f
-        canvas.drawLine(lx, cy, mx, cy, strokePaint)
-        canvas.drawLine(mx, cy, rx, cy - r * 0.52f, strokePaint)
-        canvas.drawLine(mx, cy, rx, cy + r * 0.52f, strokePaint)
-        canvas.drawCircle(lx, cy, r * 0.22f, fillPaint)
-        canvas.drawCircle(rx, cy - r * 0.52f, r * 0.22f, fillPaint)
-        canvas.drawCircle(rx, cy + r * 0.52f, r * 0.22f, fillPaint)
-      }
-
-      AiProvider.GROQ -> {
-        for (i in 0 until 6) {
-          val rad = (i * 60.0 - 30.0) * PI / 180.0
-          val x = cx + (cos(rad) * r * 0.88f).toFloat()
-          val y = cy + (sin(rad) * r * 0.88f).toFloat()
-          if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-        path.close()
-        canvas.drawPath(path, strokePaint)
-        path.reset()
-        path.moveTo(cx + r * 0.10f, cy - r * 0.48f)
-        path.lineTo(cx - r * 0.26f, cy + r * 0.04f)
-        path.lineTo(cx + r * 0.04f, cy + r * 0.04f)
-        path.lineTo(cx - r * 0.12f, cy + r * 0.50f)
-        path.lineTo(cx + r * 0.28f, cy - r * 0.06f)
-        path.lineTo(cx - r * 0.02f, cy - r * 0.06f)
-        path.close()
-        canvas.drawPath(path, fillPaint)
-      }
-
-      AiProvider.MISTRAL -> {
-        val block = r * 0.30f
-        val sx = cx - block * 2.5f
-        val sy = cy - block * 2.0f
-        val cells = listOf(0 to 0, 4 to 0, 0 to 1, 1 to 1, 3 to 1, 4 to 1, 0 to 2, 2 to 2, 4 to 2, 0 to 3, 4 to 3)
-        cells.forEach { (col, row) ->
-          rectF.set(sx + col * block, sy + row * block, sx + (col + 0.92f) * block, sy + (row + 0.92f) * block)
-          canvas.drawRoundRect(rectF, block * 0.18f, block * 0.18f, fillPaint)
-        }
-      }
-
-      AiProvider.PERPLEXITY -> {
-        val half = r * 0.58f
-        canvas.drawRect(cx - half, cy - half, cx + half, cy + half, strokePaint)
-        canvas.save()
-        canvas.rotate(45f, cx, cy)
-        canvas.drawRect(cx - half, cy - half, cx + half, cy + half, strokePaint)
-        canvas.restore()
-        canvas.drawLine(cx, cy - r * 0.86f, cx, cy + r * 0.86f, strokePaint)
-      }
-
-      AiProvider.CUSTOM -> {
-        canvas.drawCircle(cx, cy, r * 0.82f, strokePaint)
-        path.moveTo(cx, cy - r * 0.52f)
-        path.quadTo(cx, cy, cx + r * 0.52f, cy)
-        path.quadTo(cx, cy, cx, cy + r * 0.52f)
-        path.quadTo(cx, cy, cx - r * 0.52f, cy)
-        path.quadTo(cx, cy, cx, cy - r * 0.52f)
-        path.close()
-        canvas.drawPath(path, fillPaint)
-      }
-    }
+    val fm = textPaint.fontMetrics
+    val textY = h / 2f - (fm.ascent + fm.descent) / 2f
+    canvas.drawText("AI", w / 2f, textY, textPaint)
   }
 }
