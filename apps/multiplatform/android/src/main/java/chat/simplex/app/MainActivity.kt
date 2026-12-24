@@ -298,11 +298,7 @@ class MainActivity: FragmentActivity() {
             StoryHdrVideoPlayer(filePath = filePath, modifier = modifier)
           }
         },
-        LocalStoryVideoPlayer provides { filePath: String, modifier: androidx.compose.ui.Modifier ->
-          androidx.compose.runtime.key(filePath) {
-            StoryHdrVideoPlayer(filePath = filePath, modifier = modifier)
-          }
-        },
+        
         LocalStoryImageViewer provides { filePath: String, modifier: androidx.compose.ui.Modifier ->
           androidx.compose.runtime.key(filePath) {
             var decodedBitmap by remember(filePath) { mutableStateOf<android.graphics.Bitmap?>(null) }
