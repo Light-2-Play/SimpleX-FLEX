@@ -47,6 +47,8 @@ fun main(args: Array<String>) {
     setupUpdateChecker()
     initApp()
     AppUpdater.initBackgroundChecks()
+    StorySyncManager.startBackgroundObserver(chatModel)
+    setupDesktopTemporaryContentPicker()
     registerLinkSchemes()
     tmpDir.deleteRecursively()
     tmpDir.mkdir()
@@ -155,4 +157,40 @@ private fun installWindowsAltLayoutFix() {
     }
   )
 }
+
+private fun setupDesktopTemporaryContentPicker() {
+  chat.simplex.common.views.usersettings.TemporaryContentPickerBridge.pickMedia = { mediaType, callback ->
+    Thread({
+      val selectedPath = runCatching {
+        val dialog = java.awt.FileDialog(
+          null as java.awt.Frame?,
+          if (mediaType == TemporaryMediaType.VIDEO) "Select Video" else "Select Photo",
+          java.awt.FileDialog.LOAD
+        )
+        dialog.filenameFilter = java.io.FilenameFilter { _, name ->
+          val lower = name.lowercase()
+          if (mediaType == TemporaryMediaType.VIDEO) {
+            lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".mkv") || lower.endsWith(".webm")
+          } else {
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
+          }
+        }
+        dialog.isVisible = true
+        val dir = dialog.directory
+        val file = dialog.file
+        if (dir != null && file != null) {
+          val src = File(dir, file)
+          if (src.exists() && src.length() > 0L) {
+            val ext = if (mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
+            val copy = File(tmpDir, "temp_upload_${System.currentTimeMillis()}.$ext")
+            src.copyTo(copy, overwrite = true)
+            copy.absolutePath
+          } else null
+        } else null
+      }.getOrNull()
+      callback(selectedPath)
+    }, "FlexDesktopStoryPicker").apply { isDaemon = true }.start()
+  }
+}
+
 
