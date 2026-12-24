@@ -2085,7 +2085,7 @@ actual class SettingsRimShaderHolder {
     // LIQUID CAPSULE ULTRA RIM — 100% GPU:
     //   АККУРАТНАЯ ОПТИЧЕСКАЯ ФАСКА + ЗАСТЫВШАЯ ЖИДКОСТЬ + ПАРАЛЛАКС + TILT-BLOOM + ТРЕЩИНЫ
     // =====================================================================
-    internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
+       internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
       uniform float4 uBounds;  // (totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx)
       uniform float4 uShape;   // (bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
@@ -2180,8 +2180,8 @@ actual class SettingsRimShaderHolder {
         float w2 = rimWaves.z;
         float w3 = rimWaves.w * 0.45;
         float2 viscousWarp = float2(
-          (w1 + w3 * 0.5) * (isFrozen ? (5.2 + frost * 3.0) : (4.0 + energy * 7.0)) + tilt.x * 13.0 * waveTiltMult,
-          (w2 + w3 * 0.5) * (isFrozen ? (4.2 + frost * 2.6) : (3.2 + energy * 6.0)) - inertia * 16.0 + tilt.y * 11.0 * waveTiltMult
+          (w1 + w3 * 0.5) * (isFrozen ? (6.8 + frost * 4.2) : (4.0 + energy * 7.0)) + tilt.x * 13.0 * waveTiltMult,
+          (w2 + w3 * 0.5) * (isFrozen ? (5.6 + frost * 3.6) : (3.2 + energy * 6.0)) - inertia * 16.0 + tilt.y * 11.0 * waveTiltMult
         );
 
         float rimCrack = 0.0;
@@ -2213,7 +2213,7 @@ actual class SettingsRimShaderHolder {
           rimCrackDir = cdiff / max(length(cdiff), 0.0001);
           float cEdge = dot(0.5 * (cr1 + cr2), rimCrackDir);
           rimCrack = (1.0 - smoothstep(0.0, 0.045 + crack * 0.025, cEdge)) * crack;
-          viscousWarp += rimCrackDir * (rimCrack * 10.5);
+          viscousWarp += rimCrackDir * (rimCrack * 12.5);
         }
 
         float verticalEmphasis = 0.48 + 0.52 * abs(edgeN.y);
@@ -2227,7 +2227,7 @@ actual class SettingsRimShaderHolder {
         fallbackCol = mix(fallbackCol, dynPrimary, half(0.22));
 
         float spread = 4.0 + (1.0 - rimT) * 5.2 + energy * 3.0;
-        float prismShift = 1.6 + rimT * 1.9 + energy * 1.2 + (isFrozen ? (frost * 1.2 + rimCrack * 3.8) : 0.0);
+        float prismShift = 1.6 + rimT * 1.9 + energy * 1.2 + (isFrozen ? (frost * 1.9 + rimCrack * 4.4) : 0.0);
 
         half3 c0 = sampleSafe(sampleCenter, maxCoord, fallbackCol);
         half3 cT1 = sampleSafe(sampleCenter + tang * spread, maxCoord, fallbackCol);
@@ -2247,7 +2247,7 @@ actual class SettingsRimShaderHolder {
           (cN1 + cN2) * half(0.14);
 
         half rimTH = half(rimT);
-        half prismMix = half(0.10) + rimTH * rimTH * half(0.26) + half(rimCrack * 0.35);
+        half prismMix = half(0.10) + rimTH * rimTH * half(0.28) + half(rimCrack * 0.38);
         reflected = half3(
           mix(reflected.r, rEdge, prismMix),
           reflected.g,
@@ -2258,8 +2258,8 @@ actual class SettingsRimShaderHolder {
         reflected = clamp(mix(half3(luma), reflected, half(1.36)), half3(0.0), half3(1.0));
 
         float3 surfN = normalize(float3(
-          edgeN.x * (0.60 + rimT * 0.62) + w1 * (isFrozen ? 0.28 : 0.16) + rimCrackDir.x * rimCrack * 0.95,
-          edgeN.y * (0.60 + rimT * 0.62) + w2 * (isFrozen ? 0.28 : 0.16) + rimCrackDir.y * rimCrack * 0.95,
+          edgeN.x * (0.60 + rimT * 0.62) + w1 * (isFrozen ? 0.34 : 0.16) + rimCrackDir.x * rimCrack * 0.95,
+          edgeN.y * (0.60 + rimT * 0.62) + w2 * (isFrozen ? 0.34 : 0.16) + rimCrackDir.y * rimCrack * 0.95,
           1.0 - rimT * 0.62
         ));
 
@@ -2304,15 +2304,16 @@ actual class SettingsRimShaderHolder {
           float2 fpDeep = (fragCoord + tilt * 15.0 + edgeN * 6.0) * 0.095 + float2(w1, w2) * 1.1;
           half iceVein = half(clamp(1.0 - abs(sin(fpDeep.x + cos(fpDeep.y * 1.15))), 0.0, 1.0));
           half iceRidge = iceVein * iceVein;
+          half outerBias = rimTH * rimTH;
 
           half fLvl = half(frost);
           half tiltMagH = half(clamp(length(tilt), 0.0, 1.35));
           half tiltBoost = half(0.55) + tiltMagH * half(0.90);
-          half rimBloom = (specSharp * half(0.65) + specBroad * half(0.48) + hairline * half(0.45)) * tiltBoost;
+          half rimBloom = (specSharp * half(0.75) + specBroad * half(0.42) + hairline * half(0.48)) * tiltBoost;
 
           half3 glacialRim = mix(half3(0.86, 0.95, 1.0), half3(0.58, 0.82, 0.99), darkH);
-          finalRgb = mix(finalRgb, glacialRim, fLvl * (half(0.14) + iceRidge * half(0.22)));
-          finalRgb += mix(half3(0.94, 0.99, 1.0), rimIrid, half(0.36)) * (rimBloom * (half(0.35) + iceRidge * half(0.65)) * fLvl);
+          finalRgb = mix(finalRgb, glacialRim, fLvl * (half(0.05) + iceRidge * half(0.18)) * outerBias);
+          finalRgb += mix(half3(0.94, 0.99, 1.0), rimIrid, half(0.34)) * (rimBloom * (half(0.20) + iceRidge * half(0.80)) * outerBias * fLvl);
 
           if (rimCrack > 0.001) {
             half rc = half(rimCrack);
@@ -2325,5 +2326,3 @@ actual class SettingsRimShaderHolder {
         return half4(finalRgb * finalAlpha, finalAlpha);
       }
     """
-  }
-}
