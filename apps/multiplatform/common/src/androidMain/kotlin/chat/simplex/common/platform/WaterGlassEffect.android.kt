@@ -92,7 +92,6 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
   @Volatile private var usingDedicatedLinearAccel = false
   private var sensorManager: SensorManager? = null
 
-  // Низкочастотная оценка гравитации для fallback-режима на чистом акселерометре
   private var lpGravX = 0f
   private var lpGravY = 0f
   private var lpGravZ = 9.81f
@@ -885,7 +884,6 @@ actual class WaterGlassShaderHolder {
     val frost = FrozenHolidayConfig.effectiveFrostLevel
     val isFrozenUltra = ultraMode && frost > 0.001f
 
-    // В Frozen Holiday Ultra жидкость застывает (фиксируем фазу) — кэш не сбрасывается в покое!
     val effPhase = if (isFrozenUltra) 2.35f else flowPhase
     val effInertia = if (isFrozenUltra) inertia * 0.06f else inertia
     val effVelocity = if (isFrozenUltra) velocity * 0.04f else velocity
@@ -1217,12 +1215,7 @@ actual class WaterGlassShaderHolder {
       }
     """
 
-    // =====================================================================
-    // LIQUID CAPSULE ULTRA — 100% GPU:
-    //   • Обычный режим: широкий чистый центр + плавная оптическая C2-фаска + Снеллиус + призма у края
-    //   • Frozen Holiday Ultra: застывшая скульптурная жидкость, параллакс, tilt-bloom и Voronoi-трещины
-    // =====================================================================
-      internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
+    internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
       uniform float4 uGeom;   // (widthPx, heightPx, cornerRadiusPx, isDark)
       uniform float4 uFluid;  // (flowPhase, inertia, velocity, energy)
@@ -1240,7 +1233,6 @@ actual class WaterGlassShaderHolder {
         return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
       }
 
-      // Плавный C2-профиль оптической фаски: нулевой стык с центром (без ступеньки) и чистая линза на кромке
       float profileFromDist(float d, float invBevel) {
         float t = clamp(-d * invBevel, 0.0, 1.0);
         float u = 1.0 - t;
@@ -1374,7 +1366,6 @@ actual class WaterGlassShaderHolder {
         float pW3y = -flowPhase * 0.72;
 
         float invYScale = 0.018 / (1.0 + energy * 0.28);
-        // Более выраженный скульптурный рельеф застывшего льда для живых преломлений
         float warpAmp = (isFrozen ? (0.78 + frost * 0.28) : (0.46 + energy * 0.38));
         float oct3Amp = (isFrozen ? (0.16 + frost * 0.14) : (0.05 + energy * 0.14));
         float swellAmp = (isFrozen ? (0.82 + frost * 0.52) : (0.30 + energy * 0.85));
@@ -1443,7 +1434,6 @@ actual class WaterGlassShaderHolder {
           float2 deepParallax = tilt * 18.0 + float2(normXC, normY3.x) * 11.0;
           float4 fDeep = evalFrozenLiquidCrystal(fragCoord * 0.86 + deepParallax, fluidGrad * 0.85, hC);
 
-          // Ледяная корка и иней жмутся к внешним краям и углам — центр остаётся прозрачным преломляющим льдом
           float2 qCorner = abs(p) - halfSize + r;
           float rimProximity = clamp(1.0 + d / mix(bevel * 0.80, bevel * 1.70, frost), 0.0, 1.0);
           float edgeIceMask = rimProximity * rimProximity;
@@ -1456,7 +1446,6 @@ actual class WaterGlassShaderHolder {
           frozenEdgeCrust = smoothstep(0.60 - frost * 0.24, 0.95, edgeIceMask + fTop.x * 0.34 + cornerStress)
                           * smoothstep(0.0, 0.16, rimProximity);
 
-          // Сильное оптическое преломление на гранях застывшей жидкости (максимум по периметру + живые волны в теле)
           frozenFacetGrad = fTop.yz * (0.88 * (0.22 + 0.78 * rimProximity)) + fDeep.yz * (0.38 * frozenDeep);
           grad += frozenFacetGrad * (0.098 * (0.45 + 0.55 * frost));
 
@@ -1550,7 +1539,6 @@ actual class WaterGlassShaderHolder {
         float2 Txy = snellK * N.xy;
         float negTz = 0.64935065 - snellK * N.z;
 
-        // В Frozen Ultra усиливаем толщину оптического преломления (особенно на кромке и волнах льда)
         float slabDepth = (isFrozen ? bevel * (0.88 + 1.92 * edgeRim) : bevel * (0.62 + 1.38 * edgeRim))
           + (isFrozen ? 6.5 : 4.5) * innerDomeZ
           + (isFrozen ? 11.0 : 7.5) * clamp(hC * 0.45, 0.0, 1.0)
@@ -1620,7 +1608,6 @@ actual class WaterGlassShaderHolder {
         half3 refracted = spectral;
         if (edgeMask > 0.001) {
           float2 tang = float2(-dispDir.y, dispDir.x);
-          // В Frozen оставляем центр кристально резким, чтобы преломления фона читались чётко
           float2 frostVec = tang * ((isFrozen ? (0.75 + energy * 0.8) : (1.8 + energy * 1.4)) * edgeMask);
           f1 = content.eval(clamp(baseCoord + frostVec, float2(0.0), maxCoord)).rgb;
           f2 = content.eval(clamp(baseCoord - frostVec, float2(0.0), maxCoord)).rgb;
@@ -1698,10 +1685,8 @@ actual class WaterGlassShaderHolder {
           half fRim = half(frozenRimProx);
           half fRim2 = fRim * fRim;
 
-          // Лёгкое матовое рассеивание строго на самой внешней ледяной корке (0 доп. сэмплов)
           color = mix(color, bloomAvg, fCrust * fLvl * half(0.32));
 
-          // Прозрачный центр с чистым преломлением, холодный иней — по периметру и углам
           half3 glacialTint = mix(half3(0.86, 0.95, 1.0), half3(0.56, 0.80, 0.98), darkH);
           half3 deepGlacial = mix(half3(0.76, 0.91, 1.0), half3(0.36, 0.64, 0.88), darkH);
           color = mix(color, deepGlacial, fLvl * mix(half(0.015), half(0.025), darkH) + fDeep * mix(half(0.09), half(0.12), darkH));
@@ -1732,7 +1717,6 @@ actual class WaterGlassShaderHolder {
             * (fRidge * half(0.65) + fDeep * half(0.32) + fCrust * half(0.58))
             * (half(0.14) + half(0.86) * fRim2);
 
-          // Хрустальный отблеск на гранях льда без молочной пелены
           color += half3(0.96, 0.995, 1.0) * (fRidge * (half(0.03) + ridgeSpec * half(0.88)));
           color += (opalBloom + bloomAvg * half(0.26)) * (broadBloom * fLvl * mix(half(0.46), half(0.42), darkH));
 
@@ -1758,7 +1742,7 @@ actual class WaterGlassShaderHolder {
     """
   }
 }
-  
+
 actual class SettingsRimShaderHolder {
   private var lastEffect: RenderEffect? = null
   private var lastTotalW = -1f
@@ -2081,11 +2065,7 @@ actual class SettingsRimShaderHolder {
       }
     """
 
-    // =====================================================================
-    // LIQUID CAPSULE ULTRA RIM — 100% GPU:
-    //   АККУРАТНАЯ ОПТИЧЕСКАЯ ФАСКА + ЗАСТЫВШАЯ ЖИДКОСТЬ + ПАРАЛЛАКС + TILT-BLOOM + ТРЕЩИНЫ
-    // =====================================================================
-       internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
+    internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
       uniform float4 uBounds;  // (totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx)
       uniform float4 uShape;   // (bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
@@ -2326,3 +2306,5 @@ actual class SettingsRimShaderHolder {
         return half4(finalRgb * finalAlpha, finalAlpha);
       }
     """
+  }
+}
