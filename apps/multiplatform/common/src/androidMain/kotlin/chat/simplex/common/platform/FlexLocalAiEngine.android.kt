@@ -11,9 +11,9 @@ import java.util.concurrent.TimeUnit
 actual object FlexLocalAiRuntime {
   private const val PKG = "com.google.ai.edge.litertlm"
   private const val HELPER_MAX_TOKENS = 1024
+  private const val AUDIO_MAX_TOKENS = 2048
   private const val IDLE_UNLOAD_DELAY_SEC = 90L
 
-  // Один выделенный поток владеет Engine, Conversation и таймером автовыгрузки
   private val workerExecutor = Executors.newSingleThreadScheduledExecutor { r ->
     Thread(r, "FlexLiteRtLmWorker").apply { isDaemon = true }
   }
@@ -22,10 +22,12 @@ actual object FlexLocalAiRuntime {
   private var loadedEngine: Any? = null
   private var loadedModelPath: String? = null
   private var loadedPref: LocalAiBackendPref? = null
+  private var loadedWithAudio: Boolean = false
   private var resolvedBackendLabel: String = "Idle"
   private var idleUnloadFuture: ScheduledFuture<*>? = null
 
   actual val isSupported: Boolean = true
+  actual val supportsNativeAudio: Boolean = true
 
   actual val activeBackendName: String
     get() = resolvedBackendLabel
@@ -45,7 +47,7 @@ actual object FlexLocalAiRuntime {
     }
 
     try {
-      val engine = getOrInitializeEngine(file, backendPref)
+      val engine = getOrInitializeEngine(file, backendPref, enableAudio = false)
       val convConfig = buildConversationConfig(systemPrompt, temperature)
       val createConvMethod = engine.javaClass.methods.firstOrNull { m ->
         m.name == "createConversation" && m.parameterTypes.size == 1 && m.parameterTypes[0].isInstance(convConfig)
@@ -56,6 +58,44 @@ actual object FlexLocalAiRuntime {
 
       try {
         sendMessageOnConversation(conversation, userPrompt)
+      } finally {
+        runCatching { (conversation as? AutoCloseable)?.close() }
+      }
+    } catch (ite: InvocationTargetException) {
+      throw ite.targetException ?: ite
+    } finally {
+      scheduleIdleUnload()
+    }
+  }
+
+  actual suspend fun generateWithAudio(
+    modelPath: String,
+    backendPref: LocalAiBackendPref,
+    systemPrompt: String,
+    userPrompt: String,
+    wavFilePath: String,
+    temperature: Double,
+  ): String = withContext(singleThreadDispatcher) {
+    cancelScheduledUnload()
+
+    val modelFile = File(modelPath)
+    if (!modelFile.exists()) error("Local model file not found: ${modelFile.name}")
+    val wavFile = File(wavFilePath)
+    if (!wavFile.exists() || wavFile.length() <= 44L) error("Audio WAV file is missing or empty.")
+
+    try {
+      val engine = getOrInitializeEngine(modelFile, backendPref, enableAudio = true)
+      val convConfig = buildConversationConfig(systemPrompt, temperature)
+      val createConvMethod = engine.javaClass.methods.firstOrNull { m ->
+        m.name == "createConversation" && m.parameterTypes.size == 1 && m.parameterTypes[0].isInstance(convConfig)
+      } ?: error("LiteRT-LM createConversation(ConversationConfig) not found.")
+
+      val conversation = createConvMethod.invoke(engine, convConfig)
+        ?: error("LiteRT-LM failed to create audio conversation.")
+
+      try {
+        val multimodalContents = buildContentsWithAudioAndText(wavFile, userPrompt)
+        sendContentsOnConversation(conversation, multimodalContents)
       } finally {
         runCatching { (conversation as? AutoCloseable)?.close() }
       }
@@ -87,9 +127,14 @@ actual object FlexLocalAiRuntime {
     }
   }
 
-  private fun getOrInitializeEngine(modelFile: File, pref: LocalAiBackendPref): Any {
+  private fun getOrInitializeEngine(modelFile: File, pref: LocalAiBackendPref, enableAudio: Boolean): Any {
     val existing = loadedEngine
-    if (existing != null && loadedModelPath == modelFile.absolutePath && loadedPref == pref) {
+    if (
+      existing != null &&
+      loadedModelPath == modelFile.absolutePath &&
+      loadedPref == pref &&
+      (!enableAudio || loadedWithAudio)
+    ) {
       return existing
     }
     closeLoadedEngineLocked()
@@ -99,11 +144,13 @@ actual object FlexLocalAiRuntime {
     }
 
     fun tryInit(backend: Any, label: String): Any {
+      val audioBackend = if (enableAudio) createCpuBackend() else null
       val engineCfg = buildEngineConfig(
         modelPath = modelFile.absolutePath,
         cacheDirPath = cacheDir.absolutePath,
         backend = backend,
-        maxNumTokens = HELPER_MAX_TOKENS
+        audioBackend = audioBackend,
+        maxNumTokens = if (enableAudio) AUDIO_MAX_TOKENS else HELPER_MAX_TOKENS
       )
       val engineClass = Class.forName("$PKG.Engine")
       val ctor = engineClass.constructors.firstOrNull { c ->
@@ -122,7 +169,8 @@ actual object FlexLocalAiRuntime {
       loadedEngine = eng
       loadedModelPath = modelFile.absolutePath
       loadedPref = pref
-      resolvedBackendLabel = label
+      loadedWithAudio = enableAudio
+      resolvedBackendLabel = if (enableAudio) "$label + Audio" else label
       return eng
     }
 
@@ -188,13 +236,12 @@ actual object FlexLocalAiRuntime {
     modelPath: String,
     cacheDirPath: String,
     backend: Any,
+    audioBackend: Any?,
     maxNumTokens: Int,
   ): Any {
     val cfgClass = Class.forName("$PKG.EngineConfig")
     val backendClass = Class.forName("$PKG.Backend")
 
-    // Берём основной конструктор (без DefaultConstructorMarker), чтобы передать cacheDir и maxNumTokens,
-    // а visionBackend / audioBackend оставить null (текстовый режим для AI Helper)
     val primaryCtor = cfgClass.constructors
       .filter { c ->
         !c.isSynthetic &&
@@ -222,7 +269,11 @@ actual object FlexLocalAiRuntime {
           }
           pType.isAssignableFrom(backendClass) -> {
             backendIdx++
-            if (backendIdx == 1) backend else null
+            when (backendIdx) {
+              1 -> backend
+              3 -> audioBackend
+              else -> null
+            }
           }
           pType == Int::class.javaPrimitiveType || pType == Integer::class.java -> {
             intIdx++
@@ -234,7 +285,6 @@ actual object FlexLocalAiRuntime {
       runCatching { return primaryCtor.newInstance(*args) }
     }
 
-    // Резерв: 2-аргументный @JvmOverloads конструктор
     val twoArg = cfgClass.constructors.firstOrNull { c ->
       c.parameterTypes.size == 2 &&
         c.parameterTypes[0] == String::class.java &&
@@ -258,6 +308,55 @@ actual object FlexLocalAiRuntime {
       m.name == "of" && m.parameterTypes.size == 1 && m.parameterTypes[0] == String::class.java
     } ?: error("LiteRT-LM Contents.of(String) not found.")
     return compOf.invoke(companionObj, text) ?: error("Contents.Companion.of returned null")
+  }
+
+  private fun buildContentsWithAudioAndText(wavFile: File, promptText: String): Any {
+    val contentClass = Class.forName("$PKG.Content")
+    val audioContent: Any = runCatching {
+      val cls = Class.forName("$PKG.Content\$AudioFile")
+      cls.getConstructor(String::class.java).newInstance(wavFile.absolutePath)
+    }.getOrElse {
+      val cls = Class.forName("$PKG.Content\$AudioBytes")
+      cls.getConstructor(ByteArray::class.java).newInstance(wavFile.readBytes())
+    }
+
+    val textContent: Any = Class.forName("$PKG.Content\$Text")
+      .getConstructor(String::class.java)
+      .newInstance(promptText)
+
+    val itemsList = listOf(audioContent, textContent)
+    val contentsClass = Class.forName("$PKG.Contents")
+
+    // Пробуем Contents.of(List<Content>)
+    contentsClass.methods.firstOrNull { m ->
+      m.name == "of" && m.parameterTypes.size == 1 && List::class.java.isAssignableFrom(m.parameterTypes[0])
+    }?.let { m ->
+      return m.invoke(null, itemsList) ?: error("Contents.of(List) returned null")
+    }
+
+    // Пробуем Companion.of(List<Content>) или Companion.of(vararg Content)
+    val companionObj = runCatching {
+      contentsClass.getDeclaredField("Companion").apply { isAccessible = true }.get(null)
+    }.getOrNull()
+
+    if (companionObj != null) {
+      companionObj.javaClass.methods.firstOrNull { m ->
+        m.name == "of" && m.parameterTypes.size == 1 && List::class.java.isAssignableFrom(m.parameterTypes[0])
+      }?.let { m ->
+        return m.invoke(companionObj, itemsList) ?: error("Contents.Companion.of(List) returned null")
+      }
+
+      companionObj.javaClass.methods.firstOrNull { m ->
+        m.name == "of" && m.parameterTypes.size == 1 && m.parameterTypes[0].isArray && m.parameterTypes[0].componentType.isAssignableFrom(contentClass)
+      }?.let { m ->
+        val arr = java.lang.reflect.Array.newInstance(contentClass, 2)
+        java.lang.reflect.Array.set(arr, 0, audioContent)
+        java.lang.reflect.Array.set(arr, 1, textContent)
+        return m.invoke(companionObj, arr) ?: error("Contents.Companion.of(vararg) returned null")
+      }
+    }
+
+    error("LiteRT-LM multimodal Contents.of(Audio, Text) not found.")
   }
 
   private fun buildSamplerConfig(temperature: Double): Any? = runCatching {
@@ -321,15 +420,17 @@ actual object FlexLocalAiRuntime {
     if (strMethod != null) {
       return strMethod.invoke(conversation, userPrompt)?.toString().orEmpty()
     }
+    val contents = buildContentsOfText(userPrompt)
+    return sendContentsOnConversation(conversation, contents)
+  }
+
+  private fun sendContentsOnConversation(conversation: Any, contents: Any): String {
+    val cls = conversation.javaClass
     val contentsClass = Class.forName("$PKG.Contents")
     val contentsMethod = cls.methods.firstOrNull { m ->
       m.name == "sendMessage" && m.parameterTypes.size == 1 && m.parameterTypes[0].isAssignableFrom(contentsClass)
-    }
-    if (contentsMethod != null) {
-      val contents = buildContentsOfText(userPrompt)
-      return contentsMethod.invoke(conversation, contents)?.toString().orEmpty()
-    }
-    error("LiteRT-LM Conversation.sendMessage method not found.")
+    } ?: error("LiteRT-LM Conversation.sendMessage(Contents) method not found.")
+    return contentsMethod.invoke(conversation, contents)?.toString().orEmpty()
   }
 
   private fun defaultArgFor(type: Class<*>): Any? = when (type) {
@@ -348,6 +449,7 @@ actual object FlexLocalAiRuntime {
     loadedEngine = null
     loadedModelPath = null
     loadedPref = null
+    loadedWithAudio = false
     resolvedBackendLabel = "Idle"
     if (eng != null) {
       runCatching { (eng as? AutoCloseable)?.close() }
