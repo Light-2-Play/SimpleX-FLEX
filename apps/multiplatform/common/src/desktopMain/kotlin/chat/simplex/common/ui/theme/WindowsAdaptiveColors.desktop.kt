@@ -114,7 +114,7 @@ private data class WallpaperSignature(
   val length: Long,
 )
 
-private data class WindowsColorSnapshot(
+data class WindowsColorSnapshot(
   val wallpaperSeed: Color,
   val windowsAccent: Color,
 )
