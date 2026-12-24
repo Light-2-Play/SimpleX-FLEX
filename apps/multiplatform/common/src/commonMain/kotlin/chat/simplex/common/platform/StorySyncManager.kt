@@ -57,6 +57,7 @@ object StorySyncManager {
   private const val MAX_EXTRACT_ATTEMPTS = 3
   private const val FULL_SWEEP_INTERVAL_MS = 30_000L
   private const val LOCAL_SYNC_INTERVAL_MS = 3_500L
+  private const val LOCAL_SYNC_ERROR_BACKOFF_MS = 30_000L
 
   private val syncJson = Json {
     ignoreUnknownKeys = true
@@ -80,6 +81,7 @@ object StorySyncManager {
 
   // Состояние Use with Desktop синхронизации (сбрасывается при смене хоста)
   @Volatile private var lastLocalSyncMs: Long = 0L
+  @Volatile private var localSyncBackoffUntilMs: Long = 0L
   @Volatile private var lastAppliedPortalSyncRev: Long = 0L
   @Volatile private var lastPushedPortalDirtyVersion: Long = -1L
   private val syncedStoryRetryCount = ConcurrentHashMap<String, Int>()
@@ -137,6 +139,7 @@ object StorySyncManager {
     observerJob?.cancel()
     lastFullSweepMs = 0L
     lastLocalSyncMs = 0L
+    localSyncBackoffUntilMs = 0L
     observerJob = scope.launch {
       while (isActive) {
         try {
@@ -165,6 +168,7 @@ object StorySyncManager {
       lastAppliedPortalSyncRev = 0L
       lastPushedPortalDirtyVersion = -1L
       lastLocalSyncMs = 0L
+      localSyncBackoffUntilMs = 0L
       syncedStoryRetryCount.clear()
       appliedStoryDeleteIds.clear()
       appliedStoryReactRev.clear()
@@ -657,8 +661,11 @@ object StorySyncManager {
     }
 
     // 6. СИНХРОНИЗАЦИЯ PORTAL И TEMPORARY CONTENT ДЛЯ USE WITH DESKTOP (ЧЕРЕЗ CHATINFO.LOCAL)
-    if (forceFullScan || (now - lastLocalSyncMs >= LOCAL_SYNC_INTERVAL_MS) ||
-      MessagePortalManager.currentDirtyVersion() != lastPushedPortalDirtyVersion
+    if (now >= localSyncBackoffUntilMs && (
+        forceFullScan ||
+          (now - lastLocalSyncMs >= LOCAL_SYNC_INTERVAL_MS) ||
+          MessagePortalManager.currentDirtyVersion() != lastPushedPortalDirtyVersion
+      )
     ) {
       lastLocalSyncMs = now
       syncPortalAndStoriesViaLocalNotes(chatModel, activeRhId, now)
@@ -674,7 +681,8 @@ object StorySyncManager {
     now: Long
   ) {
     val localChat = chatModel.chats.value.firstOrNull { chat ->
-      chat.chatInfo is ChatInfo.Local && chat.remoteHostId == activeRhId
+      val ci = chat.chatInfo
+      ci is ChatInfo.Local && ci.noteFolder.ready && chat.remoteHostId == activeRhId
     } ?: return
 
     val items = try {
@@ -773,17 +781,7 @@ object StorySyncManager {
       }
 
       try {
-        val sent = chatModel.controller.apiSendMessages(
-          rh = localChat.remoteHostId,
-          type = localChat.chatInfo.chatType,
-          id = localChat.chatInfo.apiId,
-          scope = localChat.chatInfo.groupChatScope(),
-          sendAsGroup = localChat.chatInfo.sendAsGroup,
-          live = false,
-          ttl = null,
-          sign = false,
-          composedMessages = composed
-        )
+        val sent = createLocalSyncItems(chatModel, localChat, composed)
         if (!sent.isNullOrEmpty()) {
           lastAppliedPortalSyncRev = rev
           lastPushedPortalDirtyVersion = currentDirty
@@ -791,8 +789,11 @@ object StorySyncManager {
           parsedChunks.forEach { old ->
             deleteLocalSyncItem(chatModel, localChat, old.chatItem)
           }
+        } else {
+          localSyncBackoffUntilMs = System.currentTimeMillis() + LOCAL_SYNC_ERROR_BACKOFF_MS
         }
       } catch (e: Exception) {
+        localSyncBackoffUntilMs = System.currentTimeMillis() + LOCAL_SYNC_ERROR_BACKOFF_MS
         Log.e(TAG, "syncPortalInLocalChat push error: ${e.message}")
       }
     }
@@ -939,15 +940,9 @@ object StorySyncManager {
         deleteLocalSyncItem(chatModel, localChat, oldReact)
       }
       runCatching {
-        chatModel.controller.apiSendMessages(
-          rh = localChat.remoteHostId,
-          type = localChat.chatInfo.chatType,
-          id = localChat.chatInfo.apiId,
-          scope = localChat.chatInfo.groupChatScope(),
-          sendAsGroup = localChat.chatInfo.sendAsGroup,
-          live = false,
-          ttl = null,
-          sign = false,
+        createLocalSyncItems(
+          chatModel = chatModel,
+          localChat = localChat,
           composedMessages = listOf(
             ComposedMessage(
               fileSource = null,
@@ -1010,15 +1005,9 @@ object StorySyncManager {
             MsgContent.MCImage(text = taggedText, image = previewBase64)
           }
 
-          val sent = chatModel.controller.apiSendMessages(
-            rh = localChat.remoteHostId,
-            type = localChat.chatInfo.chatType,
-            id = localChat.chatInfo.apiId,
-            scope = localChat.chatInfo.groupChatScope(),
-            sendAsGroup = localChat.chatInfo.sendAsGroup,
-            live = false,
-            ttl = null,
-            sign = false,
+          val sent = createLocalSyncItems(
+            chatModel = chatModel,
+            localChat = localChat,
             composedMessages = listOf(
               ComposedMessage(
                 fileSource = cryptoFile,
@@ -1030,8 +1019,10 @@ object StorySyncManager {
           )
           if (sent.isNullOrEmpty()) {
             removeFile(cryptoFile.filePath)
+            localSyncBackoffUntilMs = System.currentTimeMillis() + LOCAL_SYNC_ERROR_BACKOFF_MS
           }
         } catch (e: Exception) {
+          localSyncBackoffUntilMs = System.currentTimeMillis() + LOCAL_SYNC_ERROR_BACKOFF_MS
           Log.e(TAG, "mirrorStoryToLocalChat error (${story.id}): ${e.message}")
         } finally {
           mirroringStoryIds.remove(story.id)
@@ -1047,15 +1038,9 @@ object StorySyncManager {
       val b64 = Base64.getUrlEncoder().withoutPadding()
         .encodeToString(syncJson.encodeToString(story.reactions).toByteArray(Charsets.UTF_8))
       runCatching {
-        val sent = chatModel.controller.apiSendMessages(
-          rh = localChat.remoteHostId,
-          type = localChat.chatInfo.chatType,
-          id = localChat.chatInfo.apiId,
-          scope = localChat.chatInfo.groupChatScope(),
-          sendAsGroup = localChat.chatInfo.sendAsGroup,
-          live = false,
-          ttl = null,
-          sign = false,
+        val sent = createLocalSyncItems(
+          chatModel = chatModel,
+          localChat = localChat,
           composedMessages = listOf(
             ComposedMessage(
               fileSource = null,
@@ -1070,6 +1055,8 @@ object StorySyncManager {
           latestReactByStory[storyId]?.second?.let { oldReact ->
             deleteLocalSyncItem(chatModel, localChat, oldReact)
           }
+        } else {
+          localSyncBackoffUntilMs = System.currentTimeMillis() + LOCAL_SYNC_ERROR_BACKOFF_MS
         }
       }
     }
@@ -1077,6 +1064,18 @@ object StorySyncManager {
 
   private fun deleteLocalSyncItem(chatModel: ChatModel, localChat: Chat, item: ChatItem) {
     removeStoryItemFromChat(chatModel, localChat, item, delayDbDeleteMs = 0L)
+  }
+
+  private suspend fun createLocalSyncItems(
+    chatModel: ChatModel,
+    localChat: Chat,
+    composedMessages: List<ComposedMessage>,
+  ): List<AChatItem>? {
+    return chatModel.controller.apiCreateChatItems(
+      rh = localChat.remoteHostId,
+      noteFolderId = localChat.chatInfo.apiId,
+      composedMessages = composedMessages
+    )
   }
 
   private fun markItemFinished(itemId: Long) {
@@ -1456,46 +1455,58 @@ object StorySyncManager {
 
       recipients.forEachIndexed { index, chat ->
         try {
-          val ext = if (item.mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
-          val xftpFileName = "story_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.$ext"
-          val appFile = File(getAppFilePath(xftpFileName))
-          uploadFile.copyTo(appFile, overwrite = true)
-
-          val cryptoFile = if (chatModel.controller.appPrefs.privacyEncryptLocalFiles.get()) {
-            val encFile = File(getAppFilePath("enc_${appFile.name}"))
-            val args = encryptCryptoFile(appFile.absolutePath, encFile.absolutePath)
-            appFile.delete()
-            CryptoFile(encFile.name, args)
+          val cryptoFile = if (chat.remoteHostId != null) {
+            chatModel.controller.storeRemoteFile(
+              rhId = chat.remoteHostId,
+              storeEncrypted = if (item.mediaType == TemporaryMediaType.VIDEO) false else null,
+              localPath = uploadFile.absolutePath
+            )
           } else {
-            CryptoFile.plain(appFile.name)
+            val ext = if (item.mediaType == TemporaryMediaType.VIDEO) "mp4" else "jpg"
+            val xftpFileName = "story_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.$ext"
+            val appFile = File(getAppFilePath(xftpFileName))
+            uploadFile.copyTo(appFile, overwrite = true)
+
+            if (chatModel.controller.appPrefs.privacyEncryptLocalFiles.get()) {
+              val encFile = File(getAppFilePath("enc_${appFile.name}"))
+              val args = encryptCryptoFile(appFile.absolutePath, encFile.absolutePath)
+              appFile.delete()
+              CryptoFile(encFile.name, args)
+            } else {
+              CryptoFile.plain(appFile.name)
+            }
           }
 
-          val cInfo = chat.chatInfo
-          val sent = chatModel.controller.apiSendMessages(
-            rh = chat.remoteHostId,
-            type = cInfo.chatType,
-            id = cInfo.apiId,
-            scope = cInfo.groupChatScope(),
-            sendAsGroup = cInfo.sendAsGroup,
-            live = false,
-            ttl = null,
-            sign = false,
-            composedMessages = listOf(
-              ComposedMessage(
-                fileSource = cryptoFile,
-                quotedItemId = null,
-                msgContent = msgContent,
-                mentions = emptyMap()
+          if (cryptoFile != null) {
+            val cInfo = chat.chatInfo
+            val sent = chatModel.controller.apiSendMessages(
+              rh = chat.remoteHostId,
+              type = cInfo.chatType,
+              id = cInfo.apiId,
+              scope = cInfo.groupChatScope(),
+              sendAsGroup = cInfo.sendAsGroup,
+              live = false,
+              ttl = null,
+              sign = false,
+              composedMessages = listOf(
+                ComposedMessage(
+                  fileSource = cryptoFile,
+                  quotedItemId = null,
+                  msgContent = msgContent,
+                  mentions = emptyMap()
+                )
               )
             )
-          )
 
-          if (!sent.isNullOrEmpty()) {
-            (cInfo as? ChatInfo.Direct)?.contact?.contactId?.let { deliveredContactIds.add(it) }
-            activeTransferChatIds.add(chat.id)
-          } else {
-            Log.e(TAG, "Send story returned empty for chat ${chat.id} (file=${uploadFile.length() / 1024}KB)")
-            removeFile(cryptoFile.filePath)
+            if (!sent.isNullOrEmpty()) {
+              (cInfo as? ChatInfo.Direct)?.contact?.contactId?.let { deliveredContactIds.add(it) }
+              activeTransferChatIds.add(chat.id)
+            } else {
+              Log.e(TAG, "Send story returned empty for chat ${chat.id} (file=${uploadFile.length() / 1024}KB)")
+              if (chat.remoteHostId == null) {
+                removeFile(cryptoFile.filePath)
+              }
+            }
           }
         } catch (e: Throwable) {
           Log.e(TAG, "Send story error to chat ${chat.id}: ${e.message}")
