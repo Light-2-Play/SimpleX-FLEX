@@ -157,15 +157,16 @@ fun FlexAiLiquidCapsuleBadge(
   fontSize: TextUnit = 17.sp,
   letterSpacing: TextUnit = 1.2.sp,
   blurRadius: Dp = 6.dp,
+  useBackdrop: Boolean = false,
   accentColor: Color = MaterialTheme.colors.primary,
 ) {
   val isLight = MaterialTheme.colors.isLight
   val dynamic = LocalFlexDynamicPalette.current
-  val hasLiveBackdrop = LocalChatBackdrop.current != null
+  val hasLiveBackdrop = useBackdrop && LocalChatBackdrop.current != null
   val tertiaryAccent = dynamic?.takeIf { it.hasContrastingTertiary }?.tertiary
     ?: lerp(accentColor, if (isLight) Color(0xFF5B6BFF) else Color(0xFF9EE7FF), 0.35f)
 
-  val capsuleShape = RoundedCornerShape(percent = 50)
+  val capsuleShape = remember { RoundedCornerShape(percent = 50) }
   val cornerRadius = height / 2f
 
   val glassTint = remember(isLight, accentColor, hasLiveBackdrop, dynamic) {
@@ -236,20 +237,13 @@ fun FlexAiLiquidCapsuleBadge(
     )
   }
 
-  LiquidGlassSurface(
-    modifier = modifier,
-    shape = capsuleShape,
-    cornerRadius = cornerRadius,
-    blurRadius = blurRadius,
-    tintColor = glassTint,
-    contentColor = accentColor,
-    contentAlignment = Alignment.Center
-  ) {
+  val innerCapsule: @Composable (Modifier) -> Unit = { boxMod ->
     Box(
-      modifier = Modifier
+      modifier = boxMod
         .height(height)
         .widthIn(min = minWidth)
         .clip(capsuleShape)
+        .background(glassTint)
         .background(sheenBrush)
         .border(width = 1.dp, brush = rimBrush, shape = capsuleShape)
         .padding(horizontal = horizontalPadding),
@@ -267,6 +261,23 @@ fun FlexAiLiquidCapsuleBadge(
         softWrap = false
       )
     }
+  }
+
+  if (hasLiveBackdrop) {
+    LiquidGlassSurface(
+      modifier = modifier,
+      shape = capsuleShape,
+      cornerRadius = cornerRadius,
+      blurRadius = blurRadius,
+      tintColor = glassTint,
+      contentColor = accentColor,
+      useBackdrop = true,
+      contentAlignment = Alignment.Center
+    ) {
+      innerCapsule(Modifier)
+    }
+  } else {
+    innerCapsule(modifier)
   }
 }
 
