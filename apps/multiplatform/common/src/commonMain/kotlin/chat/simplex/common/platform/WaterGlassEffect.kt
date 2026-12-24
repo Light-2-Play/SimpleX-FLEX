@@ -68,7 +68,7 @@ object LiquidCapsuleConfig {
 
   // Даунсэмплинг общего offscreen-буфера захвата фона
   const val BACKDROP_SCALE_STANDARD = 0.35f // ~8.2x меньше RAM/VRAM
-  const val BACKDROP_SCALE_ULTRA = 0.50f    // 4x меньше RAM/VRAM при сохранении деталей преломления
+   const val BACKDROP_SCALE_ULTRA = 0.58f    // 4x меньше RAM/VRAM при сохранении деталей преломления
 
   fun backdropCaptureScale(ultraMode: Boolean): Float =
     if (ultraMode) BACKDROP_SCALE_ULTRA else BACKDROP_SCALE_STANDARD
@@ -78,15 +78,16 @@ object LiquidCapsuleConfig {
    * Крупные модалки и высокие карточки настроек получают более агрессивный даунсэмплинг,
    * а компактные иконки/кнопки остаются максимально чёткими.
    */
-  fun resolveSurfaceScale(widthPx: Float, heightPx: Float, ultraMode: Boolean): Float {
+   fun resolveSurfaceScale(widthPx: Float, heightPx: Float, ultraMode: Boolean): Float {
     val maxDim = maxOf(widthPx, heightPx)
     val minDim = minOf(widthPx, heightPx)
     val area = widthPx * heightPx
     return if (ultraMode) {
       when {
-        minDim <= 150f && maxDim <= 220f -> 0.78f
-        area >= 900_000f -> 0.52f
-        else -> 0.65f
+        minDim <= 170f && maxDim <= 240f -> 0.85f
+        minDim <= 210f -> 0.78f
+        area >= 900_000f -> 0.60f
+        else -> 0.72f
       }
     } else {
       when {
@@ -96,6 +97,7 @@ object LiquidCapsuleConfig {
       }
     }
   }
+
 
   // Полный Liquid Capsule доступен на Android 13+ (API 33+, поддержка AGSL RuntimeShader).
   // На Android 12 и ниже используется Material 3 Expressive без захвата GraphicsLayer.
