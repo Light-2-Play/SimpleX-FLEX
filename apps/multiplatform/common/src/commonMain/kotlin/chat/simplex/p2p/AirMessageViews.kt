@@ -121,14 +121,7 @@ fun AirMessageCapsuleBadge(
   val isLight = MaterialTheme.colors.isLight
   val capsuleTint = primary.copy(alpha = if (isLight) 0.16f else 0.24f)
 
-  LiquidGlassSurface(
-    modifier = modifier,
-    shape = RoundedCornerShape(percent = 50),
-    cornerRadius = 12.dp,
-    blurRadius = 4.dp,
-    tintColor = capsuleTint,
-    contentAlignment = Alignment.Center
-  ) {
+  val badgeRow: @Composable () -> Unit = {
     Row(
       modifier = Modifier.padding(
         horizontal = if (compact) 7.dp else 9.dp,
@@ -152,12 +145,31 @@ fun AirMessageCapsuleBadge(
       )
     }
   }
+
+  if (LocalChatBackdrop.current != null) {
+    LiquidGlassSurface(
+      modifier = modifier,
+      shape = RoundedCornerShape(percent = 50),
+      cornerRadius = 12.dp,
+      blurRadius = 4.dp,
+      tintColor = capsuleTint,
+      contentAlignment = Alignment.Center
+    ) {
+      badgeRow()
+    }
+  } else {
+    Surface(
+      modifier = modifier,
+      shape = RoundedCornerShape(percent = 50),
+      color = capsuleTint,
+      border = BorderStroke(0.75.dp, primary.copy(alpha = 0.32f)),
+      elevation = 0.dp
+    ) {
+      badgeRow()
+    }
+  }
 }
 
-/**
- * Replaces the direct NewChatView(INVITE) call so users choose between SimpleX and Air Message
- * right inside the "Create 1-time link" screen.
- */
 @Composable
 fun AirMessageProtocolSelector(
   selected: LinkProtocolMode,
@@ -175,7 +187,8 @@ fun AirMessageProtocolSelector(
   val pillsRow: @Composable () -> Unit = {
     Row(
       modifier = Modifier
-        .fillMaxSize()
+        .fillMaxWidth()
+        .height(IntrinsicSize.Min)
         .padding(4.dp),
       horizontalArrangement = Arrangement.spacedBy(4.dp),
       verticalAlignment = Alignment.CenterVertically
@@ -213,7 +226,7 @@ fun AirMessageProtocolSelector(
   val containerModifier = modifier
     .fillMaxWidth()
     .padding(horizontal = 16.dp, vertical = 4.dp)
-    .height(46.dp)
+    .heightIn(min = 46.dp)
 
   if (LocalChatBackdrop.current != null) {
     LiquidGlassSurface(
@@ -236,7 +249,6 @@ fun AirMessageProtocolSelector(
     }
   }
 }
-
 
 
 @Composable
