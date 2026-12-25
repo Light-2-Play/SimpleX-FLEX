@@ -166,27 +166,26 @@ fun AirMessageProtocolSelector(
 ) {
   val primary = MaterialTheme.colors.primary
   val isLight = MaterialTheme.colors.isLight
+  val containerBg = lerp(
+    MaterialTheme.colors.surface,
+    primary,
+    if (isLight) 0.08f else 0.14f
+  )
 
-  LiquidGlassSurface(
-    modifier = modifier
-      .fillMaxWidth()
-      .padding(horizontal = 16.dp, vertical = 4.dp),
-    shape = RoundedCornerShape(percent = 50),
-    cornerRadius = 24.dp,
-    blurRadius = 5.dp
-  ) {
+  val pillsRow: @Composable () -> Unit = {
     Row(
       modifier = Modifier
-        .fillMaxWidth()
+        .fillMaxSize()
         .padding(4.dp),
-      horizontalArrangement = Arrangement.spacedBy(4.dp)
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+      verticalAlignment = Alignment.CenterVertically
     ) {
       ProtocolSegmentPill(
         label = "SimpleX",
         selected = selected == LinkProtocolMode.SIMPLEX,
         primary = primary,
         isLight = isLight,
-        modifier = Modifier.weight(1f),
+        modifier = Modifier.weight(1f).fillMaxHeight(),
         onClick = {
           if (selected != LinkProtocolMode.SIMPLEX) {
             RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
@@ -200,7 +199,7 @@ fun AirMessageProtocolSelector(
         primary = primary,
         isLight = isLight,
         leadingIcon = rememberAirWavesPainter(),
-        modifier = Modifier.weight(1f),
+        modifier = Modifier.weight(1f).fillMaxHeight(),
         onClick = {
           if (selected != LinkProtocolMode.AIR_MESSAGE) {
             RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
@@ -210,7 +209,34 @@ fun AirMessageProtocolSelector(
       )
     }
   }
+
+  val containerModifier = modifier
+    .fillMaxWidth()
+    .padding(horizontal = 16.dp, vertical = 4.dp)
+    .height(46.dp)
+
+  if (LocalChatBackdrop.current != null) {
+    LiquidGlassSurface(
+      modifier = containerModifier,
+      shape = RoundedCornerShape(percent = 50),
+      cornerRadius = 23.dp,
+      blurRadius = 5.dp
+    ) {
+      pillsRow()
+    }
+  } else {
+    Surface(
+      modifier = containerModifier,
+      shape = RoundedCornerShape(percent = 50),
+      color = containerBg,
+      border = BorderStroke(1.dp, primary.copy(alpha = 0.22f)),
+      elevation = 0.dp
+    ) {
+      pillsRow()
+    }
+  }
 }
+
 
 
 @Composable
