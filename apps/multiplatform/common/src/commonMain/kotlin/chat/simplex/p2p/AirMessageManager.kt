@@ -71,14 +71,15 @@ object AirMessageManager {
 
   private val initDeferred = CompletableDeferred<Unit>()
 
-  fun ensureLoaded() {
+ fun ensureLoaded() {
+  if (loaded) return
+  synchronized(this) {
     if (loaded) return
-    synchronized(this) {
-      if (loaded) return
-      loaded = true
-    }
-    scope.launch {
-      try {
+    loaded = true
+  }
+  scope.launch {
+    try {
+      runCatching {
         val id = loadOrCreateIdentity()
         val savedChats = loadChats()
         identity = id
@@ -87,13 +88,17 @@ object AirMessageManager {
           cur.copy(chats = cur.chats + savedChats.filterNot { it.id in existingIds })
         }
         if (savedChats.isNotEmpty()) {
-          startNodeInternal(id, savedChats)
+          runCatching { startNodeInternal(id, savedChats) }
         }
-      } finally {
+      }
+    } finally {
+      if (!initDeferred.isCompleted) {
         initDeferred.complete(Unit)
       }
     }
   }
+}
+
 
   private suspend fun awaitLoaded() {
     ensureLoaded()
