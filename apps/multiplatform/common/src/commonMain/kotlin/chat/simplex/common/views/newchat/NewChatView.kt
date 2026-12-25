@@ -1165,15 +1165,16 @@ private fun ConnectView(rhId: Long?, showQRCodeScanner: MutableState<Boolean>, p
                 text = generalGetString(MR.strings.code_you_scanned_is_not_simplex_link_qr_code)
               )
             }
-            verifyAndConnect(rhId, text, close)
+           verifyAndConnect(rhId, text, close)
           }
-        }
-    }
-  }
-}
+        } // 1. QRCodeScanner
+      }   // 2. Box
+    }     // 3. Surface
+  }       // 4. if (appPlatform.isAndroid)
+}         // 5. ConnectView
 
 @Composable
-private fun PasteLinkView(rhId: Long?, pastedLink: MutableState<String>, showQRCodeScanner: MutableState<Boolean>, close: () -> Unit) {
+private fun PasteLinkView((rhId: Long?, pastedLink: MutableState<String>, showQRCodeScanner: MutableState<Boolean>, close: () -> Unit) {
   if (pastedLink.value.isEmpty()) {
     val clipboard = LocalClipboardManager.current
     SectionItemView({
