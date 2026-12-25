@@ -78,10 +78,13 @@ private object FrozenDateWatcher : DefaultLifecycleObserver {
 }
 
 private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver {
-  private const val SHAKE_LINEAR_THRESHOLD = 13.0f
-  private const val SHAKE_COOLDOWN_MS = 230L
-  private const val CRACK_HOLD_MS = 18_000L
-  private const val CRACK_HEAL_DURATION_MS = 12_000f
+  private const val MAX_STAGE = LiquidCapsuleConfig.MAX_CRACK_STAGE
+  private const val SHAKE_LINEAR_THRESHOLD = 11.8f
+  private const val SHAKE_COOLDOWN_MS = 260L
+  private const val CRACK_SNAP_MS = 180f
+  private const val CRACK_FLASH_MS = 280f
+  private const val CRACK_HOLD_MS = 22_000L
+  private const val CRACK_HEAL_DURATION_MS = 14_000f
 
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -102,31 +105,96 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
   @Volatile var tiltY: Float = 0f
     private set
 
-  @Volatile private var rawCrackIntensity: Float = 0f
+  @Volatile private var currentStage: Int = 0
+  @Volatile private var prevCrackIntensity: Float = 0f
+  @Volatile private var targetCrackIntensity: Float = 0f
   @Volatile private var lastShakeMs: Long = 0L
   @Volatile var crackSeed: Float = 1.37f
     private set
 
   fun currentCrackIntensity(): Float {
-    val peak = rawCrackIntensity
-    if (peak <= 0.001f) return 0f
-    val elapsed = SystemClock.elapsedRealtime() - lastShakeMs
-    if (elapsed <= CRACK_HOLD_MS) return peak
+    val target = targetCrackIntensity
+    if (target <= 0.001f) return 0f
+    val elapsed = (SystemClock.elapsedRealtime() - lastShakeMs).coerceAtLeast(0L)
+
+    // Плавный «щелчок» раскрытия новой ступени за 180 мс
+    if (elapsed < CRACK_SNAP_MS.toLong()) {
+      val t = (elapsed / CRACK_SNAP_MS).coerceIn(0f, 1f)
+      val inv = 1f - t
+      val easeOut = 1f - inv * inv * inv
+      val animated = (prevCrackIntensity + (target - prevCrackIntensity) * easeOut).coerceIn(0f, 1f)
+      LiquidCapsuleConfig.crackIntensity = animated
+      return animated
+    }
+
+    if (elapsed <= CRACK_HOLD_MS) {
+      LiquidCapsuleConfig.crackIntensity = target
+      return target
+    }
+
+    // Плавное замерзание обратно после паузы
     val healProgress = ((elapsed - CRACK_HOLD_MS) / CRACK_HEAL_DURATION_MS).coerceIn(0f, 1f)
-    val remaining = peak * (1f - healProgress)
+    val smoothHeal = healProgress * healProgress * (3f - 2f * healProgress)
+    val remaining = target * (1f - smoothHeal)
     if (remaining <= 0.002f) {
-      rawCrackIntensity = 0f
-      LiquidCapsuleConfig.crackIntensity = 0f
+      resetCracks()
       return 0f
     }
+    currentStage = (remaining * MAX_STAGE).roundToInt().coerceIn(0, MAX_STAGE)
+    LiquidCapsuleConfig.crackStage = currentStage
     LiquidCapsuleConfig.crackIntensity = remaining
     return remaining
   }
 
+  fun currentImpactFlash(): Float {
+    if (targetCrackIntensity <= 0.001f || lastShakeMs == 0L) {
+      LiquidCapsuleConfig.crackFlash = 0f
+      return 0f
+    }
+    val elapsed = (SystemClock.elapsedRealtime() - lastShakeMs).coerceAtLeast(0L)
+    if (elapsed >= CRACK_FLASH_MS.toLong()) {
+      LiquidCapsuleConfig.crackFlash = 0f
+      return 0f
+    }
+    val inv = (1f - (elapsed / CRACK_FLASH_MS)).coerceIn(0f, 1f)
+    val flash = inv * inv * inv
+    LiquidCapsuleConfig.crackFlash = flash
+    return flash
+  }
+
   fun resetCracks() {
-    rawCrackIntensity = 0f
+    currentStage = 0
+    prevCrackIntensity = 0f
+    targetCrackIntensity = 0f
     lastShakeMs = 0L
+    LiquidCapsuleConfig.crackStage = 0
     LiquidCapsuleConfig.crackIntensity = 0f
+    LiquidCapsuleConfig.crackFlash = 0f
+  }
+
+  private fun triggerStageHaptic(stage: Int) {
+    when {
+      stage <= 3 -> {
+        runCatching { RichHaptics.perform(HapticPattern.TICK) }
+      }
+      stage <= 5 -> {
+        runCatching { RichHaptics.perform(HapticPattern.CLICK) }
+      }
+      stage <= 7 -> {
+        runCatching { RichHaptics.perform(HapticPattern.CLICK) }
+        mainHandler.postDelayed({ runCatching { RichHaptics.perform(HapticPattern.TICK) } }, 32L)
+      }
+      stage == 8 -> {
+        runCatching { RichHaptics.perform(HapticPattern.HEAVY_CLICK) }
+        mainHandler.postDelayed({ runCatching { RichHaptics.perform(HapticPattern.TICK) } }, 28L)
+      }
+      else -> {
+        // Ступень 9 — каскад «разлетающегося» льда
+        runCatching { RichHaptics.perform(HapticPattern.HEAVY_CLICK) }
+        mainHandler.postDelayed({ runCatching { RichHaptics.perform(HapticPattern.CLICK) } }, 26L)
+        mainHandler.postDelayed({ runCatching { RichHaptics.perform(HapticPattern.TICK) } }, 58L)
+      }
+    }
   }
 
   private fun registerShakeImpulse(linearMag: Float) {
@@ -136,20 +204,28 @@ private object LiquidTiltTracker : SensorEventListener, DefaultLifecycleObserver
     val now = SystemClock.elapsedRealtime()
     if (now - lastShakeMs < SHAKE_COOLDOWN_MS) return
 
-    val current = currentCrackIntensity()
-    if (current <= 0.02f) {
+    val liveIntensity = currentCrackIntensity()
+    if (liveIntensity <= 0.02f) {
+      currentStage = 0
       crackSeed = ((now % 997L) * 0.137f) + 1.15f
       LiquidCapsuleConfig.crackSeed = crackSeed
     }
-    val delta = (0.30f + ((linearMag - SHAKE_LINEAR_THRESHOLD) * 0.018f)).coerceIn(0.30f, 0.52f)
-    val next = (current + delta).coerceAtMost(1.0f)
-    rawCrackIntensity = next
+
+    val nextStage = (currentStage + 1).coerceAtMost(MAX_STAGE)
+    val nextIntensity = nextStage.toFloat() / MAX_STAGE.toFloat()
+
+    prevCrackIntensity = liveIntensity
+    currentStage = nextStage
+    targetCrackIntensity = nextIntensity
     lastShakeMs = now
-    LiquidCapsuleConfig.crackIntensity = next
+
+    LiquidCapsuleConfig.crackStage = nextStage
+    LiquidCapsuleConfig.crackIntensity = nextIntensity
+    LiquidCapsuleConfig.crackFlash = 1f
 
     mainHandler.post {
       LiquidCapsuleConfig.crackVersion++
-      runCatching { RichHaptics.perform(HapticPattern.CLICK) }
+      triggerStageHaptic(nextStage)
     }
   }
 
