@@ -2694,7 +2694,7 @@ data class GroupInfo (
   override val profileChangeProhibited get() = preparedGroup?.connLinkPreparedConnection ?: false
   override val chatDeleted get() = false
   override val incognito get() = membership.memberIncognito
-   override fun featureEnabled(feature: ChatFeature) = when (feature) {
+    override fun featureEnabled(feature: ChatFeature) = when (feature) {
     ChatFeature.TimedMessages -> fullGroupPreferences.timedMessages.on
     ChatFeature.FullDelete -> fullGroupPreferences.fullDelete.on
     ChatFeature.Reactions -> fullGroupPreferences.reactions.on
@@ -3337,7 +3337,7 @@ class NoteFolder(
   override val nextConnectPrepared get() = false
   override val profileChangeProhibited get() = false
   override val incognito get() = false
-   override fun featureEnabled(feature: ChatFeature) = when (feature) {
+    override fun featureEnabled(feature: ChatFeature) = when (feature) {
     ChatFeature.TimedMessages -> false
     ChatFeature.FullDelete -> false
     ChatFeature.Reactions -> false
