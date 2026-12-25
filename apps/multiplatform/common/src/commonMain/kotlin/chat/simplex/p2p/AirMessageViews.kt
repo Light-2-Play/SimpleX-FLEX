@@ -1230,14 +1230,13 @@ fun AirMessageChatView(
             bottom = composeViewHeight.value + 8.dp
           )
 
-          LazyColumn(
+         LazyColumn(
             state = listState,
-            modifier = Modifier
-              .fillMaxSize()
-              .imePadding(),
+            modifier = Modifier.fillMaxSize(),
             reverseLayout = true,
             contentPadding = listContentPadding
           ) {
+
             itemsIndexed(visibleReversed, key = { _, msg -> msg.id }) { index, msg ->
               val newer = visibleReversed.getOrNull(index - 1)
               val older = visibleReversed.getOrNull(index + 1)
@@ -1667,7 +1666,7 @@ fun AirMessageChatView(
           }
         }
 
-        // 3. Top (or bottom in OneHandUI) Toolbar: Selected counter OR ChatInfoToolbar islands
+               // 3. Top (or bottom in Reachable toolbar) Toolbar + привязанные к нему меню
         Column(
           modifier = if (bottomToolbarMode) {
             Modifier.align(Alignment.BottomStart).imePadding()
@@ -1683,159 +1682,165 @@ fun AirMessageChatView(
               onCancel = { selectedIds = null }
             )
           } else {
-            AirChatInfoToolbar(
-              chat = chat,
-              bottomMode = bottomToolbarMode,
-              showSearch = showSearch,
-              searchQuery = searchQuery,
-              contentFilter = contentFilter,
-              onSearchQueryChange = { searchQuery = it },
-              onBack = onBackAction,
-              onOpenInfo = {
-                hideKeyboard(view)
-                openAirMessageInfo(chat.id, onChatDeleted = close)
-              },
-              onOpenFilterMenu = { showFilterMenu = true },
-              onOpenMoreMenu = { showMenu = true }
-            )
-          }
-        }
+            Box {
+              AirChatInfoToolbar(
+                chat = chat,
+                bottomMode = bottomToolbarMode,
+                showSearch = showSearch,
+                searchQuery = searchQuery,
+                contentFilter = contentFilter,
+                onSearchQueryChange = { searchQuery = it },
+                onBack = onBackAction,
+                onOpenInfo = {
+                  hideKeyboard(view)
+                  openAirMessageInfo(chat.id, onChatDeleted = close)
+                },
+                onOpenFilterMenu = { showFilterMenu = true },
+                onOpenMoreMenu = { showMenu = true }
+              )
 
-        // Flex AI Helper overlay above compose bar (long-press paperclip, identical to ChatView.kt)
-        if (selectedIds == null) {
-          val isActiveAiTool = aiHelperController.stage == FlexAiHelperStage.ACTIVE_TOOL
-          Box(
-            modifier = Modifier
-              .fillMaxWidth()
-              .align(Alignment.BottomCenter)
-              .statusBarsPadding()
-              .padding(top = 60.dp)
-              .then(
-                if (isActiveAiTool) {
-                  Modifier
-                    .imePadding()
-                    .navigationBarsPadding()
-                    .then(
-                      if (bottomToolbarMode) Modifier.padding(bottom = AppBarHeight * fontSizeSqrtMultiplier)
-                      else Modifier
+              val menuTopOffset = 58.dp
+              val canMeasureBottomOffset = appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30
+              Box(
+                Modifier
+                  .fillMaxWidth()
+                  .then(if (bottomToolbarMode) Modifier.navigationBarsPadding() else Modifier.statusBarsPadding())
+                  .wrapContentSize(Alignment.TopEnd)
+              ) {
+                val menuWidth = remember { mutableStateOf(250.dp) }
+                val menuHeight = remember { mutableStateOf(0.dp) }
+                val moreItems: List<@Composable () -> Unit> = listOf(
+                  {
+                    ItemAction(generalGetString(MR.strings.search_verb), painterResource(MR.images.ic_search), onClick = {
+                      showMenu = false
+                      showSearch = true
+                    })
+                  },
+                  {
+                    ItemAction("Contact & PQE info", painterResource(MR.images.ic_verified_user), onClick = {
+                      showMenu = false
+                      hideKeyboard(view)
+                      openAirMessageInfo(chat.id, onChatDeleted = close)
+                    })
+                  },
+                  {
+                    ItemAction(
+                      "Disappearing: ${formatTimerLabel(chat.disappearingSeconds)}",
+                      painterResource(MR.images.ic_shield),
+                      onClick = {
+                        RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                        val curIdx = DISAPPEARING_STEPS.indexOf(chat.disappearingSeconds).coerceAtLeast(0)
+                        val nextSecs = DISAPPEARING_STEPS[(curIdx + 1) % DISAPPEARING_STEPS.size]
+                        AirMessageManager.setDisappearingTimer(chat.id, nextSecs)
+                      }
                     )
-                    .padding(bottom = 6.dp)
-                } else {
-                  Modifier.padding(bottom = composeViewHeight.value)
-                }
-              )
-          ) {
-            FlexAiHelperAnchorBar(
-              controller = aiHelperController,
-              draftText = composeState.value.message.text,
-              onApplyText = { newText -> onComposeMessageChange(ComposeMessage(newText)) }
-            )
-          }
-        }
-
-        // Top-right LiquidGlassDropdownMenu (More menu + Content filter menu)
-        Box(
-          Modifier
-            .fillMaxWidth()
-            .then(if (bottomToolbarMode) Modifier.navigationBarsPadding() else Modifier.statusBarsPadding())
-            .wrapContentSize(Alignment.TopEnd)
-        ) {
-          val menuWidth = remember { mutableStateOf(250.dp) }
-          LiquidGlassDropdownMenu(
-            expanded = showMenu,
-            onDismissRequest = { showMenu = false },
-            modifier = Modifier.onSizeChanged {
-              with(density) { menuWidth.value = it.width.toDp().coerceAtLeast(250.dp) }
-            },
-            offset = DpOffset(-menuWidth.value, 58.dp)
-          ) {
-            ItemAction(generalGetString(MR.strings.search_verb), painterResource(MR.images.ic_search), onClick = {
-              showMenu = false
-              showSearch = true
-            })
-            ItemAction("Contact & PQE info", painterResource(MR.images.ic_verified_user), onClick = {
-              showMenu = false
-              hideKeyboard(view)
-              openAirMessageInfo(chat.id, onChatDeleted = close)
-            })
-            ItemAction(
-              "Disappearing: ${formatTimerLabel(chat.disappearingSeconds)}",
-              painterResource(MR.images.ic_shield),
-              onClick = {
-                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                val curIdx = DISAPPEARING_STEPS.indexOf(chat.disappearingSeconds).coerceAtLeast(0)
-                val nextSecs = DISAPPEARING_STEPS[(curIdx + 1) % DISAPPEARING_STEPS.size]
-                AirMessageManager.setDisappearingTimer(chat.id, nextSecs)
-              }
-            )
-            ItemAction("Sync my profile", rememberAirWavesPainter(), onClick = {
-              showMenu = false
-              AirMessageManager.syncLocalProfile(chat.id)
-            })
-            ItemAction(
-              if (chat.isHost) "Refresh beacon" else "Reconnect via DHT",
-              painterResource(MR.images.ic_link),
-              onClick = {
-                showMenu = false
-                AirMessageManager.reconnectChat(chat.id)
-              }
-            )
-            ItemAction("Clear history", painterResource(MR.images.ic_delete), onClick = {
-              showMenu = false
-              AlertManager.shared.showAlertMsg(
-                title = "Clear history?",
-                text = "Delete all messages in this AirMessage chat locally?",
-                onConfirm = { AirMessageManager.clearHistory(chat.id) }
-              )
-            })
-            ItemAction(
-              "Delete chat",
-              painterResource(MR.images.ic_delete),
-              color = MaterialTheme.colors.error,
-              onClick = {
-                showMenu = false
-                AlertManager.shared.showAlertMsg(
-                  title = "Delete AirMessage chat?",
-                  text = "This removes local AirMessage history and keys for ${chat.displayName}.",
-                  onConfirm = {
-                    AirMessageManager.deleteChat(chat.id)
-                    close()
+                  },
+                  {
+                    ItemAction("Sync my profile", rememberAirWavesPainter(), onClick = {
+                      showMenu = false
+                      AirMessageManager.syncLocalProfile(chat.id)
+                    })
+                  },
+                  {
+                    ItemAction(
+                      if (chat.isHost) "Refresh beacon" else "Reconnect via DHT",
+                      painterResource(MR.images.ic_link),
+                      onClick = {
+                        showMenu = false
+                        AirMessageManager.reconnectChat(chat.id)
+                      }
+                    )
+                  },
+                  {
+                    ItemAction("Clear history", painterResource(MR.images.ic_delete), onClick = {
+                      showMenu = false
+                      AlertManager.shared.showAlertMsg(
+                        title = "Clear history?",
+                        text = "Delete all messages in this AirMessage chat locally?",
+                        onConfirm = { AirMessageManager.clearHistory(chat.id) }
+                      )
+                    })
+                  },
+                  {
+                    ItemAction(
+                      "Delete chat",
+                      painterResource(MR.images.ic_delete),
+                      color = MaterialTheme.colors.error,
+                      onClick = {
+                        showMenu = false
+                        AlertManager.shared.showAlertMsg(
+                          title = "Delete AirMessage chat?",
+                          text = "This removes local AirMessage history and keys for ${chat.displayName}.",
+                          onConfirm = {
+                            AirMessageManager.deleteChat(chat.id)
+                            close()
+                          }
+                        )
+                      }
+                    )
                   }
                 )
-              }
-            )
-          }
 
-          val filterWidth = remember { mutableStateOf(240.dp) }
-          LiquidGlassDropdownMenu(
-            expanded = showFilterMenu,
-            onDismissRequest = { showFilterMenu = false },
-            modifier = Modifier.onSizeChanged {
-              with(density) { filterWidth.value = it.width.toDp().coerceAtLeast(240.dp) }
-            },
-            offset = DpOffset(-filterWidth.value, 58.dp)
-          ) {
-            AirContentFilter.entries.forEach { f ->
-              val isSel = contentFilter == f
-              ItemAction(
-                f.label,
-                painterResource(f.icon),
-                color = if (isSel) primary else MaterialTheme.colors.onSurface,
-                onClick = {
-                  showFilterMenu = false
-                  contentFilter = if (isSel) null else f
-                  showSearch = true
+                LiquidGlassDropdownMenu(
+                  expanded = showMenu,
+                  onDismissRequest = { showMenu = false },
+                  modifier = Modifier.onSizeChanged {
+                    with(density) {
+                      menuWidth.value = it.width.toDp().coerceAtLeast(250.dp)
+                      if (bottomToolbarMode && canMeasureBottomOffset) menuHeight.value = it.height.toDp()
+                    }
+                  },
+                  offset = DpOffset(-menuWidth.value, if (bottomToolbarMode) -menuHeight.value else menuTopOffset)
+                ) {
+                  (if (bottomToolbarMode) moreItems.asReversed() else moreItems).forEach { it() }
                 }
-              )
-            }
-            if (contentFilter != null) {
-              ItemAction("All messages", painterResource(MR.images.ic_forum), onClick = {
-                showFilterMenu = false
-                contentFilter = null
-              })
+
+                val filterWidth = remember { mutableStateOf(240.dp) }
+                val filterHeight = remember { mutableStateOf(0.dp) }
+                val filterItems: List<@Composable () -> Unit> = buildList {
+                  AirContentFilter.entries.forEach { f ->
+                    val isSel = contentFilter == f
+                    add {
+                      ItemAction(
+                        f.label,
+                        painterResource(f.icon),
+                        color = if (isSel) primary else MaterialTheme.colors.onSurface,
+                        onClick = {
+                          showFilterMenu = false
+                          contentFilter = if (isSel) null else f
+                          showSearch = true
+                        }
+                      )
+                    }
+                  }
+                  if (contentFilter != null) {
+                    add {
+                      ItemAction("All messages", painterResource(MR.images.ic_forum), onClick = {
+                        showFilterMenu = false
+                        contentFilter = null
+                      })
+                    }
+                  }
+                }
+
+                LiquidGlassDropdownMenu(
+                  expanded = showFilterMenu,
+                  onDismissRequest = { showFilterMenu = false },
+                  modifier = Modifier.onSizeChanged {
+                    with(density) {
+                      filterWidth.value = it.width.toDp().coerceAtLeast(240.dp)
+                      if (bottomToolbarMode && canMeasureBottomOffset) filterHeight.value = it.height.toDp()
+                    }
+                  },
+                  offset = DpOffset(-filterWidth.value, if (bottomToolbarMode) -filterHeight.value else menuTopOffset)
+                ) {
+                  (if (bottomToolbarMode) filterItems.asReversed() else filterItems).forEach { it() }
+                }
+              }
             }
           }
         }
+
 
         // 4. Liquid Glass Message Context Overlay (Reactions + Native ItemActions)
         val activeMsg = contextMenuMsg
