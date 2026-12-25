@@ -54,6 +54,224 @@ fun openAirMessageChat(chatId: String) {
 }
 
 @Composable
+fun AirMessageInviteTabView(
+  createdChatId: String?,
+  onChatCreated: (String) -> Unit,
+  close: () -> Unit
+) {
+  val scope = rememberCoroutineScope()
+  val clipboard = LocalClipboardManager.current
+  val airState by AirMessageManager.state.collectAsState()
+  val primary = MaterialTheme.colors.primary
+
+  var contactLabel by remember { mutableStateOf("") }
+  var initError by remember { mutableStateOf<String?>(null) }
+  var copiedNotice by remember { mutableStateOf(false) }
+
+  val currentChat = airState.chats.firstOrNull { it.id == createdChatId }
+
+  LaunchedEffect(createdChatId) {
+    if (createdChatId == null) {
+      initError = null
+      runCatching {
+        AirMessageManager.ensureLoaded()
+        AirMessageManager.createOneTimeInvite(contactLabel)
+      }.onSuccess { chat ->
+        onChatCreated(chat.id)
+      }.onFailure { err ->
+        initError = err.stackTraceToString().lines().take(5).joinToString("\n")
+      }
+    }
+  }
+
+  LaunchedEffect(currentChat?.isConnected) {
+    val chat = currentChat
+    if (chat != null && chat.isConnected) {
+      RichHaptics.perform(HapticPattern.TOGGLE_ON)
+      close()
+      openAirMessageChat(chat.id)
+    }
+  }
+
+  if (initError != null) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(16.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+      Text(
+        text = "Air Message failed to initialize",
+        color = MaterialTheme.colors.error,
+        fontWeight = FontWeight.SemiBold
+      )
+      Text(
+        text = initError.orEmpty(),
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        color = MaterialTheme.colors.onSurface
+      )
+      Button(
+        onClick = {
+          initError = null
+          scope.launch {
+            runCatching {
+              AirMessageManager.ensureLoaded()
+              AirMessageManager.createOneTimeInvite(contactLabel)
+            }.onSuccess { chat ->
+              onChatCreated(chat.id)
+            }.onFailure { err ->
+              initError = err.stackTraceToString().lines().take(5).joinToString("\n")
+            }
+          }
+        }
+      ) {
+        Text("Retry")
+      }
+    }
+    return
+  }
+
+  if (currentChat == null) {
+    DefaultProgressView("Creating Air Message link...")
+    return
+  }
+
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 16.dp, vertical = 8.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp)
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+      Text(
+        text = "1-time Air Message link",
+        style = MaterialTheme.typography.subtitle2,
+        color = primary.copy(alpha = 0.85f),
+        fontWeight = FontWeight.SemiBold
+      )
+      AirMessageCapsuleBadge(compact = true)
+    }
+
+    OutlinedTextField(
+      value = contactLabel,
+      onValueChange = {
+        contactLabel = it
+        if (it.isNotBlank()) AirMessageManager.renameChat(currentChat.id, it)
+      },
+      label = { Text("Contact name (optional)") },
+      singleLine = true,
+      modifier = Modifier.fillMaxWidth(),
+      shape = RoundedCornerShape(16.dp)
+    )
+
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .clip(RoundedCornerShape(16.dp))
+        .background(MaterialTheme.colors.surface)
+        .clickable {
+          clipboard.setText(AnnotatedString(currentChat.inviteUri))
+          copiedNotice = true
+          RichHaptics.perform(HapticPattern.CLICK)
+        }
+        .padding(12.dp)
+    ) {
+      Text(
+        text = currentChat.inviteUri,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 11.5.sp,
+        color = MaterialTheme.colors.onSurface
+      )
+    }
+
+    Text(
+      text = buildString {
+        append(currentChat.statusLabel)
+        if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
+      },
+      fontSize = 12.sp,
+      color = MaterialTheme.colors.secondary
+    )
+
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      Button(
+        onClick = {
+          clipboard.setText(AnnotatedString(currentChat.inviteUri))
+          copiedNotice = true
+          RichHaptics.perform(HapticPattern.CLICK)
+        },
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(percent = 50),
+        colors = ButtonDefaults.buttonColors(
+          backgroundColor = primary,
+          contentColor = MaterialTheme.colors.onPrimary
+        )
+      ) {
+        Text(if (copiedNotice) "Copied" else "Copy Link")
+      }
+      OutlinedButton(
+        onClick = {
+          RichHaptics.perform(HapticPattern.CLICK)
+          clipboard.shareText(currentChat.inviteUri)
+        },
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(percent = 50)
+      ) {
+        Text("Share", color = primary)
+      }
+    }
+
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      OutlinedButton(
+        onClick = {
+          RichHaptics.perform(HapticPattern.CLICK)
+          copiedNotice = false
+          scope.launch {
+            runCatching { AirMessageManager.createOneTimeInvite(contactLabel) }
+              .onSuccess { fresh -> onChatCreated(fresh.id) }
+              .onFailure { err -> initError = err.message ?: "Failed to create link" }
+          }
+        },
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(percent = 50)
+      ) {
+        Text("New Link", color = MaterialTheme.colors.secondary)
+      }
+      Button(
+        onClick = {
+          RichHaptics.perform(HapticPattern.CLICK)
+          val id = currentChat.id
+          close()
+          openAirMessageChat(id)
+        },
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(percent = 50),
+        colors = ButtonDefaults.buttonColors(
+          backgroundColor = primary,
+          contentColor = MaterialTheme.colors.onPrimary
+        ),
+        elevation = null
+      ) {
+        Text("Open Chat", fontWeight = FontWeight.Medium)
+      }
+    }
+  }
+}
+
+
+@Composable
 fun rememberAirWavesPainter(): Painter {
   val vector = remember {
     ImageVector.Builder(
