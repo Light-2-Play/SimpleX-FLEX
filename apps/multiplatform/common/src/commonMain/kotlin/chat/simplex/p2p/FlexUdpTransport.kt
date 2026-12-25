@@ -61,7 +61,7 @@ class FlexUdpTransport(
       delay(120L)
     }
 
-    // 2. Гибридное PQE-рукопожатие (ML-KEM-768 + X25519)
+    // 2. Hybrid PQE handshake (ML-KEM-768 + X25519)
     val sessionId = ByteBuffer.wrap(FlexPqeCrypto.randomBytes(4)).int
     val initRes = FlexPqeCrypto.initiateHandshake(peer, sessionId)
     val ackDeferred = CompletableDeferred<Boolean>()
@@ -76,7 +76,7 @@ class FlexUdpTransport(
       if (ok == true) return initRes.session
     }
     pendingHandshakeAck.remove(sessionId)
-    error("Нет ответа на PQE-рукопожатие от $targetAddr")
+    error("No response to PQE handshake from $targetAddr")
   }
 
   suspend fun sendReliableMessage(session: PqeSession, data: ByteArray): Boolean {
@@ -89,7 +89,7 @@ class FlexUdpTransport(
       val end = minOf(data.size, start + MAX_CHUNK_BYTES)
       val slice = data.copyOfRange(start, end)
 
-      // Случайный padding 16..95 байт против анализа длин пакетов (DPI)
+      // Random padding (16..95 bytes) to obscure packet lengths against traffic analysis
       val padLen = 16 + (FlexPqeCrypto.randomBytes(1)[0].toInt() and 0x4F)
       val pad = FlexPqeCrypto.randomBytes(padLen)
 
@@ -125,7 +125,7 @@ class FlexUdpTransport(
   }
 
   /**
-   * Удержание NAT-маппинга на роутере (раз в 22 сек шлём короткий пакет активным пирам).
+   * Periodic NAT keepalive sent to active peers every 22 seconds.
    */
   private suspend fun keepAliveLoop() {
     while (running) {
@@ -159,7 +159,7 @@ class FlexUdpTransport(
   private fun handleTransportPacket(from: InetSocketAddress, pkt: ByteArray) {
     when (pkt[0]) {
       TYPE_PUNCH -> {
-        // Не зацикливаемся бесконечно: отвечаем только на длинный init-punch (25 байт)
+        // Reply only to the longer initial punch packet (25 bytes) to avoid ping-pong loops
         if (pkt.size > 20) {
           sendRaw(from, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(12))
         }
