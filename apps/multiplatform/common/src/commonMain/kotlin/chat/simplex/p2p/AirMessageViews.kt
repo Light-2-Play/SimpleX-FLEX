@@ -372,30 +372,6 @@ fun AirMessageCapsuleBadge(
 }
 
 
-    if (LocalChatBackdrop.current != null) {
-    LiquidGlassSurface(
-      modifier = modifier,
-      shape = RoundedCornerShape(percent = 50),
-      cornerRadius = 12.dp,
-      blurRadius = 4.dp,
-      tintColor = capsuleTint,
-      contentAlignment = Alignment.Center
-    ) {
-      badgeRow()
-    }
-  } else {
-    Surface(
-      modifier = modifier,
-      shape = RoundedCornerShape(percent = 50),
-      color = capsuleTint,
-      border = BorderStroke(0.75.dp, primary.copy(alpha = 0.32f)),
-      elevation = 0.dp
-    ) {
-      badgeRow()
-    }
-  }
-}
-
 @Composable
 fun AirMessageProtocolSelector(
   selected: LinkProtocolMode,
