@@ -59,12 +59,16 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 object LiquidCapsuleConfig {
+  const val MAX_CRACK_STAGE = 9
   var onUltraModeChanged: ((Boolean) -> Unit)? = null
   @Volatile var tiltX: Float = 0f
   @Volatile var tiltY: Float = 0f
+  @Volatile var crackStage: Int = 0
   @Volatile var crackIntensity: Float = 0f
+  @Volatile var crackFlash: Float = 0f
   @Volatile var crackSeed: Float = 1.37f
   var crackVersion by mutableIntStateOf(0)
+
 
   // Даунсэмплинг общего offscreen-буфера захвата фона
    const val BACKDROP_SCALE_STANDARD = 0.30f // ~11.1x меньше RAM/VRAM — оптимально для 4GB / Mali-G52
