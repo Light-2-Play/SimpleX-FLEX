@@ -4,14 +4,12 @@ import org.bouncycastle.crypto.agreement.X25519Agreement
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.Ed25519KeyPairGenerator
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
-import org.bouncycastle.crypto.generators.MLKEMKeyPairGenerator
 import org.bouncycastle.crypto.generators.X25519KeyPairGenerator
-import org.bouncycastle.crypto.kems.MLKEMExtractor
-import org.bouncycastle.crypto.kems.MLKEMGenerator
 import org.bouncycastle.crypto.macs.HMac
 import org.bouncycastle.crypto.modes.ChaCha20Poly1305
 import org.bouncycastle.crypto.params.*
 import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.bouncycastle.pqc.crypto.mlkem.*
 import org.bouncycastle.util.encoders.UrlBase64
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -21,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong
 object FlexPqeCrypto {
   private val rng = SecureRandom()
 
+  const val AIR_URI_SCHEME = "airmsg://"
   const val MLKEM_PUB_SIZE = 1184
   const val MLKEM_CT_SIZE = 1088
   const val X25519_KEY_SIZE = 32
@@ -28,49 +27,36 @@ object FlexPqeCrypto {
   const val DHT_SECRET_SIZE = 32
 
   data class NodeIdentity(
-    val mlKemPub: ByteArray,
-    val mlKemPriv: ByteArray,
     val x25519Pub: ByteArray,
     val x25519Priv: ByteArray,
     val ed25519Pub: ByteArray,
-    val ed25519Priv: ByteArray,
-    val dhtSecret: ByteArray
+    val ed25519Priv: ByteArray
   ) {
-    fun exportInvite(): String {
-      val buf = ByteBuffer.allocate(1 + MLKEM_PUB_SIZE + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE)
-      buf.put(1.toByte()) // protocol version
-      buf.put(mlKemPub)
+    /**
+     * Compact 1-time Air Message link (~139 chars) suitable for QR codes and NFC NDEF/HCE.
+     */
+    fun exportOneTimeInvite(oneTimeDhtSecret: ByteArray): String {
+      require(oneTimeDhtSecret.size == DHT_SECRET_SIZE)
+      val buf = ByteBuffer.allocate(1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE)
+      buf.put(2.toByte()) // compact Air Message v2 format
       buf.put(x25519Pub)
       buf.put(ed25519Pub)
-      buf.put(dhtSecret)
+      buf.put(oneTimeDhtSecret)
       val encoded = String(UrlBase64.encode(buf.array()), Charsets.US_ASCII).trimEnd('.')
-      return "flexp2p://$encoded"
+      return "$AIR_URI_SCHEME$encoded"
     }
   }
 
-  fun deriveRendezvousEd25519(dhtSecret: ByteArray): Pair<ByteArray, ByteArray> {
-    val seed = hkdf(dhtSecret, "flex-rv-salt".toByteArray(), "flex-rv-ed25519-v1".toByteArray(), 32)
-    val priv = Ed25519PrivateKeyParameters(seed, 0)
-    val pub = priv.generatePublicKey()
-    return pub.encoded to priv.encoded
-  }
-
-  
-  data class PeerInvite(
-    val mlKemPub: ByteArray,
+  data class AirInvite(
     val x25519Pub: ByteArray,
     val ed25519Pub: ByteArray,
     val dhtSecret: ByteArray
   )
 
-  fun generateIdentity(): NodeIdentity {
-    val kemGen = MLKEMKeyPairGenerator().apply {
-      init(MLKEMKeyGenerationParameters(rng, MLKEMParameters.ml_kem_768))
-    }
-    val kemKp = kemGen.generateKeyPair()
-    val mlKemPub = (kemKp.public as MLKEMPublicKeyParameters).encoded
-    val mlKemPriv = (kemKp.private as MLKEMPrivateKeyParameters).encoded
+  fun isAirMessageUri(text: String): Boolean =
+    text.trim().startsWith(AIR_URI_SCHEME, ignoreCase = true)
 
+  fun generateIdentity(): NodeIdentity {
     val xGen = X25519KeyPairGenerator().apply { init(X25519KeyGenerationParameters(rng)) }
     val xKp = xGen.generateKeyPair()
     val xPub = (xKp.public as X25519PublicKeyParameters).encoded
@@ -81,118 +67,180 @@ object FlexPqeCrypto {
     val edPub = (edKp.public as Ed25519PublicKeyParameters).encoded
     val edPriv = (edKp.private as Ed25519PrivateKeyParameters).encoded
 
-    val secret = ByteArray(DHT_SECRET_SIZE).also { rng.nextBytes(it) }
-    return NodeIdentity(mlKemPub, mlKemPriv, xPub, xPriv, edPub, edPriv, secret)
+    return NodeIdentity(xPub, xPriv, edPub, edPriv)
   }
 
-  fun parseInvite(inviteUri: String): PeerInvite {
-    val clean = inviteUri.trim().removePrefix("flexp2p://")
+  fun generateOneTimeSecret(): ByteArray = randomBytes(DHT_SECRET_SIZE)
+
+  fun parseInvite(inviteUri: String): AirInvite {
+    val trimmed = inviteUri.trim()
+    require(isAirMessageUri(trimmed)) { "Not an Air Message link" }
+    val clean = trimmed.substring(AIR_URI_SCHEME.length).trim()
     val padCount = (4 - clean.length % 4) % 4
     val raw = UrlBase64.decode(clean + ".".repeat(padCount))
-    val expected = 1 + MLKEM_PUB_SIZE + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE
-    require(raw.size == expected && raw[0] == 1.toByte()) {
-      "Invalid invite format (length=${raw.size}, expected=$expected)"
+    val expected = 1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE
+    require(raw.size == expected && raw[0] == 2.toByte()) {
+      "Invalid Air Message link format"
     }
     val buf = ByteBuffer.wrap(raw, 1, raw.size - 1)
-    val kem = ByteArray(MLKEM_PUB_SIZE).also { buf.get(it) }
     val x = ByteArray(X25519_KEY_SIZE).also { buf.get(it) }
     val ed = ByteArray(ED25519_KEY_SIZE).also { buf.get(it) }
     val sec = ByteArray(DHT_SECRET_SIZE).also { buf.get(it) }
-    return PeerInvite(kem, x, ed, sec)
+    return AirInvite(x, ed, sec)
   }
 
-  // --- Hybrid handshake (ML-KEM-768 + X25519) ---
+  // --- Ephemeral hybrid PQE handshake (ML-KEM-768 + X25519 + Ed25519) ---
 
-  data class HandshakeInitResult(
-    val packetPayload: ByteArray, // 4B sessionId + 32B ephX25519 + 1088B mlKemCt + 16B authTag = 1140B
-    val session: PqeSession
-  )
+  data class EphemeralX25519(val pub: ByteArray, val priv: ByteArray)
+  data class EphemeralMlKem(val pub: ByteArray, val priv: ByteArray)
 
-  fun initiateHandshake(peer: PeerInvite, sessionId: Int): HandshakeInitResult {
-    // 1. Post-quantum encapsulation (ML-KEM-768)
-    val peerKemPub = MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, peer.mlKemPub)
-    val kemRes = MLKEMGenerator(rng).generateEncapsulated(peerKemPub)
-    val pqSecret = kemRes.secret          // 32 bytes
-    val kemCt = kemRes.encapsulation      // 1088 bytes
+  fun generateEphemeralX25519(): EphemeralX25519 {
+    val gen = X25519KeyPairGenerator().apply { init(X25519KeyGenerationParameters(rng)) }
+    val kp = gen.generateKeyPair()
+    return EphemeralX25519(
+      pub = (kp.public as X25519PublicKeyParameters).encoded,
+      priv = (kp.private as X25519PrivateKeyParameters).encoded
+    )
+  }
 
-    // 2. Classical ephemeral X25519
-    val ephGen = X25519KeyPairGenerator().apply { init(X25519KeyGenerationParameters(rng)) }
-    val ephKp = ephGen.generateKeyPair()
-    val ephPriv = ephKp.private as X25519PrivateKeyParameters
-    val ephPub = (ephKp.public as X25519PublicKeyParameters).encoded
-
-    val xSecret = ByteArray(32)
-    X25519Agreement().apply {
-      init(ephPriv)
-      calculateAgreement(X25519PublicKeyParameters(peer.x25519Pub, 0), xSecret, 0)
+  fun generateEphemeralMlKem(): EphemeralMlKem {
+    val gen = MLKEMKeyPairGenerator().apply {
+      init(MLKEMKeyGenerationParameters(rng, MLKEMParameters.ml_kem_768))
     }
+    val kp = gen.generateKeyPair()
+    return EphemeralMlKem(
+      pub = (kp.public as MLKEMPublicKeyParameters).encoded,
+      priv = (kp.private as MLKEMPrivateKeyParameters).encoded
+    )
+  }
 
-    // 3. Pre-authentication tag (16B HMAC) to reject unauthenticated UDP traffic cheaply
-    val body = ByteBuffer.allocate(4 + X25519_KEY_SIZE + MLKEM_CT_SIZE)
+  fun buildHelloTag(dhtSecret: ByteArray, sessionId: Int, bEphXPub: ByteArray): ByteArray {
+    val body = ByteBuffer.allocate(4 + X25519_KEY_SIZE).putInt(sessionId).put(bEphXPub).array()
+    return hmacSha256(dhtSecret, body).copyOf(16)
+  }
+
+  fun verifyHelloTag(dhtSecret: ByteArray, sessionId: Int, bEphXPub: ByteArray, tag: ByteArray): Boolean {
+    if (tag.size != 16) return false
+    return MessageDigest.isEqual(buildHelloTag(dhtSecret, sessionId, bEphXPub), tag)
+  }
+
+  fun offerTranscript(
+    sessionId: Int,
+    bEphXPub: ByteArray,
+    aEphXPub: ByteArray,
+    aKemPub: ByteArray
+  ): ByteArray {
+    val prefix = "airmsg-pq-v2".toByteArray(Charsets.US_ASCII)
+    return ByteBuffer.allocate(prefix.size + 4 + X25519_KEY_SIZE + X25519_KEY_SIZE + MLKEM_PUB_SIZE)
+      .put(prefix)
       .putInt(sessionId)
-      .put(ephPub)
-      .put(kemCt)
+      .put(bEphXPub)
+      .put(aEphXPub)
+      .put(aKemPub)
       .array()
-    val authTag = hmacSha256(peer.dhtSecret, body).copyOf(16)
-    val payload = body + authTag
+  }
 
-    // 4. Derive directional session keys via HKDF-SHA256
-    val ikm = pqSecret + xSecret + peer.dhtSecret
-    val salt = body.copyOf(36)
-    val txKey = hkdf(ikm, salt, "flex-p2p-i2r-v1".toByteArray(), 32)
-    val rxKey = hkdf(ikm, salt, "flex-p2p-r2i-v1".toByteArray(), 32)
+  fun buildFinishTag(dhtSecret: ByteArray, sessionId: Int, kemCt: ByteArray): ByteArray {
+    val body = ByteBuffer.allocate(4 + kemCt.size).putInt(sessionId).put(kemCt).array()
+    return hmacSha256(dhtSecret, body).copyOf(16)
+  }
+
+  fun verifyFinishTag(dhtSecret: ByteArray, sessionId: Int, kemCt: ByteArray, tag: ByteArray): Boolean {
+    if (tag.size != 16) return false
+    return MessageDigest.isEqual(buildFinishTag(dhtSecret, sessionId, kemCt), tag)
+  }
+
+  data class EncapsulationResult(val kemCt: ByteArray, val session: PqeSession)
+
+  fun completeInitiatorHandshake(
+    sessionId: Int,
+    peer: AirInvite,
+    bEphX: EphemeralX25519,
+    aEphXPub: ByteArray,
+    aKemPub: ByteArray
+  ): EncapsulationResult {
+    val peerKemPub = MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, aKemPub)
+    val kemRes = MLKEMGenerator(rng).generateEncapsulated(peerKemPub)
+    val pqSecret = kemRes.secret
+    val kemCt = kemRes.encapsulation
+
+    val xEph = x25519Agree(bEphX.priv, aEphXPub)
+    val xStatic = x25519Agree(bEphX.priv, peer.x25519Pub)
+
+    val salt = ByteBuffer.allocate(4 + X25519_KEY_SIZE * 2)
+      .putInt(sessionId)
+      .put(bEphX.pub)
+      .put(aEphXPub)
+      .array()
+    val ikm = pqSecret + xEph + xStatic + peer.dhtSecret
+    val txKey = hkdf(ikm, salt, "airmsg-i2r-v2".toByteArray(), 32)
+    val rxKey = hkdf(ikm, salt, "airmsg-r2i-v2".toByteArray(), 32)
 
     pqSecret.fill(0)
-    xSecret.fill(0)
+    xEph.fill(0)
+    xStatic.fill(0)
     ikm.fill(0)
 
-    return HandshakeInitResult(payload, PqeSession(sessionId, txKey, rxKey))
+    return EncapsulationResult(kemCt, PqeSession(sessionId, txKey, rxKey))
   }
 
-  fun acceptHandshake(self: NodeIdentity, payload: ByteArray): PqeSession? {
-    if (payload.size != 4 + X25519_KEY_SIZE + MLKEM_CT_SIZE + 16) return null
-    val bodyLen = payload.size - 16
-    val body = payload.copyOfRange(0, bodyLen)
-    val tag = payload.copyOfRange(bodyLen, payload.size)
+  fun completeResponderHandshake(
+    sessionId: Int,
+    self: NodeIdentity,
+    dhtSecret: ByteArray,
+    bEphXPub: ByteArray,
+    aEphX: EphemeralX25519,
+    aKemPriv: ByteArray,
+    kemCt: ByteArray
+  ): PqeSession {
+    val pqSecret = MLKEMExtractor(
+      MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, aKemPriv)
+    ).extractSecret(kemCt)
+    val xEph = x25519Agree(aEphX.priv, bEphXPub)
+    val xStatic = x25519Agree(self.x25519Priv, bEphXPub)
 
-    val expectedTag = hmacSha256(self.dhtSecret, body).copyOf(16)
-    if (!MessageDigest.isEqual(tag, expectedTag)) return null
-
-    val buf = ByteBuffer.wrap(body)
-    val sessionId = buf.int
-    val ephPub = ByteArray(X25519_KEY_SIZE).also { buf.get(it) }
-    val kemCt = ByteArray(MLKEM_CT_SIZE).also { buf.get(it) }
-
-    val selfKemPriv = MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, self.mlKemPriv)
-    val pqSecret = MLKEMExtractor(selfKemPriv).extractSecret(kemCt)
-
-    val xSecret = ByteArray(32)
-    X25519Agreement().apply {
-      init(X25519PrivateKeyParameters(self.x25519Priv, 0))
-      calculateAgreement(X25519PublicKeyParameters(ephPub, 0), xSecret, 0)
-    }
-
-    val ikm = pqSecret + xSecret + self.dhtSecret
-    val salt = body.copyOf(36)
-    val rxKey = hkdf(ikm, salt, "flex-p2p-i2r-v1".toByteArray(), 32)
-    val txKey = hkdf(ikm, salt, "flex-p2p-r2i-v1".toByteArray(), 32)
+    val salt = ByteBuffer.allocate(4 + X25519_KEY_SIZE * 2)
+      .putInt(sessionId)
+      .put(bEphXPub)
+      .put(aEphX.pub)
+      .array()
+    val ikm = pqSecret + xEph + xStatic + dhtSecret
+    val rxKey = hkdf(ikm, salt, "airmsg-i2r-v2".toByteArray(), 32)
+    val txKey = hkdf(ikm, salt, "airmsg-r2i-v2".toByteArray(), 32)
 
     pqSecret.fill(0)
-    xSecret.fill(0)
+    xEph.fill(0)
+    xStatic.fill(0)
     ikm.fill(0)
 
     return PqeSession(sessionId, txKey, rxKey)
   }
 
-  // --- BEP 44: time-rotated salt, beacon encryption, and Ed25519 signing ---
+  private fun x25519Agree(priv: ByteArray, pub: ByteArray): ByteArray {
+    val out = ByteArray(32)
+    X25519Agreement().apply {
+      init(X25519PrivateKeyParameters(priv, 0))
+      calculateAgreement(X25519PublicKeyParameters(pub, 0), out, 0)
+    }
+    return out
+  }
+
+  // --- BEP 44 helpers (hourly salt, encrypted beacons, rendezvous Ed25519) ---
 
   fun deriveHourlySalt(dhtSecret: ByteArray, epochHour: Long): ByteArray {
     val info = ByteBuffer.allocate(8).putLong(epochHour).array()
     return hmacSha256(dhtSecret, "bep44-salt".toByteArray() + info).copyOf(16)
   }
 
+  fun deriveRendezvousEd25519(dhtSecret: ByteArray): Pair<ByteArray, ByteArray> {
+    val seed = hkdf(dhtSecret, "airmsg-rv-salt".toByteArray(), "airmsg-rv-ed25519-v2".toByteArray(), 32)
+    val priv = Ed25519PrivateKeyParameters(seed, 0)
+    val pub = priv.generatePublicKey()
+    return pub.encoded to priv.encoded
+  }
+
   fun encryptBeacon(dhtSecret: ByteArray, salt: ByteArray, plain: ByteArray): ByteArray {
-    val key = hkdf(dhtSecret, salt, "flex-beacon-v1".toByteArray(), 32)
+    val key = hkdf(dhtSecret, salt, "airmsg-beacon-v2".toByteArray(), 32)
     val nonce = ByteArray(12).also { rng.nextBytes(it) }
     val ct = aeadEncrypt(key, nonce, plain, salt)
     return nonce + ct
@@ -200,7 +248,7 @@ object FlexPqeCrypto {
 
   fun decryptBeacon(dhtSecret: ByteArray, salt: ByteArray, encrypted: ByteArray): ByteArray? {
     if (encrypted.size < 12 + 16) return null
-    val key = hkdf(dhtSecret, salt, "flex-beacon-v1".toByteArray(), 32)
+    val key = hkdf(dhtSecret, salt, "airmsg-beacon-v2".toByteArray(), 32)
     val nonce = encrypted.copyOfRange(0, 12)
     val ct = encrypted.copyOfRange(12, encrypted.size)
     return aeadDecrypt(key, nonce, ct, salt)
@@ -220,8 +268,6 @@ object FlexPqeCrypto {
     verifier.update(message, 0, message.size)
     return verifier.verifySignature(sig)
   }
-
-  // --- Core cryptographic primitives ---
 
   fun aeadEncrypt(key: ByteArray, nonce12: ByteArray, plain: ByteArray, aad: ByteArray): ByteArray {
     val cipher = ChaCha20Poly1305()
