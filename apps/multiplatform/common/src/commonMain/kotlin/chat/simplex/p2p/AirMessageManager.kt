@@ -63,7 +63,10 @@ data class AirMessageChat(
   val peerFullName: String = "",
   val peerAvatar: String? = null,
   val isPeerTyping: Boolean = false,
-  val disappearingSeconds: Int = 0
+  val disappearingSeconds: Int = 0,
+  val isVerified: Boolean = false,
+  val isMuted: Boolean = false
+
 )
 
 data class AirMessageState(
@@ -550,6 +553,60 @@ object AirMessageManager {
     }
   }
 
+  fun deleteMessages(chatId: String, msgIds: Set<String>, forEveryone: Boolean) {
+    if (msgIds.isEmpty()) return
+    updateChat(chatId, persist = true) { cur ->
+      val updatedMsgs = if (forEveryone) {
+        cur.messages.map { m ->
+          if (m.id in msgIds) m.copy(
+            text = "",
+            isDeleted = true,
+            myReactions = emptySet(),
+            peerReactions = emptySet(),
+            attachmentName = null,
+            attachmentPath = null,
+            attachmentKind = 0
+          ) else m
+        }
+      } else {
+        cur.messages.filterNot { it.id in msgIds }
+      }
+      cur.copy(messages = updatedMsgs)
+    }
+    if (forEveryone) {
+      val node = transport ?: return
+      scope.launch {
+        for (id in msgIds) {
+          val payload = encodeFrame(FRAME_DELETE) { out -> writeString(out, id) }
+          runCatching { node.sendReliableMessage(chatId, payload) }
+        }
+      }
+    }
+  }
+
+  fun setVerified(chatId: String, verified: Boolean) {
+    updateChat(chatId, persist = true) { it.copy(isVerified = verified) }
+  }
+
+  fun toggleMute(chatId: String) {
+    updateChat(chatId, persist = true) { it.copy(isMuted = !it.isMuted) }
+  }
+
+  fun securityFingerprint(chat: AirMessageChat): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val myPub = identity?.ed25519Pub ?: ByteArray(0)
+    val peerPub = chat.peerEd25519Pub
+    val first = if (myPub.contentToString() <= peerPub.contentToString()) myPub else peerPub
+    val second = if (first === myPub) peerPub else myPub
+    md.update(first)
+    md.update(second)
+    md.update(chat.dhtSecret)
+    return md.digest().take(16).chunked(2).joinToString(" ") { pair ->
+      pair.joinToString("") { b -> "%02X".format(b.toInt() and 0xFF) }
+    }
+  }
+
+  
   fun clearHistory(chatId: String) {
     updateChat(chatId, persist = true) { it.copy(messages = emptyList(), unreadCount = 0) }
   }
@@ -1184,7 +1241,7 @@ object AirMessageManager {
     if (!f.exists() || f.length() == 0L) return@runCatching emptyList()
     DataInputStream(BufferedInputStream(f.inputStream())).use { inp ->
       val version = inp.readByte().toInt()
-      if (version !in 2..4) return@use emptyList()
+     if (version !in 2..5) return@use emptyList()
       val count = inp.readInt().coerceIn(0, 500)
       val result = ArrayList<AirMessageChat>(count)
       repeat(count) {
@@ -1200,6 +1257,9 @@ object AirMessageManager {
         val peerFullName = if (version >= 3) readString(inp) else ""
         val peerAvatar = if (version >= 3) readString(inp).ifEmpty { null } else null
         val disappearingSeconds = if (version >= 3) inp.readInt().coerceAtLeast(0) else 0
+        val isVerified = if (version >= 5) inp.readBoolean() else false
+        val isMuted = if (version >= 5) inp.readBoolean() else false
+
 
         val msgCount = inp.readInt().coerceIn(0, 5000)
         val messages = ArrayList<AirMessageItem>(msgCount)
@@ -1277,6 +1337,9 @@ object AirMessageManager {
             peerFullName = peerFullName,
             peerAvatar = peerAvatar,
             disappearingSeconds = disappearingSeconds
+            isVerified = isVerified,
+            isMuted = isMuted
+
           )
         )
       }
@@ -1289,7 +1352,7 @@ object AirMessageManager {
     runCatching {
       val tmp = File(resolveBaseDir(), "chats_v2.bin.tmp")
       DataOutputStream(BufferedOutputStream(tmp.outputStream())).use { out ->
-        out.writeByte(4)
+        out.writeByte(5)
         out.writeInt(chats.size)
         for (c in chats) {
           writeString(out, c.id)
@@ -1304,6 +1367,9 @@ object AirMessageManager {
           writeString(out, c.peerFullName)
           writeString(out, c.peerAvatar.orEmpty())
           out.writeInt(c.disappearingSeconds)
+          out.writeBoolean(c.isVerified)
+          out.writeBoolean(c.isMuted)
+
 
           val recentMsgs = c.messages.takeLast(500)
           out.writeInt(recentMsgs.size)
