@@ -1380,11 +1380,20 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
   }
 
-    LaunchedEffect(Unit) {
+     LaunchedEffect(Unit) {
     FlexAiManager.ensureLoaded()
     FlexWebAiStore.ensureLoaded()
+    AirMessageManager.setLocalProfileProvider {
+      val p = chatModel.currentUser.value?.profile
+      AirProfile(
+        displayName = p?.displayName?.trim().orEmpty().ifEmpty { "SimpleX User" },
+        fullName = p?.fullName?.trim().orEmpty(),
+        image = p?.image
+      )
+    }
     AirMessageManager.ensureLoaded()
   }
+
   val airState by AirMessageManager.state.collectAsState()
   val filteredAirChats = remember(airState.chats, searchText.value.text, activeFilter.value) {
     val q = searchText.value.text.trim().lowercase()
