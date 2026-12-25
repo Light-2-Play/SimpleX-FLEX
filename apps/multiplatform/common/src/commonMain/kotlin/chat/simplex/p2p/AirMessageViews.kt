@@ -132,14 +132,11 @@ private fun matchesAirFilter(msg: AirMessageItem, filter: AirContentFilter?): Bo
 }
 
 fun openAirMessageChat(chatId: String) {
-  val targetModal = if (appPlatform.isDesktop) ModalManager.center else ModalManager.start
-  targetModal.showCustomModal { close ->
-    if (appPlatform.isAndroid) {
-      BackHandler { close() }
-    }
-    AirMessageChatView(chatId = chatId, close = close)
-  }
+  AirMessageBridge.ensureBridgeStarted()
+  val airChat = AirMessageManager.state.value.chats.firstOrNull { it.id == chatId } ?: return
+  AirMessageBridge.openNativeChat(airChat)
 }
+
 
 private fun openAirMessageInfo(chatId: String, onChatDeleted: () -> Unit) {
   val targetModal = if (appPlatform.isDesktop) ModalManager.end else ModalManager.start
@@ -2834,7 +2831,7 @@ private fun AirMessageContextOverlay(
 }
 
 @Composable
-private fun AirMessageContactInfoView(
+fun AirMessageContactInfoView(
   chatId: String,
   close: () -> Unit,
   onDeleted: () -> Unit
