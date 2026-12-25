@@ -343,10 +343,10 @@ object AirMessageManager {
     text: String,
     replyToId: String? = null,
     ttlSeconds: Int = 0
-  ) {
+  ): AirMessageItem? {
     val clean = text.trim()
-    val node = transport ?: return
-    if (clean.isEmpty()) return
+    val node = transport ?: return null
+    if (clean.isEmpty()) return null
 
     val chat = _state.value.chats.firstOrNull { it.id == chatId }
     val replyTarget = replyToId?.let { rid -> chat?.messages?.firstOrNull { it.id == rid } }
@@ -397,6 +397,7 @@ object AirMessageManager {
         )
       }
     }
+  return msg
   }
 
   fun retryMessage(chatId: String, msgId: String) {
@@ -640,7 +641,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     updateChat(chatId, persist = true) { it.copy(messages = emptyList(), unreadCount = 0) }
   }
 
-  fun sendBinaryAttachment(
+ fun sendBinaryAttachment(
     chatId: String,
     kind: Byte,
     fileName: String,
@@ -649,9 +650,9 @@ fun setMuted(chatId: String, muted: Boolean) {
     caption: String = "",
     durationMs: Int = 0,
     ttlSeconds: Int = 0
-  ) {
-    val node = transport ?: return
-    if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES) return
+  ): AirMessageItem? {
+    val node = transport ?: return null
+    if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES) return null
     val msgId = UUID.randomUUID().toString()
     val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "attachment" }
    val savedFile = File(getAppFilePath("air_${msgId}_$safeName"))
@@ -693,6 +694,7 @@ fun setMuted(chatId: String, muted: Boolean) {
         cur.copy(messages = cur.messages.map { if (it.id == msgId) it.copy(status = status) else it })
       }
     }
+  return msg
   }
 
   fun renameChat(chatId: String, newName: String) {
