@@ -339,7 +339,13 @@ fun AirMessageCapsuleBadge(
   val isLight = MaterialTheme.colors.isLight
   val capsuleTint = primary.copy(alpha = if (isLight) 0.16f else 0.24f)
 
-  val badgeRow: @Composable () -> Unit = {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(percent = 50),
+    color = capsuleTint,
+    border = BorderStroke(0.75.dp, primary.copy(alpha = 0.32f)),
+    elevation = 0.dp
+  ) {
     Row(
       modifier = Modifier.padding(
         horizontal = if (compact) 7.dp else 9.dp,
@@ -363,6 +369,8 @@ fun AirMessageCapsuleBadge(
       )
     }
   }
+}
+
 
   if (LocalChatBackdrop.current != null) {
     LiquidGlassSurface(
@@ -541,13 +549,13 @@ fun AirMessageChatListRow(
   val lastMsg = chat.messages.lastOrNull()
   val previewText = lastMsg?.let { (if (it.isOutgoing) "You: " else "") + it.text } ?: chat.statusLabel
 
-  Row(
+   Row(
     modifier = Modifier
       .fillMaxWidth()
       .expressivePress(interactionSource = interactionSource, targetScale = 0.98f)
       .combinedClickable(
         interactionSource = interactionSource,
-        indication = LocalIndication.current,
+        indication = null,
         onClick = onClick,
         onLongClick = onLongClick
       )
