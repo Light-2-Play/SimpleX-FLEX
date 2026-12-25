@@ -44,7 +44,10 @@ compose {
       if (os.contains("mac")) {
         jvmArgs += "--add-exports=java.desktop/com.apple.eawt.event=ALL-UNNAMED"
       }
-	        if (os.contains("win")) {
+	    
+		if (os.contains("win")) {
+          // jdk.crypto.ec нужен для TLS/HTTPS (AI Chat, обновления) в урезанной JRE внутри MSI
+          modules("jdk.accessibility", "java.management", "jdk.crypto.ec")
         jvmArgs += listOf(
           "-Dskiko.gpu.priority=auto",
           "-Dskiko.directx.gpu.priority=auto",
@@ -80,13 +83,15 @@ compose {
           iconFile.set(project.file("src/jvmMain/resources/distribute/simplex.png"))
           appCategory = "Messenger"
         }
-         windows {
+        windows {
           packageName = "SimpleX-FLEX"
           iconFile.set(project.file("src/jvmMain/resources/distribute/simplex.ico"))
           console = false
-          perUserInstall = false
+          perUserInstall = false   // false = C:\Program Files\SimpleX-FLEX (с UAC); true = без прав админа
           dirChooser = true
-          shortcut = true
+          shortcut = true          // ярлык на рабочем столе
+          menu = true              // ярлык в меню «Пуск»
+          menuGroup = "SimpleX FLEX"
           upgradeUuid = "A7F3E210-9B4C-4D8E-8F1A-6C2D5E4B3A90"
         }
 
@@ -138,11 +143,15 @@ compose {
           packageName = "simplex-flex"
         }
         // Packaging requires to have version like MAJOR.MINOR.PATCH
-        var adjustedVersion = rootProject.extra["desktop.version_name"] as String
+                var adjustedVersion = rootProject.extra["desktop.version_name"] as String
         adjustedVersion = adjustedVersion.replace(Regex("[^0-9.]"), "")
-        val split = adjustedVersion.split(".")
-        adjustedVersion = split[0] + "." + (split.getOrNull(1) ?: "0") + "." + (split.getOrNull(2) ?: "0")
+        val split = adjustedVersion.split(".").filter { it.isNotBlank() }
+        val major = (split.getOrNull(0)?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val minor = split.getOrNull(1)?.toIntOrNull() ?: 0
+        val patch = split.getOrNull(2)?.toIntOrNull() ?: 0
+        adjustedVersion = "$major.$minor.$patch"
         version = adjustedVersion
+        packageVersion = adjustedVersion
       }
     }
   }
@@ -195,12 +204,19 @@ tasks.named("compileKotlinJvm") {
 tasks.withType<AbstractJPackageTask>().configureEach {
   if (targetFormat == TargetFormat.Msi) {
     doLast {
-      exec {
-        commandLine(
-          "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-          "-File", project.file("../../../scripts/desktop/disable-msi-install-dir-wipe-windows.ps1"),
-          destinationDir.asFileTree.matching { include("*.msi") }.singleFile
-        )
+      val patchScript = project.file("../../../scripts/desktop/disable-msi-install-dir-wipe-windows.ps1")
+      val msiFile = destinationDir.asFileTree
+        .matching { include("*.msi") }
+        .files
+        .maxByOrNull { it.lastModified() }
+      if (patchScript.exists() && msiFile != null) {
+        exec {
+          commandLine(
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", patchScript.absolutePath,
+            msiFile.absolutePath
+          )
+        }
       }
     }
   }
