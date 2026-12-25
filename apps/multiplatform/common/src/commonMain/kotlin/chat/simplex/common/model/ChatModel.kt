@@ -1906,12 +1906,12 @@ sealed class ChatInfo: SomeChat, NamedChat {
   val isChannel: Boolean
     get() = groupInfo_?.useRelays == true
 
-  val inMainChatList: Boolean
+   val inMainChatList: Boolean
     get() = groupChatScope() == null || groupInfo_?.membership?.memberPending == true
-}
 
-val isAirMessage: Boolean
-  get() = this is Direct && contact.isAirMessageContact
+  val isAirMessage: Boolean
+    get() = this is Direct && contact.isAirMessageContact
+}
 
 
 @Serializable
@@ -1923,8 +1923,6 @@ data class Contact(
   val viaGroup: Long? = null,
   val contactUsed: Boolean,
   val contactStatus: ContactStatus,
-  val isAirMessageContact: Boolean
-  get() = activeConn?.agentConnId?.startsWith("airmsg:") == true
   val chatSettings: ChatSettings,
   val userPreferences: ChatPreferences,
   val mergedPreferences: ContactUserPreferences,
@@ -1942,6 +1940,9 @@ data class Contact(
   val uiThemes: ThemeModeOverrides? = null,
   val chatLayout: ChatLayoutMode? = null,
 ): SomeChat, NamedChat {
+  val isAirMessageContact: Boolean
+    get() = activeConn?.agentConnId?.startsWith("airmsg:") == true
+  
   override val chatType get() = ChatType.Direct
   override val id get() = "@$contactId"
   override val apiId get() = contactId
@@ -2694,15 +2695,6 @@ data class GroupInfo (
   override val chatDeleted get() = false
   override val incognito get() = membership.memberIncognito
  override fun featureEnabled(feature: ChatFeature) =
-  if (isAirMessageContact) feature != ChatFeature.Calls
-  else when (feature) {
-    ChatFeature.TimedMessages -> mergedPreferences.timedMessages.enabled.forUser
-    ChatFeature.FullDelete -> mergedPreferences.fullDelete.enabled.forUser
-    ChatFeature.Reactions -> mergedPreferences.reactions.enabled.forUser
-    ChatFeature.Voice -> mergedPreferences.voice.enabled.forUser
-    ChatFeature.Files -> mergedPreferences.files.enabled.forUser
-    ChatFeature.Calls -> mergedPreferences.calls.enabled.forUser
-  }
 
   override val timedMessagesTTL: Int? get() = with(fullGroupPreferences.timedMessages) { if (on) ttl else null }
   val isChannel: Boolean get() = groupProfile.isChannel
@@ -3340,15 +3332,6 @@ class NoteFolder(
   override val profileChangeProhibited get() = false
   override val incognito get() = false
  override fun featureEnabled(feature: ChatFeature) =
-  if (isAirMessageContact) feature != ChatFeature.Calls
-  else when (feature) {
-    ChatFeature.TimedMessages -> mergedPreferences.timedMessages.enabled.forUser
-    ChatFeature.FullDelete -> mergedPreferences.fullDelete.enabled.forUser
-    ChatFeature.Reactions -> mergedPreferences.reactions.enabled.forUser
-    ChatFeature.Voice -> mergedPreferences.voice.enabled.forUser
-    ChatFeature.Files -> mergedPreferences.files.enabled.forUser
-    ChatFeature.Calls -> mergedPreferences.calls.enabled.forUser
-  }
 
   override val timedMessagesTTL: Int? get() = null
   override val displayName get() = generalGetString(MR.strings.note_folder_local_display_name)
