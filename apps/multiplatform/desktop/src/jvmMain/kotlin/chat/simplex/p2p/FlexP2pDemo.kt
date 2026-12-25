@@ -18,43 +18,43 @@ fun main(args: Array<String>) = runBlocking {
         identity = id,
         onPeerConnected = { from, session ->
           activeSession = session
-          println("\n>>> Подключился Человек Б ($from). PQE-канал открыт, можно писать сообщения!")
-          print("А > ")
+          println("\n>>> Peer B connected ($from). PQE channel is open; you can send messages now.")
+          print("A > ")
         },
         onMessageReceived = { from, session, msg ->
           activeSession = session
-          println("\n[Б ($from)]: ${msg.toString(Charsets.UTF_8)}")
-          print("А > ")
+          println("\n[B ($from)]: ${msg.toString(Charsets.UTF_8)}")
+          print("A > ")
         }
       )
       node.start()
 
-      println("=== УЗЕЛ ЧЕЛОВЕКА А ЗАПУЩЕН ===")
-      println("Локальный UDP-порт: ${node.localPort}")
-      println("Инвайт для Человека Б:\n${id.exportInvite()}\n")
+      println("=== HOST NODE (PEER A) STARTED ===")
+      println("Local UDP port: ${node.localPort}")
+      println("Invite URI for Peer B:\n${id.exportInvite()}\n")
 
-      // Фоновая публикация зашифрованного маяка в BitTorrent DHT каждые 10 минут
+      // Periodically publish the encrypted beacon to BitTorrent DHT every 10 minutes
       val dhtJob = launch(Dispatchers.IO) {
         while (isActive) {
           val ext = node.dht.publishBeacon(id)
-          println("\n[DHT] Маяк опубликован -> внешний адрес: ${ext ?: "не определён (проверь UDP/DHT)"}")
-          print("А > ")
+          println("\n[DHT] Beacon published -> external address: ${ext ?: "unresolved (check UDP/DHT access)"}")
+          print("A > ")
           delay(10 * 60_000L)
         }
       }
 
-      // Интерактивная отправка сообщений от А к Б
+      // Interactive loop for sending messages from A to B
       while (true) {
         val line = withContext(Dispatchers.IO) { stdin.readLine() } ?: break
         if (line == "/exit") break
         val sess = activeSession
         if (sess == null) {
-          println("Пока никто не подключился. Ждём Человека Б...")
+          println("No peer connected yet. Waiting for Peer B...")
         } else if (line.isNotBlank()) {
           val ok = node.sendReliableMessage(sess, line.toByteArray(Charsets.UTF_8))
-          println(if (ok) "  ✓ доставлено (ACK)" else "  ✗ таймаут доставки")
+          println(if (ok) "  [OK] Delivered (ACK)" else "  [FAILED] Delivery timeout")
         }
-        print("А > ")
+        print("A > ")
       }
 
       dhtJob.cancel()
@@ -69,43 +69,43 @@ fun main(args: Array<String>) = runBlocking {
       val client = FlexUdpTransport(
         identity = myId,
         onMessageReceived = { from, _, msg ->
-          println("\n[А ($from)]: ${msg.toString(Charsets.UTF_8)}")
-          print("Б > ")
+          println("\n[A ($from)]: ${msg.toString(Charsets.UTF_8)}")
+          print("B > ")
         }
       )
       client.start()
 
       if (mode == "direct") {
-        val hostPort = args.getOrNull(1) ?: error("Формат: direct 127.0.0.1:PORT flexp2p://...")
-        inviteStr = args.getOrNull(2) ?: error("Не указан инвайт")
+        val hostPort = args.getOrNull(1) ?: error("Usage: direct 127.0.0.1:PORT flexp2p://...")
+        inviteStr = args.getOrNull(2) ?: error("Missing invite URI")
         val (h, p) = hostPort.split(":")
         targetAddr = InetSocketAddress(h, p.toInt())
       } else {
-        inviteStr = args.getOrNull(1) ?: error("Формат: dht flexp2p://...")
+        inviteStr = args.getOrNull(1) ?: error("Usage: dht flexp2p://...")
         val peerPreview = FlexPqeCrypto.parseInvite(inviteStr)
-        println("[DHT] Ищем зашифрованный маяк Человека А в BitTorrent Mainline DHT...")
+        println("[DHT] Looking up Peer A's encrypted beacon in BitTorrent Mainline DHT...")
         targetAddr = client.dht.resolvePeerBeacon(peerPreview)
-          ?: error("Маяк не найден в DHT (проверь, успел ли А опубликоваться и не режет ли провайдер UDP)")
-        println("[DHT] Найден адрес Человека А: $targetAddr")
+          ?: error("Beacon not found in DHT (verify Peer A has published and UDP/DHT is not blocked)")
+        println("[DHT] Resolved Peer A address: $targetAddr")
       }
 
       val peer = FlexPqeCrypto.parseInvite(inviteStr)
-      println("Выполняем PQE-рукопожатие (ML-KEM-768 + X25519) с $targetAddr...")
+      println("Starting PQE handshake (ML-KEM-768 + X25519) with $targetAddr...")
       val session = client.connect(peer, targetAddr)
-      println(">>> PQE-канал установлен! Вводи сообщения (или /exit для выхода).")
+      println(">>> PQE channel established. Type messages (or /exit to quit).")
 
       while (true) {
-        print("Б > ")
+        print("B > ")
         val line = withContext(Dispatchers.IO) { stdin.readLine() } ?: break
         if (line == "/exit") break
         if (line.isNotBlank()) {
           val ok = client.sendReliableMessage(session, line.toByteArray(Charsets.UTF_8))
-          println(if (ok) "  ✓ доставлено (ACK)" else "  ✗ таймаут доставки")
+          println(if (ok) "  [OK] Delivered (ACK)" else "  [FAILED] Delivery timeout")
         }
       }
       client.stop()
     }
 
-    else -> println("Неизвестный режим: $mode. Используй: host | direct <ip:port> <invite> | dht <invite>")
+    else -> println("Unknown mode: $mode. Usage: host | direct <ip:port> <invite> | dht <invite>")
   }
 }
