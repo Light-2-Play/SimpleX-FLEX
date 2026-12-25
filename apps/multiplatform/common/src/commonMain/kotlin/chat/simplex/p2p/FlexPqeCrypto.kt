@@ -38,7 +38,7 @@ object FlexPqeCrypto {
   ) {
     fun exportInvite(): String {
       val buf = ByteBuffer.allocate(1 + MLKEM_PUB_SIZE + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE)
-      buf.put(1.toByte()) // версия протокола
+      buf.put(1.toByte()) // protocol version
       buf.put(mlKemPub)
       buf.put(x25519Pub)
       buf.put(ed25519Pub)
@@ -83,7 +83,7 @@ object FlexPqeCrypto {
     val raw = UrlBase64.decode(clean + ".".repeat(padCount))
     val expected = 1 + MLKEM_PUB_SIZE + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE
     require(raw.size == expected && raw[0] == 1.toByte()) {
-      "Некорректный формат инвайта (длина=${raw.size}, ожидалось=$expected)"
+      "Invalid invite format (length=${raw.size}, expected=$expected)"
     }
     val buf = ByteBuffer.wrap(raw, 1, raw.size - 1)
     val kem = ByteArray(MLKEM_PUB_SIZE).also { buf.get(it) }
@@ -93,7 +93,7 @@ object FlexPqeCrypto {
     return PeerInvite(kem, x, ed, sec)
   }
 
-  // --- Гибридное рукопожатие (ML-KEM-768 + X25519) ---
+  // --- Hybrid handshake (ML-KEM-768 + X25519) ---
 
   data class HandshakeInitResult(
     val packetPayload: ByteArray, // 4B sessionId + 32B ephX25519 + 1088B mlKemCt + 16B authTag = 1140B
@@ -101,13 +101,13 @@ object FlexPqeCrypto {
   )
 
   fun initiateHandshake(peer: PeerInvite, sessionId: Int): HandshakeInitResult {
-    // 1. Постквантовая инкапсуляция ML-KEM-768
+    // 1. Post-quantum encapsulation (ML-KEM-768)
     val peerKemPub = MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, peer.mlKemPub)
     val kemRes = MLKEMGenerator(rng).generateEncapsulated(peerKemPub)
-    val pqSecret = kemRes.secret          // 32 байта
-    val kemCt = kemRes.encapsulation      // 1088 байт
+    val pqSecret = kemRes.secret          // 32 bytes
+    val kemCt = kemRes.encapsulation      // 1088 bytes
 
-    // 2. Классический эфемерный X25519
+    // 2. Classical ephemeral X25519
     val ephGen = X25519KeyPairGenerator().apply { init(X25519KeyGenerationParameters(rng)) }
     val ephKp = ephGen.generateKeyPair()
     val ephPriv = ephKp.private as X25519PrivateKeyParameters
@@ -119,7 +119,7 @@ object FlexPqeCrypto {
       calculateAgreement(X25519PublicKeyParameters(peer.x25519Pub, 0), xSecret, 0)
     }
 
-    // 3. Предварительная аутентификация (16B HMAC), чтобы хост не тратил CPU на случайный UDP-мусор
+    // 3. Pre-authentication tag (16B HMAC) to reject unauthenticated UDP traffic cheaply
     val body = ByteBuffer.allocate(4 + X25519_KEY_SIZE + MLKEM_CT_SIZE)
       .putInt(sessionId)
       .put(ephPub)
@@ -128,7 +128,7 @@ object FlexPqeCrypto {
     val authTag = hmacSha256(peer.dhtSecret, body).copyOf(16)
     val payload = body + authTag
 
-    // 4. Раздельные ключи на отправку и приём через HKDF-SHA256
+    // 4. Derive directional session keys via HKDF-SHA256
     val ikm = pqSecret + xSecret + peer.dhtSecret
     val salt = body.copyOf(36)
     val txKey = hkdf(ikm, salt, "flex-p2p-i2r-v1".toByteArray(), 32)
@@ -176,7 +176,7 @@ object FlexPqeCrypto {
     return PqeSession(sessionId, txKey, rxKey)
   }
 
-  // --- BEP 44: ротация адреса по времени, шифрование маяка и Ed25519 ---
+  // --- BEP 44: time-rotated salt, beacon encryption, and Ed25519 signing ---
 
   fun deriveHourlySalt(dhtSecret: ByteArray, epochHour: Long): ByteArray {
     val info = ByteBuffer.allocate(8).putLong(epochHour).array()
@@ -213,7 +213,7 @@ object FlexPqeCrypto {
     return verifier.verifySignature(sig)
   }
 
-  // --- Базовые криптопримитивы ---
+  // --- Core cryptographic primitives ---
 
   fun aeadEncrypt(key: ByteArray, nonce12: ByteArray, plain: ByteArray, aad: ByteArray): ByteArray {
     val cipher = ChaCha20Poly1305()
@@ -256,7 +256,7 @@ object FlexPqeCrypto {
 }
 
 /**
- * Шифрованная сессия с защитой от повтора пакетов (64-битное скользящее окно).
+ * Encrypted session with 64-packet sliding-window replay protection.
  */
 class PqeSession(
   val sessionId: Int,
