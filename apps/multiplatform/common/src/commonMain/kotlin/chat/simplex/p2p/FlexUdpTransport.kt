@@ -41,6 +41,10 @@ class FlexUdpTransport(
 
   @Volatile private var running = false
 
+  fun punch(addr: InetSocketAddress) {
+    sendRaw(addr, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(24))
+  }
+  
   fun start() {
     if (running) return
     running = true
