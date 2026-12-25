@@ -80,11 +80,12 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
       val closeAll = { ModalManager.start.closeModals() }
 
            NewChatSheetLayout(
-               addContact = {
+            addContact = {
           ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ ->
-            CreateOneTimeLinkWithProtocolView(chatModel.currentRemoteHost.value, close = closeAll)
+            NewChatView(chatModel.currentRemoteHost.value, NewChatOption.INVITE, close = closeAll)
           }
         },
+
 
         scanPaste = {
           ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ -> NewChatView(chatModel.currentRemoteHost.value, NewChatOption.CONNECT, showQRCodeScanner = appPlatform.isAndroid, close = closeAll) }
@@ -927,13 +928,15 @@ private fun ContactsSearchBar(
     }
   }
   val view = LocalMultiplatformView()
-  LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
     snapshotFlow { searchText.value.text }
       .distinctUntilChanged()
-     if (FlexPqeCrypto.isAirMessageUri(it)) {
+      .collect {
+        if (FlexPqeCrypto.isAirMessageUri(it)) {
           hideKeyboard(view)
           val airUri = it.trim()
           searchText.value = TextFieldValue()
+          AirMessageManager.ensureLoaded()
           AirMessageManager.connectFromInviteUri(airUri) { chatId ->
             close()
             openAirMessageChat(chatId)
@@ -941,6 +944,7 @@ private fun ContactsSearchBar(
           return@collect
         }
         val target = strConnectTarget(it.trim())
+
         if (target is ConnectTarget.Link) {
           hideKeyboard(view)
           searchText.value = searchText.value.copy(target.linkText, selection = TextRange.Zero)
@@ -1434,7 +1438,8 @@ private fun NfcScanContactView(
       handledUri = nfcState.uri
       RichHaptics.perform(HapticPattern.TOGGLE_ON)
       val received = nfcState.uri.trim()
-      if (FlexPqeCrypto.isAirMessageUri(received)) {
+           if (FlexPqeCrypto.isAirMessageUri(received)) {
+        AirMessageManager.ensureLoaded()
         AirMessageManager.connectFromInviteUri(received) { chatId ->
           closeAll()
           openAirMessageChat(chatId)
