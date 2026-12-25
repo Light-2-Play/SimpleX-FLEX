@@ -287,3 +287,16 @@ afterEvaluate {
     }
   }
 }
+
+tasks.register<JavaExec>("runP2pDemo") {
+  group = "application"
+  description = "Запуск консольного теста PQE P2P (host / direct / dht)"
+  mainClass.set("chat.simplex.p2p.FlexP2pDemoKt")
+  classpath = configurations.getByName("jvmRuntimeClasspath") + files(tasks.named("jvmJar"))
+  standardInput = System.`in`
+  val rawArgs = (project.findProperty("p2pArgs") as? String)?.trim().orEmpty()
+  if (rawArgs.isNotEmpty()) {
+    args(rawArgs.split(Regex("\\s+")))
+  }
+}
+
