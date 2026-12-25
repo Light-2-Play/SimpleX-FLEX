@@ -40,7 +40,9 @@ data class AirMessageItem(
   val attachmentName: String? = null,
   val attachmentMime: String? = null,
   val attachmentPath: String? = null,
-  val attachmentKind: Byte = 0
+  val attachmentKind: Byte = 0,
+  val attachmentDurationMs: Int = 0,
+  val ttlSeconds: Int = 0
 )
 
 data class AirMessageChat(
@@ -91,7 +93,9 @@ object AirMessageManager {
   const val CHUNK_IMAGE: Byte = 2
   const val CHUNK_VOICE: Byte = 3
   const val CHUNK_FILE: Byte = 4
-  private const val CHUNK_SIZE_BYTES = 6 * 1024
+  const val CHUNK_VIDEO: Byte = 5
+  const val MAX_ATTACHMENT_BYTES: Long = 8L * 1024L * 1024L
+  private const val CHUNK_SIZE_BYTES = 8 * 1024
 
   private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
@@ -125,7 +129,10 @@ object AirMessageManager {
     val kind: Byte,
     val msgId: String,
     val fileName: String,
-    val mimeType: String
+    val mimeType: String,
+    val caption: String,
+    val durationMs: Int,
+    val ttlSeconds: Int
   ) {
     val parts = arrayOfNulls<ByteArray>(totalChunks)
     var receivedCount = 0
@@ -326,7 +333,12 @@ object AirMessageManager {
     }
   }
 
-  fun sendMessage(chatId: String, text: String, replyToId: String? = null) {
+  fun sendMessage(
+    chatId: String,
+    text: String,
+    replyToId: String? = null,
+    ttlSeconds: Int = 0
+  ) {
     val clean = text.trim()
     val node = transport ?: return
     if (clean.isEmpty()) return
@@ -338,7 +350,10 @@ object AirMessageManager {
       replyTarget.isOutgoing -> currentLocalProfile().displayName
       else -> chat?.displayName ?: "Peer"
     }
-    val replySnippet = replyTarget?.text?.take(120)
+    val replySnippet = replyTarget?.let {
+      it.text.ifBlank { it.attachmentName ?: "Attachment" }.take(120)
+    }
+    val effectiveTtl = ttlSeconds.coerceAtLeast(0)
 
     val msg = AirMessageItem(
       text = clean,
@@ -346,7 +361,8 @@ object AirMessageManager {
       status = AirDeliveryStatus.SENDING,
       replyToId = replyTarget?.id,
       replyToText = replySnippet,
-      replyToSender = replySender
+      replyToSender = replySender,
+      ttlSeconds = effectiveTtl
     )
     updateChat(chatId, persist = true) {
       it.copy(
@@ -364,6 +380,7 @@ object AirMessageManager {
         writeString(out, msg.replyToText.orEmpty())
         writeString(out, msg.replyToSender.orEmpty())
         out.writeLong(msg.timestampMs)
+        out.writeInt(msg.ttlSeconds)
       }
       val ok = runCatching { node.sendReliableMessage(chatId, payload) }.getOrDefault(false)
       val finalStatus = if (ok) AirDeliveryStatus.DELIVERED else AirDeliveryStatus.FAILED
@@ -387,15 +404,34 @@ object AirMessageManager {
     }
 
     scope.launch {
-      val payload = encodeFrame(FRAME_MSG_V2) { out ->
-        writeString(out, msg.id)
-        writeString(out, msg.text)
-        writeString(out, msg.replyToId.orEmpty())
-        writeString(out, msg.replyToText.orEmpty())
-        writeString(out, msg.replyToSender.orEmpty())
-        out.writeLong(msg.timestampMs)
+      val ok = if (msg.attachmentKind != 0.toByte() && !msg.attachmentPath.isNullOrEmpty()) {
+        val bytes = runCatching { File(msg.attachmentPath).readBytes() }.getOrNull()
+        if (bytes != null && bytes.isNotEmpty()) {
+          sendChunkedBytes(
+            node = node,
+            chatId = chatId,
+            kind = msg.attachmentKind,
+            msgId = msg.id,
+            fileName = msg.attachmentName ?: "file",
+            mimeType = msg.attachmentMime ?: "application/octet-stream",
+            bytes = bytes,
+            caption = msg.text,
+            durationMs = msg.attachmentDurationMs,
+            ttlSeconds = msg.ttlSeconds
+          )
+        } else false
+      } else {
+        val payload = encodeFrame(FRAME_MSG_V2) { out ->
+          writeString(out, msg.id)
+          writeString(out, msg.text)
+          writeString(out, msg.replyToId.orEmpty())
+          writeString(out, msg.replyToText.orEmpty())
+          writeString(out, msg.replyToSender.orEmpty())
+          out.writeLong(msg.timestampMs)
+          out.writeInt(msg.ttlSeconds)
+        }
+        runCatching { node.sendReliableMessage(chatId, payload) }.getOrDefault(false)
       }
-      val ok = runCatching { node.sendReliableMessage(chatId, payload) }.getOrDefault(false)
       val finalStatus = if (ok) AirDeliveryStatus.DELIVERED else AirDeliveryStatus.FAILED
       updateChat(chatId, persist = true) { cur ->
         cur.copy(messages = cur.messages.map { if (it.id == msgId) it.copy(status = finalStatus) else it })
@@ -435,7 +471,10 @@ object AirMessageManager {
             text = "",
             isDeleted = true,
             myReactions = emptySet(),
-            peerReactions = emptySet()
+            peerReactions = emptySet(),
+            attachmentName = null,
+            attachmentPath = null,
+            attachmentKind = 0
           ) else m
         }
       } else {
@@ -521,30 +560,48 @@ object AirMessageManager {
     fileName: String,
     mimeType: String,
     bytes: ByteArray,
-    caption: String = ""
+    caption: String = "",
+    durationMs: Int = 0,
+    ttlSeconds: Int = 0
   ) {
     val node = transport ?: return
-    if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) return
+    if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES) return
     val msgId = UUID.randomUUID().toString()
-    val savedFile = File(resolveMediaDir(), "${msgId}_${fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
+    val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "attachment" }
+    val savedFile = File(resolveMediaDir(), "${msgId}_$safeName")
     runCatching { savedFile.writeBytes(bytes) }
 
+    val cleanCaption = caption.trim()
     val msg = AirMessageItem(
       id = msgId,
-      text = caption.ifBlank { fileName },
+      text = cleanCaption,
       isOutgoing = true,
       status = AirDeliveryStatus.SENDING,
       attachmentName = fileName,
       attachmentMime = mimeType,
       attachmentPath = savedFile.absolutePath,
-      attachmentKind = kind
+      attachmentKind = kind,
+      attachmentDurationMs = durationMs,
+      ttlSeconds = ttlSeconds.coerceAtLeast(0)
     )
     updateChat(chatId, persist = true) {
       it.copy(messages = it.messages + msg, updatedAtMs = msg.timestampMs)
     }
 
+    sendTyping(chatId, false)
     scope.launch {
-      val ok = sendChunkedBytes(node, chatId, kind, msgId, fileName, mimeType, bytes)
+      val ok = sendChunkedBytes(
+        node = node,
+        chatId = chatId,
+        kind = kind,
+        msgId = msgId,
+        fileName = fileName,
+        mimeType = mimeType,
+        bytes = bytes,
+        caption = cleanCaption,
+        durationMs = durationMs,
+        ttlSeconds = msg.ttlSeconds
+      )
       val status = if (ok) AirDeliveryStatus.DELIVERED else AirDeliveryStatus.FAILED
       updateChat(chatId, persist = true) { cur ->
         cur.copy(messages = cur.messages.map { if (it.id == msgId) it.copy(status = status) else it })
@@ -596,7 +653,6 @@ object AirMessageManager {
     val payload = encodeFrame(FRAME_PROFILE) { out ->
       writeString(out, profile.displayName)
       writeString(out, profile.fullName)
-      // Keep small avatars inline; larger ones go over chunked transfer
       val img = profile.image.orEmpty()
       if (img.length <= 4096) writeString(out, img) else writeString(out, "")
     }
@@ -616,7 +672,10 @@ object AirMessageManager {
     msgId: String,
     fileName: String,
     mimeType: String,
-    bytes: ByteArray
+    bytes: ByteArray,
+    caption: String = "",
+    durationMs: Int = 0,
+    ttlSeconds: Int = 0
   ): Boolean {
     val totalChunks = ((bytes.size + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES).coerceAtLeast(1)
     val transferId = UUID.randomUUID().toString()
@@ -633,6 +692,9 @@ object AirMessageManager {
         out.writeInt(idx)
         out.writeInt(totalChunks)
         writeBytes(out, slice)
+        writeString(out, if (idx == 0) caption else "")
+        out.writeInt(durationMs)
+        out.writeInt(ttlSeconds)
       }
       val ok = runCatching { node.sendReliableMessage(chatId, payload) }.getOrDefault(false)
       if (!ok) return false
@@ -748,7 +810,7 @@ object AirMessageManager {
           pruneExpiredMessages()
 
           val hostChats = _state.value.chats.filter { it.isHost }
-          if (tick % 40 == 0 && hostChats.isNotEmpty()) {
+          if (tick % 120 == 0 && hostChats.isNotEmpty()) {
             var latestExt: String? = null
             for (chat in hostChats) {
               val ext = runCatching {
@@ -770,13 +832,15 @@ object AirMessageManager {
             }
           }
 
-          for (chat in hostChats) {
-            if (!node.hasActiveSession(chat.id)) {
-              val peerAddr = runCatching { node.dht.pollRendezvous(chat.dhtSecret) }.getOrNull()
-              if (peerAddr != null) {
-                repeat(3) {
-                  node.punch(peerAddr)
-                  delay(120L)
+          if (tick % 3 == 0) {
+            for (chat in hostChats) {
+              if (!node.hasActiveSession(chat.id)) {
+                val peerAddr = runCatching { node.dht.pollRendezvous(chat.dhtSecret) }.getOrNull()
+                if (peerAddr != null) {
+                  repeat(3) {
+                    node.punch(peerAddr)
+                    delay(120L)
+                  }
                 }
               }
             }
@@ -784,7 +848,7 @@ object AirMessageManager {
         }
 
         tick++
-        delay(15_000L)
+        delay(5_000L)
       }
     }
 
@@ -843,6 +907,7 @@ object AirMessageManager {
           val replyText = readString(inp).ifEmpty { null }
           val replySender = readString(inp).ifEmpty { null }
           val ts = inp.readLong()
+          val ttl = if (inp.available() >= 4) inp.readInt().coerceAtLeast(0) else 0
           val msg = AirMessageItem(
             id = msgId,
             text = text,
@@ -850,7 +915,8 @@ object AirMessageManager {
             timestampMs = ts,
             replyToId = replyId,
             replyToText = replyText,
-            replyToSender = replySender
+            replyToSender = replySender,
+            ttlSeconds = ttl
           )
           val isOpen = openChatId == channelId
           updateChat(channelId, persist = true) { cur ->
@@ -894,7 +960,10 @@ object AirMessageManager {
                   text = "",
                   isDeleted = true,
                   myReactions = emptySet(),
-                  peerReactions = emptySet()
+                  peerReactions = emptySet(),
+                  attachmentName = null,
+                  attachmentPath = null,
+                  attachmentKind = 0
                 ) else m
               }
             )
@@ -968,11 +1037,14 @@ object AirMessageManager {
           val fileName = readString(inp)
           val mimeType = readString(inp)
           val chunkIdx = inp.readInt()
-          val totalChunks = inp.readInt().coerceIn(1, 1024)
+          val totalChunks = inp.readInt().coerceIn(1, 2048)
           val slice = readBytes(inp)
+          val caption = if (inp.available() >= 4) readString(inp) else ""
+          val durationMs = if (inp.available() >= 4) inp.readInt().coerceAtLeast(0) else 0
+          val ttl = if (inp.available() >= 4) inp.readInt().coerceAtLeast(0) else 0
 
           val buf = incomingChunks.computeIfAbsent(transferId) {
-            ChunkBuffer(totalChunks, kind, msgId, fileName, mimeType)
+            ChunkBuffer(totalChunks, kind, msgId, fileName, mimeType, caption, durationMs, ttl)
           }
           if (chunkIdx in 0 until buf.totalChunks && buf.parts[chunkIdx] == null) {
             buf.parts[chunkIdx] = slice
@@ -989,23 +1061,26 @@ object AirMessageManager {
               val avatarStr = fullBytes.toString(Charsets.UTF_8)
               updateChat(channelId, persist = true) { it.copy(peerAvatar = avatarStr) }
             } else {
-              val safeName = buf.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+              val safeName = buf.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file" }
               val outFile = File(resolveMediaDir(), "${buf.msgId}_$safeName")
               runCatching { outFile.writeBytes(fullBytes) }
               val msg = AirMessageItem(
                 id = buf.msgId,
-                text = buf.fileName,
+                text = buf.caption,
                 isOutgoing = false,
                 attachmentName = buf.fileName,
                 attachmentMime = buf.mimeType,
                 attachmentPath = outFile.absolutePath,
-                attachmentKind = buf.kind
+                attachmentKind = buf.kind,
+                attachmentDurationMs = buf.durationMs,
+                ttlSeconds = buf.ttlSeconds
               )
               val isOpen = openChatId == channelId
               updateChat(channelId, persist = true) { cur ->
                 if (cur.messages.any { it.id == buf.msgId }) return@updateChat cur
                 cur.copy(
                   isConnected = true,
+                  isPeerTyping = false,
                   peerAddr = addrStr,
                   unreadCount = cur.unreadCount + (if (isOpen) 0 else 1),
                   updatedAtMs = msg.timestampMs,
@@ -1026,15 +1101,18 @@ object AirMessageManager {
     var snapshot: List<AirMessageChat>? = null
     _state.update { cur ->
       val updated = cur.chats.map { c ->
-        if (c.disappearingSeconds <= 0) c
-        else {
-          val cutoff = now - c.disappearingSeconds * 1000L
-          val kept = c.messages.filter { it.timestampMs >= cutoff }
-          if (kept.size != c.messages.size) {
-            changed = true
-            c.copy(messages = kept)
-          } else c
+        val kept = c.messages.filter { m ->
+          val effTtl = when {
+            m.ttlSeconds > 0 && c.disappearingSeconds > 0 -> minOf(m.ttlSeconds, c.disappearingSeconds)
+            m.ttlSeconds > 0 -> m.ttlSeconds
+            else -> c.disappearingSeconds
+          }
+          effTtl <= 0 || m.timestampMs >= now - effTtl * 1000L
         }
+        if (kept.size != c.messages.size) {
+          changed = true
+          c.copy(messages = kept)
+        } else c
       }
       snapshot = updated
       if (changed) cur.copy(chats = updated) else cur
@@ -1106,7 +1184,7 @@ object AirMessageManager {
     if (!f.exists() || f.length() == 0L) return@runCatching emptyList()
     DataInputStream(BufferedInputStream(f.inputStream())).use { inp ->
       val version = inp.readByte().toInt()
-      if (version != 2 && version != 3) return@use emptyList()
+      if (version !in 2..4) return@use emptyList()
       val count = inp.readInt().coerceIn(0, 500)
       val result = ArrayList<AirMessageChat>(count)
       repeat(count) {
@@ -1147,6 +1225,8 @@ object AirMessageManager {
             val attMime = readString(inp).ifEmpty { null }
             val attPath = readString(inp).ifEmpty { null }
             val attKind = inp.readByte()
+            val attDur = if (version >= 4) inp.readInt().coerceAtLeast(0) else 0
+            val ttlSec = if (version >= 4) inp.readInt().coerceAtLeast(0) else 0
             messages.add(
               AirMessageItem(
                 id = mId,
@@ -1164,7 +1244,9 @@ object AirMessageManager {
                 attachmentName = attName,
                 attachmentMime = attMime,
                 attachmentPath = attPath,
-                attachmentKind = attKind
+                attachmentKind = attKind,
+                attachmentDurationMs = attDur,
+                ttlSeconds = ttlSec
               )
             )
           } else {
@@ -1207,7 +1289,7 @@ object AirMessageManager {
     runCatching {
       val tmp = File(resolveBaseDir(), "chats_v2.bin.tmp")
       DataOutputStream(BufferedOutputStream(tmp.outputStream())).use { out ->
-        out.writeByte(3)
+        out.writeByte(4)
         out.writeInt(chats.size)
         for (c in chats) {
           writeString(out, c.id)
@@ -1244,6 +1326,8 @@ object AirMessageManager {
             writeString(out, m.attachmentMime.orEmpty())
             writeString(out, m.attachmentPath.orEmpty())
             out.writeByte(m.attachmentKind.toInt())
+            out.writeInt(m.attachmentDurationMs)
+            out.writeInt(m.ttlSeconds)
           }
         }
       }
