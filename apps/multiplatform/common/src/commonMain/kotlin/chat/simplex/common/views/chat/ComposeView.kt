@@ -62,6 +62,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import chat.simplex.common.views.ai.*
+import chat.simplex.p2p.*
 
 
 const val MAX_NUMBER_OF_MENTIONS = 3
@@ -870,6 +871,20 @@ fun ComposeView(
       clearCurrentDraft(toChat)
     }
 
+    if (toChat.chatInfo.isAirMessage) {
+  val sentAir = AirMessageBridge.handleComposeSend(toChat.chatInfo, cs, msgText, ttl)
+  withContext(Dispatchers.Main) {
+    val chatIsOpen = composeIsForSend() && chatModel.chatId.value == chat.id
+    if (chatIsOpen) {
+      if (sentAir != null) clearState(live = false)
+      else composeState.value = cs.copy(inProgress = false)
+    }
+    clearCurrentDraft(toChat)
+  }
+  return sentAir?.let { listOf(it) }
+}
+
+
     if (cs.contextItem is ComposeContextItem.ForwardingItems) {
       sent = forwardItem(chat.remoteHostId, cs.contextItem.chatItems, cs.contextItem.fromChatInfo, ttl = ttl)
       if (sent == null) {
@@ -1082,6 +1097,9 @@ fun ComposeView(
         hasSimplexLink.value = s.text.isNotEmpty() && !chat.groupFeatureEnabled(GroupFeature.SimplexLinks) && getMessageLinks(parsedMessage).second
         if (composeState.value.linkPreviewAllowed) composeState.value = composeState.value.copy(preview = ComposePreview.NoPreview)
       }
+    }
+       if (chat.chatInfo.isAirMessage && s.text.isNotBlank()) {
+       AirMessageBridge.notifyTyping(chat.chatInfo)
     }
   }
 
@@ -1494,12 +1512,14 @@ fun ComposeView(
   }
 
   LaunchedEffect(chat.chatInfo) {
-    val incognito = if (chat.chatInfo.profileChangeProhibited) chat.chatInfo.incognito else chatModel.controller.appPrefs.incognito.get()
-    composeState.value = composeState.value.copy(
-      maxFileSize = getMaxFileSize(FileProtocol.XFTP, if (incognito) null else chatModel.currentUser.value?.profile),
-      sendIncognito = incognito
-    )
-  }
+  val incognito = if (chat.chatInfo.profileChangeProhibited) chat.chatInfo.incognito else chatModel.controller.appPrefs.incognito.get()
+  composeState.value = composeState.value.copy(
+    maxFileSize = if (chat.chatInfo.isAirMessage) AirMessageManager.MAX_ATTACHMENT_BYTES
+      else getMaxFileSize(FileProtocol.XFTP, if (incognito) null else chatModel.currentUser.value?.profile),
+    sendIncognito = incognito
+  )
+}
+
   if (appPlatform.isDesktop) {
     val currentChatId = rememberUpdatedState(chat.id)
     DisposableEffect(Unit) {
