@@ -1368,13 +1368,7 @@ fun AirMessageChatView(
           }
         }
 
-        // System bar backgrounds matching ChatLayout
-        if (bottomToolbarMode) {
-          StatusBarBackground()
-        } else {
-          NavigationBarBackground(true, oneHandUI.value, noAlpha = true)
-        }
-
+      
         // 2. Bottom area: either Multi-Select Toolbar OR Native SimpleX Compose Bar
         val imeInsets = WindowInsets.ime
         Box(
