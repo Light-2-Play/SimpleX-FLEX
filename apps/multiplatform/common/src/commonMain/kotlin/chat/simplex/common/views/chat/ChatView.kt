@@ -1695,7 +1695,259 @@ if (((chatInfo is ChatInfo.Direct && (chatInfo.isAirMessage || (chatInfo.contact
         )
       }
     }
-              if (showSearch.value) {
+                if (showSearch.value) {
+      menuItems.add {
+        ItemAction(
+          stringResource(MR.strings.content_filter_all_messages),
+          painterResource(MR.images.ic_forum),
+          color = dynamicFilterColor,
+          onClick = {
+            showMenu.value = false
+            contentFilter.value = null
+            showSearch.value = false
+            if (chatInfo.isAirMessage) {
+              AirMessageBridge.updateSearchFilter(chatInfo, null, "")
+            } else {
+              scope.launch {
+                val c = chatModel.getChat(chatInfo.id)
+                if (c != null) {
+                  apiFindMessages(chatsCtx, c, null, "")
+                }
+              }
+            }
+          }
+        )
+      }
+    }
+  }
+
+  if (menuItems.isNotEmpty()) {
+    barButtons.add {
+      IconButton({ showMenu.value = true }) {
+        Icon(MoreVertFilled, stringResource(MR.strings.icon_descr_more_button), tint = MaterialTheme.colors.primary)
+      }
+    }
+  }
+  val oneHandUI = remember { appPrefs.oneHandUI.state }
+  val chatBottomBar = remember { appPrefs.chatBottomBar.state }
+  val searchTrailingContent: @Composable (() -> Unit)? = if (showContentFilterButton) {{
+    IconButton({ showContentFilterMenu.value = true }) {
+      Icon(
+        painterResource(if (contentFilter.value == null) MR.images.ic_photo_library else MR.images.ic_photo_library_filled),
+        null,
+        Modifier.padding(4.dp),
+        tint = MaterialTheme.colors.primary
+      )
+    }
+  }} else null
+
+  val localSearchValue = remember { mutableStateOf("") }
+
+  if (showSearch.value) {
+    val searchTextColor = androidx.compose.ui.graphics.lerp(
+      MaterialTheme.colors.onSurface,
+      MaterialTheme.colors.primary,
+      0.15f
+    )
+    val searchPlaceholderColor = searchTextColor.copy(alpha = 0.55f)
+
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 8.dp, vertical = 6.dp)
+        .then(if (oneHandUI.value && chatBottomBar.value) Modifier.navigationBarsPadding() else Modifier.statusBarsPadding())
+    ) {
+      LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+        shape = RoundedCornerShape(percent = 50),
+        cornerRadius = 26.dp
+      ) {
+        Row(
+          modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          NavigationButtonBack(onBackClicked)
+          Box(
+            modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+            contentAlignment = Alignment.CenterStart
+          ) {
+            if (localSearchValue.value.isEmpty()) {
+              Text(
+                text = searchPlaceholder ?: generalGetString(MR.strings.search_verb),
+                color = searchPlaceholderColor,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium
+              )
+            }
+            androidx.compose.foundation.text.BasicTextField(
+              value = localSearchValue.value,
+              onValueChange = {
+                localSearchValue.value = it
+                onSearchValueChanged(it)
+              },
+              textStyle = MaterialTheme.typography.body1.copy(
+                color = searchTextColor,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium
+              ),
+              singleLine = true,
+              cursorBrush = SolidColor(MaterialTheme.colors.primary),
+              modifier = Modifier.fillMaxWidth()
+            )
+          }
+
+          if (localSearchValue.value.isNotEmpty()) {
+            IconButton(onClick = {
+              localSearchValue.value = ""
+              onSearchValueChanged("")
+            }) {
+              Icon(
+                painter = painterResource(MR.images.ic_close),
+                contentDescription = "Clear",
+                tint = MaterialTheme.colors.primary
+              )
+            }
+          } else {
+            searchTrailingContent?.invoke()
+          }
+        }
+      }
+    }
+  } else {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 8.dp, vertical = 6.dp)
+        .then(if (oneHandUI.value && chatBottomBar.value) Modifier.navigationBarsPadding() else Modifier.statusBarsPadding())
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        if (appPlatform.isAndroid) {
+          LiquidGlassSurface(
+            modifier = Modifier.size(48.dp),
+            shape = RoundedCornerShape(percent = 50),
+            cornerRadius = 24.dp,
+            contentAlignment = Alignment.Center
+          ) {
+            NavigationButtonBack(onBackClicked)
+          }
+        }
+
+        LiquidGlassSurface(
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .then(
+              if (chatInfo !is ChatInfo.Local) {
+                Modifier.clickable {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  info()
+                }
+              } else {
+                Modifier
+              }
+            ),
+          shape = RoundedCornerShape(24.dp),
+          cornerRadius = 24.dp,
+          contentAlignment = Alignment.Center
+        ) {
+          ChatInfoToolbarTitle(chatInfo, previewOnClick = chatInfo !is ChatInfo.Local)
+        }
+
+        barButtons.forEach { actionButton ->
+          LiquidGlassSurface(
+            modifier = Modifier
+              .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+              .height(48.dp),
+            shape = RoundedCornerShape(percent = 50),
+            cornerRadius = 24.dp,
+            contentAlignment = Alignment.Center
+          ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              actionButton()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  val menuTopOffset = 58.dp
+  Box(
+    Modifier
+      .fillMaxWidth()
+      .then(if (oneHandUI.value && chatBottomBar.value) Modifier.navigationBarsPadding() else Modifier.statusBarsPadding())
+      .wrapContentSize(Alignment.TopEnd)
+  ) {
+    val density = LocalDensity.current
+    val width = remember { mutableStateOf(250.dp) }
+    val height = remember { mutableStateOf(0.dp) }
+    LiquidGlassDropdownMenu(
+      expanded = showMenu.value,
+      onDismissRequest = { showMenu.value = false },
+      modifier = Modifier.onSizeChanged { with(density) {
+        width.value = it.width.toDp().coerceAtLeast(250.dp)
+        if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) height.value = it.height.toDp()
+      } },
+      offset = DpOffset(-width.value, if (oneHandUI.value && chatBottomBar.value) -height.value else menuTopOffset)
+    ) {
+      if (oneHandUI.value && chatBottomBar.value) {
+        menuItems.asReversed().forEach { it() }
+      } else {
+        menuItems.forEach { it() }
+      }
+    }
+
+    val contentFilterWidth = remember { mutableStateOf(250.dp) }
+    val contentFilterHeight = remember { mutableStateOf(0.dp) }
+    LiquidGlassDropdownMenu(
+      expanded = showContentFilterMenu.value,
+      onDismissRequest = { showContentFilterMenu.value = false },
+      modifier = Modifier.onSizeChanged { with(density) {
+        contentFilterWidth.value = it.width.toDp().coerceAtLeast(250.dp)
+        if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) contentFilterHeight.value = it.height.toDp()
+      } },
+      offset = DpOffset(-contentFilterWidth.value, if (oneHandUI.value && chatBottomBar.value) -contentFilterHeight.value else menuTopOffset)
+    ) {
+      val contentFilterMenuItems: List<@Composable () -> Unit> = buildList {
+        val dynamicLabelColor = androidx.compose.ui.graphics.lerp(
+          MaterialTheme.colors.onSurface,
+          MaterialTheme.colors.primary,
+          0.15f
+        ).copy(alpha = 0.85f)
+
+        availableContent.value.forEach { filter ->
+          val isSelected = contentFilter.value == filter
+          val itemColor = if (isSelected) MaterialTheme.colors.primary else dynamicLabelColor
+
+          add {
+            ItemAction(
+              stringResource(filter.label),
+              painterResource(if (isSelected) filter.iconFilled else filter.icon),
+              color = itemColor,
+              onClick = {
+                showContentFilterMenu.value = false
+                if (contentFilter.value == filter) return@ItemAction
+                contentFilter.value = filter
+                showSearch.value = true
+                if (chatInfo.isAirMessage) {
+                  AirMessageBridge.updateSearchFilter(chatInfo, filter.contentTag, "")
+                } else {
+                  scope.launch {
+                    val c = chatModel.getChat(chatInfo.id)
+                    if (c != null) {
+                      apiFindMessages(chatsCtx, c, filter.contentTag, "")
+                    }
+                  }
+                }
+              }
+            )
+          }
+        }
+        if (showSearch.value) {
           add {
             ItemAction(
               stringResource(MR.strings.content_filter_all_messages),
@@ -1762,6 +2014,7 @@ if (((chatInfo is ChatInfo.Direct && (chatInfo.isAirMessage || (chatInfo.contact
     }
   }
 }
+
 
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val chatBottomBar = remember { appPrefs.chatBottomBar.state }
