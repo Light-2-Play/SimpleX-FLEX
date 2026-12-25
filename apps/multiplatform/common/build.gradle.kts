@@ -67,9 +67,8 @@ kotlin {
         api("org.jetbrains.compose.ui:ui-text:${rootProject.extra["compose.version"] as String}")
         implementation("org.jetbrains.compose.material:material-icons-core:1.7.3")
         implementation("org.jetbrains.compose.material:material-icons-extended:1.7.3")
-        implementation("org.bouncycastle:bcprov-jdk18on:1.87")
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
- 
+        implementation("org.bouncycastle:bcprov-jdk18on:1.80")
     
         //Barcode
         api("org.boofcv:boofcv-core:1.1.3")
