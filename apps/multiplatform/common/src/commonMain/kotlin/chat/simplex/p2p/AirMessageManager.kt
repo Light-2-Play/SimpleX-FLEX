@@ -69,7 +69,7 @@ object AirMessageManager {
   @Volatile private var openChatId: String? = null
   private var backgroundJob: Job? = null
 
- private val initDeferred = CompletableDeferred<Unit>()
+  private val initDeferred = CompletableDeferred<Unit>()
 
   fun ensureLoaded() {
     if (loaded) return
@@ -93,6 +93,11 @@ object AirMessageManager {
         initDeferred.complete(Unit)
       }
     }
+  }
+
+  private suspend fun awaitLoaded() {
+    ensureLoaded()
+    initDeferred.await()
   }
 
   /**
