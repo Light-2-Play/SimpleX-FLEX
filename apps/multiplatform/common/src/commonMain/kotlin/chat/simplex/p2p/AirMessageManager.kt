@@ -69,6 +69,8 @@ object AirMessageManager {
   @Volatile private var openChatId: String? = null
   private var backgroundJob: Job? = null
 
+ private val initDeferred = CompletableDeferred<Unit>()
+
   fun ensureLoaded() {
     if (loaded) return
     synchronized(this) {
@@ -76,12 +78,19 @@ object AirMessageManager {
       loaded = true
     }
     scope.launch {
-      val id = loadOrCreateIdentity()
-      val savedChats = loadChats()
-      identity = id
-      _state.update { it.copy(chats = savedChats) }
-      if (savedChats.isNotEmpty()) {
-        startNodeInternal(id, savedChats)
+      try {
+        val id = loadOrCreateIdentity()
+        val savedChats = loadChats()
+        identity = id
+        _state.update { cur ->
+          val existingIds = cur.chats.map { it.id }.toSet()
+          cur.copy(chats = cur.chats + savedChats.filterNot { it.id in existingIds })
+        }
+        if (savedChats.isNotEmpty()) {
+          startNodeInternal(id, savedChats)
+        }
+      } finally {
+        initDeferred.complete(Unit)
       }
     }
   }
@@ -90,8 +99,9 @@ object AirMessageManager {
    * Generates a compact 1-time Air Message invite URI (airmsg://...),
    * starts the background node, and registers the channel for incoming peers.
    */
-  suspend fun createOneTimeInvite(contactName: String = ""): AirMessageChat = withContext(Dispatchers.IO) {
-    val id = identity ?: loadOrCreateIdentity().also { identity = it }
+ suspend fun createOneTimeInvite(contactName: String = ""): AirMessageChat = withContext(Dispatchers.IO) {
+  awaitLoaded()
+  val id = identity ?: loadOrCreateIdentity().also { identity = it }
     val secret = FlexPqeCrypto.generateOneTimeSecret()
     val inviteUri = id.exportOneTimeInvite(secret)
     val index = _state.value.chats.size + 1
@@ -140,13 +150,14 @@ object AirMessageManager {
   /**
    * Connects to an Air Message peer from a pasted, scanned, or NFC-received airmsg:// link.
    */
-  fun connectFromInviteUri(
-    inviteUri: String,
-    directHostPort: String = "",
-    onChatReady: ((chatId: String) -> Unit)? = null
-  ) {
-    scope.launch {
-      val parsed = runCatching { FlexPqeCrypto.parseInvite(inviteUri) }.getOrNull() ?: return@launch
+ fun connectFromInviteUri(
+  inviteUri: String,
+  directHostPort: String = "",
+  onChatReady: ((chatId: String) -> Unit)? = null
+) {
+  scope.launch {
+    awaitLoaded()
+    val parsed = runCatching { FlexPqeCrypto.parseInvite(inviteUri) }.getOrNull() ?: return@launch
       val id = identity ?: loadOrCreateIdentity().also { identity = it }
 
       // Avoid duplicates if the same 1-time link is tapped or pasted again
@@ -185,8 +196,9 @@ object AirMessageManager {
   }
 
   fun reconnectChat(chatId: String, directHostPort: String = "") {
-    scope.launch {
-      val chat = _state.value.chats.firstOrNull { it.id == chatId } ?: return@launch
+  scope.launch {
+    awaitLoaded()
+    val chat = _state.value.chats.firstOrNull { it.id == chatId } ?: return@launch
       val id = identity ?: loadOrCreateIdentity().also { identity = it }
       val node = startNodeInternal(id, _state.value.chats)
 
