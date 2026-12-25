@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       build_msi:
-        description: 'Дополнительно собрать MSI-установщик'
+        description: 'Собрать MSI-установщик'
         type: boolean
         required: false
-        default: false
+        default: true
 
 jobs:
   build-windows:
@@ -140,9 +140,9 @@ jobs:
               if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
                 def u = repo.url?.toString() ?: ""
                 if (u.startsWith("https://repo.maven.apache.org/maven2") ||
-                    u.startsWith("https://repo1.maven.org/maven2") ||
+                    u.startsWith("https://repo1.maven.apache.org/maven2") ||
                     u.startsWith("http://repo.maven.apache.org/maven2") ||
-                    u.startsWith("http://repo1.maven.org/maven2")) {
+                    u.startsWith("http://repo1.maven.apache.org/maven2")) {
                   repo.setUrl(mirrorUrl)
                 }
               }
@@ -172,6 +172,7 @@ jobs:
         working-directory: apps/multiplatform
         run: |
           ./gradlew.bat :desktop:createDistributable -x cmakeBuildAndCopy -x cmakeBuild --no-daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Portable ZIP
         shell: pwsh
@@ -192,15 +193,42 @@ jobs:
           $zipPath = Join-Path $outDir "SimpleX-FLEX-${{ github.ref_name }}-windows-x64-portable.zip"
           Compress-Archive -Path (Join-Path $appParent "*") -DestinationPath $zipPath -Force
 
-      - name: Build Windows MSI (optional)
+      - name: Ensure WiX 3.11 for jpackage MSI
+        if: ${{ inputs.build_msi }}
+        shell: pwsh
+        run: |
+          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue) -or -not (Get-Command light.exe -ErrorAction SilentlyContinue)) {
+            $wixDir = Join-Path $env:RUNNER_TEMP "wix311"
+            $wixZip = Join-Path $env:RUNNER_TEMP "wix311.zip"
+            New-Item -ItemType Directory -Force -Path $wixDir | Out-Null
+            Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3112rtm/wix311-binaries.zip" -OutFile $wixZip
+            Expand-Archive -Path $wixZip -DestinationPath $wixDir -Force
+            $wixDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            Write-Host "Installed WiX 3.11 to $wixDir"
+          } else {
+            Write-Host "WiX 3.11 already available in PATH"
+          }
+
+      - name: Build Windows MSI
         if: ${{ inputs.build_msi }}
         shell: pwsh
         working-directory: apps/multiplatform
         run: |
           ./gradlew.bat :desktop:packageMsi -x cmakeBuildAndCopy -x cmakeBuild --no-daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $msiDir = Join-Path $env:GITHUB_WORKSPACE "apps\multiplatform\release\main\msi"
           $outDir = Join-Path $env:GITHUB_WORKSPACE "windows-artifacts"
-          Copy-Item -Path (Join-Path $msiDir "*.msi") -Destination $outDir -Force
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $builtMsi = Get-ChildItem -Path $msiDir -Filter "*.msi" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $builtMsi) {
+            throw "MSI файл не найден в $msiDir"
+          }
+
+          $targetMsi = Join-Path $outDir "SimpleX-FLEX-${{ github.ref_name }}-windows-x64.msi"
+          Copy-Item -Path $builtMsi.FullName -Destination $targetMsi -Force
+          Write-Host "Packaged MSI: $targetMsi ($($builtMsi.Length) bytes)"
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
