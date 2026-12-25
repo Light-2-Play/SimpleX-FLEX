@@ -1483,12 +1483,12 @@ fun AirMessageChatView(
                   onConfirm = {
                     AirMessageManager.deleteChat(chat.id)
                     close()
-                  }
+                 }
                 )
               }
             )
-        }
-
+          } // закрывает LiquidGlassDropdownMenu
+        }   // закрывае
         // 3. Native SimpleX Liquid Glass Composer (Attachments + Emoji + Voice + SendMsgView)
         val imeInsets = WindowInsets.ime
         Column(
