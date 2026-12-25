@@ -33,9 +33,6 @@ import chat.simplex.common.model.RemoteHostInfo
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
-import chat.simplex.common.views.newchat.NewChatOption
-import chat.simplex.common.views.newchat.NewChatView
-import chat.simplex.common.views.newchat.rememberNfcPainter
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -162,68 +159,59 @@ fun AirMessageCapsuleBadge(
  * right inside the "Create 1-time link" screen.
  */
 @Composable
-fun CreateOneTimeLinkWithProtocolView(
-  rh: RemoteHostInfo?,
-  close: () -> Unit
+fun AirMessageProtocolSelector(
+  selected: LinkProtocolMode,
+  onSelect: (LinkProtocolMode) -> Unit,
+  modifier: Modifier = Modifier
 ) {
-  var selectedMode by remember { mutableStateOf(LinkProtocolMode.SIMPLEX) }
   val primary = MaterialTheme.colors.primary
   val isLight = MaterialTheme.colors.isLight
 
-  Column(Modifier.fillMaxSize()) {
-    // Segmented Liquid Capsule selector: SimpleX | Air Message
-    LiquidGlassSurface(
+  LiquidGlassSurface(
+    modifier = modifier
+      .fillMaxWidth()
+      .padding(horizontal = 16.dp, vertical = 4.dp),
+    shape = RoundedCornerShape(percent = 50),
+    cornerRadius = 24.dp,
+    blurRadius = 5.dp
+  ) {
+    Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 16.dp, vertical = 8.dp),
-      shape = RoundedCornerShape(percent = 50),
-      cornerRadius = 24.dp,
-      blurRadius = 5.dp
+        .padding(4.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-      ) {
-        ProtocolSegmentPill(
-          label = "SimpleX",
-          selected = selectedMode == LinkProtocolMode.SIMPLEX,
-          primary = primary,
-          isLight = isLight,
-          modifier = Modifier.weight(1f),
-          onClick = {
+      ProtocolSegmentPill(
+        label = "SimpleX",
+        selected = selected == LinkProtocolMode.SIMPLEX,
+        primary = primary,
+        isLight = isLight,
+        modifier = Modifier.weight(1f),
+        onClick = {
+          if (selected != LinkProtocolMode.SIMPLEX) {
             RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-            selectedMode = LinkProtocolMode.SIMPLEX
+            onSelect(LinkProtocolMode.SIMPLEX)
           }
-        )
-        ProtocolSegmentPill(
-          label = "Air Message",
-          selected = selectedMode == LinkProtocolMode.AIR_MESSAGE,
-          primary = primary,
-          isLight = isLight,
-          leadingIcon = rememberAirWavesPainter(),
-          modifier = Modifier.weight(1f),
-          onClick = {
+        }
+      )
+      ProtocolSegmentPill(
+        label = "Air Message",
+        selected = selected == LinkProtocolMode.AIR_MESSAGE,
+        primary = primary,
+        isLight = isLight,
+        leadingIcon = rememberAirWavesPainter(),
+        modifier = Modifier.weight(1f),
+        onClick = {
+          if (selected != LinkProtocolMode.AIR_MESSAGE) {
             RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-            selectedMode = LinkProtocolMode.AIR_MESSAGE
+            onSelect(LinkProtocolMode.AIR_MESSAGE)
           }
-        )
-      }
-    }
-
-    Box(Modifier.weight(1f).fillMaxWidth()) {
-      when (selectedMode) {
-        LinkProtocolMode.SIMPLEX -> {
-          NewChatView(rh, NewChatOption.INVITE, close = close)
         }
-        LinkProtocolMode.AIR_MESSAGE -> {
-          AirMessageCreateInviteView(close = close)
-        }
-      }
+      )
     }
   }
 }
+
 
 @Composable
 private fun ProtocolSegmentPill(
@@ -278,262 +266,6 @@ private fun ProtocolSegmentPill(
         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
         maxLines = 1
       )
-    }
-  }
-}
-
-@Composable
-private fun AirMessageCreateInviteView(close: () -> Unit) {
-  val scope = rememberCoroutineScope()
-  val clipboard = LocalClipboardManager.current
-  val airState by AirMessageManager.state.collectAsState()
-  val nfcState = NfcBridge.state.value
-  val primary = MaterialTheme.colors.primary
-  val isLight = MaterialTheme.colors.isLight
-  val dynamic = LocalFlexDynamicPalette.current
-
-  var contactLabel by remember { mutableStateOf("") }
-  var createdChatId by remember { mutableStateOf<String?>(null) }
-  var copiedNotice by remember { mutableStateOf(false) }
-  var nfcEmitting by remember { mutableStateOf(false) }
-
-  val currentChat = airState.chats.firstOrNull { it.id == createdChatId }
-
-  LaunchedEffect(Unit) {
-    AirMessageManager.ensureLoaded()
-    if (createdChatId == null) {
-      val chat = AirMessageManager.createOneTimeInvite(contactLabel)
-      createdChatId = chat.id
-    }
-  }
-
-  DisposableEffect(Unit) {
-    onDispose {
-      if (nfcEmitting) {
-        NfcBridge.stop()
-      }
-    }
-  }
-
-  // Auto-open chat when peer connects via this 1-time link
-  LaunchedEffect(currentChat?.isConnected) {
-    val chat = currentChat
-    if (chat != null && chat.isConnected) {
-      RichHaptics.perform(HapticPattern.TOGGLE_ON)
-      close()
-      openAirMessageChat(chat.id)
-    }
-  }
-
-  val cardBg = if (dynamic != null) {
-    if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
-  } else {
-    lerp(MaterialTheme.colors.surface, primary, if (isLight) 0.055f else 0.10f)
-  }
-
-  val content: @Composable () -> Unit = {
-    ColumnWithScrollBar(Modifier.padding(horizontal = DEFAULT_PADDING)) {
-      Spacer(Modifier.height(6.dp))
-
-      LiquidSettingsCard(
-        modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 26.dp,
-        rimWidth = 8.dp,
-        backgroundColor = cardBg
-      ) {
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(20.dp),
-          verticalArrangement = Arrangement.spacedBy(14.dp),
-          horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-          AirMessageCapsuleBadge()
-
-          Text(
-            text = "1-Time Serverless PQE Invite",
-            style = MaterialTheme.typography.h6,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colors.onSurface,
-            textAlign = TextAlign.Center
-          )
-
-          Text(
-            text = "Direct UDP tunnel with ML-KEM-768 + X25519 post-quantum encryption. Discovers peer via BitTorrent DHT without central servers.",
-            style = MaterialTheme.typography.body2,
-            color = MaterialTheme.colors.onSurface.copy(alpha = 0.72f),
-            textAlign = TextAlign.Center
-          )
-
-          OutlinedTextField(
-            value = contactLabel,
-            onValueChange = {
-              contactLabel = it
-              createdChatId?.let { id ->
-                if (it.isNotBlank()) AirMessageManager.renameChat(id, it)
-              }
-            },
-            label = { Text("Contact name (optional)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
-          )
-
-          if (currentChat == null) {
-            CircularProgressIndicator(
-              modifier = Modifier.size(28.dp),
-              strokeWidth = 2.5.dp,
-              color = primary
-            )
-          } else {
-            // Compact invite link box
-            Box(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(MaterialTheme.colors.background.copy(alpha = 0.65f))
-                .border(1.dp, primary.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
-                .clickable {
-                  clipboard.setText(AnnotatedString(currentChat.inviteUri))
-                  copiedNotice = true
-                  RichHaptics.perform(HapticPattern.CLICK)
-                }
-                .padding(12.dp)
-            ) {
-              Text(
-                text = currentChat.inviteUri,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.5.sp,
-                color = MaterialTheme.colors.onSurface,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis
-              )
-            }
-
-            Text(
-              text = buildString {
-                append(currentChat.statusLabel)
-                if (airState.localPort > 0) append(" • Local UDP :${airState.localPort}")
-              },
-              fontSize = 12.sp,
-              color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f),
-              textAlign = TextAlign.Center
-            )
-
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-              Button(
-                onClick = {
-                  clipboard.setText(AnnotatedString(currentChat.inviteUri))
-                  copiedNotice = true
-                  RichHaptics.perform(HapticPattern.CLICK)
-                },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(percent = 50),
-                colors = ButtonDefaults.buttonColors(
-                  backgroundColor = primary,
-                  contentColor = MaterialTheme.colors.onPrimary
-                )
-              ) {
-                Text(if (copiedNotice) "Copied" else "Copy Link")
-              }
-
-              OutlinedButton(
-                onClick = {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  clipboard.shareText(currentChat.inviteUri)
-                },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(percent = 50)
-              ) {
-                Text("Share", color = primary)
-              }
-            }
-
-            // Share via NFC button (Android devices with NFC)
-            if (appPlatform.isAndroid && NfcBridge.isSupported) {
-              OutlinedButton(
-                onClick = {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  if (nfcEmitting) {
-                    NfcBridge.stop()
-                    nfcEmitting = false
-                  } else {
-                    NfcBridge.startShareEmitting(currentChat.inviteUri)
-                    nfcEmitting = true
-                  }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(percent = 50),
-                border = BorderStroke(1.dp, primary.copy(alpha = 0.55f))
-              ) {
-                Icon(
-                  painter = rememberNfcPainter(),
-                  contentDescription = "Share via NFC",
-                  tint = primary,
-                  modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                  text = when {
-                    nfcState is NfcState.ContactShared -> "Shared via NFC"
-                    nfcEmitting -> "Hold near peer phone (Stop NFC)"
-                    else -> "Share via NFC"
-                  },
-                  color = primary,
-                  fontWeight = FontWeight.SemiBold
-                )
-              }
-            }
-
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-              TextButton(
-                onClick = {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  copiedNotice = false
-                  scope.launch {
-                    val fresh = AirMessageManager.createOneTimeInvite(contactLabel)
-                    createdChatId = fresh.id
-                    if (nfcEmitting) {
-                      NfcBridge.startShareEmitting(fresh.inviteUri)
-                    }
-                  }
-                },
-                modifier = Modifier.weight(1f)
-              ) {
-                Text("New Link", color = MaterialTheme.colors.secondary)
-              }
-
-              TextButton(
-                onClick = {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  val id = currentChat.id
-                  close()
-                  openAirMessageChat(id)
-                },
-                modifier = Modifier.weight(1f)
-              ) {
-                Text("Open Chat", color = primary, fontWeight = FontWeight.SemiBold)
-              }
-            }
-          }
-        }
-      }
-
-      Spacer(Modifier.height(24.dp))
-    }
-  }
-
-  if (LocalLiquidSettings.current != null) {
-    content()
-  } else {
-    LiquidSettingsHost {
-      content()
     }
   }
 }
