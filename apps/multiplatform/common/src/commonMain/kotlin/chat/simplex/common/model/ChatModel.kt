@@ -524,28 +524,33 @@ object ChatModel {
         addChat(Chat(remoteHostId = rhId, chatInfo = cInfo, chatItems = arrayListOf()))
       }
     }
-
-    fun updateChats(newChats: List<Chat>, keepingChatId: String? = null) {
-      if (keepingChatId != null) {
-        val chatToKeep = getChat(keepingChatId)
-        val indexToRemove = newChats.indexOfFirst { it.id == keepingChatId }
-        if (chatToKeep != null && indexToRemove != -1) {
-          val remainingNewChats = newChats.toMutableList().apply { removeAt(indexToRemove) }
-          chats.replaceAll(listOf(chatToKeep) + remainingNewChats)
-        } else {
-          chats.replaceAll(newChats)
-        }
-      } else {
-        chats.replaceAll(newChats)
-      }
-      popChatCollector.clear()
-
-      val cId = chatId.value
-      // If chat is null, it was deleted in background after apiGetChats call
-      if (cId != null && getChat(cId) == null) {
-        chatId.value = null
-      }
+fun updateChats(newChats: List<Chat>, keepingChatId: String? = null) {
+  val preservedAir = if (secondaryContextFilter == null) {
+    chats.value.filter { it.chatInfo.isAirMessage }
+  } else emptyList()
+  val mergedChats = if (preservedAir.isEmpty()) newChats else {
+    val newIds = newChats.mapTo(HashSet()) { it.id }
+    preservedAir.filterNot { it.id in newIds } + newChats
+  }
+  if (keepingChatId != null) {
+    val chatToKeep = getChat(keepingChatId)
+    val indexToRemove = mergedChats.indexOfFirst { it.id == keepingChatId }
+    if (chatToKeep != null && indexToRemove != -1) {
+      val remainingNewChats = mergedChats.toMutableList().apply { removeAt(indexToRemove) }
+      chats.replaceAll(listOf(chatToKeep) + remainingNewChats)
+    } else {
+      chats.replaceAll(mergedChats)
     }
+  } else {
+    chats.replaceAll(mergedChats)
+  }
+  popChatCollector.clear()
+
+  val cId = chatId.value
+  if (cId != null && getChat(cId) == null) {
+    chatId.value = null
+  }
+}
 
     suspend fun replaceChat(rhId: Long?, id: String, chat: Chat) {
       val i = getChatIndex(rhId, id)
@@ -1905,6 +1910,10 @@ sealed class ChatInfo: SomeChat, NamedChat {
     get() = groupChatScope() == null || groupInfo_?.membership?.memberPending == true
 }
 
+val isAirMessage: Boolean
+  get() = this is Direct && contact.isAirMessageContact
+
+
 @Serializable
 data class Contact(
   val contactId: Long,
@@ -1914,6 +1923,8 @@ data class Contact(
   val viaGroup: Long? = null,
   val contactUsed: Boolean,
   val contactStatus: ContactStatus,
+  val isAirMessageContact: Boolean
+  get() = activeConn?.agentConnId?.startsWith("airmsg:") == true
   val chatSettings: ChatSettings,
   val userPreferences: ChatPreferences,
   val mergedPreferences: ContactUserPreferences,
@@ -1948,7 +1959,9 @@ data class Contact(
         (activeConn == null || activeConn.connStatus == ConnStatus.New || activeConn.connStatus == ConnStatus.Prepared)
   val sendMsgToConnect get() = nextSendGrpInv || nextConnectPrepared
   override val incognito get() = contactConnIncognito
-  override fun featureEnabled(feature: ChatFeature) = when (feature) {
+ override fun featureEnabled(feature: ChatFeature) =
+  if (isAirMessageContact) feature != ChatFeature.Calls
+  else when (feature) {
     ChatFeature.TimedMessages -> mergedPreferences.timedMessages.enabled.forUser
     ChatFeature.FullDelete -> mergedPreferences.fullDelete.enabled.forUser
     ChatFeature.Reactions -> mergedPreferences.reactions.enabled.forUser
@@ -2680,14 +2693,17 @@ data class GroupInfo (
   override val profileChangeProhibited get() = preparedGroup?.connLinkPreparedConnection ?: false
   override val chatDeleted get() = false
   override val incognito get() = membership.memberIncognito
-  override fun featureEnabled(feature: ChatFeature) = when (feature) {
-    ChatFeature.TimedMessages -> fullGroupPreferences.timedMessages.on
-    ChatFeature.FullDelete -> fullGroupPreferences.fullDelete.on
-    ChatFeature.Reactions -> fullGroupPreferences.reactions.on
-    ChatFeature.Voice -> fullGroupPreferences.voice.on(membership)
-    ChatFeature.Files -> fullGroupPreferences.files.on(membership)
-    ChatFeature.Calls -> false
+ override fun featureEnabled(feature: ChatFeature) =
+  if (isAirMessageContact) feature != ChatFeature.Calls
+  else when (feature) {
+    ChatFeature.TimedMessages -> mergedPreferences.timedMessages.enabled.forUser
+    ChatFeature.FullDelete -> mergedPreferences.fullDelete.enabled.forUser
+    ChatFeature.Reactions -> mergedPreferences.reactions.enabled.forUser
+    ChatFeature.Voice -> mergedPreferences.voice.enabled.forUser
+    ChatFeature.Files -> mergedPreferences.files.enabled.forUser
+    ChatFeature.Calls -> mergedPreferences.calls.enabled.forUser
   }
+
   override val timedMessagesTTL: Int? get() = with(fullGroupPreferences.timedMessages) { if (on) ttl else null }
   val isChannel: Boolean get() = groupProfile.isChannel
   override val displayName get() = localAlias.ifEmpty { groupProfile.displayName }
@@ -3323,14 +3339,17 @@ class NoteFolder(
   override val nextConnectPrepared get() = false
   override val profileChangeProhibited get() = false
   override val incognito get() = false
-  override fun featureEnabled(feature: ChatFeature) = when (feature) {
-    ChatFeature.TimedMessages -> false
-    ChatFeature.FullDelete -> false
-    ChatFeature.Reactions -> false
-    ChatFeature.Voice -> true
-    ChatFeature.Files -> true
-    ChatFeature.Calls -> false
+ override fun featureEnabled(feature: ChatFeature) =
+  if (isAirMessageContact) feature != ChatFeature.Calls
+  else when (feature) {
+    ChatFeature.TimedMessages -> mergedPreferences.timedMessages.enabled.forUser
+    ChatFeature.FullDelete -> mergedPreferences.fullDelete.enabled.forUser
+    ChatFeature.Reactions -> mergedPreferences.reactions.enabled.forUser
+    ChatFeature.Voice -> mergedPreferences.voice.enabled.forUser
+    ChatFeature.Files -> mergedPreferences.files.enabled.forUser
+    ChatFeature.Calls -> mergedPreferences.calls.enabled.forUser
   }
+
   override val timedMessagesTTL: Int? get() = null
   override val displayName get() = generalGetString(MR.strings.note_folder_local_display_name)
   override val fullName get() = ""
