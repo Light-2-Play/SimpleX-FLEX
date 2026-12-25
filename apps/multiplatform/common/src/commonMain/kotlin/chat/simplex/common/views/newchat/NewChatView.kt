@@ -1174,7 +1174,7 @@ private fun ConnectView(rhId: Long?, showQRCodeScanner: MutableState<Boolean>, p
 }         // 5. ConnectView
 
 @Composable
-private fun PasteLinkView((rhId: Long?, pastedLink: MutableState<String>, showQRCodeScanner: MutableState<Boolean>, close: () -> Unit) {
+private fun PasteLinkView(rhId: Long?, pastedLink: MutableState<String>, showQRCodeScanner: MutableState<Boolean>, close: () -> Unit) {
   if (pastedLink.value.isEmpty()) {
     val clipboard = LocalClipboardManager.current
     SectionItemView({
