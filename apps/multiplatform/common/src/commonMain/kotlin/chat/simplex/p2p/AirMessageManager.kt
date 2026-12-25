@@ -9,19 +9,38 @@ import kotlinx.coroutines.flow.update
 import java.io.*
 import java.net.InetSocketAddress
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 enum class AirDeliveryStatus {
   SENDING,
   DELIVERED,
+  READ,
   FAILED
 }
+
+data class AirProfile(
+  val displayName: String,
+  val fullName: String = "",
+  val image: String? = null
+)
 
 data class AirMessageItem(
   val id: String = UUID.randomUUID().toString(),
   val text: String,
   val isOutgoing: Boolean,
   val timestampMs: Long = System.currentTimeMillis(),
-  val status: AirDeliveryStatus = AirDeliveryStatus.DELIVERED
+  val status: AirDeliveryStatus = AirDeliveryStatus.DELIVERED,
+  val replyToId: String? = null,
+  val replyToText: String? = null,
+  val replyToSender: String? = null,
+  val editedAtMs: Long? = null,
+  val isDeleted: Boolean = false,
+  val myReactions: Set<String> = emptySet(),
+  val peerReactions: Set<String> = emptySet(),
+  val attachmentName: String? = null,
+  val attachmentMime: String? = null,
+  val attachmentPath: String? = null,
+  val attachmentKind: Byte = 0
 )
 
 data class AirMessageChat(
@@ -38,7 +57,11 @@ data class AirMessageChat(
   val statusLabel: String = "Waiting for peer...",
   val unreadCount: Int = 0,
   val updatedAtMs: Long = System.currentTimeMillis(),
-  val messages: List<AirMessageItem> = emptyList()
+  val messages: List<AirMessageItem> = emptyList(),
+  val peerFullName: String = "",
+  val peerAvatar: String? = null,
+  val isPeerTyping: Boolean = false,
+  val disappearingSeconds: Int = 0
 )
 
 data class AirMessageState(
@@ -51,12 +74,33 @@ data class AirMessageState(
 object AirMessageManager {
   private const val FRAME_TEXT: Byte = 0x01
   private const val FRAME_RENAME: Byte = 0x02
+  private const val FRAME_PROFILE: Byte = 0x03
+  private const val FRAME_MSG_V2: Byte = 0x04
+  private const val FRAME_EDIT: Byte = 0x05
+  private const val FRAME_DELETE: Byte = 0x06
+  private const val FRAME_REACTION: Byte = 0x07
+  private const val FRAME_RECEIPT: Byte = 0x08
+  private const val FRAME_TYPING: Byte = 0x09
+  private const val FRAME_CHUNK: Byte = 0x0A
+  private const val FRAME_DISAPPEARING: Byte = 0x0B
+
+  private const val RECEIPT_DELIVERED: Byte = 1
+  private const val RECEIPT_READ: Byte = 2
+
+  const val CHUNK_AVATAR: Byte = 1
+  const val CHUNK_IMAGE: Byte = 2
+  const val CHUNK_VOICE: Byte = 3
+  const val CHUNK_FILE: Byte = 4
+  private const val CHUNK_SIZE_BYTES = 6 * 1024
 
   private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
   private fun resolveBaseDir(): File =
     File(getAppFilePath("flex_settings_dir"), "air_message").apply { mkdirs() }
+
+  private fun resolveMediaDir(): File =
+    File(resolveBaseDir(), "media").apply { mkdirs() }
 
   private val identityFile get() = File(resolveBaseDir(), "identity_v2.bin")
   private val chatsFile get() = File(resolveBaseDir(), "chats_v2.bin")
@@ -69,9 +113,31 @@ object AirMessageManager {
   @Volatile private var identity: FlexPqeCrypto.NodeIdentity? = null
   @Volatile private var transport: FlexUdpTransport? = null
   @Volatile private var openChatId: String? = null
+  @Volatile private var localProfileProvider: (() -> AirProfile)? = null
   private var backgroundJob: Job? = null
+  private val typingClearJobs = ConcurrentHashMap<String, Job>()
+  private val incomingChunks = ConcurrentHashMap<String, ChunkBuffer>()
 
   private val initDeferred = CompletableDeferred<Unit>()
+
+  private class ChunkBuffer(
+    val totalChunks: Int,
+    val kind: Byte,
+    val msgId: String,
+    val fileName: String,
+    val mimeType: String
+  ) {
+    val parts = arrayOfNulls<ByteArray>(totalChunks)
+    var receivedCount = 0
+  }
+
+  fun setLocalProfileProvider(provider: () -> AirProfile) {
+    localProfileProvider = provider
+  }
+
+  fun currentLocalProfile(): AirProfile =
+    runCatching { localProfileProvider?.invoke() }.getOrNull()
+      ?: AirProfile(displayName = "SimpleX User")
 
   fun ensureLoaded() {
     if (loaded) return
@@ -119,7 +185,7 @@ object AirMessageManager {
       isHost = true,
       inviteUri = inviteUri,
       dhtSecret = secret,
-      statusLabel = "Publishing Air Message beacon..."
+      statusLabel = "Publishing AirMessage beacon..."
     )
 
     val updated = listOf(chat) + _state.value.chats
@@ -183,7 +249,7 @@ object AirMessageManager {
             peerEd25519Pub = parsed.ed25519Pub,
             peerX25519Pub = parsed.x25519Pub,
             isConnecting = true,
-            statusLabel = "Connecting via Air Message..."
+            statusLabel = "Connecting via AirMessage..."
           )
           val updated = listOf(created) + _state.value.chats
           _state.update { it.copy(chats = updated) }
@@ -200,6 +266,8 @@ object AirMessageManager {
         val node = startNodeInternal(id, _state.value.chats)
         if (!node.hasActiveSession(chat.id)) {
           connectClientChannel(node, chat, parsed, directHostPort)
+        } else {
+          sendLocalProfile(node, chat.id)
         }
       }
     }
@@ -214,7 +282,7 @@ object AirMessageManager {
         val node = startNodeInternal(id, _state.value.chats)
 
         if (chat.isHost) {
-          updateChat(chatId) { it.copy(isConnecting = true, statusLabel = "Refreshing Air Message beacon...") }
+          updateChat(chatId) { it.copy(isConnecting = true, statusLabel = "Refreshing AirMessage beacon...") }
           val ext = runCatching {
             node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret)
           }.getOrNull()
@@ -243,15 +311,42 @@ object AirMessageManager {
     }
   }
 
-  fun sendMessage(chatId: String, text: String) {
+  fun syncLocalProfile(chatId: String) {
+    val node = transport ?: return
+    scope.launch { sendLocalProfile(node, chatId) }
+  }
+
+  fun syncLocalProfileToAll() {
+    val node = transport ?: return
+    val connected = _state.value.chats.filter { it.isConnected }
+    scope.launch {
+      for (c in connected) {
+        sendLocalProfile(node, c.id)
+      }
+    }
+  }
+
+  fun sendMessage(chatId: String, text: String, replyToId: String? = null) {
     val clean = text.trim()
     val node = transport ?: return
     if (clean.isEmpty()) return
 
+    val chat = _state.value.chats.firstOrNull { it.id == chatId }
+    val replyTarget = replyToId?.let { rid -> chat?.messages?.firstOrNull { it.id == rid } }
+    val replySender = when {
+      replyTarget == null -> null
+      replyTarget.isOutgoing -> currentLocalProfile().displayName
+      else -> chat?.displayName ?: "Peer"
+    }
+    val replySnippet = replyTarget?.text?.take(120)
+
     val msg = AirMessageItem(
       text = clean,
       isOutgoing = true,
-      status = AirDeliveryStatus.SENDING
+      status = AirDeliveryStatus.SENDING,
+      replyToId = replyTarget?.id,
+      replyToText = replySnippet,
+      replyToSender = replySender
     )
     updateChat(chatId, persist = true) {
       it.copy(
@@ -260,14 +355,199 @@ object AirMessageManager {
       )
     }
 
+    sendTyping(chatId, false)
     scope.launch {
-      val payload = byteArrayOf(FRAME_TEXT) + clean.toByteArray(Charsets.UTF_8)
+      val payload = encodeFrame(FRAME_MSG_V2) { out ->
+        writeString(out, msg.id)
+        writeString(out, msg.text)
+        writeString(out, msg.replyToId.orEmpty())
+        writeString(out, msg.replyToText.orEmpty())
+        writeString(out, msg.replyToSender.orEmpty())
+        out.writeLong(msg.timestampMs)
+      }
       val ok = runCatching { node.sendReliableMessage(chatId, payload) }.getOrDefault(false)
       val finalStatus = if (ok) AirDeliveryStatus.DELIVERED else AirDeliveryStatus.FAILED
       updateChat(chatId, persist = true) { cur ->
         cur.copy(
-          messages = cur.messages.map { m -> if (m.id == msg.id) m.copy(status = finalStatus) else m }
+          messages = cur.messages.map { m ->
+            if (m.id == msg.id && m.status != AirDeliveryStatus.READ) m.copy(status = finalStatus) else m
+          }
         )
+      }
+    }
+  }
+
+  fun retryMessage(chatId: String, msgId: String) {
+    val node = transport ?: return
+    val msg = _state.value.chats.firstOrNull { it.id == chatId }
+      ?.messages?.firstOrNull { it.id == msgId && it.isOutgoing } ?: return
+
+    updateChat(chatId, persist = true) { cur ->
+      cur.copy(messages = cur.messages.map { if (it.id == msgId) it.copy(status = AirDeliveryStatus.SENDING) else it })
+    }
+
+    scope.launch {
+      val payload = encodeFrame(FRAME_MSG_V2) { out ->
+        writeString(out, msg.id)
+        writeString(out, msg.text)
+        writeString(out, msg.replyToId.orEmpty())
+        writeString(out, msg.replyToText.orEmpty())
+        writeString(out, msg.replyToSender.orEmpty())
+        out.writeLong(msg.timestampMs)
+      }
+      val ok = runCatching { node.sendReliableMessage(chatId, payload) }.getOrDefault(false)
+      val finalStatus = if (ok) AirDeliveryStatus.DELIVERED else AirDeliveryStatus.FAILED
+      updateChat(chatId, persist = true) { cur ->
+        cur.copy(messages = cur.messages.map { if (it.id == msgId) it.copy(status = finalStatus) else it })
+      }
+    }
+  }
+
+  fun editMessage(chatId: String, msgId: String, newText: String) {
+    val clean = newText.trim()
+    val node = transport ?: return
+    if (clean.isEmpty()) return
+    val now = System.currentTimeMillis()
+
+    updateChat(chatId, persist = true) { cur ->
+      cur.copy(
+        messages = cur.messages.map { m ->
+          if (m.id == msgId && m.isOutgoing && !m.isDeleted) m.copy(text = clean, editedAtMs = now) else m
+        }
+      )
+    }
+
+    scope.launch {
+      val payload = encodeFrame(FRAME_EDIT) { out ->
+        writeString(out, msgId)
+        writeString(out, clean)
+        out.writeLong(now)
+      }
+      runCatching { node.sendReliableMessage(chatId, payload) }
+    }
+  }
+
+  fun deleteMessage(chatId: String, msgId: String, forEveryone: Boolean) {
+    updateChat(chatId, persist = true) { cur ->
+      val updatedMsgs = if (forEveryone) {
+        cur.messages.map { m ->
+          if (m.id == msgId) m.copy(
+            text = "",
+            isDeleted = true,
+            myReactions = emptySet(),
+            peerReactions = emptySet()
+          ) else m
+        }
+      } else {
+        cur.messages.filterNot { it.id == msgId }
+      }
+      cur.copy(messages = updatedMsgs)
+    }
+
+    if (forEveryone) {
+      val node = transport ?: return
+      scope.launch {
+        val payload = encodeFrame(FRAME_DELETE) { out ->
+          writeString(out, msgId)
+        }
+        runCatching { node.sendReliableMessage(chatId, payload) }
+      }
+    }
+  }
+
+  fun toggleReaction(chatId: String, msgId: String, emoji: String) {
+    val node = transport
+    var added = true
+    updateChat(chatId, persist = true) { cur ->
+      cur.copy(
+        messages = cur.messages.map { m ->
+          if (m.id == msgId && !m.isDeleted) {
+            val next = if (emoji in m.myReactions) {
+              added = false
+              m.myReactions - emoji
+            } else {
+              added = true
+              m.myReactions + emoji
+            }
+            m.copy(myReactions = next)
+          } else m
+        }
+      )
+    }
+
+    if (node != null) {
+      scope.launch {
+        val payload = encodeFrame(FRAME_REACTION) { out ->
+          writeString(out, msgId)
+          writeString(out, emoji)
+          out.writeBoolean(added)
+        }
+        runCatching { node.sendReliableMessage(chatId, payload) }
+      }
+    }
+  }
+
+  fun sendTyping(chatId: String, isTyping: Boolean) {
+    val node = transport ?: return
+    val chat = _state.value.chats.firstOrNull { it.id == chatId } ?: return
+    if (!chat.isConnected) return
+    scope.launch {
+      val payload = encodeFrame(FRAME_TYPING) { out ->
+        out.writeBoolean(isTyping)
+      }
+      runCatching { node.sendReliableMessage(chatId, payload) }
+    }
+  }
+
+  fun setDisappearingTimer(chatId: String, seconds: Int) {
+    val clamped = seconds.coerceAtLeast(0)
+    updateChat(chatId, persist = true) { it.copy(disappearingSeconds = clamped) }
+    val node = transport ?: return
+    scope.launch {
+      val payload = encodeFrame(FRAME_DISAPPEARING) { out ->
+        out.writeInt(clamped)
+      }
+      runCatching { node.sendReliableMessage(chatId, payload) }
+    }
+  }
+
+  fun clearHistory(chatId: String) {
+    updateChat(chatId, persist = true) { it.copy(messages = emptyList(), unreadCount = 0) }
+  }
+
+  fun sendBinaryAttachment(
+    chatId: String,
+    kind: Byte,
+    fileName: String,
+    mimeType: String,
+    bytes: ByteArray,
+    caption: String = ""
+  ) {
+    val node = transport ?: return
+    if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) return
+    val msgId = UUID.randomUUID().toString()
+    val savedFile = File(resolveMediaDir(), "${msgId}_${fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
+    runCatching { savedFile.writeBytes(bytes) }
+
+    val msg = AirMessageItem(
+      id = msgId,
+      text = caption.ifBlank { fileName },
+      isOutgoing = true,
+      status = AirDeliveryStatus.SENDING,
+      attachmentName = fileName,
+      attachmentMime = mimeType,
+      attachmentPath = savedFile.absolutePath,
+      attachmentKind = kind
+    )
+    updateChat(chatId, persist = true) {
+      it.copy(messages = it.messages + msg, updatedAtMs = msg.timestampMs)
+    }
+
+    scope.launch {
+      val ok = sendChunkedBytes(node, chatId, kind, msgId, fileName, mimeType, bytes)
+      val status = if (ok) AirDeliveryStatus.DELIVERED else AirDeliveryStatus.FAILED
+      updateChat(chatId, persist = true) { cur ->
+        cur.copy(messages = cur.messages.map { if (it.id == msgId) it.copy(status = status) else it })
       }
     }
   }
@@ -288,8 +568,76 @@ object AirMessageManager {
   fun setOpenChat(chatId: String?) {
     openChatId = chatId
     if (chatId != null) {
+      val chat = _state.value.chats.firstOrNull { it.id == chatId }
+      val unreadIncoming = chat?.messages?.filter { !it.isOutgoing }?.takeLast(30)?.map { it.id }.orEmpty()
       updateChat(chatId) { it.copy(unreadCount = 0) }
+      if (unreadIncoming.isNotEmpty() && chat?.isConnected == true) {
+        sendReceipt(chatId, RECEIPT_READ, unreadIncoming)
+      }
     }
+  }
+
+  private fun sendReceipt(chatId: String, type: Byte, msgIds: List<String>) {
+    val node = transport ?: return
+    if (msgIds.isEmpty()) return
+    scope.launch {
+      val payload = encodeFrame(FRAME_RECEIPT) { out ->
+        out.writeByte(type.toInt())
+        val limited = msgIds.takeLast(32)
+        out.writeInt(limited.size)
+        for (id in limited) writeString(out, id)
+      }
+      runCatching { node.sendReliableMessage(chatId, payload) }
+    }
+  }
+
+  private suspend fun sendLocalProfile(node: FlexUdpTransport, chatId: String) {
+    val profile = currentLocalProfile()
+    val payload = encodeFrame(FRAME_PROFILE) { out ->
+      writeString(out, profile.displayName)
+      writeString(out, profile.fullName)
+      // Keep small avatars inline; larger ones go over chunked transfer
+      val img = profile.image.orEmpty()
+      if (img.length <= 4096) writeString(out, img) else writeString(out, "")
+    }
+    runCatching { node.sendReliableMessage(chatId, payload) }
+
+    val img = profile.image
+    if (!img.isNullOrEmpty() && img.length > 4096 && img.length <= 256 * 1024) {
+      val bytes = img.toByteArray(Charsets.UTF_8)
+      sendChunkedBytes(node, chatId, CHUNK_AVATAR, "avatar", "avatar.txt", "text/plain", bytes)
+    }
+  }
+
+  private suspend fun sendChunkedBytes(
+    node: FlexUdpTransport,
+    chatId: String,
+    kind: Byte,
+    msgId: String,
+    fileName: String,
+    mimeType: String,
+    bytes: ByteArray
+  ): Boolean {
+    val totalChunks = ((bytes.size + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES).coerceAtLeast(1)
+    val transferId = UUID.randomUUID().toString()
+    for (idx in 0 until totalChunks) {
+      val start = idx * CHUNK_SIZE_BYTES
+      val end = minOf(bytes.size, start + CHUNK_SIZE_BYTES)
+      val slice = bytes.copyOfRange(start, end)
+      val payload = encodeFrame(FRAME_CHUNK) { out ->
+        writeString(out, transferId)
+        out.writeByte(kind.toInt())
+        writeString(out, msgId)
+        writeString(out, fileName)
+        writeString(out, mimeType)
+        out.writeInt(idx)
+        out.writeInt(totalChunks)
+        writeBytes(out, slice)
+      }
+      val ok = runCatching { node.sendReliableMessage(chatId, payload) }.getOrDefault(false)
+      if (!ok) return false
+    }
+    return true
   }
 
   private suspend fun connectClientChannel(
@@ -302,7 +650,7 @@ object AirMessageManager {
       it.copy(
         isConnecting = true,
         statusLabel = if (directHostPort.isNotBlank()) "Connecting to $directHostPort..."
-        else "Resolving Air Message beacon in DHT..."
+        else "Resolving AirMessage beacon in DHT..."
       )
     }
 
@@ -335,6 +683,7 @@ object AirMessageManager {
           statusLabel = "PQE encrypted ($addrStr)"
         )
       }
+      sendLocalProfile(node, chat.id)
     }.onFailure { err ->
       updateChat(chat.id) {
         it.copy(
@@ -367,33 +716,15 @@ object AirMessageManager {
             statusLabel = "PQE encrypted ($addrStr)"
           )
         }
+        scope.launch {
+          val activeNode = transport ?: return@launch
+          sendLocalProfile(activeNode, channelId)
+        }
       },
       onMessageReceived = { channelId, from, raw ->
         if (raw.isEmpty()) return@FlexUdpTransport
         val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
-        when (raw[0]) {
-          FRAME_TEXT -> {
-            val text = raw.copyOfRange(1, raw.size).toString(Charsets.UTF_8)
-            val msg = AirMessageItem(text = text, isOutgoing = false)
-            val addUnread = if (openChatId == channelId) 0 else 1
-            updateChat(channelId, persist = true) {
-              it.copy(
-                isConnected = true,
-                peerAddr = addrStr,
-                statusLabel = "PQE encrypted ($addrStr)",
-                unreadCount = it.unreadCount + addUnread,
-                updatedAtMs = msg.timestampMs,
-                messages = it.messages + msg
-              )
-            }
-          }
-          FRAME_RENAME -> {
-            val name = raw.copyOfRange(1, raw.size).toString(Charsets.UTF_8).trim()
-            if (name.isNotEmpty()) {
-              updateChat(channelId, persist = true) { it.copy(displayName = name) }
-            }
-          }
-        }
+        runCatching { handleIncomingFrame(channelId, addrStr, raw) }
       }
     )
 
@@ -414,6 +745,8 @@ object AirMessageManager {
       var tick = 0
       while (isActive) {
         runCatching {
+          pruneExpiredMessages()
+
           val hostChats = _state.value.chats.filter { it.isHost }
           if (tick % 40 == 0 && hostChats.isNotEmpty()) {
             var latestExt: String? = null
@@ -458,6 +791,259 @@ object AirMessageManager {
     return node
   }
 
+  private fun handleIncomingFrame(channelId: String, addrStr: String, raw: ByteArray) {
+    when (raw[0]) {
+      FRAME_TEXT -> {
+        val text = raw.copyOfRange(1, raw.size).toString(Charsets.UTF_8)
+        val msg = AirMessageItem(text = text, isOutgoing = false)
+        val addUnread = if (openChatId == channelId) 0 else 1
+        updateChat(channelId, persist = true) {
+          it.copy(
+            isConnected = true,
+            isPeerTyping = false,
+            peerAddr = addrStr,
+            statusLabel = "PQE encrypted ($addrStr)",
+            unreadCount = it.unreadCount + addUnread,
+            updatedAtMs = msg.timestampMs,
+            messages = it.messages + msg
+          )
+        }
+      }
+
+      FRAME_RENAME -> {
+        val name = raw.copyOfRange(1, raw.size).toString(Charsets.UTF_8).trim()
+        if (name.isNotEmpty()) {
+          updateChat(channelId, persist = true) { it.copy(displayName = name) }
+        }
+      }
+
+      FRAME_PROFILE -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val remoteName = readString(inp).trim()
+          val remoteFullName = readString(inp).trim()
+          val remoteAvatar = readString(inp).ifEmpty { null }
+          updateChat(channelId, persist = true) { cur ->
+            cur.copy(
+              isConnected = true,
+              peerAddr = addrStr,
+              statusLabel = "PQE encrypted ($addrStr)",
+              displayName = remoteName.ifEmpty { cur.displayName },
+              peerFullName = remoteFullName,
+              peerAvatar = remoteAvatar ?: cur.peerAvatar
+            )
+          }
+        }
+      }
+
+      FRAME_MSG_V2 -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val msgId = readString(inp)
+          val text = readString(inp)
+          val replyId = readString(inp).ifEmpty { null }
+          val replyText = readString(inp).ifEmpty { null }
+          val replySender = readString(inp).ifEmpty { null }
+          val ts = inp.readLong()
+          val msg = AirMessageItem(
+            id = msgId,
+            text = text,
+            isOutgoing = false,
+            timestampMs = ts,
+            replyToId = replyId,
+            replyToText = replyText,
+            replyToSender = replySender
+          )
+          val isOpen = openChatId == channelId
+          updateChat(channelId, persist = true) { cur ->
+            if (cur.messages.any { it.id == msgId }) return@updateChat cur
+            cur.copy(
+              isConnected = true,
+              isPeerTyping = false,
+              peerAddr = addrStr,
+              statusLabel = "PQE encrypted ($addrStr)",
+              unreadCount = cur.unreadCount + (if (isOpen) 0 else 1),
+              updatedAtMs = maxOf(cur.updatedAtMs, ts),
+              messages = cur.messages + msg
+            )
+          }
+          sendReceipt(channelId, if (isOpen) RECEIPT_READ else RECEIPT_DELIVERED, listOf(msgId))
+        }
+      }
+
+      FRAME_EDIT -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val msgId = readString(inp)
+          val newText = readString(inp)
+          val editedAt = inp.readLong()
+          updateChat(channelId, persist = true) { cur ->
+            cur.copy(
+              messages = cur.messages.map { m ->
+                if (m.id == msgId && !m.isDeleted) m.copy(text = newText, editedAtMs = editedAt) else m
+              }
+            )
+          }
+        }
+      }
+
+      FRAME_DELETE -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val msgId = readString(inp)
+          updateChat(channelId, persist = true) { cur ->
+            cur.copy(
+              messages = cur.messages.map { m ->
+                if (m.id == msgId) m.copy(
+                  text = "",
+                  isDeleted = true,
+                  myReactions = emptySet(),
+                  peerReactions = emptySet()
+                ) else m
+              }
+            )
+          }
+        }
+      }
+
+      FRAME_REACTION -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val msgId = readString(inp)
+          val emoji = readString(inp)
+          val added = inp.readBoolean()
+          updateChat(channelId, persist = true) { cur ->
+            cur.copy(
+              messages = cur.messages.map { m ->
+                if (m.id == msgId && !m.isDeleted) {
+                  val next = if (added) m.peerReactions + emoji else m.peerReactions - emoji
+                  m.copy(peerReactions = next)
+                } else m
+              }
+            )
+          }
+        }
+      }
+
+      FRAME_RECEIPT -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val receiptType = inp.readByte()
+          val count = inp.readInt().coerceIn(0, 64)
+          val ids = HashSet<String>(count)
+          repeat(count) { ids.add(readString(inp)) }
+          val targetStatus = if (receiptType == RECEIPT_READ) AirDeliveryStatus.READ else AirDeliveryStatus.DELIVERED
+          updateChat(channelId, persist = true) { cur ->
+            cur.copy(
+              messages = cur.messages.map { m ->
+                if (m.isOutgoing && m.id in ids) {
+                  if (m.status == AirDeliveryStatus.READ) m else m.copy(status = targetStatus)
+                } else m
+              }
+            )
+          }
+        }
+      }
+
+      FRAME_TYPING -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val typing = inp.readBoolean()
+          updateChat(channelId) { it.copy(isPeerTyping = typing) }
+          typingClearJobs.remove(channelId)?.cancel()
+          if (typing) {
+            typingClearJobs[channelId] = scope.launch {
+              delay(4_500L)
+              updateChat(channelId) { it.copy(isPeerTyping = false) }
+            }
+          }
+        }
+      }
+
+      FRAME_DISAPPEARING -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val secs = inp.readInt().coerceAtLeast(0)
+          updateChat(channelId, persist = true) { it.copy(disappearingSeconds = secs) }
+        }
+      }
+
+      FRAME_CHUNK -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val transferId = readString(inp)
+          val kind = inp.readByte()
+          val msgId = readString(inp)
+          val fileName = readString(inp)
+          val mimeType = readString(inp)
+          val chunkIdx = inp.readInt()
+          val totalChunks = inp.readInt().coerceIn(1, 1024)
+          val slice = readBytes(inp)
+
+          val buf = incomingChunks.computeIfAbsent(transferId) {
+            ChunkBuffer(totalChunks, kind, msgId, fileName, mimeType)
+          }
+          if (chunkIdx in 0 until buf.totalChunks && buf.parts[chunkIdx] == null) {
+            buf.parts[chunkIdx] = slice
+            buf.receivedCount++
+          }
+          if (buf.receivedCount >= buf.totalChunks) {
+            incomingChunks.remove(transferId)
+            val baos = ByteArrayOutputStream()
+            for (part in buf.parts) {
+              if (part != null) baos.write(part)
+            }
+            val fullBytes = baos.toByteArray()
+            if (buf.kind == CHUNK_AVATAR) {
+              val avatarStr = fullBytes.toString(Charsets.UTF_8)
+              updateChat(channelId, persist = true) { it.copy(peerAvatar = avatarStr) }
+            } else {
+              val safeName = buf.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+              val outFile = File(resolveMediaDir(), "${buf.msgId}_$safeName")
+              runCatching { outFile.writeBytes(fullBytes) }
+              val msg = AirMessageItem(
+                id = buf.msgId,
+                text = buf.fileName,
+                isOutgoing = false,
+                attachmentName = buf.fileName,
+                attachmentMime = buf.mimeType,
+                attachmentPath = outFile.absolutePath,
+                attachmentKind = buf.kind
+              )
+              val isOpen = openChatId == channelId
+              updateChat(channelId, persist = true) { cur ->
+                if (cur.messages.any { it.id == buf.msgId }) return@updateChat cur
+                cur.copy(
+                  isConnected = true,
+                  peerAddr = addrStr,
+                  unreadCount = cur.unreadCount + (if (isOpen) 0 else 1),
+                  updatedAtMs = msg.timestampMs,
+                  messages = cur.messages + msg
+                )
+              }
+              sendReceipt(channelId, if (isOpen) RECEIPT_READ else RECEIPT_DELIVERED, listOf(buf.msgId))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun pruneExpiredMessages() {
+    val now = System.currentTimeMillis()
+    var changed = false
+    var snapshot: List<AirMessageChat>? = null
+    _state.update { cur ->
+      val updated = cur.chats.map { c ->
+        if (c.disappearingSeconds <= 0) c
+        else {
+          val cutoff = now - c.disappearingSeconds * 1000L
+          val kept = c.messages.filter { it.timestampMs >= cutoff }
+          if (kept.size != c.messages.size) {
+            changed = true
+            c.copy(messages = kept)
+          } else c
+        }
+      }
+      snapshot = updated
+      if (changed) cur.copy(chats = updated) else cur
+    }
+    if (changed) {
+      snapshot?.let { saveChats(it) }
+    }
+  }
+
   private fun updateChat(
     chatId: String,
     persist: Boolean = false,
@@ -472,6 +1058,15 @@ object AirMessageManager {
     if (persist) {
       snapshot?.let { list -> scope.launch { saveChats(list) } }
     }
+  }
+
+  private inline fun encodeFrame(type: Byte, block: (DataOutputStream) -> Unit): ByteArray {
+    val baos = ByteArrayOutputStream()
+    DataOutputStream(baos).use { out ->
+      out.writeByte(type.toInt())
+      block(out)
+    }
+    return baos.toByteArray()
   }
 
   private fun loadOrCreateIdentity(): FlexPqeCrypto.NodeIdentity {
@@ -510,7 +1105,8 @@ object AirMessageManager {
     val f = chatsFile
     if (!f.exists() || f.length() == 0L) return@runCatching emptyList()
     DataInputStream(BufferedInputStream(f.inputStream())).use { inp ->
-      if (inp.readByte().toInt() != 2) return@use emptyList()
+      val version = inp.readByte().toInt()
+      if (version != 2 && version != 3) return@use emptyList()
       val count = inp.readInt().coerceIn(0, 500)
       val result = ArrayList<AirMessageChat>(count)
       repeat(count) {
@@ -523,18 +1119,65 @@ object AirMessageManager {
         val peerX = readBytes(inp)
         val peerAddr = readString(inp).ifEmpty { null }
         val updatedAtMs = inp.readLong()
+        val peerFullName = if (version >= 3) readString(inp) else ""
+        val peerAvatar = if (version >= 3) readString(inp).ifEmpty { null } else null
+        val disappearingSeconds = if (version >= 3) inp.readInt().coerceAtLeast(0) else 0
+
         val msgCount = inp.readInt().coerceIn(0, 5000)
         val messages = ArrayList<AirMessageItem>(msgCount)
         repeat(msgCount) {
-          messages.add(
-            AirMessageItem(
-              id = readString(inp),
-              text = readString(inp),
-              isOutgoing = inp.readBoolean(),
-              timestampMs = inp.readLong(),
-              status = AirDeliveryStatus.entries.getOrElse(inp.readByte().toInt()) { AirDeliveryStatus.DELIVERED }
+          val mId = readString(inp)
+          val mText = readString(inp)
+          val mOut = inp.readBoolean()
+          val mTs = inp.readLong()
+          val mStatus = AirDeliveryStatus.entries.getOrElse(inp.readByte().toInt()) { AirDeliveryStatus.DELIVERED }
+          if (version >= 3) {
+            val replyId = readString(inp).ifEmpty { null }
+            val replyText = readString(inp).ifEmpty { null }
+            val replySender = readString(inp).ifEmpty { null }
+            val editedAt = inp.readLong().takeIf { it > 0L }
+            val isDeleted = inp.readBoolean()
+            val myReactCount = inp.readInt().coerceIn(0, 32)
+            val myReacts = LinkedHashSet<String>(myReactCount)
+            repeat(myReactCount) { myReacts.add(readString(inp)) }
+            val peerReactCount = inp.readInt().coerceIn(0, 32)
+            val peerReacts = LinkedHashSet<String>(peerReactCount)
+            repeat(peerReactCount) { peerReacts.add(readString(inp)) }
+            val attName = readString(inp).ifEmpty { null }
+            val attMime = readString(inp).ifEmpty { null }
+            val attPath = readString(inp).ifEmpty { null }
+            val attKind = inp.readByte()
+            messages.add(
+              AirMessageItem(
+                id = mId,
+                text = mText,
+                isOutgoing = mOut,
+                timestampMs = mTs,
+                status = mStatus,
+                replyToId = replyId,
+                replyToText = replyText,
+                replyToSender = replySender,
+                editedAtMs = editedAt,
+                isDeleted = isDeleted,
+                myReactions = myReacts,
+                peerReactions = peerReacts,
+                attachmentName = attName,
+                attachmentMime = attMime,
+                attachmentPath = attPath,
+                attachmentKind = attKind
+              )
             )
-          )
+          } else {
+            messages.add(
+              AirMessageItem(
+                id = mId,
+                text = mText,
+                isOutgoing = mOut,
+                timestampMs = mTs,
+                status = mStatus
+              )
+            )
+          }
         }
         result.add(
           AirMessageChat(
@@ -548,7 +1191,10 @@ object AirMessageManager {
             peerAddr = peerAddr,
             statusLabel = if (isHost) "Waiting for peer..." else "Tap reconnect to open PQE channel",
             updatedAtMs = updatedAtMs,
-            messages = messages
+            messages = messages,
+            peerFullName = peerFullName,
+            peerAvatar = peerAvatar,
+            disappearingSeconds = disappearingSeconds
           )
         )
       }
@@ -561,7 +1207,7 @@ object AirMessageManager {
     runCatching {
       val tmp = File(resolveBaseDir(), "chats_v2.bin.tmp")
       DataOutputStream(BufferedOutputStream(tmp.outputStream())).use { out ->
-        out.writeByte(2)
+        out.writeByte(3)
         out.writeInt(chats.size)
         for (c in chats) {
           writeString(out, c.id)
@@ -573,6 +1219,10 @@ object AirMessageManager {
           writeBytes(out, c.peerX25519Pub)
           writeString(out, c.peerAddr.orEmpty())
           out.writeLong(c.updatedAtMs)
+          writeString(out, c.peerFullName)
+          writeString(out, c.peerAvatar.orEmpty())
+          out.writeInt(c.disappearingSeconds)
+
           val recentMsgs = c.messages.takeLast(500)
           out.writeInt(recentMsgs.size)
           for (m in recentMsgs) {
@@ -581,6 +1231,19 @@ object AirMessageManager {
             out.writeBoolean(m.isOutgoing)
             out.writeLong(m.timestampMs)
             out.writeByte(m.status.ordinal)
+            writeString(out, m.replyToId.orEmpty())
+            writeString(out, m.replyToText.orEmpty())
+            writeString(out, m.replyToSender.orEmpty())
+            out.writeLong(m.editedAtMs ?: 0L)
+            out.writeBoolean(m.isDeleted)
+            out.writeInt(m.myReactions.size)
+            for (r in m.myReactions) writeString(out, r)
+            out.writeInt(m.peerReactions.size)
+            for (r in m.peerReactions) writeString(out, r)
+            writeString(out, m.attachmentName.orEmpty())
+            writeString(out, m.attachmentMime.orEmpty())
+            writeString(out, m.attachmentPath.orEmpty())
+            out.writeByte(m.attachmentKind.toInt())
           }
         }
       }
