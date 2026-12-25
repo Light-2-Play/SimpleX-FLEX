@@ -1695,39 +1695,74 @@ if (((chatInfo is ChatInfo.Direct && (chatInfo.isAirMessage || (chatInfo.contact
         )
       }
     }
-       if (showSearch.value) {
-      menuItems.add {
-        ItemAction(
-          stringResource(MR.strings.content_filter_all_messages),
-          painterResource(MR.images.ic_forum),
-          color = dynamicFilterColor,
-          onClick = {
-            showMenu.value = false
-            contentFilter.value = null
-            showSearch.value = false
-            if (chatInfo.isAirMessage) {
-              AirMessageBridge.updateSearchFilter(chatInfo, null, "")
-            } else {
-              scope.launch {
-                val c = chatModel.getChat(chatInfo.id)
-                if (c != null) {
-                  apiFindMessages(chatsCtx, c, null, "")
+              if (showSearch.value) {
+          add {
+            ItemAction(
+              stringResource(MR.strings.content_filter_all_messages),
+              painterResource(MR.images.ic_forum),
+              color = dynamicLabelColor,
+              onClick = {
+                showContentFilterMenu.value = false
+                contentFilter.value = null
+                showSearch.value = false
+                if (chatInfo.isAirMessage) {
+                  AirMessageBridge.updateSearchFilter(chatInfo, null, "")
+                } else {
+                  scope.launch {
+                    val c = chatModel.getChat(chatInfo.id)
+                    if (c != null) {
+                      apiFindMessages(chatsCtx, c, null, "")
+                    }
+                  }
                 }
               }
-            }
+            )
           }
-        )
+        }
+      }
+      if (oneHandUI.value && chatBottomBar.value) {
+        contentFilterMenuItems.asReversed().forEach { it() }
+      } else {
+        contentFilterMenuItems.forEach { it() }
       }
     }
 
-
-  if (menuItems.isNotEmpty()) {
-    barButtons.add {
-      IconButton({ showMenu.value = true }) {
-        Icon(MoreVertFilled, stringResource(MR.strings.icon_descr_more_button), tint = MaterialTheme.colors.primary)
+    val callMenuWidth = remember { mutableStateOf(250.dp) }
+    val callMenuHeight = remember { mutableStateOf(0.dp) }
+    LiquidGlassDropdownMenu(
+      expanded = showCallMenu.value,
+      onDismissRequest = { showCallMenu.value = false },
+      modifier = Modifier.onSizeChanged { with(density) {
+        callMenuWidth.value = it.width.toDp().coerceAtLeast(250.dp)
+        if (oneHandUI.value && chatBottomBar.value && (appPlatform.isDesktop || (platform.androidApiLevel ?: 0) >= 30)) callMenuHeight.value = it.height.toDp()
+      } },
+      offset = DpOffset(-callMenuWidth.value, if (oneHandUI.value && chatBottomBar.value) -callMenuHeight.value else menuTopOffset)
+    ) {
+      if (chatInfo is ChatInfo.Direct && !chatInfo.isAirMessage) {
+        val callMenuItems: List<@Composable () -> Unit> = buildList {
+          add {
+            ItemAction(stringResource(MR.strings.icon_descr_audio_call).capitalize(Locale.current), painterResource(MR.images.ic_call_500), onClick = {
+              showCallMenu.value = false
+              startCall(CallMediaType.Audio)
+            })
+          }
+          add {
+            ItemAction(stringResource(MR.strings.icon_descr_video_call).capitalize(Locale.current), painterResource(MR.images.ic_videocam), onClick = {
+              showCallMenu.value = false
+              startCall(CallMediaType.Video)
+            })
+          }
+        }
+        if (oneHandUI.value && chatBottomBar.value) {
+          callMenuItems.asReversed().forEach { it() }
+        } else {
+          callMenuItems.forEach { it() }
+        }
       }
     }
   }
+}
+
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val chatBottomBar = remember { appPrefs.chatBottomBar.state }
   val searchTrailingContent: @Composable (() -> Unit)? = if (showContentFilterButton) {{
