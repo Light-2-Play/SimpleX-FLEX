@@ -59,7 +59,7 @@ enum class NewChatOption {
 
 @Composable
 fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRCodeScanner: Boolean = false, onboarding: Boolean = false, close: () -> Unit) {
-   val selection = remember { stateGetOrPut("selection") { selection } }
+  val selection = remember { stateGetOrPut("selection") { selection } }
   val showQRCodeScanner = remember { stateGetOrPut("showQRCodeScanner") { showQRCodeScanner } }
   val protocolMode = remember { stateGetOrPut("protocolMode") { LinkProtocolMode.SIMPLEX } }
   val airChatId = remember { stateGetOrPut<String?>("airChatId") { null } }
@@ -123,7 +123,7 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
   }
 
   val tabTitles = NewChatOption.values().map {
-    when(it) {
+    when (it) {
       NewChatOption.INVITE ->
         stringResource(MR.strings.one_time_link_short)
       NewChatOption.CONNECT ->
@@ -135,7 +135,23 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
     ColumnWithScrollBar {
       Spacer(Modifier.height(DEFAULT_PADDING))
       when (selection.value) {
-        NewChatOption.INVITE -> PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq, onboarding = true)
+        NewChatOption.INVITE -> {
+          AirMessageProtocolSelector(
+            selected = protocolMode.value,
+            onSelect = { protocolMode.value = it }
+          )
+          Spacer(Modifier.height(10.dp))
+          when (protocolMode.value) {
+            LinkProtocolMode.SIMPLEX ->
+              PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq, onboarding = true)
+            LinkProtocolMode.AIR_MESSAGE ->
+              AirMessageInviteTabView(
+                createdChatId = airChatId.value,
+                onChatCreated = { airChatId.value = it },
+                close = close
+              )
+          }
+        }
         NewChatOption.CONNECT -> ConnectView(rh?.remoteHostId, showQRCodeScanner, pastedLink, close, onboarding = true)
       }
       SectionBottomSpacer()
@@ -149,7 +165,7 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
           initialPage = selection.value.ordinal,
           initialPageOffsetFraction = 0f
         ) { NewChatOption.values().size }
-               KeyChangeEffect(pagerState.currentPage) {
+        KeyChangeEffect(pagerState.currentPage) {
           selection.value = NewChatOption.values()[pagerState.currentPage]
           if (selection.value != NewChatOption.INVITE && appPlatform.isAndroid && NfcBridge.isSupported) {
             NfcBridge.stop()
@@ -181,17 +197,19 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
             )
           }
         }
-        
-               HorizontalPager(state = pagerState, Modifier, pageNestedScrollConnection = LocalAppBarHandler.current!!.connection, verticalAlignment = Alignment.Top, userScrollEnabled = appPlatform.isAndroid) { index ->
+
+        HorizontalPager(
+          state = pagerState,
+          modifier = Modifier,
+          pageNestedScrollConnection = LocalAppBarHandler.current!!.connection,
+          verticalAlignment = Alignment.Top,
+          userScrollEnabled = appPlatform.isAndroid
+        ) { index ->
           Column(
             Modifier
               .fillMaxWidth()
               .heightIn(min = this@BoxWithConstraints.maxHeight - 150.dp),
-            verticalArrangement = if (
-              index == NewChatOption.INVITE.ordinal
-              && protocolMode.value == LinkProtocolMode.SIMPLEX
-              && connLinkInvitation.connFullLink.isEmpty()
-            ) Arrangement.Center else Arrangement.Top
+            verticalArrangement = Arrangement.Top
           ) {
             Spacer(Modifier.height(DEFAULT_PADDING))
             when (index) {
@@ -221,7 +239,6 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
             SectionBottomSpacer()
           }
         }
-
       }
     }
   }
