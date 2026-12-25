@@ -574,10 +574,6 @@ private fun ConnectBannerCard() {
 
 @Composable
 private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFieldValue>, listState: LazyListState) {
-   val airState by AirMessageManager.state.collectAsState()
-       if (chatModel.chats.value.isEmpty() && airState.chats.isEmpty() && !chatModel.switchingUsersAndHosts.value && !chatModel.desktopNoUserNoRemote) {
-      Text(stringResource(MR.strings.you_have_no_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
-    }
 
   val backdropState = LocalChatBackdrop.current
   if (chatModel.chatRunning.value == null) {
@@ -1392,6 +1388,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
       )
     }
     AirMessageManager.ensureLoaded()
+    AirMessageBridge.ensureBridgeStarted()
   }
 
 
@@ -1579,9 +1576,29 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           rimWidth = 8.dp,
           backgroundColor = chatCardColor
         ) {
-          MaterialTheme(colors = chatCardColors) {
-            ChatListNavLinkView(chat, nextChatSelected)
-          }
+         MaterialTheme(colors = chatCardColors) {
+  val airChat = AirMessageBridge.airChatFor(chat.chatInfo)
+  if (airChat != null) {
+    AirMessageChatListRow(
+      chat = airChat,
+      onClick = {
+        RichHaptics.perform(HapticPattern.CLICK)
+        openAirMessageChat(airChat.id)
+      },
+      onLongClick = {
+        RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+        AlertManager.shared.showAlertMsg(
+          title = "Delete AirMessage chat?",
+          text = "Remove local AirMessage chat with ${airChat.displayName}?",
+          onConfirm = { AirMessageManager.deleteChat(airChat.id) }
+        )
+      }
+    )
+  } else {
+    ChatListNavLinkView(chat, nextChatSelected)
+  }
+}
+
         }
       }
       if (!addressCreationCardShown.value) {
@@ -1593,7 +1610,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
       }
     }
-        if (chats.isEmpty() && filteredAirChats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
+        if (chats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
       Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
         NoChatsView(searchText = searchText)
       }
