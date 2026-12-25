@@ -10,6 +10,8 @@ import java.io.*
 import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.security.MessageDigest
+
 
 enum class AirDeliveryStatus {
   SENDING,
@@ -1321,7 +1323,7 @@ object AirMessageManager {
             )
           }
         }
-        result.add(
+               result.add(
           AirMessageChat(
             id = id,
             displayName = displayName,
@@ -1336,10 +1338,9 @@ object AirMessageManager {
             messages = messages,
             peerFullName = peerFullName,
             peerAvatar = peerAvatar,
-            disappearingSeconds = disappearingSeconds
+            disappearingSeconds = disappearingSeconds,
             isVerified = isVerified,
             isMuted = isMuted
-
           )
         )
       }
