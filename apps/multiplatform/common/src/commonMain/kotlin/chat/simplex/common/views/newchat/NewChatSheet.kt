@@ -47,6 +47,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.text.style.TextOverflow
+import chat.simplex.p2p.*
+
 
 private const val FLEX_FORK_CONTACT_URI =
   "https://smp15.simplex.im/a#Bff1fHubt8TbTPQAWJnq6R-kMzROAwXOobA33k-OGLc"
@@ -78,9 +80,12 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
       val closeAll = { ModalManager.start.closeModals() }
 
            NewChatSheetLayout(
-        addContact = {
-          ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ -> NewChatView(chatModel.currentRemoteHost.value, NewChatOption.INVITE, close = closeAll) }
+               addContact = {
+          ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ ->
+            CreateOneTimeLinkWithProtocolView(chatModel.currentRemoteHost.value, close = closeAll)
+          }
         },
+
         scanPaste = {
           ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ -> NewChatView(chatModel.currentRemoteHost.value, NewChatOption.CONNECT, showQRCodeScanner = appPlatform.isAndroid, close = closeAll) }
         },
@@ -925,7 +930,16 @@ private fun ContactsSearchBar(
   LaunchedEffect(Unit) {
     snapshotFlow { searchText.value.text }
       .distinctUntilChanged()
-      .collect {
+     if (FlexPqeCrypto.isAirMessageUri(it)) {
+          hideKeyboard(view)
+          val airUri = it.trim()
+          searchText.value = TextFieldValue()
+          AirMessageManager.connectFromInviteUri(airUri) { chatId ->
+            close()
+            openAirMessageChat(chatId)
+          }
+          return@collect
+        }
         val target = strConnectTarget(it.trim())
         if (target is ConnectTarget.Link) {
           hideKeyboard(view)
@@ -1415,21 +1429,30 @@ private fun NfcScanContactView(
     }
   }
 
-  LaunchedEffect(nfcState) {
+    LaunchedEffect(nfcState) {
     if (nfcState is NfcState.ContactReceived && handledUri != nfcState.uri) {
       handledUri = nfcState.uri
       RichHaptics.perform(HapticPattern.TOGGLE_ON)
-      withBGApi {
-        planAndConnect(
-          chatModel.remoteHostId(),
-          nfcState.uri.trim(),
-          filterKnownContact = { close() },
-          close = closeAll,
-          cleanup = null,
-        )
+      val received = nfcState.uri.trim()
+      if (FlexPqeCrypto.isAirMessageUri(received)) {
+        AirMessageManager.connectFromInviteUri(received) { chatId ->
+          closeAll()
+          openAirMessageChat(chatId)
+        }
+      } else {
+        withBGApi {
+          planAndConnect(
+            chatModel.remoteHostId(),
+            received,
+            filterKnownContact = { close() },
+            close = closeAll,
+            cleanup = null,
+          )
+        }
       }
     }
   }
+
 
   val cardBg = if (dynamic != null) {
     if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
