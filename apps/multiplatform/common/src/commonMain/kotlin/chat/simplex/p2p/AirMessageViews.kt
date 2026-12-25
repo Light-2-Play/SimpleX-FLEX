@@ -24,15 +24,16 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import chat.simplex.common.model.RemoteHostInfo
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -41,6 +42,17 @@ import java.util.Locale
 enum class LinkProtocolMode {
   SIMPLEX,
   AIR_MESSAGE
+}
+
+private val QUICK_REACTIONS = listOf("👍", "❤️", "😂", "🔥", "😮", "😢")
+private val DISAPPEARING_STEPS = listOf(0, 30, 300, 3600, 86400)
+
+private fun formatTimerLabel(seconds: Int): String = when {
+  seconds <= 0 -> "Off"
+  seconds < 60 -> "${seconds}s"
+  seconds < 3600 -> "${seconds / 60}m"
+  seconds < 86400 -> "${seconds / 3600}h"
+  else -> "${seconds / 86400}d"
 }
 
 fun openAirMessageChat(chatId: String) {
@@ -102,7 +114,7 @@ fun AirMessageInviteTabView(
       verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
       Text(
-        text = "Air Message failed to initialize",
+        text = "AirMessage failed to initialize",
         color = MaterialTheme.colors.error,
         fontWeight = FontWeight.SemiBold
       )
@@ -134,7 +146,7 @@ fun AirMessageInviteTabView(
   }
 
   if (currentChat == null) {
-    DefaultProgressView("Creating Air Message link...")
+    DefaultProgressView("Creating AirMessage link...")
     return
   }
 
@@ -150,7 +162,7 @@ fun AirMessageInviteTabView(
       horizontalArrangement = Arrangement.SpaceBetween
     ) {
       Text(
-        text = "1-time Air Message link",
+        text = "1-time AirMessage link",
         style = MaterialTheme.typography.subtitle2,
         color = primary.copy(alpha = 0.85f),
         fontWeight = FontWeight.SemiBold
@@ -164,7 +176,7 @@ fun AirMessageInviteTabView(
         contactLabel = it
         if (it.isNotBlank()) AirMessageManager.renameChat(currentChat.id, it)
       },
-      label = { Text("Contact name (optional)") },
+      label = { Text("Contact name (optional, auto-synced on connect)") },
       singleLine = true,
       modifier = Modifier.fillMaxWidth(),
       shape = RoundedCornerShape(16.dp)
@@ -221,7 +233,7 @@ fun AirMessageInviteTabView(
       OutlinedButton(
         onClick = {
           RichHaptics.perform(HapticPattern.CLICK)
-          clipboard.shareText(currentChat.inviteUri)
+          runCatching { clipboard.shareText(currentChat.inviteUri) }
         },
         modifier = Modifier.weight(1f),
         shape = RoundedCornerShape(percent = 50)
@@ -269,7 +281,6 @@ fun AirMessageInviteTabView(
     }
   }
 }
-
 
 @Composable
 fun rememberAirWavesPainter(): Painter {
@@ -327,9 +338,6 @@ private fun rememberSendArrowPainter(): Painter {
   return rememberVectorPainter(vector)
 }
 
-/**
- * Liquid Capsule badge used across chat list rows and chat header to identify Air Message chats.
- */
 @Composable
 fun AirMessageCapsuleBadge(
   modifier: Modifier = Modifier,
@@ -356,12 +364,12 @@ fun AirMessageCapsuleBadge(
     ) {
       Icon(
         painter = rememberAirWavesPainter(),
-        contentDescription = "Air Message",
+        contentDescription = "AirMessage",
         tint = primary,
         modifier = Modifier.size(if (compact) 11.dp else 13.dp)
       )
       Text(
-        text = "Air Message",
+        text = "AirMessage",
         color = primary,
         fontSize = if (compact) 10.5.sp else 11.5.sp,
         fontWeight = FontWeight.SemiBold,
@@ -370,7 +378,6 @@ fun AirMessageCapsuleBadge(
     }
   }
 }
-
 
 @Composable
 fun AirMessageProtocolSelector(
@@ -409,7 +416,7 @@ fun AirMessageProtocolSelector(
         }
       )
       ProtocolSegmentPill(
-        label = "Air Message",
+        label = "AirMessage",
         selected = selected == LinkProtocolMode.AIR_MESSAGE,
         primary = primary,
         isLight = isLight,
@@ -452,7 +459,6 @@ fun AirMessageProtocolSelector(
   }
 }
 
-
 @Composable
 private fun ProtocolSegmentPill(
   label: String,
@@ -481,7 +487,7 @@ private fun ProtocolSegmentPill(
       .expressivePress(interactionSource = interactionSource, targetScale = 0.96f)
       .clickable(
         interactionSource = interactionSource,
-        indication = LocalIndication.current,
+        indication = null,
         onClick = onClick
       )
       .padding(vertical = 9.dp, horizontal = 12.dp),
@@ -510,9 +516,64 @@ private fun ProtocolSegmentPill(
   }
 }
 
-/**
- * Chat list row for an Air Message conversation, featuring the Liquid Capsule "Air Message" badge.
- */
+@Composable
+private fun AirPeerAvatar(
+  displayName: String,
+  avatarData: String?,
+  isConnected: Boolean,
+  isConnecting: Boolean,
+  sizeDp: Int = 48
+) {
+  val primary = MaterialTheme.colors.primary
+  val initials = remember(displayName) {
+    displayName.trim()
+      .split(" ")
+      .filter { it.isNotEmpty() }
+      .take(2)
+      .joinToString("") { it.first().uppercase() }
+      .ifEmpty { "A" }
+  }
+
+  Box(modifier = Modifier.size(sizeDp.dp)) {
+    if (!avatarData.isNullOrEmpty()) {
+      ProfileImage(size = sizeDp.dp, image = avatarData)
+    } else {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .clip(CircleShape)
+          .background(primary.copy(alpha = 0.16f))
+          .border(1.dp, primary.copy(alpha = 0.35f), CircleShape),
+        contentAlignment = Alignment.Center
+      ) {
+        Text(
+          text = initials,
+          color = primary,
+          fontWeight = FontWeight.Bold,
+          fontSize = (sizeDp * 0.36f).sp
+        )
+      }
+    }
+
+    Box(
+      modifier = Modifier
+        .size((sizeDp * 0.26f).coerceIn(10f, 13f).dp)
+        .align(Alignment.BottomEnd)
+        .clip(CircleShape)
+        .background(MaterialTheme.colors.surface)
+        .padding(2.dp)
+        .clip(CircleShape)
+        .background(
+          when {
+            isConnected -> Color(0xFF4CAF50)
+            isConnecting -> Color(0xFFFFB300)
+            else -> MaterialTheme.colors.onSurface.copy(alpha = 0.32f)
+          }
+        )
+    )
+  }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AirMessageChatListRow(
@@ -523,9 +584,14 @@ fun AirMessageChatListRow(
   val primary = MaterialTheme.colors.primary
   val interactionSource = remember { MutableInteractionSource() }
   val lastMsg = chat.messages.lastOrNull()
-  val previewText = lastMsg?.let { (if (it.isOutgoing) "You: " else "") + it.text } ?: chat.statusLabel
+  val previewText = when {
+    chat.isPeerTyping -> "typing..."
+    lastMsg != null && lastMsg.isDeleted -> "Message deleted"
+    lastMsg != null -> (if (lastMsg.isOutgoing) "You: " else "") + lastMsg.text
+    else -> chat.statusLabel
+  }
 
-   Row(
+  Row(
     modifier = Modifier
       .fillMaxWidth()
       .expressivePress(interactionSource = interactionSource, targetScale = 0.98f)
@@ -539,41 +605,13 @@ fun AirMessageChatListRow(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(12.dp)
   ) {
-    Box(modifier = Modifier.size(48.dp)) {
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .clip(CircleShape)
-          .background(primary.copy(alpha = 0.16f))
-          .border(1.dp, primary.copy(alpha = 0.35f), CircleShape),
-        contentAlignment = Alignment.Center
-      ) {
-        Icon(
-          painter = rememberAirWavesPainter(),
-          contentDescription = "Air Message",
-          tint = primary,
-          modifier = Modifier.size(23.dp)
-        )
-      }
-
-      // Live PQE connection status dot
-      Box(
-        modifier = Modifier
-          .size(12.dp)
-          .align(Alignment.BottomEnd)
-          .clip(CircleShape)
-          .background(MaterialTheme.colors.surface)
-          .padding(2.dp)
-          .clip(CircleShape)
-          .background(
-            when {
-              chat.isConnected -> Color(0xFF4CAF50)
-              chat.isConnecting -> Color(0xFFFFB300)
-              else -> MaterialTheme.colors.onSurface.copy(alpha = 0.32f)
-            }
-          )
-      )
-    }
+    AirPeerAvatar(
+      displayName = chat.displayName,
+      avatarData = chat.peerAvatar,
+      isConnected = chat.isConnected,
+      isConnecting = chat.isConnecting,
+      sizeDp = 48
+    )
 
     Column(
       modifier = Modifier.weight(1f),
@@ -581,7 +619,7 @@ fun AirMessageChatListRow(
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
       ) {
         Text(
           text = chat.displayName,
@@ -597,8 +635,9 @@ fun AirMessageChatListRow(
 
       Text(
         text = previewText,
-        color = MaterialTheme.colors.secondary,
+        color = if (chat.isPeerTyping) primary else MaterialTheme.colors.secondary,
         fontSize = 13.5.sp,
+        fontStyle = if (chat.isPeerTyping || lastMsg?.isDeleted == true) FontStyle.Italic else FontStyle.Normal,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
       )
@@ -624,9 +663,6 @@ fun AirMessageChatListRow(
   }
 }
 
-/**
- * Full Air Message PQE chat screen.
- */
 @Composable
 fun AirMessageChatView(
   chatId: String,
@@ -643,15 +679,38 @@ fun AirMessageChatView(
   var directAddrInput by remember { mutableStateOf("") }
   var renameInput by remember(chat?.displayName) { mutableStateOf(chat?.displayName.orEmpty()) }
   var showRenameDialog by remember { mutableStateOf(false) }
+  var showSearch by remember { mutableStateOf(false) }
+  var searchQuery by remember { mutableStateOf("") }
+
+  var replyingTo by remember { mutableStateOf<AirMessageItem?>(null) }
+  var editingMsg by remember { mutableStateOf<AirMessageItem?>(null) }
+  var selectedMsg by remember { mutableStateOf<AirMessageItem?>(null) }
 
   DisposableEffect(chatId) {
     AirMessageManager.setOpenChat(chatId)
-    onDispose { AirMessageManager.setOpenChat(null) }
+    onDispose {
+      AirMessageManager.sendTyping(chatId, false)
+      AirMessageManager.setOpenChat(null)
+    }
+  }
+
+  LaunchedEffect(draft, chat?.isConnected) {
+    if (chat?.isConnected == true && draft.isNotBlank() && editingMsg == null) {
+      AirMessageManager.sendTyping(chatId, true)
+      delay(3_000L)
+      AirMessageManager.sendTyping(chatId, false)
+    }
   }
 
   if (chat == null) {
     LaunchedEffect(Unit) { close() }
     return
+  }
+
+  val visibleMessages = remember(chat.messages, searchQuery, showSearch) {
+    val q = searchQuery.trim()
+    if (!showSearch || q.isEmpty()) chat.messages
+    else chat.messages.filter { !it.isDeleted && it.text.contains(q, ignoreCase = true) }
   }
 
   CompositionLocalProvider(LocalChatBackdrop provides backdropState) {
@@ -667,7 +726,7 @@ fun AirMessageChatView(
           .captureChatBackdrop(backdropState)
           .background(canvasColorForCurrentTheme())
       ) {
-        if (chat.messages.isEmpty()) {
+        if (visibleMessages.isEmpty()) {
           Column(
             modifier = Modifier
               .align(Alignment.Center)
@@ -675,32 +734,60 @@ fun AirMessageChatView(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
-            AirMessageCapsuleBadge()
+            AirPeerAvatar(
+              displayName = chat.displayName,
+              avatarData = chat.peerAvatar,
+              isConnected = chat.isConnected,
+              isConnecting = chat.isConnecting,
+              sizeDp = 64
+            )
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Text(
+                text = chat.displayName,
+                color = MaterialTheme.colors.onSurface,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+              )
+              AirMessageCapsuleBadge(compact = true)
+            }
+            if (chat.peerFullName.isNotBlank()) {
+              Text(
+                text = chat.peerFullName,
+                color = MaterialTheme.colors.secondary,
+                fontSize = 13.5.sp
+              )
+            }
             Text(
-              text = if (chat.isConnected) "PQE channel is active" else chat.statusLabel,
+              text = if (showSearch && searchQuery.isNotBlank()) "No matching messages"
+              else if (chat.isConnected) "PQE channel is active" else chat.statusLabel,
               color = MaterialTheme.colors.onSurface,
               fontWeight = FontWeight.SemiBold,
               textAlign = TextAlign.Center
             )
-            Text(
-              text = "Messages are encrypted end-to-end with ML-KEM-768 + X25519 + ChaCha20-Poly1305 directly between devices.",
-              color = MaterialTheme.colors.secondary,
-              fontSize = 13.sp,
-              textAlign = TextAlign.Center
-            )
-            if (!chat.isConnected) {
-              Button(
-                onClick = {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  AirMessageManager.reconnectChat(chat.id)
-                },
-                shape = RoundedCornerShape(percent = 50),
-                colors = ButtonDefaults.buttonColors(
-                  backgroundColor = primary,
-                  contentColor = MaterialTheme.colors.onPrimary
-                )
-              ) {
-                Text(if (chat.isHost) "Refresh Beacon" else "Reconnect via DHT")
+            if (!showSearch) {
+              Text(
+                text = "End-to-end encrypted with ML-KEM-768 + X25519 + ChaCha20-Poly1305 directly between devices.",
+                color = MaterialTheme.colors.secondary,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
+              )
+              if (!chat.isConnected) {
+                Button(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    AirMessageManager.reconnectChat(chat.id)
+                  },
+                  shape = RoundedCornerShape(percent = 50),
+                  colors = ButtonDefaults.buttonColors(
+                    backgroundColor = primary,
+                    contentColor = MaterialTheme.colors.onPrimary
+                  )
+                ) {
+                  Text(if (chat.isHost) "Refresh Beacon" else "Reconnect via DHT")
+                }
               }
             }
           }
@@ -713,19 +800,33 @@ fun AirMessageChatView(
             contentPadding = PaddingValues(
               start = 12.dp,
               end = 12.dp,
-              top = 110.dp,
-              bottom = 92.dp
+              top = if (showSearch) 168.dp else 112.dp,
+              bottom = if (replyingTo != null || editingMsg != null) 142.dp else 92.dp
             ),
             verticalArrangement = Arrangement.spacedBy(6.dp)
           ) {
-            items(chat.messages.asReversed(), key = { it.id }) { msg ->
-              AirMessageBubble(msg)
+            items(visibleMessages.asReversed(), key = { it.id }) { msg ->
+              AirMessageBubble(
+                msg = msg,
+                onLongPress = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  selectedMsg = msg
+                },
+                onReactionTap = { emoji ->
+                  RichHaptics.perform(HapticPattern.TICK)
+                  AirMessageManager.toggleReaction(chat.id, msg.id, emoji)
+                },
+                onRetryTap = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  AirMessageManager.retryMessage(chat.id, msg.id)
+                }
+              )
             }
           }
         }
       }
 
-      // 2. Floating Liquid Glass top bar with Air Message Liquid Capsule
+      // 2. Floating Liquid Glass top bar with Contact Nickname + AirMessage badge
       Column(
         modifier = Modifier
           .align(Alignment.TopCenter)
@@ -763,37 +864,105 @@ fun AirMessageChatView(
             cornerRadius = 24.dp,
             contentAlignment = Alignment.CenterStart
           ) {
-            Column(
-              modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-              verticalArrangement = Arrangement.spacedBy(2.dp)
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              AirPeerAvatar(
+                displayName = chat.displayName,
+                avatarData = chat.peerAvatar,
+                isConnected = chat.isConnected,
+                isConnecting = chat.isConnecting,
+                sizeDp = 34
+              )
+              Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
               ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  Text(
+                    text = chat.displayName,
+                    color = MaterialTheme.colors.onSurface,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                  )
+                  AirMessageCapsuleBadge(compact = true)
+                }
+                val subtitle = when {
+                  chat.isPeerTyping -> "typing..."
+                  chat.disappearingSeconds > 0 && chat.isConnected ->
+                    "PQE • timer ${formatTimerLabel(chat.disappearingSeconds)}"
+                  chat.peerFullName.isNotBlank() && chat.isConnected -> chat.peerFullName
+                  else -> chat.statusLabel
+                }
                 Text(
-                  text = chat.displayName,
-                  color = MaterialTheme.colors.onSurface,
-                  fontWeight = FontWeight.SemiBold,
-                  fontSize = 15.sp,
+                  text = subtitle,
+                  color = when {
+                    chat.isPeerTyping -> primary
+                    chat.isConnected -> Color(0xFF4CAF50)
+                    else -> MaterialTheme.colors.secondary
+                  },
+                  fontSize = 11.5.sp,
+                  fontStyle = if (chat.isPeerTyping) FontStyle.Italic else FontStyle.Normal,
                   maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.weight(1f, fill = false)
+                  overflow = TextOverflow.Ellipsis
                 )
-                AirMessageCapsuleBadge(compact = true)
               }
+            }
+          }
+        }
+
+        if (showSearch) {
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            cornerRadius = 20.dp,
+            blurRadius = 5.dp
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              BasicTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                singleLine = true,
+                textStyle = TextStyle(color = MaterialTheme.colors.onSurface, fontSize = 14.sp),
+                cursorBrush = SolidColor(primary),
+                modifier = Modifier.weight(1f),
+                decorationBox = { inner ->
+                  if (searchQuery.isEmpty()) {
+                    Text("Search messages...", color = MaterialTheme.colors.secondary, fontSize = 14.sp)
+                  }
+                  inner()
+                }
+              )
               Text(
-                text = chat.statusLabel,
-                color = if (chat.isConnected) Color(0xFF4CAF50) else MaterialTheme.colors.secondary,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                text = "Close",
+                color = primary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.clickable {
+                  searchQuery = ""
+                  showSearch = false
+                }
               )
             }
           }
         }
 
-        // Expandable connection & chat tools panel
         if (showConnectionTools) {
           LiquidGlassSurface(
             modifier = Modifier.fillMaxWidth(),
@@ -807,20 +976,29 @@ fun AirMessageChatView(
                 .padding(14.dp),
               verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-              Text(
-                text = "Air Message Link & Direct LAN",
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 13.5.sp,
-                color = MaterialTheme.colors.onSurface
-              )
-              if (airState.localPort > 0) {
-                Text(
-                  text = "Local UDP port: ${airState.localPort}" +
-                    (airState.externalAddr?.let { " • External: $it" } ?: ""),
-                  fontSize = 12.sp,
-                  color = MaterialTheme.colors.secondary
-                )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                Column {
+                  Text(
+                    text = chat.displayName + (if (chat.peerFullName.isNotBlank()) " (${chat.peerFullName})" else ""),
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colors.onSurface
+                  )
+                  Text(
+                    text = buildString {
+                      append("Protocol: AirMessage PQE")
+                      if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
+                    },
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colors.secondary
+                  )
+                }
               }
+
               if (!chat.isHost) {
                 Row(
                   verticalAlignment = Alignment.CenterVertically,
@@ -849,6 +1027,47 @@ fun AirMessageChatView(
                   }
                 }
               }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                OutlinedButton(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    showSearch = !showSearch
+                    showConnectionTools = false
+                  },
+                  modifier = Modifier.weight(1f),
+                  shape = RoundedCornerShape(percent = 50)
+                ) {
+                  Text("Search", fontSize = 12.sp, color = primary)
+                }
+                OutlinedButton(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                    val curIdx = DISAPPEARING_STEPS.indexOf(chat.disappearingSeconds).coerceAtLeast(0)
+                    val nextSecs = DISAPPEARING_STEPS[(curIdx + 1) % DISAPPEARING_STEPS.size]
+                    AirMessageManager.setDisappearingTimer(chat.id, nextSecs)
+                  },
+                  modifier = Modifier.weight(1f),
+                  shape = RoundedCornerShape(percent = 50)
+                ) {
+                  Text("Timer: ${formatTimerLabel(chat.disappearingSeconds)}", fontSize = 12.sp, color = primary)
+                }
+                OutlinedButton(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    AirMessageManager.syncLocalProfile(chat.id)
+                    showConnectionTools = false
+                  },
+                  modifier = Modifier.weight(1f),
+                  shape = RoundedCornerShape(percent = 50)
+                ) {
+                  Text("Sync Profile", fontSize = 11.5.sp, color = primary, maxLines = 1)
+                }
+              }
+
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -877,99 +1096,278 @@ fun AirMessageChatView(
                   onClick = {
                     RichHaptics.perform(HapticPattern.HEAVY_CLICK)
                     AlertManager.shared.showAlertMsg(
-                      title = "Delete Air Message chat?",
-                      text = "This removes local Air Message history and keys for ${chat.displayName}.",
+                      title = "Clear history?",
+                      text = "Delete all messages in this AirMessage chat locally?",
                       onConfirm = {
-                        AirMessageManager.deleteChat(chat.id)
-                        close()
+                        AirMessageManager.clearHistory(chat.id)
+                        showConnectionTools = false
                       }
                     )
                   },
                   modifier = Modifier.weight(1f),
                   shape = RoundedCornerShape(percent = 50)
                 ) {
-                  Text("Delete", fontSize = 12.sp, color = MaterialTheme.colors.error)
+                  Text("Clear", fontSize = 12.sp, color = MaterialTheme.colors.secondary)
                 }
+              }
+
+              OutlinedButton(
+                onClick = {
+                  RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                  AlertManager.shared.showAlertMsg(
+                    title = "Delete AirMessage chat?",
+                    text = "This removes local AirMessage history and keys for ${chat.displayName}.",
+                    onConfirm = {
+                      AirMessageManager.deleteChat(chat.id)
+                      close()
+                    }
+                  )
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(percent = 50)
+              ) {
+                Text("Delete Chat", fontSize = 12.sp, color = MaterialTheme.colors.error)
               }
             }
           }
         }
       }
 
-      // 3. Floating Liquid Glass message composer
-      Row(
+      // 3. Floating Liquid Glass composer with Reply / Edit banner
+      Column(
         modifier = Modifier
           .align(Alignment.BottomCenter)
           .fillMaxWidth()
           .navigationBarsPadding()
           .imePadding()
           .padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(6.dp)
       ) {
-        LiquidGlassSurface(
-          modifier = Modifier
-            .weight(1f)
-            .heightIn(min = 48.dp),
-          shape = RoundedCornerShape(24.dp),
-          cornerRadius = 24.dp,
-          blurRadius = 5.5.dp,
-          contentAlignment = Alignment.CenterStart
-        ) {
-          Box(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 16.dp, vertical = 12.dp)
+        val bannerTitle = when {
+          editingMsg != null -> "Editing message"
+          replyingTo != null -> "Reply to ${if (replyingTo!!.isOutgoing) "You" else chat.displayName}"
+          else -> null
+        }
+        val bannerBody = editingMsg?.text ?: replyingTo?.text
+
+        if (bannerTitle != null && bannerBody != null) {
+          LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            cornerRadius = 16.dp,
+            blurRadius = 5.dp
           ) {
-            if (draft.isEmpty()) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Box(
+                modifier = Modifier
+                  .width(3.dp)
+                  .height(30.dp)
+                  .clip(RoundedCornerShape(2.dp))
+                  .background(primary)
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Text(bannerTitle, color = primary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                  text = bannerBody,
+                  color = MaterialTheme.colors.onSurface.copy(alpha = 0.78f),
+                  fontSize = 12.5.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
               Text(
-                text = if (chat.isConnected) "Air Message..." else "Waiting for PQE connection...",
-                color = MaterialTheme.colors.onSurface.copy(alpha = 0.5f),
-                fontSize = 15.sp
+                text = "✕",
+                color = MaterialTheme.colors.secondary,
+                fontSize = 16.sp,
+                modifier = Modifier
+                  .clickable {
+                    replyingTo = null
+                    if (editingMsg != null) {
+                      editingMsg = null
+                      draft = ""
+                    }
+                  }
+                  .padding(4.dp)
               )
             }
-            BasicTextField(
-              value = draft,
-              onValueChange = { draft = it },
-              textStyle = TextStyle(
-                color = MaterialTheme.colors.onSurface,
-                fontSize = 15.sp
-              ),
-              cursorBrush = SolidColor(primary),
-              maxLines = 4,
-              modifier = Modifier.fillMaxWidth()
-            )
           }
         }
 
-        val canSend = draft.isNotBlank() && chat.isConnected
-        LiquidGlassSurface(
-          modifier = Modifier
-            .size(48.dp)
-            .clickable(enabled = canSend) {
-              RichHaptics.perform(HapticPattern.CLICK)
-              val text = draft
-              draft = ""
-              AirMessageManager.sendMessage(chat.id, text)
-            },
-          shape = CircleShape,
-          cornerRadius = 24.dp,
-          tintColor = if (canSend) primary.copy(alpha = 0.85f) else MaterialTheme.colors.surface.copy(alpha = 0.4f),
-          contentAlignment = Alignment.Center
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically
         ) {
-          Icon(
-            painter = rememberSendArrowPainter(),
-            contentDescription = "Send Air Message",
-            tint = if (canSend) MaterialTheme.colors.onPrimary else MaterialTheme.colors.secondary,
-            modifier = Modifier.size(20.dp)
-          )
+          LiquidGlassSurface(
+            modifier = Modifier
+              .weight(1f)
+              .heightIn(min = 48.dp),
+            shape = RoundedCornerShape(24.dp),
+            cornerRadius = 24.dp,
+            blurRadius = 5.5.dp,
+            contentAlignment = Alignment.CenterStart
+          ) {
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+              if (draft.isEmpty()) {
+                Text(
+                  text = if (chat.isConnected) "AirMessage..." else "Waiting for PQE connection...",
+                  color = MaterialTheme.colors.onSurface.copy(alpha = 0.5f),
+                  fontSize = 15.sp
+                )
+              }
+              BasicTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                textStyle = TextStyle(
+                  color = MaterialTheme.colors.onSurface,
+                  fontSize = 15.sp
+                ),
+                cursorBrush = SolidColor(primary),
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth()
+              )
+            }
+          }
+
+          val canSend = draft.isNotBlank() && chat.isConnected
+          LiquidGlassSurface(
+            modifier = Modifier
+              .size(48.dp)
+              .clickable(enabled = canSend) {
+                RichHaptics.perform(HapticPattern.CLICK)
+                val text = draft
+                draft = ""
+                val editTarget = editingMsg
+                if (editTarget != null) {
+                  editingMsg = null
+                  AirMessageManager.editMessage(chat.id, editTarget.id, text)
+                } else {
+                  val replyId = replyingTo?.id
+                  replyingTo = null
+                  AirMessageManager.sendMessage(chat.id, text, replyToId = replyId)
+                }
+              },
+            shape = CircleShape,
+            cornerRadius = 24.dp,
+            tintColor = if (canSend) primary.copy(alpha = 0.85f) else MaterialTheme.colors.surface.copy(alpha = 0.4f),
+            contentAlignment = Alignment.Center
+          ) {
+            Icon(
+              painter = rememberSendArrowPainter(),
+              contentDescription = "Send AirMessage",
+              tint = if (canSend) MaterialTheme.colors.onPrimary else MaterialTheme.colors.secondary,
+              modifier = Modifier.size(20.dp)
+            )
+          }
         }
+      }
+
+      // 4. Message context menu (Reactions, Reply, Copy, Edit, Delete)
+      val activeMsg = selectedMsg
+      if (activeMsg != null) {
+        AlertDialog(
+          onDismissRequest = { selectedMsg = null },
+          title = {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              QUICK_REACTIONS.forEach { emoji ->
+                Text(
+                  text = emoji,
+                  fontSize = 22.sp,
+                  modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable {
+                      RichHaptics.perform(HapticPattern.TICK)
+                      AirMessageManager.toggleReaction(chat.id, activeMsg.id, emoji)
+                      selectedMsg = null
+                    }
+                    .padding(4.dp)
+                )
+              }
+            }
+          },
+          text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              if (!activeMsg.isDeleted) {
+                TextButton(
+                  onClick = {
+                    editingMsg = null
+                    replyingTo = activeMsg
+                    selectedMsg = null
+                  },
+                  modifier = Modifier.fillMaxWidth()
+                ) { Text("Reply", modifier = Modifier.fillMaxWidth()) }
+
+                TextButton(
+                  onClick = {
+                    clipboard.setText(AnnotatedString(activeMsg.text))
+                    selectedMsg = null
+                  },
+                  modifier = Modifier.fillMaxWidth()
+                ) { Text("Copy text", modifier = Modifier.fillMaxWidth()) }
+
+                if (activeMsg.isOutgoing) {
+                  TextButton(
+                    onClick = {
+                      replyingTo = null
+                      editingMsg = activeMsg
+                      draft = activeMsg.text
+                      selectedMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                  ) { Text("Edit message", modifier = Modifier.fillMaxWidth()) }
+                }
+
+                if (activeMsg.isOutgoing && activeMsg.status == AirDeliveryStatus.FAILED) {
+                  TextButton(
+                    onClick = {
+                      AirMessageManager.retryMessage(chat.id, activeMsg.id)
+                      selectedMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                  ) { Text("Retry sending", modifier = Modifier.fillMaxWidth()) }
+                }
+
+                TextButton(
+                  onClick = {
+                    AirMessageManager.deleteMessage(chat.id, activeMsg.id, forEveryone = true)
+                    selectedMsg = null
+                  },
+                  modifier = Modifier.fillMaxWidth()
+                ) { Text("Delete for everyone", color = MaterialTheme.colors.error, modifier = Modifier.fillMaxWidth()) }
+              }
+
+              TextButton(
+                onClick = {
+                  AirMessageManager.deleteMessage(chat.id, activeMsg.id, forEveryone = false)
+                  selectedMsg = null
+                },
+                modifier = Modifier.fillMaxWidth()
+              ) { Text("Delete locally", color = MaterialTheme.colors.secondary, modifier = Modifier.fillMaxWidth()) }
+            }
+          },
+          confirmButton = {
+            TextButton(onClick = { selectedMsg = null }) { Text("Close") }
+          }
+        )
       }
 
       if (showRenameDialog) {
         AlertDialog(
           onDismissRequest = { showRenameDialog = false },
-          title = { Text("Rename Air Message Contact") },
+          title = { Text("Rename AirMessage Contact") },
           text = {
             OutlinedTextField(
               value = renameInput,
@@ -993,50 +1391,172 @@ fun AirMessageChatView(
   }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AirMessageBubble(msg: AirMessageItem) {
+private fun AirMessageBubble(
+  msg: AirMessageItem,
+  onLongPress: () -> Unit,
+  onReactionTap: (String) -> Unit,
+  onRetryTap: () -> Unit
+) {
+  val primary = MaterialTheme.colors.primary
   val bg = if (msg.isOutgoing) MaterialTheme.appColors.sentMessage else MaterialTheme.appColors.receivedMessage
   val timeText = remember(msg.timestampMs) {
-    SimpleDateFormat("HH:mm", Locale.US).format(Date(msg.timestampMs))
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(msg.timestampMs))
   }
-  val statusMark = when {
-    !msg.isOutgoing -> ""
-    msg.status == AirDeliveryStatus.SENDING -> " • Sending"
-    msg.status == AirDeliveryStatus.DELIVERED -> " • ACK"
-    else -> " • Failed"
+  val bubbleShape = RoundedCornerShape(
+    topStart = 18.dp,
+    topEnd = 18.dp,
+    bottomStart = if (msg.isOutgoing) 18.dp else 5.dp,
+    bottomEnd = if (msg.isOutgoing) 5.dp else 18.dp
+  )
+
+  val allReactions = remember(msg.myReactions, msg.peerReactions) {
+    val map = LinkedHashMap<String, Int>()
+    msg.myReactions.forEach { map[it] = (map[it] ?: 0) + 1 }
+    msg.peerReactions.forEach { map[it] = (map[it] ?: 0) + 1 }
+    map
   }
 
-  Row(
+  Column(
     modifier = Modifier.fillMaxWidth(),
-    horizontalArrangement = if (msg.isOutgoing) Arrangement.End else Arrangement.Start
+    horizontalAlignment = if (msg.isOutgoing) Alignment.End else Alignment.Start
   ) {
-    Column(
+    Surface(
+      shape = bubbleShape,
+      color = bg,
+      elevation = 0.dp,
       modifier = Modifier
-        .widthIn(max = 310.dp)
-        .clip(
-          RoundedCornerShape(
-            topStart = 18.dp,
-            topEnd = 18.dp,
-            bottomStart = if (msg.isOutgoing) 18.dp else 6.dp,
-            bottomEnd = if (msg.isOutgoing) 6.dp else 18.dp
-          )
+        .widthIn(max = 296.dp)
+        .clip(bubbleShape)
+        .combinedClickable(
+          interactionSource = remember { MutableInteractionSource() },
+          indication = null,
+          onClick = {
+            if (msg.isOutgoing && msg.status == AirDeliveryStatus.FAILED) onRetryTap()
+          },
+          onLongClick = onLongPress
         )
-        .background(bg)
-        .padding(horizontal = 13.dp, vertical = 8.dp),
-      verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-      Text(
-        text = msg.text,
-        color = MaterialTheme.colors.onSurface,
-        fontSize = 15.sp
-      )
-      Text(
-        text = "$timeText$statusMark",
-        color = if (msg.status == AirDeliveryStatus.FAILED) MaterialTheme.colors.error
-        else MaterialTheme.colors.onSurface.copy(alpha = 0.55f),
-        fontSize = 10.5.sp,
-        modifier = Modifier.align(Alignment.End)
-      )
+      Column(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+      ) {
+        if (!msg.isDeleted && !msg.replyToText.isNullOrEmpty()) {
+          Row(
+            modifier = Modifier
+              .clip(RoundedCornerShape(8.dp))
+              .background(MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
+              .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Box(
+              modifier = Modifier
+                .width(2.5.dp)
+                .height(26.dp)
+                .background(primary)
+            )
+            Column {
+              Text(
+                text = msg.replyToSender ?: "Reply",
+                color = primary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+              )
+              Text(
+                text = msg.replyToText,
+                color = MaterialTheme.colors.onSurface.copy(alpha = 0.78f),
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
+          }
+        }
+
+        if (msg.isDeleted) {
+          Text(
+            text = "Message deleted",
+            color = MaterialTheme.colors.secondary,
+            fontSize = 14.sp,
+            fontStyle = FontStyle.Italic
+          )
+        } else {
+          if (!msg.attachmentName.isNullOrEmpty()) {
+            Text(
+              text = "📎 ${msg.attachmentName}",
+              color = primary,
+              fontSize = 13.sp,
+              fontWeight = FontWeight.Medium
+            )
+          }
+          Text(
+            text = msg.text,
+            color = MaterialTheme.colors.onSurface,
+            fontSize = 15.sp
+          )
+        }
+
+        Row(
+          modifier = Modifier.align(Alignment.End),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+          if (msg.editedAtMs != null && !msg.isDeleted) {
+            Text(
+              text = "edited",
+              color = MaterialTheme.colors.secondary,
+              fontSize = 10.5.sp,
+              fontStyle = FontStyle.Italic
+            )
+          }
+          Text(
+            text = timeText,
+            color = MaterialTheme.colors.secondary,
+            fontSize = 10.5.sp
+          )
+          if (msg.isOutgoing) {
+            val (statusGlyph, statusColor) = when (msg.status) {
+              AirDeliveryStatus.SENDING -> "⏱" to MaterialTheme.colors.secondary
+              AirDeliveryStatus.DELIVERED -> "✓" to MaterialTheme.colors.secondary
+              AirDeliveryStatus.READ -> "✓✓" to primary
+              AirDeliveryStatus.FAILED -> "!" to MaterialTheme.colors.error
+            }
+            Text(
+              text = statusGlyph,
+              color = statusColor,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold
+            )
+          }
+        }
+      }
+    }
+
+    if (allReactions.isNotEmpty() && !msg.isDeleted) {
+      Row(
+        modifier = Modifier.padding(top = 3.dp, start = 6.dp, end = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+      ) {
+        allReactions.forEach { (emoji, count) ->
+          val isMine = emoji in msg.myReactions
+          Surface(
+            shape = RoundedCornerShape(percent = 50),
+            color = if (isMine) primary.copy(alpha = 0.22f) else MaterialTheme.colors.surface,
+            border = BorderStroke(0.75.dp, if (isMine) primary.copy(alpha = 0.5f) else MaterialTheme.colors.onSurface.copy(alpha = 0.14f)),
+            elevation = 0.dp,
+            modifier = Modifier.clickable { onReactionTap(emoji) }
+          ) {
+            Text(
+              text = if (count > 1) "$emoji $count" else emoji,
+              fontSize = 12.sp,
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            )
+          }
+        }
+      }
     }
   }
 }
