@@ -67,6 +67,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.LocalIndication
 import chat.simplex.common.views.ai.*
+import chat.simplex.p2p.*
+
 
 // Векторная иконка щита в щите с молнией (кэшируется в памяти)
 val ShieldIcon: ImageVector by lazy {
@@ -506,9 +508,9 @@ private fun ConnectBannerCard() {
         .clip(RoundedCornerShape(18.dp))
     ) {
       Column(
-        Modifier.weight(1f).clickable {
+          Modifier.weight(1f).clickable {
           ModalManager.start.showModalCloseable { close ->
-            NewChatView(chatModel.currentRemoteHost.value, NewChatOption.INVITE, close = close)
+            CreateOneTimeLinkWithProtocolView(chatModel.currentRemoteHost.value, close = close)
           }
         }
       ) {
@@ -1052,8 +1054,17 @@ expect fun ActiveCallInteractiveArea(call: Call)
 
 fun connectIfOpenedViaUri(rhId: Long?, uri: String, chatModel: ChatModel) {
   Log.d(TAG, "connectIfOpenedViaUri: opened via link")
+  if (FlexPqeCrypto.isAirMessageUri(uri)) {
+    AirMessageManager.ensureLoaded()
+    AirMessageManager.connectFromInviteUri(uri.trim()) { chatId ->
+      ModalManager.closeAllModalsEverywhere()
+      openAirMessageChat(chatId)
+    }
+    return
+  }
   if (chatModel.currentUser.value == null) {
-    chatModel.appOpenUrl.value = rhId to uri
+    // ... остальной код без изменений ...
+
   } else if (isAppLink(uri)) {
     // branched on the scheme before the connection dispatch, which an app link must never reach
     // an app link must not tear down a redemption in flight
@@ -1171,7 +1182,16 @@ private fun ChatListSearchBar(
       LaunchedEffect(Unit) {
         snapshotFlow { searchText.value.text }
           .distinctUntilChanged()
-          .collectLatest {
+         .collectLatest {
+            if (FlexPqeCrypto.isAirMessageUri(it)) {
+              hideKeyboard(view)
+              val airUri = it.trim()
+              searchText.value = TextFieldValue()
+              AirMessageManager.connectFromInviteUri(airUri) { chatId ->
+                openAirMessageChat(chatId)
+              }
+              return@collectLatest
+            }
             val target = strConnectTarget(it.trim())
             if (target is ConnectTarget.Link) {
               hideKeyboard(view)
@@ -1355,9 +1375,31 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
   }
 
-   LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
     FlexAiManager.ensureLoaded()
     FlexWebAiStore.ensureLoaded()
+    AirMessageManager.ensureLoaded()
+  }
+  val airState by AirMessageManager.state.collectAsState()
+  val filteredAirChats = remember(airState.chats, searchText.value.text, activeFilter.value) {
+    val q = searchText.value.text.trim().lowercase()
+    val filterOk = when (val af = activeFilter.value) {
+      null -> true
+      is ActiveFilter.PresetTag -> af.tag == PresetTagKind.CONTACTS
+      is ActiveFilter.Unread -> true
+      else -> false
+    }
+    if (!filterOk) {
+      emptyList()
+    } else {
+      airState.chats.filter { c ->
+        val unreadOk = activeFilter.value != ActiveFilter.Unread || c.unreadCount > 0
+        val queryOk = q.isEmpty() ||
+          c.displayName.lowercase().contains(q) ||
+          "air message".contains(q)
+        unreadOk && queryOk
+      }.sortedByDescending { it.updatedAtMs }
+    }
   }
   val webAiConfig = FlexWebAiStore.configState.value
   val showAiChatRow = remember(searchText.value.text, activeFilter.value, webAiConfig.activeProvider) {
@@ -1476,6 +1518,38 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
+               items(filteredAirChats, key = { "air_${it.id}" }) { airChat ->
+        val openAir = {
+          RichHaptics.perform(HapticPattern.CLICK)
+          openAirMessageChat(airChat.id)
+        }
+        val confirmDelete = {
+          RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+          AlertManager.shared.showAlertMsg(
+            title = "Delete Air Message chat?",
+            text = "Remove local Air Message chat with ${airChat.displayName}?",
+            onConfirm = { AirMessageManager.deleteChat(airChat.id) }
+          )
+        }
+        LiquidSettingsCard(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 3.dp)
+            .onRightClick(confirmDelete),
+          cornerRadius = 24.dp,
+          rimWidth = 8.dp,
+          backgroundColor = chatCardColor
+        ) {
+          MaterialTheme(colors = chatCardColors) {
+            AirMessageChatListRow(
+              chat = airChat,
+              onClick = openAir,
+              onLongClick = confirmDelete
+            )
+          }
+        }
+      }
+
 
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
 
@@ -1504,7 +1578,8 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
       }
     }
-    if (chats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
+    if (chats.isEmpty() && filteredAirChats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
+ && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
       Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
         NoChatsView(searchText = searchText)
       }
