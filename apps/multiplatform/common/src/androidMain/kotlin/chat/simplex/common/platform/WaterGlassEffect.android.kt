@@ -572,6 +572,7 @@ private class UltraFluidEffectCache {
   private val frostQ = IntArray(size)
   private val crackQ = IntArray(size)
   private val crackSeedQ = IntArray(size)
+  private val flashQ = IntArray(size)
   private val effects = arrayOfNulls<RenderEffect>(size)
 
   private fun slotOf(widthPx: Float, heightPx: Float, cornerPx: Float, blurK: Int, darkB: Int): Int {
@@ -582,76 +583,34 @@ private class UltraFluidEffectCache {
   }
 
   fun get(
-    widthPx: Float,
-    heightPx: Float,
-    cornerPx: Float,
-    blurK: Int,
-    pQ: Int,
-    iQ: Int,
-    vQ: Int,
-    eQ: Int,
-    darkB: Int,
-    txQ: Int,
-    tyQ: Int,
-    fQ: Int,
-    cQ: Int,
-    csQ: Int
+    widthPx: Float, heightPx: Float, cornerPx: Float, blurK: Int,
+    pQ: Int, iQ: Int, vQ: Int, eQ: Int, darkB: Int,
+    txQ: Int, tyQ: Int, fQ: Int, cQ: Int, csQ: Int, flQ: Int
   ): RenderEffect? {
     val idx = slotOf(widthPx, heightPx, cornerPx, blurK, darkB)
     val cached = effects[idx] ?: return null
     if (
-      w[idx] == widthPx &&
-      h[idx] == heightPx &&
-      corner[idx] == cornerPx &&
-      blurKey[idx] == blurK &&
-      phaseQ[idx] == pQ &&
-      inertiaQ[idx] == iQ &&
-      velocityQ[idx] == vQ &&
-      energyQ[idx] == eQ &&
-      darkBit[idx] == darkB &&
-      tiltXQ[idx] == txQ &&
-      tiltYQ[idx] == tyQ &&
-      frostQ[idx] == fQ &&
-      crackQ[idx] == cQ &&
-      crackSeedQ[idx] == csQ
-    ) {
-      return cached
-    }
+      w[idx] == widthPx && h[idx] == heightPx && corner[idx] == cornerPx &&
+      blurKey[idx] == blurK && phaseQ[idx] == pQ && inertiaQ[idx] == iQ &&
+      velocityQ[idx] == vQ && energyQ[idx] == eQ && darkBit[idx] == darkB &&
+      tiltXQ[idx] == txQ && tiltYQ[idx] == tyQ && frostQ[idx] == fQ &&
+      crackQ[idx] == cQ && crackSeedQ[idx] == csQ && flashQ[idx] == flQ
+    ) return cached
     return null
   }
 
   fun put(
-    widthPx: Float,
-    heightPx: Float,
-    cornerPx: Float,
-    blurK: Int,
-    pQ: Int,
-    iQ: Int,
-    vQ: Int,
-    eQ: Int,
-    darkB: Int,
-    txQ: Int,
-    tyQ: Int,
-    fQ: Int,
-    cQ: Int,
-    csQ: Int,
+    widthPx: Float, heightPx: Float, cornerPx: Float, blurK: Int,
+    pQ: Int, iQ: Int, vQ: Int, eQ: Int, darkB: Int,
+    txQ: Int, tyQ: Int, fQ: Int, cQ: Int, csQ: Int, flQ: Int,
     effect: RenderEffect
   ) {
     val idx = slotOf(widthPx, heightPx, cornerPx, blurK, darkB)
-    w[idx] = widthPx
-    h[idx] = heightPx
-    corner[idx] = cornerPx
-    blurKey[idx] = blurK
-    phaseQ[idx] = pQ
-    inertiaQ[idx] = iQ
-    velocityQ[idx] = vQ
-    energyQ[idx] = eQ
-    darkBit[idx] = darkB
-    tiltXQ[idx] = txQ
-    tiltYQ[idx] = tyQ
-    frostQ[idx] = fQ
-    crackQ[idx] = cQ
-    crackSeedQ[idx] = csQ
+    w[idx] = widthPx; h[idx] = heightPx; corner[idx] = cornerPx
+    blurKey[idx] = blurK; phaseQ[idx] = pQ; inertiaQ[idx] = iQ
+    velocityQ[idx] = vQ; energyQ[idx] = eQ; darkBit[idx] = darkB
+    tiltXQ[idx] = txQ; tiltYQ[idx] = tyQ; frostQ[idx] = fQ
+    crackQ[idx] = cQ; crackSeedQ[idx] = csQ; flashQ[idx] = flQ
     effects[idx] = effect
   }
 
@@ -662,6 +621,82 @@ private class UltraFluidEffectCache {
     }
   }
 }
+
+private class UltraRimEffectCache {
+  private val mask = 15
+  private val size = 16
+
+  private val totalW = FloatArray(size)
+  private val totalH = FloatArray(size)
+  private val cardW = FloatArray(size)
+  private val cardH = FloatArray(size)
+  private val bleedX = FloatArray(size)
+  private val bleedY = FloatArray(size)
+  private val corner = FloatArray(size)
+  private val rimW = FloatArray(size)
+  private val phaseQ = IntArray(size) { Int.MIN_VALUE }
+  private val inertiaQ = IntArray(size)
+  private val energyQ = IntArray(size)
+  private val rgbPacked = IntArray(size)
+  private val darkBit = IntArray(size)
+  private val tiltXQ = IntArray(size)
+  private val tiltYQ = IntArray(size)
+  private val frostQ = IntArray(size)
+  private val crackQ = IntArray(size)
+  private val crackSeedQ = IntArray(size)
+  private val flashQ = IntArray(size)
+  private val effects = arrayOfNulls<RenderEffect>(size)
+
+  private fun slotOf(tW: Float, tH: Float, cW: Float, cH: Float, cornerPx: Float, darkB: Int): Int {
+    var hash = tW.toBits() * 31 + tH.toBits()
+    hash = hash * 31 + cW.toBits()
+    hash = hash * 31 + cH.toBits()
+    hash = hash * 31 + cornerPx.toBits() + darkB
+    return (hash xor (hash ushr 16)) and mask
+  }
+
+  fun get(
+    tW: Float, tH: Float, cW: Float, cH: Float, bX: Float, bY: Float,
+    cornerPx: Float, rimPx: Float, pQ: Int, iQ: Int, eQ: Int,
+    rgb: Int, darkB: Int, txQ: Int, tyQ: Int, fQ: Int, cQ: Int, csQ: Int, flQ: Int
+  ): RenderEffect? {
+    val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
+    val cached = effects[idx] ?: return null
+    if (
+      totalW[idx] == tW && totalH[idx] == tH && cardW[idx] == cW && cardH[idx] == cH &&
+      bleedX[idx] == bX && bleedY[idx] == bY && corner[idx] == cornerPx && rimW[idx] == rimPx &&
+      phaseQ[idx] == pQ && inertiaQ[idx] == iQ && energyQ[idx] == eQ &&
+      rgbPacked[idx] == rgb && darkBit[idx] == darkB &&
+      tiltXQ[idx] == txQ && tiltYQ[idx] == tyQ && frostQ[idx] == fQ &&
+      crackQ[idx] == cQ && crackSeedQ[idx] == csQ && flashQ[idx] == flQ
+    ) return cached
+    return null
+  }
+
+  fun put(
+    tW: Float, tH: Float, cW: Float, cH: Float, bX: Float, bY: Float,
+    cornerPx: Float, rimPx: Float, pQ: Int, iQ: Int, eQ: Int,
+    rgb: Int, darkB: Int, txQ: Int, tyQ: Int, fQ: Int, cQ: Int, csQ: Int, flQ: Int,
+    effect: RenderEffect
+  ) {
+    val idx = slotOf(tW, tH, cW, cH, cornerPx, darkB)
+    totalW[idx] = tW; totalH[idx] = tH; cardW[idx] = cW; cardH[idx] = cH
+    bleedX[idx] = bX; bleedY[idx] = bY; corner[idx] = cornerPx; rimW[idx] = rimPx
+    phaseQ[idx] = pQ; inertiaQ[idx] = iQ; energyQ[idx] = eQ
+    rgbPacked[idx] = rgb; darkBit[idx] = darkB
+    tiltXQ[idx] = txQ; tiltYQ[idx] = tyQ; frostQ[idx] = fQ
+    crackQ[idx] = cQ; crackSeedQ[idx] = csQ; flashQ[idx] = flQ
+    effects[idx] = effect
+  }
+
+  fun clear() {
+    for (i in 0 until size) {
+      phaseQ[i] = Int.MIN_VALUE
+      effects[i] = null
+    }
+  }
+}
+
 
 /**
  * Геометрически-индексированный кэш готовых Ultra Rim RenderEffect (16 слотов, 0 аллокаций и 0 боксинга).
@@ -1047,7 +1082,7 @@ object LiquidShaderPool {
     return built
   }
 
-  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
   fun getOrBuildUltraFluidEffect(
     widthPx: Float,
     heightPx: Float,
@@ -1063,6 +1098,7 @@ object LiquidShaderPool {
     frost: Float,
     crack: Float,
     crackSeed: Float,
+    crackFlash: Float,
     phaseQ: Int,
     inertiaQ: Int,
     velocityQ: Int,
@@ -1071,12 +1107,13 @@ object LiquidShaderPool {
     tiltYQ: Int,
     frostQ: Int,
     crackQ: Int,
-    crackSeedQ: Int
+    crackSeedQ: Int,
+    flashQ: Int
   ): RenderEffect? {
     val darkBit = if (isDark > 0.5f) 1 else 0
     ultraFluidEffectCache.get(
       widthPx, heightPx, cornerRadiusPx, blurKey,
-      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ
+      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ, flashQ
     )?.let { return it }
 
     val ultra = getUltraFluidShader(true, WaterGlassShaderHolder.LIQUID_CAPSULE_ULTRA_AGSL) ?: return null
@@ -1085,7 +1122,7 @@ object LiquidShaderPool {
       ultra.setFloatUniform("uGeom", widthPx, heightPx, cornerRadiusPx, isDark)
       ultra.setFloatUniform("uFluid", flowPhase, inertia, velocity, energy)
       ultra.setFloatUniform("uTilt", tx, ty)
-      ultra.setFloatUniform("uFrozen", frost, crack, crackSeed, 0f)
+      ultra.setFloatUniform("uFrozen", frost, crack, crackSeed, crackFlash)
 
       val refractionEffect = AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content")
       AndroidRenderEffect.createChainEffect(refractionEffect, blurEffect).asComposeRenderEffect()
@@ -1095,7 +1132,7 @@ object LiquidShaderPool {
 
     ultraFluidEffectCache.put(
       widthPx, heightPx, cornerRadiusPx, blurKey,
-      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ,
+      phaseQ, inertiaQ, velocityQ, energyQ, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ, flashQ,
       built
     )
     return built
@@ -1123,6 +1160,7 @@ object LiquidShaderPool {
     frost: Float,
     crack: Float,
     crackSeed: Float,
+    crackFlash: Float,
     phaseQ: Int,
     inertiaQ: Int,
     energyQ: Int,
@@ -1130,7 +1168,8 @@ object LiquidShaderPool {
     tiltYQ: Int,
     frostQ: Int,
     crackQ: Int,
-    crackSeedQ: Int
+    crackSeedQ: Int,
+    flashQ: Int
   ): RenderEffect? {
     val darkBit = if (isDark > 0.5f) 1 else 0
     val rgbPacked = ((primaryR * 255f).roundToInt().coerceIn(0, 255) shl 16) or
@@ -1140,7 +1179,7 @@ object LiquidShaderPool {
     ultraRimEffectCache.get(
       totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
       bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
-      phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ
+      phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ, flashQ
     )?.let { return it }
 
     val ultra = getUltraRimShader(true, SettingsRimShaderHolder.LIQUID_CAPSULE_ULTRA_RIM_AGSL) ?: return null
@@ -1150,7 +1189,7 @@ object LiquidShaderPool {
       ultra.setFloatUniform("uFluid", flowPhase, inertia, energy, isDark)
       ultra.setFloatUniform("uPrimary", primaryR, primaryG, primaryB)
       ultra.setFloatUniform("uTilt", tx, ty)
-      ultra.setFloatUniform("uFrozen", frost, crack, crackSeed, 0f)
+      ultra.setFloatUniform("uFrozen", frost, crack, crackSeed, crackFlash)
       AndroidRenderEffect.createRuntimeShaderEffect(ultra, "content").asComposeRenderEffect()
     } catch (_: Throwable) {
       null
@@ -1160,12 +1199,13 @@ object LiquidShaderPool {
       ultraRimEffectCache.put(
         totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx,
         bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx,
-        phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ,
+        phaseQ, inertiaQ, energyQ, rgbPacked, darkBit, tiltXQ, tiltYQ, frostQ, crackQ, crackSeedQ, flashQ,
         built
       )
     }
     return built
   }
+
 
   fun prewarmAsync(includeUltra: Boolean) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -1234,6 +1274,7 @@ actual class WaterGlassShaderHolder {
   private var lastFrostQ = Int.MIN_VALUE
   private var lastCrackQ = Int.MIN_VALUE
   private var lastCrackSeedQ = Int.MIN_VALUE
+  private var lastFlashQ = Int.MIN_VALUE
 
   actual val supportsRealBlur: Boolean
     get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -1266,15 +1307,14 @@ actual class WaterGlassShaderHolder {
     val frost = FrozenHolidayConfig.effectiveFrostLevel
     val isFrozen = frost > 0.001f
 
-    // В Frozen-режиме (и в базовом, и в Ultra) жидкость застывает -> реализм + 100% попадание в кэш в покое
     val effPhase = if (isFrozen) 2.35f else flowPhase
     val effInertia = if (isFrozen) inertia * 0.07f else inertia
     val effVelocity = if (isFrozen) velocity * 0.04f else velocity
     val effEnergy = if (isFrozen) energy * 0.05f else energy
     val crack = if (ultraMode && isFrozen) LiquidTiltTracker.currentCrackIntensity() else 0f
     val crackSeed = if (crack > 0.001f) LiquidTiltTracker.crackSeed else 0f
+    val crackFlash = if (crack > 0.001f) LiquidTiltTracker.currentImpactFlash() else 0f
 
-    // В базовом режиме ограничиваем радиус blur для быстрого ядра на Mali-G52
     val effectiveRadius = if (ultraMode) {
       (blurRadiusPx * 0.63f).coerceAtLeast(1.5f)
     } else {
@@ -1299,26 +1339,17 @@ actual class WaterGlassShaderHolder {
     val tiltXQ = (tx * tiltScale).roundToInt()
     val tiltYQ = (ty * tiltScale).roundToInt()
     val frostQ = (frost * (if (ultraMode) 64f else 32f)).roundToInt()
-    val crackQ = (crack * 64f).roundToInt()
+    val crackQ = (crack * 128f).roundToInt()
     val crackSeedQ = (crackSeed * 100f).roundToInt()
+    val flashQ = (crackFlash * 32f).roundToInt()
 
     if (
       lastEffect != null &&
-      lastW == widthPx &&
-      lastH == heightPx &&
-      lastBlurKey == blurKey &&
-      lastCorner == cornerRadiusPx &&
-      lastPhaseQ == phaseQ &&
-      lastInertiaQ == inertiaQ &&
-      lastVelocityQ == velocityQ &&
-      lastEnergyQ == energyQ &&
-      lastDark == isDark &&
-      lastUltra == ultraMode &&
-      lastTiltXQ == tiltXQ &&
-      lastTiltYQ == tiltYQ &&
-      lastFrostQ == frostQ &&
-      lastCrackQ == crackQ &&
-      lastCrackSeedQ == crackSeedQ
+      lastW == widthPx && lastH == heightPx && lastBlurKey == blurKey && lastCorner == cornerRadiusPx &&
+      lastPhaseQ == phaseQ && lastInertiaQ == inertiaQ && lastVelocityQ == velocityQ && lastEnergyQ == energyQ &&
+      lastDark == isDark && lastUltra == ultraMode &&
+      lastTiltXQ == tiltXQ && lastTiltYQ == tiltYQ && lastFrostQ == frostQ &&
+      lastCrackQ == crackQ && lastCrackSeedQ == crackSeedQ && lastFlashQ == flashQ
     ) {
       return lastEffect
     }
@@ -1326,71 +1357,35 @@ actual class WaterGlassShaderHolder {
     val built: RenderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       if (ultraMode) {
         LiquidShaderPool.getOrBuildUltraFluidEffect(
-          widthPx = widthPx,
-          heightPx = heightPx,
-          cornerRadiusPx = cornerRadiusPx,
-          blurKey = blurKey,
-          flowPhase = effPhase,
-          inertia = effInertia,
-          velocity = effVelocity,
-          energy = effEnergy,
-          isDark = isDark,
-          tx = tx,
-          ty = ty,
-          frost = frost,
-          crack = crack,
-          crackSeed = crackSeed,
-          phaseQ = phaseQ,
-          inertiaQ = inertiaQ,
-          velocityQ = velocityQ,
-          energyQ = energyQ,
-          tiltXQ = tiltXQ,
-          tiltYQ = tiltYQ,
-          frostQ = frostQ,
-          crackQ = crackQ,
-          crackSeedQ = crackSeedQ
+          widthPx = widthPx, heightPx = heightPx, cornerRadiusPx = cornerRadiusPx, blurKey = blurKey,
+          flowPhase = effPhase, inertia = effInertia, velocity = effVelocity, energy = effEnergy,
+          isDark = isDark, tx = tx, ty = ty, frost = frost,
+          crack = crack, crackSeed = crackSeed, crackFlash = crackFlash,
+          phaseQ = phaseQ, inertiaQ = inertiaQ, velocityQ = velocityQ, energyQ = energyQ,
+          tiltXQ = tiltXQ, tiltYQ = tiltYQ, frostQ = frostQ,
+          crackQ = crackQ, crackSeedQ = crackSeedQ, flashQ = flashQ
         ) ?: LiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
       } else {
         LiquidShaderPool.getOrBuildStandardFluidEffect(
-          widthPx = widthPx,
-          heightPx = heightPx,
-          cornerRadiusPx = cornerRadiusPx,
-          blurKey = blurKey,
-          flowPhase = effPhase,
-          inertia = effInertia,
-          velocity = effVelocity,
-          energy = effEnergy,
-          isDark = isDark,
-          frost = frost,
-          phaseQ = phaseQ,
-          inertiaQ = inertiaQ,
-          velocityQ = velocityQ,
-          energyQ = energyQ,
-          frostQ = frostQ
+          widthPx = widthPx, heightPx = heightPx, cornerRadiusPx = cornerRadiusPx, blurKey = blurKey,
+          flowPhase = effPhase, inertia = effInertia, velocity = effVelocity, energy = effEnergy,
+          isDark = isDark, frost = frost,
+          phaseQ = phaseQ, inertiaQ = inertiaQ, velocityQ = velocityQ, energyQ = energyQ, frostQ = frostQ
         ) ?: LiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
       }
     } else {
       LiquidShaderPool.getCachedBlurByKey(blurKey).asComposeRenderEffect()
     }
 
-    lastW = widthPx
-    lastH = heightPx
-    lastBlurKey = blurKey
-    lastCorner = cornerRadiusPx
-    lastPhaseQ = phaseQ
-    lastInertiaQ = inertiaQ
-    lastVelocityQ = velocityQ
-    lastEnergyQ = energyQ
-    lastDark = isDark
-    lastUltra = ultraMode
-    lastTiltXQ = tiltXQ
-    lastTiltYQ = tiltYQ
-    lastFrostQ = frostQ
-    lastCrackQ = crackQ
-    lastCrackSeedQ = crackSeedQ
+    lastW = widthPx; lastH = heightPx; lastBlurKey = blurKey; lastCorner = cornerRadiusPx
+    lastPhaseQ = phaseQ; lastInertiaQ = inertiaQ; lastVelocityQ = velocityQ; lastEnergyQ = energyQ
+    lastDark = isDark; lastUltra = ultraMode
+    lastTiltXQ = tiltXQ; lastTiltYQ = tiltYQ; lastFrostQ = frostQ
+    lastCrackQ = crackQ; lastCrackSeedQ = crackSeedQ; lastFlashQ = flashQ
     lastEffect = built
     return built
   }
+
 
   companion object {
     // =====================================================================
@@ -1629,17 +1624,79 @@ actual class WaterGlassShaderHolder {
       }
     """
 
-    internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
+        internal const val LIQUID_CAPSULE_ULTRA_AGSL = """
       uniform shader content;
       uniform float4 uGeom;   // (widthPx, heightPx, cornerRadiusPx, isDark)
       uniform float4 uFluid;  // (flowPhase, inertia, velocity, energy)
       uniform float2 uTilt;   // (tiltX, tiltY)
-      uniform float4 uFrozen; // (frost, crackIntensity, crackSeed, 0)
+      uniform float4 uFrozen; // (frost, crackIntensity [0..1 = 9 stages], crackSeed, impactFlash)
+
+      float hash12(float2 p) {
+        float3 p3 = fract(float3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
 
       float2 hash22(float2 p) {
         float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
         p3 += dot(p3, p3.yzx + 33.33);
         return fract((p3.xx + p3.yz) * p3.zy);
+      }
+
+      float2 jaggedIceWarp(float2 p, float seed) {
+        float2 s1 = sin(float2(
+          p.x * 2.65 + p.y * 1.95 + seed * 1.37,
+          p.x * 1.85 - p.y * 2.85 - seed * 1.73
+        ));
+        float2 s2 = cos(float2(
+          p.x * 6.20 - p.y * 5.10 + seed * 2.31,
+          p.x * 4.95 + p.y * 6.60 + seed * 0.91
+        ));
+        return p + s1 * 0.145 + s2 * 0.044;
+      }
+
+      float4 evalImpactSpider(float2 uv, float2 origin, float localStage, float seedOff, float maxReach) {
+        if (localStage <= 0.01) return float4(0.0, 0.0, 0.0, 1.0);
+        float2 delta = uv - origin;
+        float dist = length(delta);
+        float2 dir = delta / max(dist, 0.0001);
+        float safeX = abs(delta.x) < 0.00001 ? 0.00001 : delta.x;
+        float ang = atan(delta.y, safeX);
+
+        float wobble = sin(dist * 11.2 + ang * 3.0 + seedOff) * 0.145
+                     + cos(dist * 22.5 - ang * 5.0 + seedOff * 1.7) * 0.058;
+
+        float s01 = clamp(localStage / 9.0, 0.0, 1.0);
+        float rayCount = mix(4.0, 11.0, s01);
+        float rayCoord = (ang + wobble + seedOff) * (rayCount * 0.15915494);
+        float rayIdx = floor(rayCoord);
+        float rayJitter = hash12(float2(rayIdx, seedOff * 3.17));
+        float rayPhase = abs(fract(rayCoord) - 0.5) * 2.0;
+
+        float rayReach = maxReach * (0.48 + 0.68 * rayJitter) * clamp(localStage / 5.2, 0.24, 1.32);
+        float reachMask = 1.0 - smoothstep(rayReach * 0.50, rayReach, dist);
+
+        float tipTaper = mix(1.0, 0.26, clamp(dist / max(rayReach, 0.01), 0.0, 1.0));
+        float halfW = (0.022 + 0.020 * s01) * tipTaper / (dist + 0.15);
+        float rayLine = (1.0 - smoothstep(0.0, halfW, rayPhase)) * reachMask;
+        float rayBevel = (1.0 - smoothstep(0.0, halfW * 3.6, rayPhase)) * reachMask;
+
+        float ringMask = smoothstep(2.0, 6.0, localStage);
+        float ringLine = 0.0;
+        float ringBevel = 0.0;
+        if (ringMask > 0.01) {
+          float ringWobble = sin(ang * 4.0 + seedOff * 2.1) * 0.044 + cos(ang * 7.0 - seedOff) * 0.020;
+          float ringPhase = abs(fract((dist + ringWobble) * 3.55) - 0.5) * 2.0;
+          float ringWindow = smoothstep(0.09, 0.22, dist) * (1.0 - smoothstep(rayReach * 0.42, rayReach * 0.90, dist));
+          float ringBreak = smoothstep(0.24, 0.70, rayJitter + localStage * 0.08);
+          float rW = 0.046 + 0.026 * s01;
+          ringLine = (1.0 - smoothstep(0.0, rW, ringPhase)) * ringMask * ringWindow * ringBreak * 0.90;
+          ringBevel = (1.0 - smoothstep(0.0, rW * 3.4, ringPhase)) * ringMask * ringWindow * ringBreak * 0.75;
+        }
+
+        float2 rayNormal = float2(-dir.y, dir.x);
+        float2 combN = normalize(rayNormal * (rayLine + 0.001) + dir * (ringLine * 0.95) + float2(0.0001, 0.0));
+        return float4(max(rayLine, ringLine), max(rayBevel, ringBevel), combN.x, combN.y);
       }
 
       float sdRoundedBox(float2 p, float2 b, float r) {
@@ -1738,9 +1795,11 @@ actual class WaterGlassShaderHolder {
         float energy = uFluid.w;
         float2 tilt = uTilt;
         float frost = uFrozen.x;
-        float crack = uFrozen.y;
+        float crack = clamp(uFrozen.y, 0.0, 1.0);
         float crackSeed = uFrozen.z;
+        float impactFlash = clamp(uFrozen.w, 0.0, 1.0);
         bool isFrozen = frost > 0.001;
+        float crackStage = crack * 9.0;
 
         float3 l1 = normalize(float3(-0.36 + tilt.x * 0.92, -0.68 + inertia * 0.28 + tilt.y * 0.78, 0.78));
         float3 halfVec1 = normalize(l1 + float3(0.0, 0.0, 1.0));
@@ -1839,9 +1898,14 @@ actual class WaterGlassShaderHolder {
         float2 frozenFacetGrad = float2(0.0);
 
         float crackLine = 0.0;
-        float crackHalo = 0.0;
+        float crackWall = 0.0;
+        float crackShadow = 0.0;
+        float crackFrost = 0.0;
+        float shockWave = 0.0;
         float2 crackNormal = float2(0.0);
-        float2 shardMicroTilt = float2(0.0);
+        float2 shardTiltOffset = float2(0.0);
+        float2 crackRefractOffset = float2(0.0);
+        float crackDispBoost = 0.0;
 
         if (isFrozen) {
           float4 fTop = evalFrozenLiquidCrystal(fragCoord, fluidGrad, hC);
@@ -1863,24 +1927,72 @@ actual class WaterGlassShaderHolder {
           frozenFacetGrad = fTop.yz * (0.88 * (0.22 + 0.78 * rimProximity)) + fDeep.yz * (0.38 * frozenDeep);
           grad += frozenFacetGrad * (0.098 * (0.45 + 0.55 * frost));
 
-          if (crack > 0.001) {
-            float2 sHash1 = hash22(float2(crackSeed * 3.17, 1.73));
-            float2 sHash2 = hash22(float2(crackSeed * 5.41, 4.19));
-            float2 imp1 = (sHash1 * 1.4 - 0.7);
-            float2 imp2 = (sHash2 * 1.4 - 0.7);
-            float distImp = min(length(float2(normXC, normY3.x) - imp1), length(float2(normXC, normY3.x) - imp2));
-            float crackReach = smoothstep(1.32 - crack * 1.28, 0.10, distImp - rimProximity * 0.25);
+          if (crackStage > 0.01) {
+            float unitPx = clamp(minHalf * 0.95, 22.0, 96.0);
+            float2 iceUv = p / unitPx;
+            float2 boundUv = halfSize / unitPx;
+            float pxScale = clamp(unitPx / 38.0, 0.75, 1.55);
+
+            float2 sh1 = hash22(float2(crackSeed * 3.17, 1.73));
+            float2 sh2 = hash22(float2(crackSeed * 5.41, 4.19));
+            float2 sh3 = hash22(float2(crackSeed * 7.83, 6.31));
+
+            float2 imp1 = (sh1 * 1.15 - 0.575) * min(boundUv, float2(2.35, 0.72));
+            float2 imp2 = -imp1 * float2(0.85, 0.70) + (sh2 - 0.5) * float2(0.55, 0.45);
+            imp2 = clamp(imp2, -boundUv * 0.85, boundUv * 0.85);
+            float2 imp3 = (sh3 * 1.50 - 0.75) * min(boundUv, float2(3.1, 0.82));
+
+            float dImp1 = length(iceUv - imp1);
+            float dImp2 = length(iceUv - imp2);
+            float dImp3 = length(iceUv - imp3);
+
+            float stage2 = max(0.0, crackStage - 3.0);
+            float stage3 = max(0.0, crackStage - 6.0);
+
+            float minImpDist = dImp1;
+            if (stage2 > 0.01) {
+              minImpDist = min(minImpDist, dImp2 / mix(2.1, 1.0, smoothstep(0.0, 2.2, stage2)));
+            }
+            if (stage3 > 0.01) {
+              minImpDist = min(minImpDist, dImp3 / mix(2.1, 1.0, smoothstep(0.0, 2.0, stage3)));
+            }
+
+            float spreadR = mix(0.68, 5.4, pow(max(crack, 0.0001), 0.82));
+            float crackReach = 1.0 - smoothstep(spreadR * 0.40, spreadR, minImpDist - rimProximity * 0.35);
+            crackReach = max(crackReach, smoothstep(4.6, 8.6, crackStage) * (0.48 + 0.52 * rimProximity));
+
+            float4 sp1 = evalImpactSpider(iceUv, imp1, crackStage, crackSeed * 2.3, 2.2);
+            float4 sp2 = evalImpactSpider(iceUv, imp2, stage2 * 1.35, crackSeed * 4.7 + 1.9, 1.9);
+            float4 sp3 = evalImpactSpider(iceUv, imp3, stage3 * 1.75, crackSeed * 6.9 + 3.7, 1.7);
+
+            float spiderLine = max(sp1.x, max(sp2.x * 0.92, sp3.x * 0.88));
+            float spiderBevel = max(sp1.y, max(sp2.y * 0.90, sp3.y * 0.86));
+            float2 spiderN = normalize(sp1.zw * (sp1.x + 0.001) + sp2.zw * sp2.x + sp3.zw * sp3.x + float2(0.0001, 0.0));
+
+            float2 activeImp = (crackStage > 6.5) ? imp3 : ((crackStage > 3.5) ? imp2 : imp1);
+            float2 shockDelta = iceUv - activeImp;
+            float shockDist = length(shockDelta);
+            float2 shockDir = shockDelta / max(shockDist, 0.0001);
+            if (impactFlash > 0.005) {
+              shockWave = exp(-abs(shockDist - (1.0 - impactFlash) * 2.3) * 5.2) * impactFlash;
+            }
+
+            float macroLine = 0.0;
+            float macroWall = 0.0;
+            float macroShadow = 0.0;
+            float macroJunction = 0.0;
+            float macroPresence = 0.0;
+            float2 macroEdgeDir = float2(0.0, 1.0);
+            float2 macroShardDir = float2(0.0);
 
             if (crackReach > 0.005) {
-              float2 cPos = fragCoord * 0.0155 + fluidGrad * 1.35 + float2(fTop.y, fTop.z) * 0.14;
+              float2 cPos = jaggedIceWarp(iceUv * 1.92 + fluidGrad * 0.22 + float2(fTop.y, fTop.z) * 0.08, crackSeed);
               float2 nCell = floor(cPos);
               float2 fCell = fract(cPos);
               float2 seedVec = float2(crackSeed * 1.9, crackSeed * 3.1);
 
-              float d1 = 8.0;
-              float d2 = 8.0;
-              float2 r1 = float2(0.0);
-              float2 r2 = float2(0.0);
+              float d1 = 8.0; float d2 = 8.0; float d3 = 8.0;
+              float2 r1 = float2(0.0); float2 r2 = float2(0.0); float2 r3 = float2(0.0);
               float2 bestCell = nCell;
 
               for (int j = -1; j <= 1; j++) {
@@ -1888,63 +2000,140 @@ actual class WaterGlassShaderHolder {
                   float2 g = float2(float(i), float(j));
                   float2 cid = nCell + g;
                   float2 o = hash22(cid + seedVec);
-                  float2 rv = g + (0.14 + 0.72 * o) - fCell;
+                  float2 rv = g + (0.12 + 0.76 * o) - fCell;
                   float dd = dot(rv, rv);
                   if (dd < d1) {
-                    d2 = d1; r2 = r1;
-                    d1 = dd; r1 = rv;
-                    bestCell = cid;
+                    d3 = d2; r3 = r2; d2 = d1; r2 = r1; d1 = dd; r1 = rv; bestCell = cid;
                   } else if (dd < d2) {
-                    d2 = dd; r2 = rv;
+                    d3 = d2; r3 = r2; d2 = dd; r2 = rv;
+                  } else if (dd < d3) {
+                    d3 = dd; r3 = rv;
                   }
                 }
               }
 
               float2 diffR = r2 - r1;
-              float diffLen = max(length(diffR), 0.0001);
-              float2 edgeDir = diffR / diffLen;
-              float edgeDist = dot(0.5 * (r1 + r2), edgeDir);
+              macroEdgeDir = diffR / max(length(diffR), 0.0001);
+              float edgeDist = dot(0.5 * (r1 + r2), macroEdgeDir);
+
+              float2 diffR3 = r3 - r1;
+              float edgeDist2 = dot(0.5 * (r1 + r3), diffR3 / max(length(diffR3), 0.0001));
 
               float2 shardRnd = hash22(bestCell + float2(11.3, 7.1));
-              float shardPresence = smoothstep(1.05 - crack * 1.05, 0.05, shardRnd.x * 0.65 + (1.0 - crackReach) * 0.65);
+              macroShardDir = (shardRnd - 0.5) * 2.0;
 
-              float crackWidth = 0.024 + crack * 0.018;
-              float sharpLine = (1.0 - smoothstep(0.0, crackWidth, edgeDist)) * crackReach * shardPresence;
-              float wallGlow = (1.0 - smoothstep(0.0, crackWidth * 4.2, edgeDist)) * crackReach * shardPresence;
+              float stageMacro = smoothstep(0.65, 3.4, crackStage);
+              float cellThresh = mix(0.28, 1.35, crack);
+              float cellVal = shardRnd.x * 0.48 + (1.0 - crackReach) * 0.72;
+              float cellGate = 1.0 - smoothstep(cellThresh - 0.24, cellThresh + 0.04, cellVal);
+              macroPresence = stageMacro * crackReach * cellGate;
 
-              float subCrack = 0.0;
-              if (crack > 0.45) {
-                float2 subP = (fragCoord + tilt * 10.0) * 0.032 + float2(fDeep.y, fDeep.z) * 0.25;
-                float2 sn = floor(subP);
-                float2 sf = fract(subP);
-                float sd1 = 8.0;
-                float sd2 = 8.0;
-                for (int sj = -1; sj <= 1; sj++) {
-                  for (int si = -1; si <= 1; si++) {
-                    float2 sg = float2(float(si), float(sj));
-                    float2 so = hash22(sn + sg + seedVec * 1.7);
-                    float2 srv = sg + (0.15 + 0.70 * so) - sf;
-                    float sdd = dot(srv, srv);
-                    if (sdd < sd1) { sd2 = sd1; sd1 = sdd; }
-                    else if (sdd < sd2) { sd2 = sdd; }
+              float2 wallParallax = tilt * 0.095 + float2(normXC, normY3.x) * 0.052;
+              float wallProj = dot(wallParallax, macroEdgeDir);
+              float crackW = mix(0.017, 0.044, crack);
+              float absProj = abs(wallProj);
+
+              float topFissure = (1.0 - smoothstep(0.0, crackW, edgeDist)) * macroPresence;
+              float bottomFissure = (1.0 - smoothstep(0.0, crackW * 1.45, abs(edgeDist - absProj))) * macroPresence * smoothstep(2.0, 5.5, crackStage);
+              float ribbonW = absProj + crackW * (2.6 + crack * 2.2);
+              float innerRibbon = (1.0 - smoothstep(0.0, ribbonW, edgeDist)) * macroPresence * (wallProj > 0.0 ? 1.0 : 0.48);
+
+              float lightSide = dot(macroEdgeDir, l1.xy);
+              macroShadow = (1.0 - smoothstep(-0.70, 0.08, lightSide)) * (topFissure * 0.85 + innerRibbon * 0.45);
+              macroLine = max(topFissure, bottomFissure * 0.72);
+              macroWall = clamp(innerRibbon + bottomFissure * 0.55, 0.0, 1.0);
+              macroJunction = (1.0 - smoothstep(0.0, 0.14, edgeDist)) * (1.0 - smoothstep(0.0, 0.22, edgeDist2)) * macroPresence;
+            }
+
+            float microLine = 0.0;
+            float microWall = 0.0;
+            float microPresence = 0.0;
+            float2 microEdgeDir = float2(0.0, 1.0);
+            float2 microShardDir = float2(0.0);
+
+            if (crackStage > 4.2 && crackReach > 0.01) {
+              float microGate = smoothstep(4.2, 8.6, crackStage) * crackReach;
+              float2 subP = jaggedIceWarp(iceUv * 4.25 + float2(3.1, -2.4) + tilt * 0.12, crackSeed * 1.73);
+              float2 sn = floor(subP);
+              float2 sf = fract(subP);
+              float2 subSeed = float2(crackSeed * 3.7, crackSeed * 5.9);
+
+              float sd1 = 8.0; float sd2 = 8.0;
+              float2 sr1 = float2(0.0); float2 sr2 = float2(0.0);
+              float2 sBest = sn;
+
+              for (int sj = -1; sj <= 1; sj++) {
+                for (int si = -1; si <= 1; si++) {
+                  float2 sg = float2(float(si), float(sj));
+                  float2 scid = sn + sg;
+                  float2 so = hash22(scid + subSeed);
+                  float2 srv = sg + (0.14 + 0.72 * so) - sf;
+                  float sdd = dot(srv, srv);
+                  if (sdd < sd1) {
+                    sd2 = sd1; sr2 = sr1; sd1 = sdd; sr1 = srv; sBest = scid;
+                  } else if (sdd < sd2) {
+                    sd2 = sdd; sr2 = srv;
                   }
                 }
-                float sEdge = sqrt(sd2) - sqrt(sd1);
-                subCrack = (1.0 - smoothstep(0.0, 0.042, sEdge)) * smoothstep(0.45, 0.95, crack) * crackReach * 0.65;
               }
 
-              crackLine = clamp(sharpLine + subCrack * 0.75, 0.0, 1.0);
-              crackHalo = clamp(wallGlow + subCrack * 0.55, 0.0, 1.0);
-              crackNormal = edgeDir;
-              shardMicroTilt = (shardRnd - 0.5) * (0.28 * crack * crackReach);
+              float2 sDiff = sr2 - sr1;
+              microEdgeDir = sDiff / max(length(sDiff), 0.0001);
+              float sEdge = dot(0.5 * (sr1 + sr2), microEdgeDir);
+              float2 subRnd = hash22(sBest + float2(19.7, 3.3));
+              microShardDir = (subRnd - 0.5) * 2.0;
+
+              float sThresh = mix(0.22, 1.05, smoothstep(4.2, 9.0, crackStage));
+              float sCellGate = 1.0 - smoothstep(sThresh - 0.22, sThresh + 0.04, subRnd.x * 0.72);
+              microPresence = microGate * sCellGate;
+              float sW = mix(0.022, 0.048, smoothstep(4.2, 9.0, crackStage));
+              microLine = (1.0 - smoothstep(0.0, sW, sEdge)) * microPresence * 0.88;
+              microWall = (1.0 - smoothstep(0.0, sW * 3.2, sEdge)) * microPresence * 0.70;
             }
+
+            crackLine = clamp(max(spiderLine, max(macroLine, microLine)), 0.0, 1.0);
+            crackWall = clamp(max(spiderBevel * 0.75, max(macroWall, microWall)), 0.0, 1.0);
+
+            float spiderShadow = (1.0 - smoothstep(-0.68, 0.10, dot(spiderN, l1.xy))) * spiderLine * 0.75;
+            crackShadow = clamp(max(macroShadow, spiderShadow), 0.0, 1.0);
+
+            float epicenterCrush = (1.0 - smoothstep(0.0, 0.22 + crack * 0.22, minImpDist)) * smoothstep(0.6, 4.5, crackStage);
+            crackFrost = clamp(
+              epicenterCrush * 0.62 +
+              macroJunction * (0.45 + 0.55 * crack) +
+              (spiderLine * macroLine) * 0.75 +
+              crackWall * 0.20 * crack,
+              0.0, 1.0
+            );
+
+            crackNormal = normalize(
+              macroEdgeDir * (macroLine * 1.2 + macroWall * 0.45 + 0.001) +
+              spiderN * (spiderLine * 1.35 + spiderBevel * 0.40) +
+              microEdgeDir * (microLine * 0.85) +
+              float2(0.0001, 0.0)
+            );
+
+            float shardAmp = mix(3.8, 25.5, pow(max(crack, 0.0001), 1.06)) * pxScale;
+            float2 shardShift = macroShardDir * (shardAmp * macroPresence)
+                              + microShardDir * (shardAmp * 0.42 * microPresence);
+
+            float wallAmp = mix(7.5, 31.0, pow(max(crack, 0.0001), 0.94)) * pxScale;
+            float2 wallShift = crackNormal * (crackLine * wallAmp + crackWall * wallAmp * 0.46)
+                             + shockDir * (shockWave * 11.5 * pxScale);
+
+            crackRefractOffset = shardShift + wallShift;
+            shardTiltOffset = (macroShardDir * macroPresence + microShardDir * (microPresence * 0.5)) * (0.34 + 0.95 * crack);
+            crackDispBoost = crackLine * mix(3.0, 13.5, crack)
+                           + crackWall * mix(1.0, 5.2, crack)
+                           + macroPresence * (0.65 + 2.4 * crack)
+                           + shockWave * 6.0;
           }
         }
 
         float normalGain = isFrozen ? 26.5 : 22.0;
         float2 nXY = float2(-grad.x * normalGain + inner3D.x, -grad.y * normalGain + inner3D.y);
         if (isFrozen) {
-          nXY += shardMicroTilt + crackNormal * (crackLine * 1.95 + crackHalo * 0.48);
+          nXY += shardTiltOffset + crackNormal * (crackLine * (1.8 + 1.4 * crack) + crackWall * (0.45 + 0.45 * crack));
         }
         float3 N = normalize(float3(nXY.x, nXY.y, 1.0));
 
@@ -1961,9 +2150,7 @@ actual class WaterGlassShaderHolder {
 
         if (isFrozen) {
           refractShift += frozenFacetGrad * (17.5 * (0.45 + 0.55 * frost) * (0.28 + 0.72 * frozenRimProx));
-          if (crackHalo > 0.001) {
-            refractShift += crackNormal * ((crackLine * 17.5 + crackHalo * 5.2) * (0.55 + 0.45 * crack));
-          }
+          refractShift += crackRefractOffset;
         }
 
         float slope = length(N.xy);
@@ -1974,7 +2161,7 @@ actual class WaterGlassShaderHolder {
         float dispPx = prismStrength * (bevel * 0.16 + energy * bevel * 0.11) * rimDispMask;
         if (isFrozen) {
           dispPx += (frozenRidge * 4.2 + frozenDeep * 1.5) * (0.45 + 0.55 * frost) * (0.24 + 0.76 * frozenRimProx);
-          dispPx += crackLine * 7.5 + crackHalo * 2.2;
+          dispPx += crackDispBoost;
         }
 
         float2 maxCoord = max(resolution - float2(1.0), float2(0.0));
@@ -2134,20 +2321,29 @@ actual class WaterGlassShaderHolder {
           color += half3(0.96, 0.995, 1.0) * (fRidge * (half(0.03) + ridgeSpec * half(0.88)));
           color += (opalBloom + bloomAvg * half(0.26)) * (broadBloom * fLvl * mix(half(0.46), half(0.42), darkH));
 
-          if (crackHalo > 0.001) {
+          if (crackWall > 0.001 || crackLine > 0.001 || crackFrost > 0.001 || shockWave > 0.001) {
             half cLine = half(crackLine);
-            half cHalo = half(crackHalo);
-            float3 crackWallN = normalize(float3(crackNormal.x * 0.86, crackNormal.y * 0.86, 0.51));
+            half cWall = half(crackWall);
+            half cShadow = half(crackShadow);
+            half cFrost = half(crackFrost);
+            half cShock = half(shockWave);
+            half cLvl = half(crack);
+            half cFlash = half(impactFlash);
+
+            float3 crackWallN = normalize(float3(crackNormal.x * 0.88, crackNormal.y * 0.88, 0.48));
             half wDot1 = half(abs(dot(crackWallN, halfVec1)));
             half wDot2 = half(abs(dot(crackWallN, halfVec2)));
-            half wallCatch = (wDot1 * wDot1 * wDot1 * wDot1) + (wDot2 * wDot2 * wDot2) * half(0.65);
-            half tiltFlare = half(0.62) + half(tiltMag) * half(0.95) + tiltWave * half(0.70);
+            half wallCatch = (wDot1 * wDot1 * wDot1 * wDot1) + (wDot2 * wDot2 * wDot2) * half(0.68);
+            half tiltFlare = half(0.64) + half(tiltMag) * half(1.05) + tiltWave * half(0.75);
 
-            color *= half(1.0) - cLine * half(0.26);
-            half3 crackEdgeCol = mix(half3(0.96, 0.995, 1.0), irid * half(0.55) + half3(0.65, 0.72, 0.80), half(0.38));
-            color += crackEdgeCol * (cLine * (half(0.46) + wallCatch * half(0.90) * tiltFlare));
-            color += (opalBloom + half3(0.78, 0.94, 1.0) * half(0.35))
-              * (cHalo * (half(0.14) + wallCatch * half(0.52)) * tiltFlare);
+            color *= half(1.0) - cShadow * mix(half(0.26), half(0.48), cLvl);
+            half3 stressFrostCol = mix(half3(0.94, 0.985, 1.0), half3(0.76, 0.90, 1.0), darkH);
+            color = mix(color, stressFrostCol, cFrost * mix(half(0.18), half(0.40), cLvl));
+            half3 wallIceCol = mix(half3(0.74, 0.93, 1.0), opalBloom, half(0.48));
+            color += wallIceCol * (cWall * (half(0.15) + wallCatch * half(0.56) * tiltFlare));
+            half3 crackEdgeCol = mix(half3(0.97, 0.995, 1.0), irid * half(0.58) + half3(0.65, 0.72, 0.80), half(0.36));
+            color += crackEdgeCol * (cLine * (half(0.48) + wallCatch * half(0.95) * tiltFlare + cFlash * half(0.45)));
+            color += half3(0.86, 0.96, 1.0) * (cShock * half(0.28));
           }
         }
 
@@ -2176,6 +2372,7 @@ actual class SettingsRimShaderHolder {
   private var lastFrostQ = Int.MIN_VALUE
   private var lastCrackQ = Int.MIN_VALUE
   private var lastCrackSeedQ = Int.MIN_VALUE
+  private var lastFlashQ = Int.MIN_VALUE
 
   actual val supportsRimShader: Boolean
     get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -2216,6 +2413,7 @@ actual class SettingsRimShaderHolder {
     val effEnergy = if (isFrozen) energy * 0.05f else energy
     val crack = if (ultraMode && isFrozen) LiquidTiltTracker.currentCrackIntensity() else 0f
     val crackSeed = if (crack > 0.001f) LiquidTiltTracker.crackSeed else 0f
+    val crackFlash = if (crack > 0.001f) LiquidTiltTracker.currentImpactFlash() else 0f
 
     val phaseScale = if (ultraMode) 128f else 32f
     val motionScale = if (ultraMode) 128f else 48f
@@ -2225,108 +2423,57 @@ actual class SettingsRimShaderHolder {
     val tiltXQ = (tx * 128f).roundToInt()
     val tiltYQ = (ty * 128f).roundToInt()
     val frostQ = (frost * (if (ultraMode) 64f else 32f)).roundToInt()
-    val crackQ = (crack * 64f).roundToInt()
+    val crackQ = (crack * 128f).roundToInt()
     val crackSeedQ = (crackSeed * 100f).roundToInt()
+    val flashQ = (crackFlash * 32f).roundToInt()
 
     if (
       lastEffect != null &&
-      lastTotalW == totalWidthPx &&
-      lastTotalH == totalHeightPx &&
-      lastCardW == cardWidthPx &&
-      lastCardH == cardHeightPx &&
-      lastPhaseQ == phaseQ &&
-      lastInertiaQ == inertiaQ &&
-      lastEnergyQ == energyQ &&
-      lastR == primaryR &&
-      lastG == primaryG &&
-      lastB == primaryB &&
-      lastDark == isDark &&
-      lastUltra == ultraMode &&
-      lastTiltXQ == tiltXQ &&
-      lastTiltYQ == tiltYQ &&
-      lastFrostQ == frostQ &&
-      lastCrackQ == crackQ &&
-      lastCrackSeedQ == crackSeedQ
+      lastTotalW == totalWidthPx && lastTotalH == totalHeightPx &&
+      lastCardW == cardWidthPx && lastCardH == cardHeightPx &&
+      lastPhaseQ == phaseQ && lastInertiaQ == inertiaQ && lastEnergyQ == energyQ &&
+      lastR == primaryR && lastG == primaryG && lastB == primaryB &&
+      lastDark == isDark && lastUltra == ultraMode &&
+      lastTiltXQ == tiltXQ && lastTiltYQ == tiltYQ && lastFrostQ == frostQ &&
+      lastCrackQ == crackQ && lastCrackSeedQ == crackSeedQ && lastFlashQ == flashQ
     ) {
       return lastEffect
     }
 
     val built: RenderEffect? = if (ultraMode) {
       LiquidShaderPool.getOrBuildUltraRimEffect(
-        totalWidthPx = totalWidthPx,
-        totalHeightPx = totalHeightPx,
-        cardWidthPx = cardWidthPx,
-        cardHeightPx = cardHeightPx,
-        bleedXPx = bleedXPx,
-        bleedYPx = bleedYPx,
-        cornerRadiusPx = cornerRadiusPx,
-        rimWidthPx = rimWidthPx,
-        flowPhase = effPhase,
-        inertia = effInertia,
-        energy = effEnergy,
-        primaryR = primaryR,
-        primaryG = primaryG,
-        primaryB = primaryB,
-        isDark = isDark,
-        tx = tx,
-        ty = ty,
-        frost = frost,
-        crack = crack,
-        crackSeed = crackSeed,
-        phaseQ = phaseQ,
-        inertiaQ = inertiaQ,
-        energyQ = energyQ,
-        tiltXQ = tiltXQ,
-        tiltYQ = tiltYQ,
-        frostQ = frostQ,
-        crackQ = crackQ,
-        crackSeedQ = crackSeedQ
+        totalWidthPx = totalWidthPx, totalHeightPx = totalHeightPx,
+        cardWidthPx = cardWidthPx, cardHeightPx = cardHeightPx,
+        bleedXPx = bleedXPx, bleedYPx = bleedYPx, cornerRadiusPx = cornerRadiusPx, rimWidthPx = rimWidthPx,
+        flowPhase = effPhase, inertia = effInertia, energy = effEnergy,
+        primaryR = primaryR, primaryG = primaryG, primaryB = primaryB,
+        isDark = isDark, tx = tx, ty = ty, frost = frost,
+        crack = crack, crackSeed = crackSeed, crackFlash = crackFlash,
+        phaseQ = phaseQ, inertiaQ = inertiaQ, energyQ = energyQ,
+        tiltXQ = tiltXQ, tiltYQ = tiltYQ, frostQ = frostQ,
+        crackQ = crackQ, crackSeedQ = crackSeedQ, flashQ = flashQ
       )
     } else {
       LiquidShaderPool.getOrBuildStandardRimEffect(
-        totalWidthPx = totalWidthPx,
-        totalHeightPx = totalHeightPx,
-        cardWidthPx = cardWidthPx,
-        cardHeightPx = cardHeightPx,
-        bleedXPx = bleedXPx,
-        bleedYPx = bleedYPx,
-        cornerRadiusPx = cornerRadiusPx,
-        rimWidthPx = rimWidthPx,
-        flowPhase = effPhase,
-        inertia = effInertia,
-        energy = effEnergy,
-        primaryR = primaryR,
-        primaryG = primaryG,
-        primaryB = primaryB,
-        isDark = isDark,
-        frost = frost,
-        phaseQ = phaseQ,
-        inertiaQ = inertiaQ,
-        energyQ = energyQ,
-        frostQ = frostQ
+        totalWidthPx = totalWidthPx, totalHeightPx = totalHeightPx,
+        cardWidthPx = cardWidthPx, cardHeightPx = cardHeightPx,
+        bleedXPx = bleedXPx, bleedYPx = bleedYPx, cornerRadiusPx = cornerRadiusPx, rimWidthPx = rimWidthPx,
+        flowPhase = effPhase, inertia = effInertia, energy = effEnergy,
+        primaryR = primaryR, primaryG = primaryG, primaryB = primaryB,
+        isDark = isDark, frost = frost,
+        phaseQ = phaseQ, inertiaQ = inertiaQ, energyQ = energyQ, frostQ = frostQ
       )
     }
 
-    lastTotalW = totalWidthPx
-    lastTotalH = totalHeightPx
-    lastCardW = cardWidthPx
-    lastCardH = cardHeightPx
-    lastPhaseQ = phaseQ
-    lastInertiaQ = inertiaQ
-    lastEnergyQ = energyQ
-    lastR = primaryR
-    lastG = primaryG
-    lastB = primaryB
-    lastDark = isDark
-    lastUltra = ultraMode
-    lastTiltXQ = tiltXQ
-    lastTiltYQ = tiltYQ
-    lastFrostQ = frostQ
-    lastCrackQ = crackQ
-    lastCrackSeedQ = crackSeedQ
+    lastTotalW = totalWidthPx; lastTotalH = totalHeightPx; lastCardW = cardWidthPx; lastCardH = cardHeightPx
+    lastPhaseQ = phaseQ; lastInertiaQ = inertiaQ; lastEnergyQ = energyQ
+    lastR = primaryR; lastG = primaryG; lastB = primaryB; lastDark = isDark; lastUltra = ultraMode
+    lastTiltXQ = tiltXQ; lastTiltYQ = tiltYQ; lastFrostQ = frostQ
+    lastCrackQ = crackQ; lastCrackSeedQ = crackSeedQ; lastFlashQ = flashQ
     lastEffect = built
     return built
   }
+
 
   companion object {
     // Оптимизированный базовый ободок настроек (2 сэмпла вместо 3, 2 триг. ops, реалистичный ледяной край)
@@ -2484,14 +2631,14 @@ actual class SettingsRimShaderHolder {
       }
     """
 
-    internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
+       internal const val LIQUID_CAPSULE_ULTRA_RIM_AGSL = """
       uniform shader content;
       uniform float4 uBounds;  // (totalWidthPx, totalHeightPx, cardWidthPx, cardHeightPx)
       uniform float4 uShape;   // (bleedXPx, bleedYPx, cornerRadiusPx, rimWidthPx)
       uniform float4 uFluid;   // (flowPhase, inertia, energy, isDark)
       uniform float3 uPrimary; // (primaryR, primaryG, primaryB)
       uniform float2 uTilt;    // (tiltX, tiltY)
-      uniform float4 uFrozen;  // (frost, crackIntensity, crackSeed, 0)
+      uniform float4 uFrozen;  // (frost, crackIntensity, crackSeed, impactFlash)
 
       float2 hash22(float2 p) {
         float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
@@ -2546,9 +2693,11 @@ actual class SettingsRimShaderHolder {
         float isDark = uFluid.w;
         float2 tilt = uTilt;
         float frost = uFrozen.x;
-        float crack = uFrozen.y;
+        float crack = clamp(uFrozen.y, 0.0, 1.0);
         float crackSeed = uFrozen.z;
+        float impactFlash = clamp(uFrozen.w, 0.0, 1.0);
         bool isFrozen = frost > 0.001;
+        float crackStage = crack * 9.0;
 
         float3 l1 = normalize(float3(-0.34 + tilt.x * 0.90, -0.74 + inertia * 0.30 + tilt.y * 0.76, 0.80));
         float3 halfVec1 = normalize(l1 + float3(0.0, 0.0, 1.0));
@@ -2584,25 +2733,26 @@ actual class SettingsRimShaderHolder {
         );
 
         float rimCrack = 0.0;
+        float rimCrackWall = 0.0;
         float2 rimCrackDir = edgeN;
-        if (isFrozen && crack > 0.001) {
-          float2 cp = fragCoord * 0.022 + float2(w1, w2) * 0.35;
+        if (isFrozen && crackStage > 0.01) {
+          float2 warp = sin(float2(fragCoord.x * 0.055 + crackSeed, fragCoord.y * 0.055 - crackSeed)) * 0.22;
+          float2 cp = fragCoord * 0.021 + float2(w1, w2) * 0.32 + warp;
           float2 cn = floor(cp);
           float2 cf = fract(cp);
           float2 sv = float2(crackSeed * 2.1, crackSeed * 3.7);
-          float cd1 = 8.0;
-          float cd2 = 8.0;
-          float2 cr1 = float2(0.0);
-          float2 cr2 = float2(0.0);
+          float cd1 = 8.0; float cd2 = 8.0;
+          float2 cr1 = float2(0.0); float2 cr2 = float2(0.0);
+          float2 bestC = cn;
           for (int j = -1; j <= 1; j++) {
             for (int i = -1; i <= 1; i++) {
               float2 cg = float2(float(i), float(j));
-              float2 co = hash22(cn + cg + sv);
-              float2 crv = cg + (0.14 + 0.72 * co) - cf;
+              float2 cid = cn + cg;
+              float2 co = hash22(cid + sv);
+              float2 crv = cg + (0.12 + 0.76 * co) - cf;
               float cdd = dot(crv, crv);
               if (cdd < cd1) {
-                cd2 = cd1; cr2 = cr1;
-                cd1 = cdd; cr1 = crv;
+                cd2 = cd1; cr2 = cr1; cd1 = cdd; cr1 = crv; bestC = cid;
               } else if (cdd < cd2) {
                 cd2 = cdd; cr2 = crv;
               }
@@ -2611,8 +2761,14 @@ actual class SettingsRimShaderHolder {
           float2 cdiff = cr2 - cr1;
           rimCrackDir = cdiff / max(length(cdiff), 0.0001);
           float cEdge = dot(0.5 * (cr1 + cr2), rimCrackDir);
-          rimCrack = (1.0 - smoothstep(0.0, 0.045 + crack * 0.025, cEdge)) * crack;
-          viscousWarp += rimCrackDir * (rimCrack * 12.5);
+          float2 cellRnd = hash22(bestC + float2(5.7, 9.3));
+          float cellThresh = mix(0.18, 1.08, crack);
+          float cellActive = 1.0 - smoothstep(cellThresh - 0.22, cellThresh + 0.04, cellRnd.x * 0.85);
+          float edgeW = mix(0.028, 0.068, crack);
+          rimCrack = (1.0 - smoothstep(0.0, edgeW, cEdge)) * cellActive * mix(0.45, 1.0, crack);
+          rimCrackWall = (1.0 - smoothstep(0.0, edgeW * 3.6, cEdge)) * cellActive * crack;
+          viscousWarp += (cellRnd - 0.5) * (cellActive * mix(4.5, 22.0, crack))
+                       + rimCrackDir * (rimCrack * mix(8.0, 24.0, crack) + rimCrackWall * 7.0);
         }
 
         float verticalEmphasis = 0.48 + 0.52 * abs(edgeN.y);
@@ -2714,10 +2870,14 @@ actual class SettingsRimShaderHolder {
           finalRgb = mix(finalRgb, glacialRim, fLvl * (half(0.05) + iceRidge * half(0.18)) * outerBias);
           finalRgb += mix(half3(0.94, 0.99, 1.0), rimIrid, half(0.34)) * (rimBloom * (half(0.20) + iceRidge * half(0.80)) * outerBias * fLvl);
 
-          if (rimCrack > 0.001) {
+          if (rimCrack > 0.001 || rimCrackWall > 0.001) {
             half rc = half(rimCrack);
-            finalRgb += mix(half3(0.98, 0.995, 1.0), rimIrid, half(0.30)) * (rc * (half(0.55) + tiltBoost * half(0.55)));
-            finalAlpha = clamp(finalAlpha + rimMaskH * rc * half(0.22), half(0.0), half(0.98));
+            half rcW = half(rimCrackWall);
+            half rcFlash = half(impactFlash);
+            finalRgb *= half(1.0) - rc * half(0.28);
+            finalRgb += mix(half3(0.76, 0.94, 1.0), rimIrid, half(0.38)) * (rcW * (half(0.24) + tiltBoost * half(0.32)));
+            finalRgb += mix(half3(0.98, 0.995, 1.0), rimIrid, half(0.30)) * (rc * (half(0.58) + tiltBoost * half(0.62) + rcFlash * half(0.45)));
+            finalAlpha = clamp(finalAlpha + rimMaskH * (rc * half(0.26) + rcW * half(0.12)), half(0.0), half(0.98));
           }
         }
 
