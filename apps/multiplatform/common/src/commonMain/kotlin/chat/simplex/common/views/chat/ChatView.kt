@@ -2892,10 +2892,8 @@ val terminal = LocalTerminalLayout.current
           }
         }
 
-        else -> null
+                else -> null
       }
-    }
-
     }
 
     Box(
