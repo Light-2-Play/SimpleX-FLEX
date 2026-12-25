@@ -31,7 +31,7 @@ class Bep44DhtClient(
     @Suppress("UNCHECKED_CAST")
     val msg = Bencode.decode(raw, length) as? Map<String, Any> ?: return
 
-    // Внешний IP:port из ответа узла DHT (6 байт: IPv4 + port) — заменяет STUN
+    // External IP:port reported by DHT nodes (6 bytes: IPv4 + port) — replaces STUN
     val ipField = msg["ip"] as? ByteArray
     if (ipField != null && ipField.size == 6) {
       val ip = InetAddress.getByAddress(ipField.copyOfRange(0, 4))
@@ -122,7 +122,7 @@ class Bep44DhtClient(
       }
 
       delay(650L)
-      // Чистим неотвеченные запросы раунда, чтобы карта не росла в памяти
+      // Clean up unanswered queries from this round to avoid unbounded map growth
       roundTxKeys.forEach { pendingQueries.remove(it) }
     }
 
