@@ -975,9 +975,11 @@ fun updateAvailableContent(chatRh: Long?, activeChat: State<Chat?>, availableCon
 
 private fun connectingText(chatInfo: ChatInfo): String? {
   return when (chatInfo) {
-         if (chatInfo.isAirMessage) {
+    is ChatInfo.Direct ->
+      if (chatInfo.isAirMessage) {
         AirMessageBridge.airChatFor(chatInfo)?.takeIf { !it.isConnected }?.statusLabel
       } else if (
+        !chatInfo.contact.sndReady
         && chatInfo.contact.active
         && !chatInfo.contact.sendMsgToConnect
         && !chatInfo.contact.nextAcceptContactRequest
@@ -1005,6 +1007,7 @@ private fun connectingText(chatInfo: ChatInfo): String? {
     else -> null
   }
 }
+
 
 fun startChatCall(remoteHostId: Long?, chatInfo: ChatInfo, media: CallMediaType) {
   withBGApi {
@@ -1692,7 +1695,7 @@ if (((chatInfo is ChatInfo.Direct && (chatInfo.isAirMessage || (chatInfo.contact
         )
       }
     }
-    if (showSearch.value) {
+       if (showSearch.value) {
       menuItems.add {
         ItemAction(
           stringResource(MR.strings.content_filter_all_messages),
@@ -1702,21 +1705,21 @@ if (((chatInfo is ChatInfo.Direct && (chatInfo.isAirMessage || (chatInfo.contact
             showMenu.value = false
             contentFilter.value = null
             showSearch.value = false
-            scope.launch {
             if (chatInfo.isAirMessage) {
-  AirMessageBridge.updateSearchFilter(chatInfo, filter.contentTag, "")
-} else {
-  scope.launch {
-    val c = chatModel.getChat(chatInfo.id)
-    if (c != null) apiFindMessages(chatsCtx, c, filter.contentTag, "")
-  }
-}
-
+              AirMessageBridge.updateSearchFilter(chatInfo, null, "")
+            } else {
+              scope.launch {
+                val c = chatModel.getChat(chatInfo.id)
+                if (c != null) {
+                  apiFindMessages(chatsCtx, c, null, "")
+                }
+              }
+            }
           }
         )
       }
     }
-  } 
+
 
   if (menuItems.isNotEmpty()) {
     barButtons.add {
@@ -2802,25 +2805,28 @@ val terminal = LocalTerminalLayout.current
 
   @Composable
   fun ChatBannerView() {
-    fun chatContext(): String? {
+       fun chatContext(): String? {
       return when (chatInfo) {
-               if (chatInfo.isAirMessage) {
-         return AirMessageBridge.airChatFor(chatInfo)?.let {
-           if (it.isConnected) "AirMessage PQE channel active" else it.statusLabel
-         } ?: "AirMessage P2P"
-       }
-          val preparedLinkType = contact.preparedContact?.uiConnLinkType
-          if (contact.nextConnectPrepared && preparedLinkType != null) {
-            when (preparedLinkType) {
-              ConnectionMode.Inv -> generalGetString(MR.strings.chat_banner_connect_to_chat)
-              ConnectionMode.Con -> generalGetString(if (contact.isBot) MR.strings.chat_banner_connect_to_use_bot else MR.strings.chat_banner_send_request_to_connect)
-            }
-          } else if (contact.nextAcceptContactRequest) {
-            generalGetString(MR.strings.chat_banner_accept_contact_request)
-          } else if (contact.isBot) {
-            generalGetString(MR.strings.chat_banner_bot)
+        is ChatInfo.Direct -> {
+          if (chatInfo.isAirMessage) {
+            AirMessageBridge.airChatFor(chatInfo)?.let {
+              if (it.isConnected) "AirMessage PQE channel active" else it.statusLabel
+            } ?: "AirMessage P2P"
           } else {
-            generalGetString(MR.strings.chat_banner_your_contact)
+            val contact = chatInfo.contact
+            val preparedLinkType = contact.preparedContact?.uiConnLinkType
+            if (contact.nextConnectPrepared && preparedLinkType != null) {
+              when (preparedLinkType) {
+                ConnectionMode.Inv -> generalGetString(MR.strings.chat_banner_connect_to_chat)
+                ConnectionMode.Con -> generalGetString(if (contact.isBot) MR.strings.chat_banner_connect_to_use_bot else MR.strings.chat_banner_send_request_to_connect)
+              }
+            } else if (contact.nextAcceptContactRequest) {
+              generalGetString(MR.strings.chat_banner_accept_contact_request)
+            } else if (contact.isBot) {
+              generalGetString(MR.strings.chat_banner_bot)
+            } else {
+              generalGetString(MR.strings.chat_banner_your_contact)
+            }
           }
         }
 
@@ -2853,6 +2859,8 @@ val terminal = LocalTerminalLayout.current
 
         else -> null
       }
+    }
+
     }
 
     Box(
