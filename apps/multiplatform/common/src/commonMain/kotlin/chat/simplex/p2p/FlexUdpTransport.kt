@@ -11,18 +11,55 @@ import java.util.concurrent.atomic.AtomicInteger
 class FlexUdpTransport(
   private val identity: FlexPqeCrypto.NodeIdentity,
   bindPort: Int = 0,
-  private val onPeerConnected: (InetSocketAddress, PqeSession) -> Unit = { _, _ -> },
-  private val onMessageReceived: (InetSocketAddress, PqeSession, ByteArray) -> Unit
+  private val onPeerConnected: (channelId: String, from: InetSocketAddress, session: PqeSession) -> Unit = { _, _, _ -> },
+  private val onMessageReceived: (channelId: String, from: InetSocketAddress, data: ByteArray) -> Unit
 ) {
   companion object {
     private const val TYPE_PUNCH: Byte = 0xC1.toByte()
-    private const val TYPE_HANDSHAKE_INIT: Byte = 0xC2.toByte()
+    private const val TYPE_PQ_HELLO: Byte = 0xC2.toByte()
     private const val TYPE_HANDSHAKE_ACK: Byte = 0xC3.toByte()
     private const val TYPE_DATA: Byte = 0xC4.toByte()
     private const val TYPE_ACK: Byte = 0xC5.toByte()
+    private const val TYPE_PQ_OFFER_1: Byte = 0xC6.toByte()
+    private const val TYPE_PQ_OFFER_2: Byte = 0xC7.toByte()
+    private const val TYPE_PQ_FINISH_1: Byte = 0xC8.toByte()
+    private const val TYPE_PQ_FINISH_2: Byte = 0xC9.toByte()
 
-    private const val MAX_CHUNK_BYTES = 880
+    private const val KEM_PUB_HALF = FlexPqeCrypto.MLKEM_PUB_SIZE / 2 // 592B
+    private const val KEM_CT_HALF = FlexPqeCrypto.MLKEM_CT_SIZE / 2   // 544B
+    private const val MAX_CHUNK_BYTES = 820
   }
+
+  private data class ActiveChannelSession(
+    val channelId: String,
+    var addr: InetSocketAddress,
+    val session: PqeSession
+  )
+
+  private data class PendingResponder(
+    val channelId: String,
+    val dhtSecret: ByteArray,
+    val bEphXPub: ByteArray,
+    val aEphX: FlexPqeCrypto.EphemeralX25519,
+    val aKem: FlexPqeCrypto.EphemeralMlKem,
+    val offer1Packet: ByteArray,
+    val offer2Packet: ByteArray,
+    @Volatile var ctPart1: ByteArray? = null,
+    @Volatile var ctPart2: ByteArray? = null,
+    @Volatile var finishTag: ByteArray? = null
+  )
+
+  private data class PendingInitiator(
+    val channelId: String,
+    val peer: FlexPqeCrypto.AirInvite,
+    val bEphX: FlexPqeCrypto.EphemeralX25519,
+    val offerReady: CompletableDeferred<Pair<ByteArray, ByteArray>> = CompletableDeferred(),
+    val ackReady: CompletableDeferred<Boolean> = CompletableDeferred(),
+    @Volatile var aEphXPub: ByteArray? = null,
+    @Volatile var kemPubPart1: ByteArray? = null,
+    @Volatile var kemPubPart2: ByteArray? = null,
+    @Volatile var offerSig: ByteArray? = null
+  )
 
   private val socket = DatagramSocket(bindPort).apply {
     soTimeout = 0
@@ -33,18 +70,17 @@ class FlexUdpTransport(
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   val dht = Bep44DhtClient { addr, bytes -> sendRaw(addr, bytes) }
 
-  private val sessionsById = ConcurrentHashMap<Int, Pair<InetSocketAddress, PqeSession>>()
-  private val pendingHandshakeAck = ConcurrentHashMap<Int, CompletableDeferred<Boolean>>()
+  private val hostChannels = ConcurrentHashMap<String, ByteArray>() // channelId -> dhtSecret
+  private val sessionsById = ConcurrentHashMap<Int, ActiveChannelSession>()
+  private val sessionIdByChannel = ConcurrentHashMap<String, Int>()
+  private val pendingResponders = ConcurrentHashMap<Int, PendingResponder>()
+  private val pendingInitiators = ConcurrentHashMap<Int, PendingInitiator>()
   private val pendingChunkAcks = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
   private val incomingAssemblies = ConcurrentHashMap<Long, MutableMap<Int, ByteArray>>()
   private val msgIdGen = AtomicInteger(1)
 
   @Volatile private var running = false
 
-  fun punch(addr: InetSocketAddress) {
-    sendRaw(addr, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(24))
-  }
-  
   fun start() {
     if (running) return
     running = true
@@ -58,33 +94,101 @@ class FlexUdpTransport(
     scope.cancel()
   }
 
-  suspend fun connect(peer: FlexPqeCrypto.PeerInvite, targetAddr: InetSocketAddress): PqeSession {
-    // 1. NAT Hole Punching
+  fun registerHostChannel(channelId: String, dhtSecret: ByteArray) {
+    hostChannels[channelId] = dhtSecret
+  }
+
+  fun unregisterHostChannel(channelId: String) {
+    hostChannels.remove(channelId)
+    sessionIdByChannel.remove(channelId)?.let { sessionsById.remove(it) }
+  }
+
+  fun hasActiveSession(channelId: String): Boolean =
+    sessionIdByChannel[channelId]?.let { sessionsById.containsKey(it) } == true
+
+  fun punch(addr: InetSocketAddress) {
+    sendRaw(addr, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(24))
+  }
+
+  suspend fun connect(
+    channelId: String,
+    peer: FlexPqeCrypto.AirInvite,
+    targetAddr: InetSocketAddress
+  ): PqeSession {
+    // 1. NAT hole punching
     repeat(3) {
-      sendRaw(targetAddr, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(24))
+      punch(targetAddr)
       delay(120L)
     }
 
-    // 2. Hybrid PQE handshake (ML-KEM-768 + X25519)
+    // 2. Send authenticated PQ_HELLO and await host's signed ephemeral ML-KEM-768 offer
     val sessionId = ByteBuffer.wrap(FlexPqeCrypto.randomBytes(4)).int
-    val initRes = FlexPqeCrypto.initiateHandshake(peer, sessionId)
-    val ackDeferred = CompletableDeferred<Boolean>()
-    pendingHandshakeAck[sessionId] = ackDeferred
-    sessionsById[sessionId] = targetAddr to initRes.session
+    val bEphX = FlexPqeCrypto.generateEphemeralX25519()
+    val initState = PendingInitiator(channelId, peer, bEphX)
+    pendingInitiators[sessionId] = initState
 
-    val initPacket = byteArrayOf(TYPE_HANDSHAKE_INIT) + initRes.packetPayload
+    val helloTag = FlexPqeCrypto.buildHelloTag(peer.dhtSecret, sessionId, bEphX.pub)
+    val helloPacket = ByteBuffer.allocate(1 + 4 + FlexPqeCrypto.X25519_KEY_SIZE + 16)
+      .put(TYPE_PQ_HELLO)
+      .putInt(sessionId)
+      .put(bEphX.pub)
+      .put(helloTag)
+      .array()
 
-    repeat(5) {
-      sendRaw(targetAddr, initPacket)
-      val ok = withTimeoutOrNull(700L) { ackDeferred.await() }
-      if (ok == true) return initRes.session
+    var offerPair: Pair<ByteArray, ByteArray>? = null
+    for (attempt in 0 until 6) {
+      sendRaw(targetAddr, helloPacket)
+      offerPair = withTimeoutOrNull(650L) { initState.offerReady.await() }
+      if (offerPair != null) break
     }
-    pendingHandshakeAck.remove(sessionId)
-    error("No response to PQE handshake from $targetAddr")
+    if (offerPair == null) {
+      pendingInitiators.remove(sessionId)
+      error("No Air Message PQE offer from $targetAddr")
+    }
+
+    // 3. Encapsulate ML-KEM-768 secret and transmit in 2 safe-MTU packets
+    val (aEphXPub, aKemPub) = offerPair
+    val encap = FlexPqeCrypto.completeInitiatorHandshake(sessionId, peer, bEphX, aEphXPub, aKemPub)
+    val finishTag = FlexPqeCrypto.buildFinishTag(peer.dhtSecret, sessionId, encap.kemCt)
+
+    val fin1 = ByteBuffer.allocate(1 + 4 + KEM_CT_HALF)
+      .put(TYPE_PQ_FINISH_1)
+      .putInt(sessionId)
+      .put(encap.kemCt, 0, KEM_CT_HALF)
+      .array()
+    val fin2 = ByteBuffer.allocate(1 + 4 + KEM_CT_HALF + 16)
+      .put(TYPE_PQ_FINISH_2)
+      .putInt(sessionId)
+      .put(encap.kemCt, KEM_CT_HALF, KEM_CT_HALF)
+      .put(finishTag)
+      .array()
+
+    val active = ActiveChannelSession(channelId, targetAddr, encap.session)
+    sessionsById[sessionId] = active
+    sessionIdByChannel[channelId] = sessionId
+
+    var acked = false
+    for (attempt in 0 until 6) {
+      sendRaw(targetAddr, fin1)
+      sendRaw(targetAddr, fin2)
+      if (withTimeoutOrNull(650L) { initState.ackReady.await() } == true) {
+        acked = true
+        break
+      }
+    }
+    pendingInitiators.remove(sessionId)
+    if (!acked) {
+      sessionsById.remove(sessionId)
+      sessionIdByChannel.remove(channelId)
+      error("Air Message PQE handshake ACK timed out")
+    }
+    return encap.session
   }
 
-  suspend fun sendReliableMessage(session: PqeSession, data: ByteArray): Boolean {
-    val target = sessionsById[session.sessionId]?.first ?: return false
+  suspend fun sendReliableMessage(channelId: String, data: ByteArray): Boolean {
+    val sid = sessionIdByChannel[channelId] ?: return false
+    val active = sessionsById[sid] ?: return false
+    val session = active.session
     val msgId = msgIdGen.getAndIncrement()
     val totalChunks = maxOf(1, (data.size + MAX_CHUNK_BYTES - 1) / MAX_CHUNK_BYTES)
 
@@ -93,7 +197,7 @@ class FlexUdpTransport(
       val end = minOf(data.size, start + MAX_CHUNK_BYTES)
       val slice = data.copyOfRange(start, end)
 
-      // Random padding (16..95 bytes) to obscure packet lengths against traffic analysis
+      // Random padding (16..95 bytes) to obscure message lengths
       val padLen = 16 + (FlexPqeCrypto.randomBytes(1)[0].toInt() and 0x4F)
       val pad = FlexPqeCrypto.randomBytes(padLen)
 
@@ -116,7 +220,7 @@ class FlexUdpTransport(
 
       var delivered = false
       repeat(8) {
-        sendRaw(target, packet)
+        sendRaw(active.addr, packet)
         if (withTimeoutOrNull(450L) { ackDef.await() } == true) {
           delivered = true
           return@repeat
@@ -128,14 +232,11 @@ class FlexUdpTransport(
     return true
   }
 
-  /**
-   * Periodic NAT keepalive sent to active peers every 22 seconds.
-   */
   private suspend fun keepAliveLoop() {
     while (running) {
       delay(22_000L)
       val punch = byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(12)
-      sessionsById.values.forEach { (addr, _) -> sendRaw(addr, punch) }
+      sessionsById.values.forEach { sendRaw(it.addr, punch) }
     }
   }
 
@@ -163,47 +264,128 @@ class FlexUdpTransport(
   private fun handleTransportPacket(from: InetSocketAddress, pkt: ByteArray) {
     when (pkt[0]) {
       TYPE_PUNCH -> {
-        // Reply only to the longer initial punch packet (25 bytes) to avoid ping-pong loops
         if (pkt.size > 20) {
           sendRaw(from, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(12))
         }
       }
 
-      TYPE_HANDSHAKE_INIT -> {
-        val payload = pkt.copyOfRange(1, pkt.size)
-        val session = FlexPqeCrypto.acceptHandshake(identity, payload) ?: return
-        val isNew = !sessionsById.containsKey(session.sessionId)
-        sessionsById[session.sessionId] = from to session
+      TYPE_PQ_HELLO -> {
+        if (pkt.size != 1 + 4 + FlexPqeCrypto.X25519_KEY_SIZE + 16) return
+        val bb = ByteBuffer.wrap(pkt, 1, pkt.size - 1)
+        val sessionId = bb.int
+        val bEphXPub = ByteArray(FlexPqeCrypto.X25519_KEY_SIZE).also { bb.get(it) }
+        val tag = ByteArray(16).also { bb.get(it) }
 
-        val aad = ByteBuffer.allocate(5).put(TYPE_HANDSHAKE_ACK).putInt(session.sessionId).array()
-        val confirm = session.encryptFrame(aad, "OK".toByteArray())
-        sendRaw(from, aad + confirm)
-
-        if (isNew) {
-          onPeerConnected(from, session)
+        val existing = pendingResponders[sessionId]
+        if (existing != null) {
+          sendRaw(from, existing.offer1Packet)
+          sendRaw(from, existing.offer2Packet)
+          return
         }
+
+        val matched = hostChannels.entries.firstOrNull { (_, secret) ->
+          FlexPqeCrypto.verifyHelloTag(secret, sessionId, bEphXPub, tag)
+        } ?: return
+
+        val aEphX = FlexPqeCrypto.generateEphemeralX25519()
+        val aKem = FlexPqeCrypto.generateEphemeralMlKem()
+        val transcript = FlexPqeCrypto.offerTranscript(sessionId, bEphXPub, aEphX.pub, aKem.pub)
+        val sig = FlexPqeCrypto.ed25519Sign(identity.ed25519Priv, transcript)
+
+        val offer1 = ByteBuffer.allocate(1 + 4 + FlexPqeCrypto.X25519_KEY_SIZE + KEM_PUB_HALF)
+          .put(TYPE_PQ_OFFER_1)
+          .putInt(sessionId)
+          .put(aEphX.pub)
+          .put(aKem.pub, 0, KEM_PUB_HALF)
+          .array()
+        val offer2 = ByteBuffer.allocate(1 + 4 + KEM_PUB_HALF + 64)
+          .put(TYPE_PQ_OFFER_2)
+          .putInt(sessionId)
+          .put(aKem.pub, KEM_PUB_HALF, KEM_PUB_HALF)
+          .put(sig)
+          .array()
+
+        pendingResponders[sessionId] = PendingResponder(
+          channelId = matched.key,
+          dhtSecret = matched.value,
+          bEphXPub = bEphXPub,
+          aEphX = aEphX,
+          aKem = aKem,
+          offer1Packet = offer1,
+          offer2Packet = offer2
+        )
+        sendRaw(from, offer1)
+        sendRaw(from, offer2)
+      }
+
+      TYPE_PQ_OFFER_1 -> {
+        if (pkt.size != 1 + 4 + FlexPqeCrypto.X25519_KEY_SIZE + KEM_PUB_HALF) return
+        val bb = ByteBuffer.wrap(pkt, 1, pkt.size - 1)
+        val sessionId = bb.int
+        val st = pendingInitiators[sessionId] ?: return
+        st.aEphXPub = ByteArray(FlexPqeCrypto.X25519_KEY_SIZE).also { bb.get(it) }
+        st.kemPubPart1 = ByteArray(KEM_PUB_HALF).also { bb.get(it) }
+        tryCompleteOfferOnInitiator(sessionId, st)
+      }
+
+      TYPE_PQ_OFFER_2 -> {
+        if (pkt.size != 1 + 4 + KEM_PUB_HALF + 64) return
+        val bb = ByteBuffer.wrap(pkt, 1, pkt.size - 1)
+        val sessionId = bb.int
+        val st = pendingInitiators[sessionId] ?: return
+        st.kemPubPart2 = ByteArray(KEM_PUB_HALF).also { bb.get(it) }
+        st.offerSig = ByteArray(64).also { bb.get(it) }
+        tryCompleteOfferOnInitiator(sessionId, st)
+      }
+
+      TYPE_PQ_FINISH_1 -> {
+        if (pkt.size != 1 + 4 + KEM_CT_HALF) return
+        val bb = ByteBuffer.wrap(pkt, 1, pkt.size - 1)
+        val sessionId = bb.int
+        val existing = sessionsById[sessionId]
+        if (existing != null) {
+          sendHandshakeAck(from, existing.session)
+          return
+        }
+        val resp = pendingResponders[sessionId] ?: return
+        resp.ctPart1 = ByteArray(KEM_CT_HALF).also { bb.get(it) }
+        tryCompleteFinishOnResponder(from, sessionId, resp)
+      }
+
+      TYPE_PQ_FINISH_2 -> {
+        if (pkt.size != 1 + 4 + KEM_CT_HALF + 16) return
+        val bb = ByteBuffer.wrap(pkt, 1, pkt.size - 1)
+        val sessionId = bb.int
+        val existing = sessionsById[sessionId]
+        if (existing != null) {
+          sendHandshakeAck(from, existing.session)
+          return
+        }
+        val resp = pendingResponders[sessionId] ?: return
+        resp.ctPart2 = ByteArray(KEM_CT_HALF).also { bb.get(it) }
+        resp.finishTag = ByteArray(16).also { bb.get(it) }
+        tryCompleteFinishOnResponder(from, sessionId, resp)
       }
 
       TYPE_HANDSHAKE_ACK -> {
         if (pkt.size < 5) return
         val sessionId = ByteBuffer.wrap(pkt, 1, 4).int
-        val session = sessionsById[sessionId]?.second ?: return
+        val active = sessionsById[sessionId] ?: return
         val aad = pkt.copyOfRange(0, 5)
-        val frame = pkt.copyOfRange(5, pkt.size)
-        val plain = session.decryptFrame(aad, frame) ?: return
+        val plain = active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
         if (plain.contentEquals("OK".toByteArray())) {
-          pendingHandshakeAck.remove(sessionId)?.complete(true)
+          pendingInitiators[sessionId]?.ackReady?.complete(true)
         }
       }
 
       TYPE_DATA -> {
         if (pkt.size < 5) return
         val sessionId = ByteBuffer.wrap(pkt, 1, 4).int
-        val session = sessionsById[sessionId]?.second ?: return
-        sessionsById[sessionId] = from to session
+        val active = sessionsById[sessionId] ?: return
+        active.addr = from
 
         val aad = pkt.copyOfRange(0, 5)
-        val plain = session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
+        val plain = active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
         if (plain.size < 9) return
 
         val bb = ByteBuffer.wrap(plain)
@@ -218,7 +400,7 @@ class FlexUdpTransport(
 
         val ackAad = ByteBuffer.allocate(5).put(TYPE_ACK).putInt(sessionId).array()
         val ackBody = ByteBuffer.allocate(6).putInt(msgId).putShort(chunkIdx.toShort()).array()
-        sendRaw(from, ackAad + session.encryptFrame(ackAad, ackBody))
+        sendRaw(from, ackAad + active.session.encryptFrame(ackAad, ackBody))
 
         val assemblyKey = (sessionId.toLong() shl 32) or (msgId.toLong() and 0xFFFFFFFFL)
         val chunks = incomingAssemblies.computeIfAbsent(assemblyKey) { ConcurrentHashMap() }
@@ -234,16 +416,16 @@ class FlexUdpTransport(
             System.arraycopy(part, 0, full, offset, part.size)
             offset += part.size
           }
-          onMessageReceived(from, session, full)
+          onMessageReceived(active.channelId, from, full)
         }
       }
 
       TYPE_ACK -> {
         if (pkt.size < 5) return
         val sessionId = ByteBuffer.wrap(pkt, 1, 4).int
-        val session = sessionsById[sessionId]?.second ?: return
+        val active = sessionsById[sessionId] ?: return
         val aad = pkt.copyOfRange(0, 5)
-        val plain = session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
+        val plain = active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
         if (plain.size != 6) return
         val bb = ByteBuffer.wrap(plain)
         val msgId = bb.int
@@ -252,6 +434,51 @@ class FlexUdpTransport(
         pendingChunkAcks.remove(ackKey)?.complete(true)
       }
     }
+  }
+
+  private fun tryCompleteOfferOnInitiator(sessionId: Int, st: PendingInitiator) {
+    val aEphX = st.aEphXPub ?: return
+    val p1 = st.kemPubPart1 ?: return
+    val p2 = st.kemPubPart2 ?: return
+    val sig = st.offerSig ?: return
+    val fullKemPub = p1 + p2
+    val transcript = FlexPqeCrypto.offerTranscript(sessionId, st.bEphX.pub, aEphX, fullKemPub)
+    if (!FlexPqeCrypto.ed25519Verify(st.peer.ed25519Pub, transcript, sig)) return
+    st.offerReady.complete(aEphX to fullKemPub)
+  }
+
+  private fun tryCompleteFinishOnResponder(
+    from: InetSocketAddress,
+    sessionId: Int,
+    resp: PendingResponder
+  ) {
+    val c1 = resp.ctPart1 ?: return
+    val c2 = resp.ctPart2 ?: return
+    val tag = resp.finishTag ?: return
+    val fullCt = c1 + c2
+    if (!FlexPqeCrypto.verifyFinishTag(resp.dhtSecret, sessionId, fullCt, tag)) return
+
+    if (pendingResponders.remove(sessionId) == null) return
+    val session = FlexPqeCrypto.completeResponderHandshake(
+      sessionId = sessionId,
+      self = identity,
+      dhtSecret = resp.dhtSecret,
+      bEphXPub = resp.bEphXPub,
+      aEphX = resp.aEphX,
+      aKemPriv = resp.aKem.priv,
+      kemCt = fullCt
+    )
+    resp.aKem.priv.fill(0)
+
+    sessionsById[sessionId] = ActiveChannelSession(resp.channelId, from, session)
+    sessionIdByChannel[resp.channelId] = sessionId
+    sendHandshakeAck(from, session)
+    onPeerConnected(resp.channelId, from, session)
+  }
+
+  private fun sendHandshakeAck(to: InetSocketAddress, session: PqeSession) {
+    val aad = ByteBuffer.allocate(5).put(TYPE_HANDSHAKE_ACK).putInt(session.sessionId).array()
+    sendRaw(to, aad + session.encryptFrame(aad, "OK".toByteArray()))
   }
 
   private fun sendRaw(addr: InetSocketAddress, bytes: ByteArray) {
