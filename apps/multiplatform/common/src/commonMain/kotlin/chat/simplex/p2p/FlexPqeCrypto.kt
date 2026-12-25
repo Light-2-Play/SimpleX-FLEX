@@ -48,6 +48,14 @@ object FlexPqeCrypto {
     }
   }
 
+  fun deriveRendezvousEd25519(dhtSecret: ByteArray): Pair<ByteArray, ByteArray> {
+    val seed = hkdf(dhtSecret, "flex-rv-salt".toByteArray(), "flex-rv-ed25519-v1".toByteArray(), 32)
+    val priv = Ed25519PrivateKeyParameters(seed, 0)
+    val pub = priv.generatePublicKey()
+    return pub.encoded to priv.encoded
+  }
+
+  
   data class PeerInvite(
     val mlKemPub: ByteArray,
     val x25519Pub: ByteArray,
