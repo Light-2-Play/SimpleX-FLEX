@@ -54,6 +54,8 @@ import java.io.File
 import java.net.URI
 import kotlin.math.*
 import chat.simplex.common.views.ai.*
+import chat.simplex.p2p.*
+
 
 @Stable
 data class ItemSeparation(val timestamp: Boolean, val largeGap: Boolean, val date: Instant?)
@@ -131,6 +133,9 @@ fun ChatView(
     // and by then a channel being created may already be using this state
     DisposableEffect(Unit) {
       onDispose {
+          if (chatModel.chatId.value == null && activeChat.value?.chatInfo?.isAirMessage == true) {
+          AirMessageBridge.onChatClosed()
+        }
         if (chatModel.chatId.value == null && chatModel.creatingChannelId.value == null) {
           chatModel.groupMembers.value = emptyList()
           chatModel.groupMembersIndexes.value = emptyMap()
@@ -207,6 +212,16 @@ fun ChatView(
             val openedChat = chatModel.getChat(chatId)
             val cInfo = openedChat?.chatInfo
             val openedChatRh = openedChat?.remoteHostId
+                        if (cInfo != null && cInfo.isAirMessage) {
+              AirMessageBridge.onChatOpened(cInfo)
+              availableContent.value = ContentFilter.entries
+              withContext(Dispatchers.Main) {
+                chatModel.chatAgentConnId.value = null
+                chatModel.chatSubStatus.value = null
+              }
+              return@collect
+            }
+
             if (chatsCtx.secondaryContextFilter == null && (cInfo is ChatInfo.Direct || cInfo is ChatInfo.Group || cInfo is ChatInfo.Local)) {
               updateAvailableContent(openedChatRh, activeChat, availableContent)
             }
@@ -287,6 +302,11 @@ fun ChatView(
 
         SimpleXThemeOverride(overrides ?: CurrentColors.collectAsState().value) {
           val onSearchValueChanged: (String) -> Unit = onSearchValueChanged@{ value ->
+                        if (chatInfo.isAirMessage) {
+              searchText.value = value
+              AirMessageBridge.updateSearchFilter(chatInfo, contentFilter.value?.contentTag, value)
+              return@onSearchValueChanged
+            }
             val sameText = searchText.value == value
             // showSearch can be false with empty text when it was closed manually after clicking on message from search to load .around it
             // (required on Android to have this check to prevent call to search with old text)
@@ -371,7 +391,7 @@ fun ChatView(
                  forwardItems = {
                    val itemIds = selectedChatItems.value
 
-                   if (itemIds != null) {
+                  if (!chatInfo.isAirMessage && itemIds != null) {
                      withBGApi {
                        val chatItemIds = itemIds.toList()
                        val forwardPlan = controller.apiPlanForwardChatItems(
@@ -405,6 +425,7 @@ fun ChatView(
             back = {
               hideKeyboard(view)
               AudioPlayer.stop()
+              if (chatInfo.isAirMessage) AirMessageBridge.onChatClosed()
               chatModel.chatId.value = null
             },
             info = {
@@ -413,6 +434,26 @@ fun ChatView(
                 return@ChatLayout
               }
               hideKeyboard(view)
+              if (chatInfo.isAirMessage) {
+  val airId = AirMessageBridge.airChatIdFrom(chatInfo)
+  if (airId != null) {
+    ModalManager.end.showCustomModal { close ->
+      ModalView(close, cardScreen = true) {
+        AirMessageContactInfoView(
+          chatId = airId,
+          close = close,
+          onDeleted = {
+            close()
+            AirMessageBridge.onChatClosed()
+            chatModel.chatId.value = null
+          }
+        )
+      }
+    }
+  }
+  return@ChatLayout
+}
+
               groupMembersJob.cancel()
               groupMembersJob = scope.launch(Dispatchers.Default) {
                 // The idea is to preload information before showing a modal because large groups can take time to load all members
@@ -561,11 +602,16 @@ fun ChatView(
             loadMessages = { chatId, pagination, visibleItemIndexes ->
               val c = chatModel.getChat(chatId)
               if (chatModel.chatId.value != chatId) return@ChatLayout
-              if (c != null) {
+              if (c != null && !c.chatInfo.isAirMessage) {
                 apiLoadMessages(chatsCtx, c.remoteHostId, c.chatInfo.chatType, c.chatInfo.apiId, pagination, contentFilter.value?.contentTag, searchText.value, null, visibleItemIndexes)
               }
             },
             deleteMessage = { itemId, mode ->
+              if (chatInfo.isAirMessage) {
+                  AirMessageBridge.deleteItems(chatInfo, listOf(itemId), mode == CIDeleteMode.cidmBroadcast)
+                 return@ChatLayout
+                }
+
               withBGApi {
                 val toDeleteItem = reversedChatItemsStatic(chatsCtx).lastOrNull { it.id == itemId }
                 val toModerate = toDeleteItem?.memberToModerate(chatInfo)
@@ -617,11 +663,15 @@ fun ChatView(
             },
             deleteMessages = { itemIds -> deleteMessages(chatRh, chatInfo, itemIds, false, moderate = false) },
             archiveReports = { itemIds, forAll -> archiveReports(chatRh, chatInfo, itemIds, forAll) },
-            receiveFile = { fileId ->
-              withBGApi { chatModel.controller.receiveFile(chatRh, user, fileId) }
+                        receiveFile = { fileId ->
+              if (!chatInfo.isAirMessage) {
+                withBGApi { chatModel.controller.receiveFile(chatRh, user, fileId) }
+              }
             },
             cancelFile = { fileId ->
-              withBGApi { chatModel.controller.cancelFile(chatRh, user, fileId) }
+              if (!chatInfo.isAirMessage) {
+                withBGApi { chatModel.controller.cancelFile(chatRh, user, fileId) }
+              }
             },
             joinGroup = { groupId, onComplete ->
               withBGApi {
@@ -629,7 +679,9 @@ fun ChatView(
                 onComplete.invoke()
               }
             },
-            startCall = out@{ media -> startChatCall(chatRh, chatInfo, media) },
+            startCall = out@{ media ->
+              if (!chatInfo.isAirMessage) startChatCall(chatRh, chatInfo, media)
+            },
             endCall = {
               val call = chatModel.activeCall.value
               if (call != null) withBGApi { chatModel.callManager.endCall(call) }
@@ -647,8 +699,10 @@ fun ChatView(
               }
             },
             acceptFeature = { contact, feature, param ->
-              withBGApi {
-                chatModel.controller.allowFeatureToContact(chatRh, contact, feature, param)
+              if (!chatInfo.isAirMessage) {
+                withBGApi {
+                  chatModel.controller.allowFeatureToContact(chatRh, contact, feature, param)
+                }
               }
             },
             openDirectChat = { contactId ->
@@ -657,10 +711,12 @@ fun ChatView(
               }
             },
             forwardItem = { cInfo, cItem ->
+              if (cInfo.isAirMessage) return@ChatLayout
               chatModel.chatId.value = null
               chatModel.sharedContent.value = SharedContent.Forward(listOf(cItem), cInfo)
             },
             updateContactStats = { contact ->
+              if (chatInfo.isAirMessage) return@ChatLayout
               withBGApi {
                 val r = chatModel.controller.apiContactInfo(chatRh, chatInfo.apiId)
                 if (r != null) {
@@ -686,6 +742,10 @@ fun ChatView(
               }
             },
             syncContactConnection = { contact ->
+              if (chatInfo.isAirMessage) {
+                AirMessageBridge.airChatIdFrom(chatInfo)?.let { AirMessageManager.reconnectChat(it) }
+                return@ChatLayout
+              }
               withBGApi {
                 val cStats = chatModel.controller.apiSyncContactRatchet(chatRh, contact.contactId, force = false)
                 if (cStats != null) {
@@ -712,6 +772,10 @@ fun ChatView(
               chatModel.groupMembers.value.find { it.id == memberId }
             },
             setReaction = { cInfo, cItem, add, reaction ->
+              if (cInfo.isAirMessage) {
+                AirMessageBridge.setReaction(cInfo, cItem, add, reaction)
+                return@ChatLayout
+              }
               withBGApi {
                 val updatedCI = chatModel.controller.apiChatItemReaction(
                   rh = chatRh,
@@ -733,6 +797,7 @@ fun ChatView(
               }
             },
             showItemDetails = { cInfo, cItem ->
+              if (cInfo.isAirMessage) return@ChatLayout
               suspend fun loadChatItemInfo(): Pair<ChatItem, ChatItemInfo>? = coroutineScope {
                 val ciInfo = chatModel.controller.apiGetChatItemInfo(chatRh, cInfo.chatType, cInfo.apiId, cInfo.groupChatScope(), cItem.id)
                 if (ciInfo != null) {
@@ -784,6 +849,10 @@ fun ChatView(
             addMembers = { groupInfo -> addGroupMembers(view = view, groupInfo = groupInfo, rhId = chatRh, close = { ModalManager.end.closeModals() }) },
             openGroupLink = { groupInfo -> openGroupLink(view = view, groupInfo = groupInfo, rhId = chatRh, close = { ModalManager.end.closeModals() }) },
             markItemsRead = { itemsIds ->
+              if (chatInfo.isAirMessage) {
+                AirMessageBridge.airChatIdFrom(chatInfo)?.let { AirMessageManager.setOpenChat(it) }
+                return@ChatLayout
+              }
               withBGApi {
                 withContext(Dispatchers.Main) {
                   chatModel.chatsContext.markChatItemsRead(chatRh, chatInfo.id, itemsIds)
@@ -805,6 +874,10 @@ fun ChatView(
               }
             },
             markChatRead = {
+              if (chatInfo.isAirMessage) {
+                AirMessageBridge.airChatIdFrom(chatInfo)?.let { AirMessageManager.setOpenChat(it) }
+                return@ChatLayout
+              }
               withBGApi {
                 withContext(Dispatchers.Main) {
                   chatModel.chatsContext.markChatItemsRead(chatRh, chatInfo.id)
@@ -820,7 +893,13 @@ fun ChatView(
                 }
               }
             },
-            changeNtfsState = { enabled -> toggleNotifications(chatRh, chatInfo, enabled, chatModel) },
+            changeNtfsState = { enabled ->
+              if (chatInfo.isAirMessage) {
+                AirMessageBridge.setNotifications(chatInfo, enabled)
+              } else {
+                toggleNotifications(chatRh, chatInfo, enabled, chatModel)
+              }
+            },
             onSearchValueChanged = onSearchValueChanged,
             closeSearch = {
               if (chatModel.openAroundItemId.value == null) {
@@ -829,9 +908,10 @@ fun ChatView(
               showSearch.value = false
               searchText.value = ""
               contentFilter.value = null
-              // Update available content types when search closes
               val cInfo = activeChat.value?.chatInfo
-              if (chatsCtx.secondaryContextFilter == null && (cInfo is ChatInfo.Direct || cInfo is ChatInfo.Group || cInfo is ChatInfo.Local)) {
+              if (cInfo != null && cInfo.isAirMessage) {
+                availableContent.value = ContentFilter.entries
+              } else if (chatsCtx.secondaryContextFilter == null && (cInfo is ChatInfo.Direct || cInfo is ChatInfo.Group || cInfo is ChatInfo.Local)) {
                 updateAvailableContent(chatRh, activeChat, availableContent)
               }
             },
@@ -881,7 +961,7 @@ fun ChatView(
 fun updateAvailableContent(chatRh: Long?, activeChat: State<Chat?>, availableContent: MutableState<List<ContentFilter>>) {
   withBGApi {
     val chatInfo = activeChat.value?.chatInfo
-    if (chatInfo == null || chatInfo !is ChatInfo.Direct && chatInfo !is ChatInfo.Group && chatInfo !is ChatInfo.Local) return@withBGApi
+       if (chatInfo == null || chatInfo.isAirMessage || (chatInfo !is ChatInfo.Direct && chatInfo !is ChatInfo.Group && chatInfo !is ChatInfo.Local)) return@withBGApi
     val types = chatModel.controller.apiGetChatContentTypes(chatRh, chatInfo.chatType, chatInfo.apiId, null)
     if (activeChat.value?.chatInfo?.id != chatInfo.id) return@withBGApi
     if (types == null) {
@@ -895,9 +975,9 @@ fun updateAvailableContent(chatRh: Long?, activeChat: State<Chat?>, availableCon
 
 private fun connectingText(chatInfo: ChatInfo): String? {
   return when (chatInfo) {
-    is ChatInfo.Direct ->
-      if (
-        !chatInfo.contact.sndReady
+         if (chatInfo.isAirMessage) {
+        AirMessageBridge.airChatFor(chatInfo)?.takeIf { !it.isConnected }?.statusLabel
+      } else if (
         && chatInfo.contact.active
         && !chatInfo.contact.sendMsgToConnect
         && !chatInfo.contact.nextAcceptContactRequest
@@ -1026,9 +1106,12 @@ val chatInfo = remember(chat) { derivedStateOf<ChatInfo?> { chat.value?.chatInfo
       }
     }
     val latestOpenItemId = chatsCtx.chatItems.value.lastOrNull()?.id
-    LaunchedEffect(chatInfo.value?.id, latestOpenItemId, chatsCtx.chatItems.value.size) {
-      TemporaryChatManager.syncOpenChatActivity(chatInfo.value, chatsCtx.chatItems.value)
+        LaunchedEffect(chatInfo.value?.id, latestOpenItemId, chatsCtx.chatItems.value.size) {
+      if (chatInfo.value?.isAirMessage != true) {
+        TemporaryChatManager.syncOpenChatActivity(chatInfo.value, chatsCtx.chatItems.value)
+      }
     }
+
 
     CompositionLocalProvider(
       LocalChatBackdrop provides chatBackdropState,
@@ -1379,6 +1462,7 @@ fun BoxScope.ChatInfoToolbar(
 
   val showContentFilterButton = availableContent.value.isNotEmpty()
   val canStartCall = chatInfo is ChatInfo.Direct &&
+  !chatInfo.isAirMessage &&
     chatInfo.contact.mergedPreferences.calls.enabled.forUser &&
     chatInfo.contact.ready &&
     chatInfo.contact.active &&
@@ -1448,7 +1532,20 @@ fun BoxScope.ChatInfoToolbar(
           showSearch.value = true
         })
       }
-            if (chatInfo.contact.ready && chatInfo.contact.active && !chatInfo.contact.sendMsgToConnect) {
+          if (chatInfo.isAirMessage) {
+  val airChat = AirMessageBridge.airChatFor(chatInfo)
+  menuItems.add {
+    ItemAction(
+      text = if (airChat?.isHost == true) "Refresh AirMessage beacon" else "Reconnect AirMessage",
+      icon = rememberAirWavesPainter(),
+      onClick = {
+        showMenu.value = false
+        AirMessageBridge.airChatIdFrom(chatInfo)?.let { AirMessageManager.reconnectChat(it) }
+      }
+    )
+  }
+} else if (chatInfo.contact.ready && chatInfo.contact.active && !chatInfo.contact.sendMsgToConnect) {
+
         val tempTimerIcon = rememberTempTimerPainter()
         menuItems.add {
           ItemAction(
@@ -1543,7 +1640,7 @@ fun BoxScope.ChatInfoToolbar(
   }
 
   val enableNtfs = chatInfo.chatSettings?.enableNtfs
-  if (((chatInfo is ChatInfo.Direct && chatInfo.contact.ready && chatInfo.contact.active) || chatInfo is ChatInfo.Group) && enableNtfs != null) {
+if (((chatInfo is ChatInfo.Direct && (chatInfo.isAirMessage || (chatInfo.contact.ready && chatInfo.contact.active))) || chatInfo is ChatInfo.Group) && enableNtfs != null) {
     val nextNtfMode = enableNtfs.nextMode(chatInfo.hasMentions)
     menuItems.add {
       ItemAction(
@@ -1582,12 +1679,15 @@ fun BoxScope.ChatInfoToolbar(
             if (contentFilter.value == filter) return@ItemAction
             contentFilter.value = filter
             showSearch.value = true
-            scope.launch {
-              val c = chatModel.getChat(chatInfo.id)
-              if (c != null) {
-                apiFindMessages(chatsCtx, c, filter.contentTag, "")
-              }
-            }
+            if (chatInfo.isAirMessage) {
+  AirMessageBridge.updateSearchFilter(chatInfo, filter.contentTag, "")
+} else {
+  scope.launch {
+    val c = chatModel.getChat(chatInfo.id)
+    if (c != null) apiFindMessages(chatsCtx, c, filter.contentTag, "")
+  }
+}
+
           }
         )
       }
@@ -1603,11 +1703,15 @@ fun BoxScope.ChatInfoToolbar(
             contentFilter.value = null
             showSearch.value = false
             scope.launch {
-              val c = chatModel.getChat(chatInfo.id)
-              if (c != null) {
-                apiFindMessages(chatsCtx, c, null, "")
-              }
-            }
+            if (chatInfo.isAirMessage) {
+  AirMessageBridge.updateSearchFilter(chatInfo, filter.contentTag, "")
+} else {
+  scope.launch {
+    val c = chatModel.getChat(chatInfo.id)
+    if (c != null) apiFindMessages(chatsCtx, c, filter.contentTag, "")
+  }
+}
+
           }
         )
       }
@@ -1867,12 +1971,15 @@ fun BoxScope.ChatInfoToolbar(
                 showContentFilterMenu.value = false
                 contentFilter.value = null
                 showSearch.value = false
-                scope.launch {
-                  val c = chatModel.getChat(chatInfo.id)
-                  if (c != null) {
-                    apiFindMessages(chatsCtx, c, null, "")
-                  }
-                }
+                if (chatInfo.isAirMessage) {
+  AirMessageBridge.updateSearchFilter(chatInfo, null, "")
+} else {
+  scope.launch {
+    val c = chatModel.getChat(chatInfo.id)
+    if (c != null) apiFindMessages(chatsCtx, c, null, "")
+  }
+}
+
               }
             )
           }
@@ -1966,15 +2073,26 @@ fun ChatInfoToolbarTitle(
           cInfo.displayName, cInfo.nameBadge, fontWeight = FontWeight.SemiBold,
           maxLines = 1, overflow = TextOverflow.Ellipsis
         )
+             if (cInfo.isAirMessage) {
+       Spacer(Modifier.width(6.dp))
+       AirMessageCapsuleBadge(compact = true)
+       }
       }
-      if (cInfo.fullName != "" && cInfo.fullName != cInfo.displayName && cInfo.localAlias.isEmpty()) {
-        Text(
-          cInfo.fullName,
-          maxLines = 1, overflow = TextOverflow.Ellipsis
-        )
-      }
-            val tempRemainingMs = rememberTemporaryChatRemainingMs(cInfo).value
-      if (tempRemainingMs != null) {
+        val tempRemainingMs = rememberTemporaryChatRemainingMs(cInfo).value
+   if (cInfo.isAirMessage) {
+     val airSubtitle = cInfo.shortDescr?.takeIf { it.isNotBlank() }
+     val isTyping = airSubtitle == "typing..."
+     if (airSubtitle != null) {
+       Text(
+         text = airSubtitle,
+         fontSize = 11.5.sp,
+         fontStyle = if (isTyping) androidx.compose.ui.text.font.FontStyle.Italic else androidx.compose.ui.text.font.FontStyle.Normal,
+         color = if (isTyping) MaterialTheme.colors.primary else if (cInfo.ready) Color(0xFF4CAF50) else MaterialTheme.colors.secondary,
+         maxLines = 1,
+         overflow = TextOverflow.Ellipsis
+       )
+     }
+   } else if (tempRemainingMs != null) {
         val isUrgent = tempRemainingMs <= 5L * 60L * 1000L
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -2686,8 +2804,11 @@ val terminal = LocalTerminalLayout.current
   fun ChatBannerView() {
     fun chatContext(): String? {
       return when (chatInfo) {
-        is ChatInfo.Direct -> {
-          val contact = chatInfo.contact
+               if (chatInfo.isAirMessage) {
+         return AirMessageBridge.airChatFor(chatInfo)?.let {
+           if (it.isConnected) "AirMessage PQE channel active" else it.statusLabel
+         } ?: "AirMessage P2P"
+       }
           val preparedLinkType = contact.preparedContact?.uiConnLinkType
           if (contact.nextConnectPrepared && preparedLinkType != null) {
             when (preparedLinkType) {
@@ -2758,24 +2879,32 @@ val terminal = LocalTerminalLayout.current
 )
         val bannerBadge = chatInfo.nameBadge
         val uriHandler = LocalUriHandler.current
-        Text(
-          buildAnnotatedString {
-            append(chatInfo.displayName)
-            if (bannerBadge != null) {
-              append(" ")
-              appendInlineContent(id = "nameBadge")
-            }
-          },
-          inlineContent =
-            if (bannerBadge != null) mapOf("nameBadge" to nameBadgeInline(bannerBadge, MaterialTheme.typography.h3.fontSize) { showBadgeInfoAlert(chatInfo.displayName, bannerBadge, uriHandler) }) else emptyMap(),
-          style = MaterialTheme.typography.h3,
-          color = MaterialTheme.colors.onBackground,
-          textAlign = TextAlign.Center,
-          maxLines = 2,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier
-            .widthIn(max = 240.dp)
-        )
+             Row(
+       verticalAlignment = Alignment.CenterVertically,
+       horizontalArrangement = Arrangement.spacedBy(6.dp)
+     ) {
+       Text(
+         buildAnnotatedString {
+           append(chatInfo.displayName)
+           if (bannerBadge != null) {
+             append(" ")
+             appendInlineContent(id = "nameBadge")
+           }
+         },
+         inlineContent =
+           if (bannerBadge != null) mapOf("nameBadge" to nameBadgeInline(bannerBadge, MaterialTheme.typography.h3.fontSize) { showBadgeInfoAlert(chatInfo.displayName, bannerBadge, uriHandler) }) else emptyMap(),
+         style = MaterialTheme.typography.h3,
+         color = MaterialTheme.colors.onBackground,
+         textAlign = TextAlign.Center,
+         maxLines = 2,
+         overflow = TextOverflow.Ellipsis,
+         modifier = Modifier
+           .widthIn(max = if (chatInfo.isAirMessage) 200.dp else 240.dp)
+       )
+       if (chatInfo.isAirMessage) {
+         AirMessageCapsuleBadge(compact = true)
+       }
+     }
 
         val fullName = chatInfo.fullName.trim()
         if (fullName.isNotEmpty() && fullName != chatInfo.displayName && fullName != chatInfo.displayName.trim()) {
@@ -2800,7 +2929,7 @@ val terminal = LocalTerminalLayout.current
         )
 
         when (chatInfo) {
-          is ChatInfo.Direct -> ContactSimplexNameView(chatInfo.contact, verifiable = false)
+       is ChatInfo.Direct -> if (!chatInfo.isAirMessage) ContactSimplexNameView(chatInfo.contact, verifiable = false)
           is ChatInfo.Group -> GroupSimplexNameView(chatInfo.groupInfo, verifiable = false)
           else -> {}
         }
@@ -3637,6 +3766,7 @@ private fun scrollToItem(
       var index = mergedItems.value.indexInParentItems[itemId] ?: -1
       if (index == -1 && (searchValue.value.isNotBlank() || contentFilter.value != null)) {
         val ci = chatInfo.value
+        if (ci.isAirMessage) return@withApi
         apiLoadMessages(chatsCtx, remoteHostId.value, ci.chatType, ci.apiId,
           ChatPagination.Around(itemId, ChatPagination.PRELOAD_COUNT * 2),
           openAroundItemId = itemId)
@@ -3646,6 +3776,7 @@ private fun scrollToItem(
       // it will trigger loading more items and will scroll to incorrect position (because of trimming)
       loadingMoreItems.value = true
       if (index == -1) {
+        if (chatInfo.value.isAirMessage) return@withApi
         val pagination = ChatPagination.Around(itemId, ChatPagination.PRELOAD_COUNT * 2)
         val oldSize = reversedChatItems.value.size
         withContext(Dispatchers.Default) {
@@ -3685,6 +3816,9 @@ private fun findQuotedItemFromItem(
   scrollToItem: (Long) -> Unit,
   scrollToItemId: MutableState<Long?>
 ): (Long) -> Unit = { itemId: Long ->
+  if (chatInfo.value.isAirMessage) {
+  chatsCtx.chatItems.value.firstOrNull { it.id == itemId }?.quotedItem?.itemId?.let { scrollToItem(it) }
+} else {
   scope.launch(Dispatchers.Default) {
     val item = apiLoadSingleMessage(chatsCtx, rhId.value, chatInfo.value.chatType, chatInfo.value.apiId, itemId)
     if (item != null) {
@@ -3876,6 +4010,11 @@ private fun selectUnselectChatItem(
 }
 
 private fun deleteMessages(chatRh: Long?, chatInfo: ChatInfo, itemIds: List<Long>, forAll: Boolean, moderate: Boolean, onSuccess: () -> Unit = {}) {
+ if (chatInfo.isAirMessage) {
+  AirMessageBridge.deleteItems(chatInfo, itemIds, forAll)
+  onSuccess()
+  return
+}
   if (itemIds.isNotEmpty()) {
     withBGApi {
       val deleted = if (chatInfo is ChatInfo.Group && forAll && moderate) {
@@ -3980,7 +4119,7 @@ private fun archiveItems(rhId: Long?, chatInfo: ChatInfo, selectedChatItems: Mut
 
 private fun markUnreadChatAsRead(chatId: String) {
   val chat = chatModel.chats.value.firstOrNull { it.id == chatId }
-  if (chat?.chatStats?.unreadChat != true) return
+  if (chat == null || chat.chatInfo.isAirMessage || chat.chatStats.unreadChat != true) return
   withApi {
     val chatRh = chat.remoteHostId
     val success = chatModel.controller.apiChatUnread(
@@ -4783,7 +4922,7 @@ val portalController = LocalMessagePortalController.current
     }
     
     // 2. Пересылка
-    if (chatInfo.sendMsgEnabled && chatsCtx.contentTag != MsgContentTag.Report) {
+        if (chatInfo.sendMsgEnabled && !chatInfo.isAirMessage && chatsCtx.contentTag != MsgContentTag.Report) {
       LiquidGlassSurface(
         modifier = Modifier.size(56.dp),
         shape = RoundedCornerShape(percent = 50),
