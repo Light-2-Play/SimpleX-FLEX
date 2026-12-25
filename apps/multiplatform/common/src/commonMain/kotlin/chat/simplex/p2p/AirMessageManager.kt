@@ -499,6 +499,33 @@ object AirMessageManager {
     }
   }
 
+fun setReaction(chatId: String, msgId: String, emoji: String, add: Boolean) {
+  updateChat(chatId, persist = true) { cur ->
+    cur.copy(
+      messages = cur.messages.map { m ->
+        if (m.id == msgId && !m.isDeleted) {
+          val next = if (add) m.myReactions + emoji else m.myReactions - emoji
+          m.copy(myReactions = next)
+        } else m
+      }
+    )
+  }
+  val node = transport ?: return
+  scope.launch {
+    val payload = encodeFrame(FRAME_REACTION) { out ->
+      writeString(out, msgId)
+      writeString(out, emoji)
+      out.writeBoolean(add)
+    }
+    runCatching { node.sendReliableMessage(chatId, payload) }
+  }
+}
+
+fun setMuted(chatId: String, muted: Boolean) {
+  updateChat(chatId, persist = true) { it.copy(isMuted = muted) }
+}
+
+  
   fun toggleReaction(chatId: String, msgId: String, emoji: String) {
     val node = transport
     var added = true
@@ -627,7 +654,7 @@ object AirMessageManager {
     if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES) return
     val msgId = UUID.randomUUID().toString()
     val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "attachment" }
-    val savedFile = File(resolveMediaDir(), "${msgId}_$safeName")
+   val savedFile = File(getAppFilePath("air_${msgId}_$safeName"))
     runCatching { savedFile.writeBytes(bytes) }
 
     val cleanCaption = caption.trim()
@@ -1121,7 +1148,7 @@ object AirMessageManager {
               updateChat(channelId, persist = true) { it.copy(peerAvatar = avatarStr) }
             } else {
               val safeName = buf.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file" }
-              val outFile = File(resolveMediaDir(), "${buf.msgId}_$safeName")
+             val outFile = File(getAppFilePath("air_${buf.msgId}_$safeName"))
               runCatching { outFile.writeBytes(fullBytes) }
               val msg = AirMessageItem(
                 id = buf.msgId,
