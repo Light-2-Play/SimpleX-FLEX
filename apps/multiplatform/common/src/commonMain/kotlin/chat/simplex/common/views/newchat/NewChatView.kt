@@ -62,7 +62,7 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
   val selection = remember { stateGetOrPut("selection") { selection } }
   val showQRCodeScanner = remember { stateGetOrPut("showQRCodeScanner") { showQRCodeScanner } }
   val protocolMode = remember { stateGetOrPut("protocolMode") { LinkProtocolMode.SIMPLEX } }
-  val airChatId = remember { stateGetOrPut<String?>("airChatId") { null } }
+  val airChatId = remember { stateGetOrPut("airChatId") { "" } }
   val contactConnection: MutableState<PendingContactConnection?> = rememberSaveable(stateSaver = serializableSaver()) { mutableStateOf(chatModel.showingInvitation.value?.conn) }
   val connLinkInvitation by remember { derivedStateOf { chatModel.showingInvitation.value?.connLink ?: CreatedConnLink("", null) } }
   val creatingConnReq = rememberSaveable { mutableStateOf(false) }
@@ -91,7 +91,7 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
       if (chatModel.showingInvitation.value != null && ModalManager.start.openModalCount() <= 1) {
         val conn = contactConnection.value
         if (chatModel.showingInvitation.value?.connChatUsed == false && conn != null) {
-          if (airChatId.value != null) {
+          if (airChatId.value.isNotEmpty()) {
             // User switched to Air Message — silently clean up unused SimpleX pending invitation
             withBGApi {
               val chatInfo = ChatInfo.ContactConnection(conn)
@@ -145,11 +145,12 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
             LinkProtocolMode.SIMPLEX ->
               PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq, onboarding = true)
             LinkProtocolMode.AIR_MESSAGE ->
-              AirMessageInviteTabView(
-                createdChatId = airChatId.value,
-                onChatCreated = { airChatId.value = it },
-                close = close
-              )
+             AirMessageInviteTabView(
+  createdChatId = airChatId.value.ifEmpty { null },
+  onChatCreated = { airChatId.value = it },
+  close = close
+)
+
           }
         }
         NewChatOption.CONNECT -> ConnectView(rh?.remoteHostId, showQRCodeScanner, pastedLink, close, onboarding = true)
@@ -225,10 +226,11 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
                   }
                   LinkProtocolMode.AIR_MESSAGE -> {
                     AirMessageInviteTabView(
-                      createdChatId = airChatId.value,
-                      onChatCreated = { airChatId.value = it },
-                      close = close
-                    )
+  createdChatId = airChatId.value.ifEmpty { null },
+  onChatCreated = { airChatId.value = it },
+  close = close
+)
+
                   }
                 }
               }
