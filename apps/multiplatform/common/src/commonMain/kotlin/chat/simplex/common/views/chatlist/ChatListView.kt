@@ -1380,7 +1380,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
   }
 
-     LaunchedEffect(Unit) {
+      LaunchedEffect(Unit) {
     FlexAiManager.ensureLoaded()
     FlexWebAiStore.ensureLoaded()
     AirMessageManager.setLocalProfileProvider {
@@ -1393,6 +1393,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
     AirMessageManager.ensureLoaded()
   }
+
 
   val airState by AirMessageManager.state.collectAsState()
   val filteredAirChats = remember(airState.chats, searchText.value.text, activeFilter.value) {
