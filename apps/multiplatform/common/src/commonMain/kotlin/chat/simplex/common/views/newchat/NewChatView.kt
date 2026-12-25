@@ -46,6 +46,10 @@ import chat.simplex.common.views.usersettings.*
 import chat.simplex.common.BuildConfigCommon
 import chat.simplex.res.*
 import kotlinx.coroutines.*
+import androidx.compose.ui.text.style.TextAlign
+import chat.simplex.p2p.*
+
+
 // ИМПОРТ НОВОГО КОМПОНЕНТА
 import chat.simplex.common.views.helpers.SmartLinkQRCode
 
@@ -55,15 +59,19 @@ enum class NewChatOption {
 
 @Composable
 fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRCodeScanner: Boolean = false, onboarding: Boolean = false, close: () -> Unit) {
-  val selection = remember { stateGetOrPut("selection") { selection } }
+   val selection = remember { stateGetOrPut("selection") { selection } }
   val showQRCodeScanner = remember { stateGetOrPut("showQRCodeScanner") { showQRCodeScanner } }
+  val protocolMode = remember { stateGetOrPut("protocolMode") { LinkProtocolMode.SIMPLEX } }
+  val airChatId = remember { stateGetOrPut<String?>("airChatId") { null } }
   val contactConnection: MutableState<PendingContactConnection?> = rememberSaveable(stateSaver = serializableSaver()) { mutableStateOf(chatModel.showingInvitation.value?.conn) }
   val connLinkInvitation by remember { derivedStateOf { chatModel.showingInvitation.value?.connLink ?: CreatedConnLink("", null) } }
   val creatingConnReq = rememberSaveable { mutableStateOf(false) }
   val pastedLink = rememberSaveable { mutableStateOf("") }
-  LaunchedEffect(selection.value) {
+
+  LaunchedEffect(selection.value, protocolMode.value) {
     if (
       selection.value == NewChatOption.INVITE
+      && protocolMode.value == LinkProtocolMode.SIMPLEX
       && connLinkInvitation.connFullLink.isEmpty()
       && contactConnection.value == null
       && !creatingConnReq.value
@@ -71,33 +79,49 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
       createInvitation(rh?.remoteHostId, creatingConnReq, connLinkInvitation, contactConnection)
     }
   }
+
+  KeyChangeEffect(protocolMode.value) {
+    if (appPlatform.isAndroid && NfcBridge.isSupported) {
+      NfcBridge.stop()
+    }
+  }
+
   DisposableEffect(Unit) {
     onDispose {
       if (chatModel.showingInvitation.value != null && ModalManager.start.openModalCount() <= 1) {
         val conn = contactConnection.value
         if (chatModel.showingInvitation.value?.connChatUsed == false && conn != null) {
-          AlertManager.shared.showAlertDialog(
-            title = generalGetString(MR.strings.keep_unused_invitation_question),
-            text = generalGetString(MR.strings.you_can_view_invitation_link_again),
-            confirmText = generalGetString(MR.strings.delete_verb),
-            dismissText = generalGetString(MR.strings.keep_invitation_link),
-            destructive = true,
-            onConfirm = {
-              withBGApi {
-                val chatInfo = ChatInfo.ContactConnection(conn)
-                controller.deleteChat(Chat(remoteHostId = rh?.remoteHostId, chatInfo = chatInfo, chatItems = listOf()))
-                if (chatModel.chatId.value == chatInfo.id) {
-                  chatModel.chatId.value = null
-                  ModalManager.start.closeModals()
+          if (airChatId.value != null) {
+            // User switched to Air Message — silently clean up unused SimpleX pending invitation
+            withBGApi {
+              val chatInfo = ChatInfo.ContactConnection(conn)
+              controller.deleteChat(Chat(remoteHostId = rh?.remoteHostId, chatInfo = chatInfo, chatItems = listOf()))
+            }
+          } else {
+            AlertManager.shared.showAlertDialog(
+              title = generalGetString(MR.strings.keep_unused_invitation_question),
+              text = generalGetString(MR.strings.you_can_view_invitation_link_again),
+              confirmText = generalGetString(MR.strings.delete_verb),
+              dismissText = generalGetString(MR.strings.keep_invitation_link),
+              destructive = true,
+              onConfirm = {
+                withBGApi {
+                  val chatInfo = ChatInfo.ContactConnection(conn)
+                  controller.deleteChat(Chat(remoteHostId = rh?.remoteHostId, chatInfo = chatInfo, chatItems = listOf()))
+                  if (chatModel.chatId.value == chatInfo.id) {
+                    chatModel.chatId.value = null
+                    ModalManager.start.closeModals()
+                  }
                 }
               }
-            }
-          )
+            )
+          }
         }
         chatModel.showingInvitation.value = null
       }
     }
   }
+
   val tabTitles = NewChatOption.values().map {
     when(it) {
       NewChatOption.INVITE ->
@@ -158,17 +182,37 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
           }
         }
         
-        HorizontalPager(state = pagerState, Modifier, pageNestedScrollConnection = LocalAppBarHandler.current!!.connection, verticalAlignment = Alignment.Top, userScrollEnabled = appPlatform.isAndroid) { index ->
+               HorizontalPager(state = pagerState, Modifier, pageNestedScrollConnection = LocalAppBarHandler.current!!.connection, verticalAlignment = Alignment.Top, userScrollEnabled = appPlatform.isAndroid) { index ->
           Column(
             Modifier
               .fillMaxWidth()
               .heightIn(min = this@BoxWithConstraints.maxHeight - 150.dp),
-            verticalArrangement = if (index == NewChatOption.INVITE.ordinal && connLinkInvitation.connFullLink.isEmpty()) Arrangement.Center else Arrangement.Top
+            verticalArrangement = if (
+              index == NewChatOption.INVITE.ordinal
+              && protocolMode.value == LinkProtocolMode.SIMPLEX
+              && connLinkInvitation.connFullLink.isEmpty()
+            ) Arrangement.Center else Arrangement.Top
           ) {
             Spacer(Modifier.height(DEFAULT_PADDING))
             when (index) {
               NewChatOption.INVITE.ordinal -> {
-                PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq)
+                AirMessageProtocolSelector(
+                  selected = protocolMode.value,
+                  onSelect = { protocolMode.value = it }
+                )
+                Spacer(Modifier.height(10.dp))
+                when (protocolMode.value) {
+                  LinkProtocolMode.SIMPLEX -> {
+                    PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq)
+                  }
+                  LinkProtocolMode.AIR_MESSAGE -> {
+                    AirMessageInviteTabView(
+                      createdChatId = airChatId.value,
+                      onChatCreated = { airChatId.value = it },
+                      close = close
+                    )
+                  }
+                }
               }
               NewChatOption.CONNECT.ordinal -> {
                 ConnectView(rh?.remoteHostId, showQRCodeScanner, pastedLink, close)
@@ -177,6 +221,7 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
             SectionBottomSpacer()
           }
         }
+
       }
     }
   }
@@ -412,6 +457,145 @@ fun ExpressiveQRCodeCard(
             )
           }
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AirMessageInviteTabView(
+  createdChatId: String?,
+  onChatCreated: (String) -> Unit,
+  close: () -> Unit
+) {
+  val scope = rememberCoroutineScope()
+  val clipboard = LocalClipboardManager.current
+  val airState by AirMessageManager.state.collectAsState()
+  val primary = MaterialTheme.colors.primary
+
+  var contactLabel by remember { mutableStateOf("") }
+  val currentChat = airState.chats.firstOrNull { it.id == createdChatId }
+
+  LaunchedEffect(createdChatId) {
+    AirMessageManager.ensureLoaded()
+    if (createdChatId == null) {
+      val chat = AirMessageManager.createOneTimeInvite(contactLabel)
+      onChatCreated(chat.id)
+    }
+  }
+
+  LaunchedEffect(currentChat?.isConnected) {
+    val chat = currentChat
+    if (chat != null && chat.isConnected) {
+      RichHaptics.perform(HapticPattern.TOGGLE_ON)
+      close()
+      openAirMessageChat(chat.id)
+    }
+  }
+
+  if (currentChat == null) {
+    DefaultProgressView("Creating Air Message link...")
+    return
+  }
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 16.dp, vertical = 4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween
+  ) {
+    Text(
+      text = "Share this 1-time Air Message link",
+      style = MaterialTheme.typography.subtitle2,
+      color = primary.copy(alpha = 0.85f),
+      fontWeight = FontWeight.SemiBold
+    )
+    AirMessageCapsuleBadge(compact = true)
+  }
+
+  LinkTextView(currentChat.inviteUri, true)
+
+  Spacer(Modifier.height(10.dp))
+
+  ExpressiveQRCodeCard(
+    title = "Or show this Air Message QR code",
+    onShareClick = {
+      clipboard.shareText(currentChat.inviteUri)
+    },
+    nfcShareUri = currentChat.inviteUri
+  ) {
+    SmartLinkQRCode(
+      uri = currentChat.inviteUri,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
+    )
+  }
+
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 16.dp, vertical = 8.dp),
+    verticalArrangement = Arrangement.spacedBy(10.dp),
+    horizontalAlignment = Alignment.CenterHorizontally
+  ) {
+    Text(
+      text = buildString {
+        append(currentChat.statusLabel)
+        if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
+      },
+      fontSize = 12.sp,
+      color = MaterialTheme.colors.secondary,
+      textAlign = TextAlign.Center
+    )
+
+    OutlinedTextField(
+      value = contactLabel,
+      onValueChange = {
+        contactLabel = it
+        if (it.isNotBlank()) {
+          AirMessageManager.renameChat(currentChat.id, it)
+        }
+      },
+      label = { Text("Contact name (optional)") },
+      singleLine = true,
+      modifier = Modifier.fillMaxWidth(),
+      shape = RoundedCornerShape(16.dp)
+    )
+
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      OutlinedButton(
+        onClick = {
+          RichHaptics.perform(HapticPattern.CLICK)
+          scope.launch {
+            val fresh = AirMessageManager.createOneTimeInvite(contactLabel)
+            onChatCreated(fresh.id)
+          }
+        },
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(percent = 50)
+      ) {
+        Text("New Link", color = MaterialTheme.colors.secondary)
+      }
+
+      Button(
+        onClick = {
+          RichHaptics.perform(HapticPattern.CLICK)
+          val id = currentChat.id
+          close()
+          openAirMessageChat(id)
+        },
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(percent = 50),
+        colors = ButtonDefaults.buttonColors(
+          backgroundColor = primary,
+          contentColor = MaterialTheme.colors.onPrimary
+        ),
+        elevation = null
+      ) {
+        Text("Open Chat", fontWeight = FontWeight.Medium)
       }
     }
   }
@@ -964,17 +1148,26 @@ private fun ConnectView(rhId: Long?, showQRCodeScanner: MutableState<Boolean>, p
       elevation = 0.dp
     ) {
       Box(modifier = Modifier.padding(12.dp)) {
-        QRCodeScanner(showQRCodeScanner) { text ->
-          val linkVerified = verifyOnly(text)
-          if (!linkVerified) {
-            AlertManager.shared.showAlertMsg(
-              title = generalGetString(MR.strings.invalid_qr_code),
-              text = generalGetString(MR.strings.code_you_scanned_is_not_simplex_link_qr_code)
-            )
+                QRCodeScanner(showQRCodeScanner) { text ->
+          if (text != null && FlexPqeCrypto.isAirMessageUri(text)) {
+            showQRCodeScanner.value = false
+            AirMessageManager.ensureLoaded()
+            AirMessageManager.connectFromInviteUri(text.trim()) { chatId ->
+              close()
+              openAirMessageChat(chatId)
+            }
+            true
+          } else {
+            val linkVerified = verifyOnly(text)
+            if (!linkVerified) {
+              AlertManager.shared.showAlertMsg(
+                title = generalGetString(MR.strings.invalid_qr_code),
+                text = generalGetString(MR.strings.code_you_scanned_is_not_simplex_link_qr_code)
+              )
+            }
+            verifyAndConnect(rhId, text, close)
           }
-          verifyAndConnect(rhId, text, close)
         }
-      }
     }
   }
 }
@@ -985,6 +1178,18 @@ private fun PasteLinkView(rhId: Long?, pastedLink: MutableState<String>, showQRC
     val clipboard = LocalClipboardManager.current
     SectionItemView({
       val str = clipboard.getText()?.text ?: return@SectionItemView
+            if (FlexPqeCrypto.isAirMessageUri(str)) {
+        val airUri = str.trim()
+        pastedLink.value = airUri
+        showQRCodeScanner.value = false
+        AirMessageManager.ensureLoaded()
+        AirMessageManager.connectFromInviteUri(airUri) { chatId ->
+          pastedLink.value = ""
+          close()
+          openAirMessageChat(chatId)
+        }
+        return@SectionItemView
+      }
       when (val target = strConnectTarget(str.trim())) {
         is ConnectTarget.Link -> {
           pastedLink.value = target.text
