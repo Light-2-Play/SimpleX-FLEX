@@ -2694,8 +2694,14 @@ data class GroupInfo (
   override val profileChangeProhibited get() = preparedGroup?.connLinkPreparedConnection ?: false
   override val chatDeleted get() = false
   override val incognito get() = membership.memberIncognito
- override fun featureEnabled(feature: ChatFeature) =
-
+   override fun featureEnabled(feature: ChatFeature) = when (feature) {
+    ChatFeature.TimedMessages -> fullGroupPreferences.timedMessages.on
+    ChatFeature.FullDelete -> fullGroupPreferences.fullDelete.on
+    ChatFeature.Reactions -> fullGroupPreferences.reactions.on
+    ChatFeature.Voice -> fullGroupPreferences.voice.on(membership)
+    ChatFeature.Files -> fullGroupPreferences.files.on(membership)
+    ChatFeature.Calls -> false
+  }
   override val timedMessagesTTL: Int? get() = with(fullGroupPreferences.timedMessages) { if (on) ttl else null }
   val isChannel: Boolean get() = groupProfile.isChannel
   override val displayName get() = localAlias.ifEmpty { groupProfile.displayName }
@@ -3331,8 +3337,14 @@ class NoteFolder(
   override val nextConnectPrepared get() = false
   override val profileChangeProhibited get() = false
   override val incognito get() = false
- override fun featureEnabled(feature: ChatFeature) =
-
+   override fun featureEnabled(feature: ChatFeature) = when (feature) {
+    ChatFeature.TimedMessages -> false
+    ChatFeature.FullDelete -> false
+    ChatFeature.Reactions -> false
+    ChatFeature.Voice -> true
+    ChatFeature.Files -> true
+    ChatFeature.Calls -> false
+  }
   override val timedMessagesTTL: Int? get() = null
   override val displayName get() = generalGetString(MR.strings.note_folder_local_display_name)
   override val fullName get() = ""
