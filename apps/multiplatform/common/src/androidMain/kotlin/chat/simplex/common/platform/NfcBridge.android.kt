@@ -20,6 +20,8 @@ import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import chat.simplex.common.views.newchat.strIsSimplexLink
+import chat.simplex.p2p.FlexPqeCrypto
+
 
 internal object NfcProtocol {
   val SELECT_NDEF_APP = byteArrayOf(
@@ -329,8 +331,8 @@ actual object NfcBridge {
     if (uri != null && isSimplexUri(uri)) {
       disableReaderMode()
       postState(NfcState.ContactReceived(uri))
-    } else if (uri != null) {
-      postState(NfcState.Error("NFC tag does not contain a SimpleX link"))
+      } else if (uri != null) {
+      postState(NfcState.Error("NFC tag does not contain a SimpleX or Air Message link"))
     } else {
       postState(NfcState.Error("Could not read NFC tag. Hold phones closer together."))
     }
@@ -449,9 +451,12 @@ actual object NfcBridge {
     return null
   }
 
-   private fun isSimplexUri(uri: String): Boolean {
+    private fun isSimplexUri(uri: String): Boolean {
     val trimmed = uri.trim()
     if (trimmed.isEmpty()) return false
+    if (FlexPqeCrypto.isAirMessageUri(trimmed)) {
+      return true
+    }
     if (runCatching { strIsSimplexLink(trimmed) }.getOrDefault(false)) {
       return true
     }
@@ -466,6 +471,7 @@ actual object NfcBridge {
         (lower.contains("/a#") || lower.contains("/c#") || lower.contains("/i#") || lower.contains("/g#") ||
           lower.contains("/contact#") || lower.contains("/invitation#")))
   }
+
 
 
   private fun ensureNfcReady(): Boolean {
