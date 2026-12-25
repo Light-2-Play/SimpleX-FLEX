@@ -92,7 +92,16 @@ dependenciesInfo {
     }
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf "/META-INF/{AL2.0,LGPL2.1}"
+
+            excludes += setOf(
+        "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+        "META-INF/BC1024KE.DSA",
+        "META-INF/BC1024KE.SF",
+        "META-INF/BC2048KE.DSA",
+        "META-INF/BC2048KE.SF",
+        "META-INF/BC2048KE.RSA",
+      )
         }
         jniLibs.useLegacyPackaging = true
     }
