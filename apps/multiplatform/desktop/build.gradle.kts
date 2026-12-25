@@ -45,9 +45,7 @@ compose {
         jvmArgs += "--add-exports=java.desktop/com.apple.eawt.event=ALL-UNNAMED"
       }
 	    
-		if (os.contains("win")) {
-          // jdk.crypto.ec нужен для TLS/HTTPS (AI Chat, обновления) в урезанной JRE внутри MSI
-          modules("jdk.accessibility", "java.management", "jdk.crypto.ec")
+		      if (os.contains("win")) {
         jvmArgs += listOf(
           "-Dskiko.gpu.priority=auto",
           "-Dskiko.directx.gpu.priority=auto",
@@ -68,8 +66,9 @@ compose {
         // fails to start with "Failed to launch JVM" when assistive technologies are enabled
         // in the system (see #4146). Packages are always built on the target OS, so only
         // the Windows build needs to bundle it.
-       if (os.contains("win")) {
-          modules("jdk.accessibility", "java.management")
+        if (os.contains("win")) {
+          // jdk.crypto.ec нужен для TLS/HTTPS (AI Chat, обновления) в урезанной JRE внутри MSI
+          modules("jdk.accessibility", "java.management", "jdk.crypto.ec")
         }
 
         //includeAllModules = true
