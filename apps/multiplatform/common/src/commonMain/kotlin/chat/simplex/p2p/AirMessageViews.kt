@@ -42,8 +42,9 @@ import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.chat.*
+import chat.simplex.common.views.chat.item.*
 import chat.simplex.common.views.helpers.*
-import chat.simplex.res.MR
+import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1202,10 +1203,11 @@ fun AirMessageChatView(
                   .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
               ) {
-                NavigationButtonBack {
+               NavigationButtonBack(onButtonClicked = {
                   searchQuery = ""
-                  showSearch = false
-                }
+                 showSearch = false
+               })
+
                 Box(
                   modifier = Modifier
                     .weight(1f)
@@ -1431,59 +1433,60 @@ fun AirMessageChatView(
             },
             offset = DpOffset(-menuWidth.value, 58.dp)
           ) {
-            ItemAction("Search", painterResource(MR.images.ic_search)) {
+                        ItemAction("Search", painterResource(MR.images.ic_search), onClick = {
               showMenu = false
               showSearch = true
-            }
+            })
             ItemAction(
               "Disappearing: ${formatTimerLabel(chat.disappearingSeconds)}",
-              painterResource(MR.images.ic_link)
-            ) {
-              RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-              val curIdx = DISAPPEARING_STEPS.indexOf(chat.disappearingSeconds).coerceAtLeast(0)
-              val nextSecs = DISAPPEARING_STEPS[(curIdx + 1) % DISAPPEARING_STEPS.size]
-              AirMessageManager.setDisappearingTimer(chat.id, nextSecs)
-            }
-            ItemAction("Sync my profile", rememberAirWavesPainter()) {
+              painterResource(MR.images.ic_link),
+              onClick = {
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                val curIdx = DISAPPEARING_STEPS.indexOf(chat.disappearingSeconds).coerceAtLeast(0)
+                val nextSecs = DISAPPEARING_STEPS[(curIdx + 1) % DISAPPEARING_STEPS.size]
+                AirMessageManager.setDisappearingTimer(chat.id, nextSecs)
+              }
+            )
+            ItemAction("Sync my profile", rememberAirWavesPainter(), onClick = {
               showMenu = false
               AirMessageManager.syncLocalProfile(chat.id)
-            }
-            ItemAction("Connection & LAN", painterResource(MR.images.ic_link)) {
+            })
+            ItemAction("Connection & LAN", painterResource(MR.images.ic_link), onClick = {
               showMenu = false
               showConnectionTools = !showConnectionTools
-            }
-            ItemAction("Copy invite link", painterResource(MR.images.ic_link)) {
+            })
+            ItemAction("Copy invite link", painterResource(MR.images.ic_link), onClick = {
               showMenu = false
               clipboard.setText(AnnotatedString(chat.inviteUri))
-            }
-            ItemAction("Rename contact", painterResource(MR.images.ic_edit_filled)) {
+            })
+            ItemAction("Rename contact", painterResource(MR.images.ic_edit_filled), onClick = {
               showMenu = false
               showRenameDialog = true
-            }
-            ItemAction("Clear history", painterResource(MR.images.ic_delete)) {
+            })
+            ItemAction("Clear history", painterResource(MR.images.ic_delete), onClick = {
               showMenu = false
               AlertManager.shared.showAlertMsg(
                 title = "Clear history?",
                 text = "Delete all messages in this AirMessage chat locally?",
                 onConfirm = { AirMessageManager.clearHistory(chat.id) }
               )
-            }
+            })
             ItemAction(
               "Delete chat",
               painterResource(MR.images.ic_delete),
-              color = MaterialTheme.colors.error
-            ) {
-              showMenu = false
-              AlertManager.shared.showAlertMsg(
-                title = "Delete AirMessage chat?",
-                text = "This removes local AirMessage history and keys for ${chat.displayName}.",
-                onConfirm = {
-                  AirMessageManager.deleteChat(chat.id)
-                  close()
-                }
-              )
-            }
-          }
+              color = MaterialTheme.colors.error,
+              onClick = {
+                showMenu = false
+                AlertManager.shared.showAlertMsg(
+                  title = "Delete AirMessage chat?",
+                  text = "This removes local AirMessage history and keys for ${chat.displayName}.",
+                  onConfirm = {
+                    AirMessageManager.deleteChat(chat.id)
+                    close()
+                  }
+                )
+              }
+            )
         }
 
         // 3. Native SimpleX Liquid Glass Composer (Attachments + Emoji + Voice + SendMsgView)
@@ -1647,7 +1650,7 @@ fun AirMessageChatView(
                   true,
                   liveMessageAlertShown = chatModel.controller.appPrefs.liveMessageAlertShown,
                   sendMsgEnabled = chat.isConnected,
-                  userCantSendReason = if (chat.isConnected) null else "Waiting for AirMessage PQE...",
+                userCantSendReason = if (chat.isConnected) null else ("Waiting for AirMessage PQE..." to null),
                   sendButtonEnabled = chat.isConnected,
                   sendToConnect = null,
                   hideSendButton = false,
