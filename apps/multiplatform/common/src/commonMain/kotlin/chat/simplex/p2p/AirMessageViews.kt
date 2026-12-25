@@ -372,7 +372,7 @@ fun AirMessageCapsuleBadge(
 }
 
 
-  if (LocalChatBackdrop.current != null) {
+    if (LocalChatBackdrop.current != null) {
     LiquidGlassSurface(
       modifier = modifier,
       shape = RoundedCornerShape(percent = 50),
