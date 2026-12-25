@@ -507,10 +507,10 @@ private fun ConnectBannerCard() {
         .height(IntrinsicSize.Min)
         .clip(RoundedCornerShape(18.dp))
     ) {
-      Column(
-          Modifier.weight(1f).clickable {
+            Column(
+        Modifier.weight(1f).clickable {
           ModalManager.start.showModalCloseable { close ->
-            CreateOneTimeLinkWithProtocolView(chatModel.currentRemoteHost.value, close = close)
+            NewChatView(chatModel.currentRemoteHost.value, NewChatOption.INVITE, close = close)
           }
         }
       ) {
@@ -574,6 +574,11 @@ private fun ConnectBannerCard() {
 
 @Composable
 private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFieldValue>, listState: LazyListState) {
+   val airState by AirMessageManager.state.collectAsState()
+       if (chatModel.chats.value.isEmpty() && airState.chats.isEmpty() && !chatModel.switchingUsersAndHosts.value && !chatModel.desktopNoUserNoRemote) {
+      Text(stringResource(MR.strings.you_have_no_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
+    }
+
   val backdropState = LocalChatBackdrop.current
   if (chatModel.chatRunning.value == null) {
     Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
@@ -1062,9 +1067,9 @@ fun connectIfOpenedViaUri(rhId: Long?, uri: String, chatModel: ChatModel) {
     }
     return
   }
-  if (chatModel.currentUser.value == null) {
+    if (chatModel.currentUser.value == null) {
+    chatModel.appOpenUrl.value = rhId to uri
     // ... остальной код без изменений ...
-
   } else if (isAppLink(uri)) {
     // branched on the scheme before the connection dispatch, which an app link must never reach
     // an app link must not tear down a redemption in flight
@@ -1578,8 +1583,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
       }
     }
-    if (chats.isEmpty() && filteredAirChats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
- && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
+        if (chats.isEmpty() && filteredAirChats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
       Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
         NoChatsView(searchText = searchText)
       }
