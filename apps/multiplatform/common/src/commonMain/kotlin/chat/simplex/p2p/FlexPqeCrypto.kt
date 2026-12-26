@@ -32,13 +32,10 @@ object FlexPqeCrypto {
     val ed25519Pub: ByteArray,
     val ed25519Priv: ByteArray
   ) {
-    /**
-     * Compact 1-time Air Message link (~139 chars) suitable for QR codes and NFC NDEF/HCE.
-     */
     fun exportOneTimeInvite(oneTimeDhtSecret: ByteArray): String {
       require(oneTimeDhtSecret.size == DHT_SECRET_SIZE)
       val buf = ByteBuffer.allocate(1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE)
-      buf.put(2.toByte()) // compact Air Message v2 format
+      buf.put(2.toByte())
       buf.put(x25519Pub)
       buf.put(ed25519Pub)
       buf.put(oneTimeDhtSecret)
@@ -89,8 +86,6 @@ object FlexPqeCrypto {
     return AirInvite(x, ed, sec)
   }
 
-  // --- Ephemeral hybrid PQE handshake (ML-KEM-768 + X25519 + Ed25519) ---
-
   data class EphemeralX25519(val pub: ByteArray, val priv: ByteArray)
   data class EphemeralMlKem(val pub: ByteArray, val priv: ByteArray)
 
@@ -140,6 +135,25 @@ object FlexPqeCrypto {
       .array()
   }
 
+  fun computeTranscriptHash(
+    sessionId: Int,
+    bEphXPub: ByteArray,
+    aEphXPub: ByteArray,
+    aKemPub: ByteArray,
+    kemCt: ByteArray,
+    dhtSecret: ByteArray
+  ): ByteArray {
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update("AMSS-v1:transcript".toByteArray(Charsets.US_ASCII))
+    md.update(ByteBuffer.allocate(4).putInt(sessionId).array())
+    md.update(bEphXPub)
+    md.update(aEphXPub)
+    md.update(aKemPub)
+    md.update(kemCt)
+    md.update(dhtSecret)
+    return md.digest()
+  }
+
   fun buildFinishTag(dhtSecret: ByteArray, sessionId: Int, kemCt: ByteArray): ByteArray {
     val body = ByteBuffer.allocate(4 + kemCt.size).putInt(sessionId).put(kemCt).array()
     return hmacSha256(dhtSecret, body).copyOf(16)
@@ -175,13 +189,14 @@ object FlexPqeCrypto {
     val ikm = pqSecret + xEph + xStatic + peer.dhtSecret
     val txKey = hkdf(ikm, salt, "airmsg-i2r-v2".toByteArray(), 32)
     val rxKey = hkdf(ikm, salt, "airmsg-r2i-v2".toByteArray(), 32)
+    val transcriptHash = computeTranscriptHash(sessionId, bEphX.pub, aEphXPub, aKemPub, kemCt, peer.dhtSecret)
 
     pqSecret.fill(0)
     xEph.fill(0)
     xStatic.fill(0)
     ikm.fill(0)
 
-    return EncapsulationResult(kemCt, PqeSession(sessionId, txKey, rxKey))
+    return EncapsulationResult(kemCt, PqeSession(sessionId, txKey, rxKey, transcriptHash))
   }
 
   fun completeResponderHandshake(
@@ -190,6 +205,7 @@ object FlexPqeCrypto {
     dhtSecret: ByteArray,
     bEphXPub: ByteArray,
     aEphX: EphemeralX25519,
+    aKemPub: ByteArray,
     aKemPriv: ByteArray,
     kemCt: ByteArray
   ): PqeSession {
@@ -207,13 +223,14 @@ object FlexPqeCrypto {
     val ikm = pqSecret + xEph + xStatic + dhtSecret
     val rxKey = hkdf(ikm, salt, "airmsg-i2r-v2".toByteArray(), 32)
     val txKey = hkdf(ikm, salt, "airmsg-r2i-v2".toByteArray(), 32)
+    val transcriptHash = computeTranscriptHash(sessionId, bEphXPub, aEphX.pub, aKemPub, kemCt, dhtSecret)
 
     pqSecret.fill(0)
     xEph.fill(0)
     xStatic.fill(0)
     ikm.fill(0)
 
-    return PqeSession(sessionId, txKey, rxKey)
+    return PqeSession(sessionId, txKey, rxKey, transcriptHash)
   }
 
   private fun x25519Agree(priv: ByteArray, pub: ByteArray): ByteArray {
@@ -224,8 +241,6 @@ object FlexPqeCrypto {
     }
     return out
   }
-
-  // --- BEP 44 helpers (hourly salt, encrypted beacons, rendezvous Ed25519) ---
 
   fun deriveHourlySalt(dhtSecret: ByteArray, epochHour: Long): ByteArray {
     val info = ByteBuffer.allocate(8).putLong(epochHour).array()
@@ -262,7 +277,7 @@ object FlexPqeCrypto {
   }
 
   fun ed25519Verify(pubKey: ByteArray, message: ByteArray, sig: ByteArray): Boolean {
-    if (sig.size != 64) return false
+    if (sig.size != 64 || pubKey.size != 32) return false
     val verifier = Ed25519Signer()
     verifier.init(false, Ed25519PublicKeyParameters(pubKey, 0))
     verifier.update(message, 0, message.size)
@@ -309,13 +324,11 @@ object FlexPqeCrypto {
   fun randomBytes(size: Int): ByteArray = ByteArray(size).also { rng.nextBytes(it) }
 }
 
-/**
- * Encrypted session with 64-packet sliding-window replay protection.
- */
 class PqeSession(
   val sessionId: Int,
   private val txKey: ByteArray,
-  private val rxKey: ByteArray
+  private val rxKey: ByteArray,
+  val transcriptHash: ByteArray
 ) {
   private val txCounter = AtomicLong(1L)
   private var maxRxSeq = 0L
