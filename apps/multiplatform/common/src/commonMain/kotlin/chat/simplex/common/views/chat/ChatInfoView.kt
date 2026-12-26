@@ -229,6 +229,7 @@ fun ChatInfoLayout(
   close: () -> Unit,
   onSearchClicked: () -> Unit,
   deletingItems: State<Boolean>
+  LaunchedEffect(Unit) { LocalNumberManager.ensureLoaded() }
 ) {
   val cStats = connStats.value
   val scrollState = rememberScrollState()
@@ -286,6 +287,39 @@ fun ChatInfoLayout(
 
     SectionDividerSpaced()
 
+    val peerLocalNumber = LocalNumberManager.peerNumbersByContactId[contact.contactId]?.rawNumber
+    if (peerLocalNumber != null) {
+      SectionView {
+        ContactLocalNumberSection(
+          contactId = contact.contactId,
+          onStartVoiceCall = {
+            if (contact.ready && contact.active && contact.mergedPreferences.calls.enabled.forUser && chatModel.activeCall.value == null) {
+              startChatCall(chat.remoteHostId, chat.chatInfo, CallMediaType.Audio)
+            } else if (!contact.ready) {
+              showCantCallContactConnectingAlert()
+            } else if (!contact.active) {
+              showCantCallContactDeletedAlert()
+            } else if (!contact.mergedPreferences.calls.enabled.forUser) {
+              showCallsProhibitedAlert()
+            }
+          },
+          onStartVideoCall = {
+            if (contact.ready && contact.active && contact.mergedPreferences.calls.enabled.forUser && chatModel.activeCall.value == null) {
+              startChatCall(chat.remoteHostId, chat.chatInfo, CallMediaType.Video)
+            } else if (!contact.ready) {
+              showCantCallContactConnectingAlert()
+            } else if (!contact.active) {
+              showCantCallContactDeletedAlert()
+            } else if (!contact.mergedPreferences.calls.enabled.forUser) {
+              showCallsProhibitedAlert()
+            }
+          }
+        )
+      }
+      SectionDividerSpaced()
+    }
+
+    
     ContactStoriesSection(contact.contactId, contact.displayName)
 
     SectionDividerSpaced()
