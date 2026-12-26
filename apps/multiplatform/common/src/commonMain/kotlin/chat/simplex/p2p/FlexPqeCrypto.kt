@@ -26,20 +26,37 @@ object FlexPqeCrypto {
   const val ED25519_KEY_SIZE = 32
   const val DHT_SECRET_SIZE = 32
 
-  data class NodeIdentity(
+   data class NodeIdentity(
     val x25519Pub: ByteArray,
     val x25519Priv: ByteArray,
     val ed25519Pub: ByteArray,
     val ed25519Priv: ByteArray
   ) {
-    fun exportOneTimeInvite(oneTimeDhtSecret: ByteArray): String {
+    /**
+     * Формат v2 (без .onion, ~139 символов) или v3 (со встроенным .onion v3 адресом, ~225 символов).
+     */
+    fun exportOneTimeInvite(oneTimeDhtSecret: ByteArray, onionAddress: String? = null): String {
       require(oneTimeDhtSecret.size == DHT_SECRET_SIZE)
-      val buf = ByteBuffer.allocate(1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE)
-      buf.put(2.toByte())
-      buf.put(x25519Pub)
-      buf.put(ed25519Pub)
-      buf.put(oneTimeDhtSecret)
-      val encoded = String(UrlBase64.encode(buf.array()), Charsets.US_ASCII).trimEnd('.')
+      val cleanOnion = onionAddress?.trim()?.lowercase()?.takeIf { it.endsWith(".onion") && it.length <= 80 }
+      val rawBytes = if (cleanOnion == null) {
+        ByteBuffer.allocate(1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE)
+          .put(2.toByte())
+          .put(x25519Pub)
+          .put(ed25519Pub)
+          .put(oneTimeDhtSecret)
+          .array()
+      } else {
+        val onionBytes = cleanOnion.toByteArray(Charsets.US_ASCII)
+        ByteBuffer.allocate(1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE + 1 + onionBytes.size)
+          .put(3.toByte())
+          .put(x25519Pub)
+          .put(ed25519Pub)
+          .put(oneTimeDhtSecret)
+          .put(onionBytes.size.toByte())
+          .put(onionBytes)
+          .array()
+      }
+      val encoded = String(UrlBase64.encode(rawBytes), Charsets.US_ASCII).trimEnd('.')
       return "$AIR_URI_SCHEME$encoded"
     }
   }
@@ -47,8 +64,10 @@ object FlexPqeCrypto {
   data class AirInvite(
     val x25519Pub: ByteArray,
     val ed25519Pub: ByteArray,
-    val dhtSecret: ByteArray
+    val dhtSecret: ByteArray,
+    val onionAddress: String? = null
   )
+
 
   fun isAirMessageUri(text: String): Boolean =
     text.trim().startsWith(AIR_URI_SCHEME, ignoreCase = true)
@@ -75,16 +94,23 @@ object FlexPqeCrypto {
     val clean = trimmed.substring(AIR_URI_SCHEME.length).trim()
     val padCount = (4 - clean.length % 4) % 4
     val raw = UrlBase64.decode(clean + ".".repeat(padCount))
-    val expected = 1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE
-    require(raw.size == expected && raw[0] == 2.toByte()) {
+    val baseLen = 1 + X25519_KEY_SIZE + ED25519_KEY_SIZE + DHT_SECRET_SIZE
+    require(raw.size >= baseLen && (raw[0] == 2.toByte() || raw[0] == 3.toByte())) {
       "Invalid Air Message link format"
     }
     val buf = ByteBuffer.wrap(raw, 1, raw.size - 1)
     val x = ByteArray(X25519_KEY_SIZE).also { buf.get(it) }
     val ed = ByteArray(ED25519_KEY_SIZE).also { buf.get(it) }
     val sec = ByteArray(DHT_SECRET_SIZE).also { buf.get(it) }
-    return AirInvite(x, ed, sec)
+    val onion = if (raw[0] == 3.toByte() && buf.remaining() >= 2) {
+      val onionLen = buf.get().toInt() and 0xFF
+      if (onionLen in 16..80 && buf.remaining() >= onionLen) {
+        ByteArray(onionLen).also { buf.get(it) }.toString(Charsets.US_ASCII)
+      } else null
+    } else null
+    return AirInvite(x, ed, sec, onion)
   }
+
 
   data class EphemeralX25519(val pub: ByteArray, val priv: ByteArray)
   data class EphemeralMlKem(val pub: ByteArray, val priv: ByteArray)
