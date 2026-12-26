@@ -979,9 +979,10 @@ fun FlexSettingsView() {
                     }
                 }
             }
-            SectionTextFooter(
-                "Automatically refreshes VLESS links and subscriptions every ${vlessRefreshInterval.label.lowercase()} while In-App VPN is running."
+                       SectionTextFooter(
+                "Automatically updates VLESS subscriptions in the background every ${vlessRefreshInterval.label.lowercase()} while In-App VPN is turned off."
             )
+
 
 
                        
