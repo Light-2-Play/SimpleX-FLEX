@@ -6,11 +6,14 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 class FlexUdpTransport(
   private val identity: FlexPqeCrypto.NodeIdentity,
   bindPort: Int = 0,
+  private val regionProvider: () -> AirCountryRegion = { AirCountryRegion.AUTO },
   private val onPeerConnected: (channelId: String, from: InetSocketAddress, session: PqeSession) -> Unit = { _, _, _ -> },
+  private val onPeerDisconnected: (channelId: String, reason: String) -> Unit = { _, _ -> },
   private val onMessageReceived: (channelId: String, from: InetSocketAddress, data: ByteArray) -> Unit
 ) {
   companion object {
@@ -23,10 +26,13 @@ class FlexUdpTransport(
     private const val TYPE_PQ_OFFER_2: Byte = 0xC7.toByte()
     private const val TYPE_PQ_FINISH_1: Byte = 0xC8.toByte()
     private const val TYPE_PQ_FINISH_2: Byte = 0xC9.toByte()
+    private const val TYPE_PING: Byte = 0xCA.toByte()
+    private const val TYPE_PONG: Byte = 0xCB.toByte()
 
     private const val KEM_PUB_HALF = FlexPqeCrypto.MLKEM_PUB_SIZE / 2
     private const val KEM_CT_HALF = FlexPqeCrypto.MLKEM_CT_SIZE / 2
     private const val MAX_CHUNK_BYTES = 820
+    private const val SESSION_IDLE_TIMEOUT_MS = 26_000L
 
     private const val LAN_DISCOVERY_PORT = 41827
     private val LAN_PROBE_MAGIC = byteArrayOf('A'.code.toByte(), 'M'.code.toByte(), 'L'.code.toByte(), 'D'.code.toByte())
@@ -35,8 +41,9 @@ class FlexUdpTransport(
 
   private data class ActiveChannelSession(
     val channelId: String,
-    var addr: InetSocketAddress,
-    val session: PqeSession
+    @Volatile var addr: InetSocketAddress,
+    val session: PqeSession,
+    @Volatile var lastRxMs: Long = System.currentTimeMillis()
   )
 
   private data class PendingResponder(
@@ -72,7 +79,7 @@ class FlexUdpTransport(
   val localPort: Int get() = socket.localPort
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
-  val dht = Bep44DhtClient { addr, bytes -> sendRaw(addr, bytes) }
+  val dht = Bep44DhtClient(regionProvider) { addr, bytes -> sendRaw(addr, bytes) }
 
   private val hostChannels = ConcurrentHashMap<String, ByteArray>()
   private val sessionsById = ConcurrentHashMap<Int, ActiveChannelSession>()
@@ -80,8 +87,12 @@ class FlexUdpTransport(
   private val pendingResponders = ConcurrentHashMap<Int, PendingResponder>()
   private val pendingInitiators = ConcurrentHashMap<Int, PendingInitiator>()
   private val pendingChunkAcks = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
+  private val pendingStun = ConcurrentHashMap<String, CompletableDeferred<InetSocketAddress>>()
   private val incomingAssemblies = ConcurrentHashMap<Long, MutableMap<Int, ByteArray>>()
   private val msgIdGen = AtomicInteger(1)
+
+  @Volatile var lastStunProbe: StunProbeResult? = null
+    private set
 
   @Volatile private var lanSocket: DatagramSocket? = null
   @Volatile private var running = false
@@ -107,23 +118,104 @@ class FlexUdpTransport(
 
   fun unregisterHostChannel(channelId: String) {
     hostChannels.remove(channelId)
-    sessionIdByChannel.remove(channelId)?.let { sessionsById.remove(it) }
+    dropSession(channelId, notify = false)
   }
 
-  fun hasActiveSession(channelId: String): Boolean =
-    sessionIdByChannel[channelId]?.let { sessionsById.containsKey(it) } == true
+  fun dropSession(channelId: String, notify: Boolean = false, reason: String = "Disconnected") {
+    val oldSid = sessionIdByChannel.remove(channelId)
+    if (oldSid != null) {
+      sessionsById.remove(oldSid)
+      if (notify) onPeerDisconnected(channelId, reason)
+    }
+  }
+
+  fun hasActiveSession(channelId: String): Boolean {
+    val sid = sessionIdByChannel[channelId] ?: return false
+    val active = sessionsById[sid] ?: return false
+    return (System.currentTimeMillis() - active.lastRxMs) <= SESSION_IDLE_TIMEOUT_MS
+  }
 
   fun getSessionTranscriptHash(channelId: String): ByteArray? =
     sessionIdByChannel[channelId]?.let { sessionsById[it]?.session?.transcriptHash }
+
+  /**
+   * Определяет внешний IP:port и тип NAT (Cone / Symmetric) через 3 случайных STUN-сервера
+   * выбранного региона прямо с нашего рабочего UDP-сокета.
+   */
+  suspend fun probeExternalViaStun(): StunProbeResult? = withContext(Dispatchers.IO) {
+    val endpoints = AirRegionRouter.resolveRandomizedStunEndpoints(regionProvider(), limit = 4)
+    if (endpoints.isEmpty()) return@withContext null
+
+    val mappedList = ArrayList<InetSocketAddress>(3)
+    for (stunAddr in endpoints.take(3)) {
+      val (txKey, pkt) = AirRegionRouter.buildStunBindingRequest()
+      val def = CompletableDeferred<InetSocketAddress>()
+      pendingStun[txKey] = def
+      var mapped: InetSocketAddress? = null
+      repeat(2) {
+        sendRaw(stunAddr, pkt)
+        mapped = withTimeoutOrNull(750L) { def.await() }
+        if (mapped != null) return@repeat
+      }
+      pendingStun.remove(txKey)
+      mapped?.let { mappedList.add(it) }
+    }
+
+    if (mappedList.isEmpty()) return@withContext null
+    val primary = mappedList.last()
+    dht.setExternalAddrHint(primary)
+
+    val distinctPorts = mappedList.map { it.port }.distinct()
+    val natType: AirNatType
+    val portDelta: Int
+    if (distinctPorts.size <= 1) {
+      natType = AirNatType.CONE
+      portDelta = 0
+    } else {
+      natType = AirNatType.SYMMETRIC
+      val rawDelta = mappedList.last().port - mappedList.first().port
+      val step = if (mappedList.size >= 3) rawDelta / (mappedList.size - 1) else rawDelta
+      portDelta = if (abs(step) in 1..32) step else 1
+    }
+
+    StunProbeResult(primary, natType, portDelta).also { lastStunProbe = it }
+  }
 
   fun punch(addr: InetSocketAddress) {
     sendRaw(addr, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(24))
   }
 
   /**
-   * Мгновенный поиск хоста в той же Wi-Fi / LAN сети через аутентифицированный UDP-broadcast.
+   * Усиленное пробитие NAT: бьёт в целевой порт, а при Symmetric NAT — в серию предсказанных портов.
    */
-  suspend fun discoverPeerOnLan(dhtSecret: ByteArray, timeoutMs: Long = 1600L): InetSocketAddress? =
+  suspend fun punchBurst(addr: InetSocketAddress, natPortDelta: Int = 0) {
+    val targets = expandPortTargets(addr, natPortDelta)
+    repeat(3) {
+      for (t in targets) punch(t)
+      delay(90L)
+    }
+  }
+
+  private fun expandPortTargets(addr: InetSocketAddress, natPortDelta: Int): List<InetSocketAddress> {
+    val ip = addr.address ?: return listOf(addr)
+    val base = addr.port
+    val out = LinkedHashSet<InetSocketAddress>()
+    out.add(addr)
+    if (natPortDelta != 0 && !ip.isSiteLocalAddress) {
+      val step = natPortDelta.coerceIn(-16, 16)
+      for (k in 1..4) {
+        val p = base + step * k
+        if (p in 1..65535) out.add(InetSocketAddress(ip, p))
+      }
+      for (off in listOf(-2, -1, 1, 2)) {
+        val p = base + off
+        if (p in 1..65535) out.add(InetSocketAddress(ip, p))
+      }
+    }
+    return out.toList()
+  }
+
+  suspend fun discoverPeerOnLan(dhtSecret: ByteArray, timeoutMs: Long = 1400L): InetSocketAddress? =
     withContext(Dispatchers.IO) {
       runCatching {
         val probeSock = DatagramSocket(0).apply {
@@ -141,7 +233,7 @@ class FlexUdpTransport(
 
           while (System.currentTimeMillis() < deadline && isActive) {
             val now = System.currentTimeMillis()
-            if (now - lastSend >= 400L) {
+            if (now - lastSend >= 350L) {
               for (bcast in targets) {
                 runCatching { sock.send(DatagramPacket(probe, probe.size, bcast, LAN_DISCOVERY_PORT)) }
               }
@@ -172,15 +264,17 @@ class FlexUdpTransport(
     channelId: String,
     peer: FlexPqeCrypto.AirInvite,
     targetAddr: InetSocketAddress
-  ): PqeSession = connectAny(channelId, peer, listOf(targetAddr)).second
+  ): PqeSession = connectAny(channelId, peer, listOf(targetAddr), 0).second
 
   suspend fun connectAny(
     channelId: String,
     peer: FlexPqeCrypto.AirInvite,
-    candidates: List<InetSocketAddress>
+    candidates: List<InetSocketAddress>,
+    peerNatPortDelta: Int = 0
   ): Pair<InetSocketAddress, PqeSession> {
-    val uniqueTargets = candidates.distinctBy { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
-    require(uniqueTargets.isNotEmpty()) { "No target endpoints" }
+    val expanded = candidates.flatMap { expandPortTargets(it, peerNatPortDelta) }
+      .distinctBy { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
+    require(expanded.isNotEmpty()) { "No target endpoints" }
 
     val sessionId = ByteBuffer.wrap(FlexPqeCrypto.randomBytes(4)).int
     val bEphX = FlexPqeCrypto.generateEphemeralX25519()
@@ -196,17 +290,18 @@ class FlexUdpTransport(
       .array()
 
     var offerTriple: Triple<InetSocketAddress, ByteArray, ByteArray>? = null
-    for (attempt in 0 until 10) {
-      for (addr in uniqueTargets) {
+    // 14 попыток (~10 сек) — достаточно, чтобы хост успел прочитать rendezvous и пробить NAT в ответ
+    for (attempt in 0 until 14) {
+      for (addr in expanded) {
         punch(addr)
         sendRaw(addr, helloPacket)
       }
-      offerTriple = withTimeoutOrNull(700L) { initState.offerReady.await() }
+      offerTriple = withTimeoutOrNull(720L) { initState.offerReady.await() }
       if (offerTriple != null) break
     }
     if (offerTriple == null) {
       pendingInitiators.remove(sessionId)
-      val desc = uniqueTargets.joinToString(", ") { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
+      val desc = candidates.take(2).joinToString(", ") { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
       error("No AirMessage PQE offer from $desc")
     }
 
@@ -226,6 +321,9 @@ class FlexUdpTransport(
       .put(finishTag)
       .array()
 
+    sessionIdByChannel[channelId]?.let { oldSid ->
+      if (oldSid != sessionId) sessionsById.remove(oldSid)
+    }
     val active = ActiveChannelSession(channelId, activeAddr, encap.session)
     sessionsById[sessionId] = active
     sessionIdByChannel[channelId] = sessionId
@@ -242,9 +340,10 @@ class FlexUdpTransport(
     pendingInitiators.remove(sessionId)
     if (!acked) {
       sessionsById.remove(sessionId)
-      sessionIdByChannel.remove(channelId)
+      if (sessionIdByChannel[channelId] == sessionId) sessionIdByChannel.remove(channelId)
       error("AirMessage PQE handshake ACK timed out")
     }
+    active.lastRxMs = System.currentTimeMillis()
     return activeAddr to encap.session
   }
 
@@ -289,7 +388,10 @@ class FlexUdpTransport(
         }
       }
       pendingChunkAcks.remove(ackKey)
-      if (!delivered) return false
+      if (!delivered) {
+        dropSession(channelId, notify = true, reason = "Delivery timeout")
+        return false
+      }
     }
     return true
   }
@@ -351,9 +453,23 @@ class FlexUdpTransport(
 
   private suspend fun keepAliveLoop() {
     while (running) {
-      delay(20_000L)
-      val punch = byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(12)
-      sessionsById.values.forEach { sendRaw(it.addr, punch) }
+      delay(8_000L)
+      val now = System.currentTimeMillis()
+      val snapshot = sessionsById.entries.toList()
+      for ((sid, active) in snapshot) {
+        if (now - active.lastRxMs > SESSION_IDLE_TIMEOUT_MS) {
+          if (sessionsById.remove(sid, active)) {
+            if (sessionIdByChannel[active.channelId] == sid) {
+              sessionIdByChannel.remove(active.channelId)
+            }
+            onPeerDisconnected(active.channelId, "Peer unreachable (timeout)")
+          }
+          continue
+        }
+        val aad = ByteBuffer.allocate(5).put(TYPE_PING).putInt(sid).array()
+        val body = ByteBuffer.allocate(8).putLong(now).array()
+        sendRaw(active.addr, aad + active.session.encryptFrame(aad, body))
+      }
     }
   }
 
@@ -366,11 +482,20 @@ class FlexUdpTransport(
         val len = pkt.length
         if (len <= 0) continue
 
-        if (buf[0] == 'd'.code.toByte()) {
-          dht.onIncomingDhtPacket(buf.copyOf(len), len)
-        } else {
-          val from = InetSocketAddress(pkt.address, pkt.port)
-          handleTransportPacket(from, buf.copyOf(len))
+        when {
+          AirRegionRouter.isStunBindingResponse(buf, len) -> {
+            AirRegionRouter.parseStunBindingResponse(buf, len)?.let { (txKey, mappedAddr) ->
+              dht.setExternalAddrHint(mappedAddr)
+              pendingStun.remove(txKey)?.complete(mappedAddr)
+            }
+          }
+          buf[0] == 'd'.code.toByte() -> {
+            dht.onIncomingDhtPacket(buf.copyOf(len), len)
+          }
+          else -> {
+            val from = InetSocketAddress(pkt.address, pkt.port)
+            handleTransportPacket(from, buf.copyOf(len))
+          }
         }
       } catch (_: Throwable) {
         if (!running) break
@@ -384,6 +509,29 @@ class FlexUdpTransport(
         if (pkt.size > 20) {
           sendRaw(from, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(12))
         }
+      }
+
+      TYPE_PING -> {
+        if (pkt.size < 5) return
+        val sessionId = ByteBuffer.wrap(pkt, 1, 4).int
+        val active = sessionsById[sessionId] ?: return
+        val aad = pkt.copyOfRange(0, 5)
+        val plain = active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
+        // Роуминг адреса при смене сети/порта
+        active.addr = from
+        active.lastRxMs = System.currentTimeMillis()
+        val pongAad = ByteBuffer.allocate(5).put(TYPE_PONG).putInt(sessionId).array()
+        sendRaw(from, pongAad + active.session.encryptFrame(pongAad, plain))
+      }
+
+      TYPE_PONG -> {
+        if (pkt.size < 5) return
+        val sessionId = ByteBuffer.wrap(pkt, 1, 4).int
+        val active = sessionsById[sessionId] ?: return
+        val aad = pkt.copyOfRange(0, 5)
+        active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
+        active.addr = from
+        active.lastRxMs = System.currentTimeMillis()
       }
 
       TYPE_PQ_HELLO -> {
@@ -463,6 +611,8 @@ class FlexUdpTransport(
         val sessionId = bb.int
         val existing = sessionsById[sessionId]
         if (existing != null) {
+          existing.addr = from
+          existing.lastRxMs = System.currentTimeMillis()
           sendHandshakeAck(from, existing.session)
           return
         }
@@ -477,6 +627,8 @@ class FlexUdpTransport(
         val sessionId = bb.int
         val existing = sessionsById[sessionId]
         if (existing != null) {
+          existing.addr = from
+          existing.lastRxMs = System.currentTimeMillis()
           sendHandshakeAck(from, existing.session)
           return
         }
@@ -493,6 +645,8 @@ class FlexUdpTransport(
         val aad = pkt.copyOfRange(0, 5)
         val plain = active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
         if (plain.contentEquals("OK".toByteArray())) {
+          active.addr = from
+          active.lastRxMs = System.currentTimeMillis()
           pendingInitiators[sessionId]?.ackReady?.complete(true)
         }
       }
@@ -501,11 +655,13 @@ class FlexUdpTransport(
         if (pkt.size < 5) return
         val sessionId = ByteBuffer.wrap(pkt, 1, 4).int
         val active = sessionsById[sessionId] ?: return
-        active.addr = from
 
         val aad = pkt.copyOfRange(0, 5)
         val plain = active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
         if (plain.size < 9) return
+
+        active.addr = from
+        active.lastRxMs = System.currentTimeMillis()
 
         val bb = ByteBuffer.wrap(plain)
         val msgId = bb.int
@@ -546,6 +702,8 @@ class FlexUdpTransport(
         val aad = pkt.copyOfRange(0, 5)
         val plain = active.session.decryptFrame(aad, pkt.copyOfRange(5, pkt.size)) ?: return
         if (plain.size != 6) return
+        active.addr = from
+        active.lastRxMs = System.currentTimeMillis()
         val bb = ByteBuffer.wrap(plain)
         val msgId = bb.int
         val chunkIdx = bb.short.toInt() and 0xFFFF
@@ -590,6 +748,11 @@ class FlexUdpTransport(
       kemCt = fullCt
     )
     resp.aKem.priv.fill(0)
+
+    // Снимаем предыдущую сессию этого канала, чтобы клиент мог свободно переподключаться сколько угодно раз
+    sessionIdByChannel[resp.channelId]?.let { oldSid ->
+      if (oldSid != sessionId) sessionsById.remove(oldSid)
+    }
 
     sessionsById[sessionId] = ActiveChannelSession(resp.channelId, from, session)
     sessionIdByChannel[resp.channelId] = sessionId
