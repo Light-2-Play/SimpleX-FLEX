@@ -61,17 +61,14 @@ enum class NewChatOption {
 fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRCodeScanner: Boolean = false, onboarding: Boolean = false, close: () -> Unit) {
   val selection = remember { stateGetOrPut("selection") { selection } }
   val showQRCodeScanner = remember { stateGetOrPut("showQRCodeScanner") { showQRCodeScanner } }
-  val protocolMode = remember { stateGetOrPut("protocolMode") { LinkProtocolMode.SIMPLEX } }
-  val airChatId = remember { stateGetOrPut("airChatId") { "" } }
   val contactConnection: MutableState<PendingContactConnection?> = rememberSaveable(stateSaver = serializableSaver()) { mutableStateOf(chatModel.showingInvitation.value?.conn) }
   val connLinkInvitation by remember { derivedStateOf { chatModel.showingInvitation.value?.connLink ?: CreatedConnLink("", null) } }
   val creatingConnReq = rememberSaveable { mutableStateOf(false) }
   val pastedLink = rememberSaveable { mutableStateOf("") }
 
-  LaunchedEffect(selection.value, protocolMode.value) {
+  LaunchedEffect(selection.value) {
     if (
       selection.value == NewChatOption.INVITE
-      && protocolMode.value == LinkProtocolMode.SIMPLEX
       && connLinkInvitation.connFullLink.isEmpty()
       && contactConnection.value == null
       && !creatingConnReq.value
@@ -80,42 +77,28 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
     }
   }
 
-  KeyChangeEffect(protocolMode.value) {
-    if (appPlatform.isAndroid && NfcBridge.isSupported) {
-      NfcBridge.stop()
-    }
-  }
-
   DisposableEffect(Unit) {
     onDispose {
       if (chatModel.showingInvitation.value != null && ModalManager.start.openModalCount() <= 1) {
         val conn = contactConnection.value
         if (chatModel.showingInvitation.value?.connChatUsed == false && conn != null) {
-          if (airChatId.value.isNotEmpty()) {
-            // User switched to Air Message — silently clean up unused SimpleX pending invitation
-            withBGApi {
-              val chatInfo = ChatInfo.ContactConnection(conn)
-              controller.deleteChat(Chat(remoteHostId = rh?.remoteHostId, chatInfo = chatInfo, chatItems = listOf()))
-            }
-          } else {
-            AlertManager.shared.showAlertDialog(
-              title = generalGetString(MR.strings.keep_unused_invitation_question),
-              text = generalGetString(MR.strings.you_can_view_invitation_link_again),
-              confirmText = generalGetString(MR.strings.delete_verb),
-              dismissText = generalGetString(MR.strings.keep_invitation_link),
-              destructive = true,
-              onConfirm = {
-                withBGApi {
-                  val chatInfo = ChatInfo.ContactConnection(conn)
-                  controller.deleteChat(Chat(remoteHostId = rh?.remoteHostId, chatInfo = chatInfo, chatItems = listOf()))
-                  if (chatModel.chatId.value == chatInfo.id) {
-                    chatModel.chatId.value = null
-                    ModalManager.start.closeModals()
-                  }
+          AlertManager.shared.showAlertDialog(
+            title = generalGetString(MR.strings.keep_unused_invitation_question),
+            text = generalGetString(MR.strings.you_can_view_invitation_link_again),
+            confirmText = generalGetString(MR.strings.delete_verb),
+            dismissText = generalGetString(MR.strings.keep_invitation_link),
+            destructive = true,
+            onConfirm = {
+              withBGApi {
+                val chatInfo = ChatInfo.ContactConnection(conn)
+                controller.deleteChat(Chat(remoteHostId = rh?.remoteHostId, chatInfo = chatInfo, chatItems = listOf()))
+                if (chatModel.chatId.value == chatInfo.id) {
+                  chatModel.chatId.value = null
+                  ModalManager.start.closeModals()
                 }
               }
-            )
-          }
+            }
+          )
         }
         chatModel.showingInvitation.value = null
       }
@@ -135,25 +118,10 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
     ColumnWithScrollBar {
       Spacer(Modifier.height(DEFAULT_PADDING))
       when (selection.value) {
-        NewChatOption.INVITE -> {
-          AirMessageProtocolSelector(
-            selected = protocolMode.value,
-            onSelect = { protocolMode.value = it }
-          )
-          Spacer(Modifier.height(10.dp))
-          when (protocolMode.value) {
-            LinkProtocolMode.SIMPLEX ->
-              PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq, onboarding = true)
-            LinkProtocolMode.AIR_MESSAGE ->
-             AirMessageInviteTabView(
-  createdChatId = airChatId.value.ifEmpty { null },
-  onChatCreated = { airChatId.value = it },
-  close = close
-)
-
-          }
-        }
-        NewChatOption.CONNECT -> ConnectView(rh?.remoteHostId, showQRCodeScanner, pastedLink, close, onboarding = true)
+        NewChatOption.INVITE ->
+          PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq, onboarding = true)
+        NewChatOption.CONNECT ->
+          ConnectView(rh?.remoteHostId, showQRCodeScanner, pastedLink, close, onboarding = true)
       }
       SectionBottomSpacer()
     }
@@ -215,24 +183,7 @@ fun ModalData.NewChatView(rh: RemoteHostInfo?, selection: NewChatOption, showQRC
             Spacer(Modifier.height(DEFAULT_PADDING))
             when (index) {
               NewChatOption.INVITE.ordinal -> {
-                AirMessageProtocolSelector(
-                  selected = protocolMode.value,
-                  onSelect = { protocolMode.value = it }
-                )
-                Spacer(Modifier.height(10.dp))
-                when (protocolMode.value) {
-                  LinkProtocolMode.SIMPLEX -> {
-                    PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq)
-                  }
-                  LinkProtocolMode.AIR_MESSAGE -> {
-                    AirMessageInviteTabView(
-  createdChatId = airChatId.value.ifEmpty { null },
-  onChatCreated = { airChatId.value = it },
-  close = close
-)
-
-                  }
-                }
+                PrepareAndInviteView(rh?.remoteHostId, contactConnection, connLinkInvitation, creatingConnReq)
               }
               NewChatOption.CONNECT.ordinal -> {
                 ConnectView(rh?.remoteHostId, showQRCodeScanner, pastedLink, close)
@@ -476,145 +427,6 @@ fun ExpressiveQRCodeCard(
             )
           }
         }
-      }
-    }
-  }
-}
-
-@Composable
-private fun AirMessageInviteTabView(
-  createdChatId: String?,
-  onChatCreated: (String) -> Unit,
-  close: () -> Unit
-) {
-  val scope = rememberCoroutineScope()
-  val clipboard = LocalClipboardManager.current
-  val airState by AirMessageManager.state.collectAsState()
-  val primary = MaterialTheme.colors.primary
-
-  var contactLabel by remember { mutableStateOf("") }
-  val currentChat = airState.chats.firstOrNull { it.id == createdChatId }
-
-  LaunchedEffect(createdChatId) {
-    AirMessageManager.ensureLoaded()
-    if (createdChatId == null) {
-      val chat = AirMessageManager.createOneTimeInvite(contactLabel)
-      onChatCreated(chat.id)
-    }
-  }
-
-  LaunchedEffect(currentChat?.isConnected) {
-    val chat = currentChat
-    if (chat != null && chat.isConnected) {
-      RichHaptics.perform(HapticPattern.TOGGLE_ON)
-      close()
-      openAirMessageChat(chat.id)
-    }
-  }
-
-  if (currentChat == null) {
-    DefaultProgressView("Creating Air Message link...")
-    return
-  }
-
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 16.dp, vertical = 4.dp),
-    verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.SpaceBetween
-  ) {
-    Text(
-      text = "Share this 1-time Air Message link",
-      style = MaterialTheme.typography.subtitle2,
-      color = primary.copy(alpha = 0.85f),
-      fontWeight = FontWeight.SemiBold
-    )
-    AirMessageCapsuleBadge(compact = true)
-  }
-
-  LinkTextView(currentChat.inviteUri, true)
-
-  Spacer(Modifier.height(10.dp))
-
-  ExpressiveQRCodeCard(
-    title = "Or show this Air Message QR code",
-    onShareClick = {
-      clipboard.shareText(currentChat.inviteUri)
-    },
-    nfcShareUri = currentChat.inviteUri
-  ) {
-    SmartLinkQRCode(
-      uri = currentChat.inviteUri,
-      modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
-    )
-  }
-
-  Column(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 16.dp, vertical = 8.dp),
-    verticalArrangement = Arrangement.spacedBy(10.dp),
-    horizontalAlignment = Alignment.CenterHorizontally
-  ) {
-    Text(
-      text = buildString {
-        append(currentChat.statusLabel)
-        if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
-      },
-      fontSize = 12.sp,
-      color = MaterialTheme.colors.secondary,
-      textAlign = TextAlign.Center
-    )
-
-    OutlinedTextField(
-      value = contactLabel,
-      onValueChange = {
-        contactLabel = it
-        if (it.isNotBlank()) {
-          AirMessageManager.renameChat(currentChat.id, it)
-        }
-      },
-      label = { Text("Contact name (optional)") },
-      singleLine = true,
-      modifier = Modifier.fillMaxWidth(),
-      shape = RoundedCornerShape(16.dp)
-    )
-
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-      OutlinedButton(
-        onClick = {
-          RichHaptics.perform(HapticPattern.CLICK)
-          scope.launch {
-            val fresh = AirMessageManager.createOneTimeInvite(contactLabel)
-            onChatCreated(fresh.id)
-          }
-        },
-        modifier = Modifier.weight(1f),
-        shape = RoundedCornerShape(percent = 50)
-      ) {
-        Text("New Link", color = MaterialTheme.colors.secondary)
-      }
-
-      Button(
-        onClick = {
-          RichHaptics.perform(HapticPattern.CLICK)
-          val id = currentChat.id
-          close()
-          openAirMessageChat(id)
-        },
-        modifier = Modifier.weight(1f),
-        shape = RoundedCornerShape(percent = 50),
-        colors = ButtonDefaults.buttonColors(
-          backgroundColor = primary,
-          contentColor = MaterialTheme.colors.onPrimary
-        ),
-        elevation = null
-      ) {
-        Text("Open Chat", fontWeight = FontWeight.Medium)
       }
     }
   }
