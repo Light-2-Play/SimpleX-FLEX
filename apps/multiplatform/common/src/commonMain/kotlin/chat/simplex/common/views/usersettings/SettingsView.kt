@@ -720,6 +720,7 @@ fun FlexSettingsView() {
       LaunchedEffect(Unit) {
         FrozenHolidayConfig.refreshDateWindow()
         WebRtcHeadTracking.refreshAvailability()
+        FlexVlessRefreshConfig.ensureLoaded()
         // Если после прошлой сборки оба режима оказались включены, оставляем Head Tracking и гасим BT-микрофон
         if (WebRtcHeadTracking.enabled && btMicEnabled.value) {
             btMicEnabled.value = false
@@ -917,6 +918,71 @@ fun FlexSettingsView() {
             SectionTextFooter(
                 "Automatically apply seasonal holiday themes during active dates."
             )
+
+
+                        SectionDividerSpaced()
+            val vlessRefreshInterval = FlexVlessRefreshConfig.intervalState.value
+            SectionView(title = "IN-APP VPN (SING-BOX)") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = DEFAULT_PADDING, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "VLESS Auto-Update Interval",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colors.onSurface
+                        )
+                        Text(
+                            text = vlessRefreshInterval.label,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colors.primary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VlessRefreshInterval.entries.forEach { option ->
+                            val isSelected = vlessRefreshInterval == option
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (isSelected) MaterialTheme.colors.primary
+                                        else lerp(MaterialTheme.colors.surface, MaterialTheme.colors.primary, 0.1f)
+                                    )
+                                    .clickable {
+                                        RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                                        FlexVlessRefreshConfig.interval = option
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = option.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isSelected) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            SectionTextFooter(
+                "Automatically refreshes VLESS links and subscriptions every ${vlessRefreshInterval.label.lowercase()} while In-App VPN is running."
+            )
+
 
                        
                        SectionDividerSpaced()
