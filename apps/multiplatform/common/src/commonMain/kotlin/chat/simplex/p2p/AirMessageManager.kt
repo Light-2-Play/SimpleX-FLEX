@@ -11,6 +11,9 @@ import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
 
 enum class AirDeliveryStatus {
   SENDING,
@@ -135,6 +138,8 @@ object AirMessageManager {
 
 
   private val initDeferred = CompletableDeferred<Unit>()
+  private val createInviteMutex = Mutex()
+
 
   private class ChunkBuffer(
     val totalChunks: Int,
@@ -199,12 +204,38 @@ object AirMessageManager {
     initDeferred.await()
   }
 
-  suspend fun createOneTimeInvite(contactName: String = ""): AirMessageChat = withContext(Dispatchers.IO) {
-    awaitLoaded()
+  suspend fun createOneTimeInvite(
+  contactName: String = "",
+  replaceChatId: String? = null
+): AirMessageChat = withContext(Dispatchers.IO) {
+  awaitLoaded()
+  createInviteMutex.withLock {
+    val now = System.currentTimeMillis()
+    // Защита от двойного вызова LaunchedEffect при рекомпозиции / переключении вкладок
+    if (replaceChatId == null) {
+      val recentDraft = _state.value.chats.firstOrNull { c ->
+        c.isHost && !c.isConnected && c.messages.isEmpty() && (now - c.updatedAtMs) in 0L..5_000L
+      }
+      if (recentDraft != null) return@withLock recentDraft
+    }
+
     val id = identity ?: loadOrCreateIdentity().also { identity = it }
     val secret = FlexPqeCrypto.generateOneTimeSecret()
     val inviteUri = id.exportOneTimeInvite(secret)
-    val index = _state.value.chats.size + 1
+
+    // Если нажали "New Link", убираем предыдущий пустой неподключённый черновик
+    if (replaceChatId != null) {
+      val old = _state.value.chats.firstOrNull { it.id == replaceChatId }
+      if (old != null && old.isHost && !old.isConnected && old.messages.isEmpty()) {
+        transport?.unregisterHostChannel(replaceChatId)
+        activeTranscriptHashes.remove(replaceChatId)
+      }
+    }
+
+    val baseChats = _state.value.chats.filterNot { c ->
+      replaceChatId != null && c.id == replaceChatId && c.isHost && !c.isConnected && c.messages.isEmpty()
+    }
+    val index = baseChats.size + 1
     val cleanName = contactName.trim().ifEmpty { "Air Peer #$index" }
 
     val chat = AirMessageChat(
@@ -212,27 +243,44 @@ object AirMessageManager {
       isHost = true,
       inviteUri = inviteUri,
       dhtSecret = secret,
+      updatedAtMs = now,
       statusLabel = "Publishing AirMessage beacon..."
     )
 
-    val updated = listOf(chat) + _state.value.chats
-    _state.update { it.copy(chats = updated) }
-    saveChats(updated)
+    var updatedSnapshot: List<AirMessageChat> = emptyList()
+    _state.update { cur ->
+      val filtered = cur.chats.filterNot { c ->
+        c.id == chat.id ||
+          (replaceChatId != null && c.id == replaceChatId && c.isHost && !c.isConnected && c.messages.isEmpty())
+      }
+      val next = listOf(chat) + filtered
+      updatedSnapshot = next
+      cur.copy(chats = next)
+    }
+    saveChats(updatedSnapshot)
 
-    val node = runCatching { startNodeInternal(id, updated) }.getOrNull()
+    val node = runCatching { startNodeInternal(id, updatedSnapshot) }.getOrNull()
     if (node != null) {
       runCatching { node.registerHostChannel(chat.id, secret) }
 
       scope.launch {
         runCatching {
+          val probe = node.probeExternalViaStun()
           val ext = runCatching {
-            node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, secret, node.localPort)
+            node.dht.publishBeacon(
+              id.ed25519Pub,
+              id.ed25519Priv,
+              secret,
+              node.localPort,
+              probe?.portDelta ?: 0
+            )
           }.getOrNull()
           runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
           val extStr = ext?.let { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
           _state.update { cur ->
             cur.copy(
               externalAddr = extStr ?: cur.externalAddr,
+              natType = probe?.natType ?: cur.natType,
               chats = cur.chats.map { c ->
                 if (c.id == chat.id && !c.isConnected) {
                   c.copy(
@@ -251,6 +299,8 @@ object AirMessageManager {
 
     chat
   }
+}
+
 
   fun connectFromInviteUri(
     inviteUri: String,
