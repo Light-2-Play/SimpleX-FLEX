@@ -300,9 +300,9 @@ object AirMessageManager {
 
         if (chat.isHost) {
           updateChat(chatId) { it.copy(isConnecting = true, statusLabel = "Refreshing AirMessage beacon...") }
-          val ext = runCatching {
-           node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, secret, node.localPort)
-          }.getOrNull()
+        val ext = runCatching {
+          node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret, node.localPort)
+        }.getOrNull()
           runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
           val rvAddr = runCatching { node.dht.pollRendezvous(chat.dhtSecret) }.getOrNull()
           if (rvAddr != null) {
