@@ -1,182 +1,263 @@
 package chat.simplex.common.singbox
 
-enum class SingboxCountry(
-  val code: String,
-  val displayName: String,
-  val flag: String,
-  val preferCdnMirrorsFirst: Boolean,
-  val maxLatencyMs: Int
-) {
-  RU("RU", "Russia", "🇷🇺", preferCdnMirrorsFirst = false, maxLatencyMs = 450),
-  IR("IR", "Iran", "🇮🇷", preferCdnMirrorsFirst = true, maxLatencyMs = 650),
-  CN("CN", "China", "🇨🇳", preferCdnMirrorsFirst = true, maxLatencyMs = 600),
-  TR("TR", "Turkey", "🇹🇷", preferCdnMirrorsFirst = false, maxLatencyMs = 500),
-  BY("BY", "Belarus", "🇧🇾", preferCdnMirrorsFirst = false, maxLatencyMs = 450),
-  TM("TM", "Turkmenistan", "🇹🇲", preferCdnMirrorsFirst = true, maxLatencyMs = 750),
-  GLOBAL("ALL", "Global", "🌐", preferCdnMirrorsFirst = false, maxLatencyMs = 500);
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 
-  companion object {
-    fun fromCode(code: String?): SingboxCountry =
-      entries.firstOrNull { it.code.equals(code?.trim(), ignoreCase = true) } ?: RU
-  }
+data class ParsedVlessKey(
+  val rawUri: String,
+  val uuid: String,
+  val host: String,
+  val port: Int,
+  val security: String,       // "reality", "tls", "none"
+  val transport: String,      // "tcp", "ws", "grpc", "httpupgrade", "xhttp"
+  val sni: String,
+  val publicKey: String,      // pbk (Reality)
+  val shortId: String,        // sid (Reality)
+  val fingerprint: String,    // fp (uTLS)
+  val flow: String,           // xtls-rprx-vision
+  val wsPath: String,
+  val wsHost: String,
+  val grpcServiceName: String,
+  val allowInsecure: Boolean,
+  val remark: String,
+  val sourceTag: String,
+  val sourceBonus: Int,
+  val countryScore: Int = 0,
+  val latencyMs: Int = -1
+) {
+  val dedupKey: String get() = "${host.lowercase()}:$port:${uuid.lowercase()}:$publicKey"
 }
 
-data class GitHubSubSource(
-  val owner: String,
-  val repo: String,
-  val branch: String,
-  val path: String,
-  val priorityBonus: Int = 0,
-  val tag: String = ""
-) {
-  /**
-   * Returns ordered mirror URLs for fetching the subscription.
-   * In China and Iran, raw.githubusercontent.com is often DNS/SNI-blocked,
-   * so CDN mirrors (jsDelivr / GitHack) are prioritized first.
-   */
-  fun mirrorUrls(preferCdnFirst: Boolean): List<String> {
-    val raw = "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
-    val jsd = "https://cdn.jsdelivr.net/gh/$owner/$repo@$branch/$path"
-    val fastly = "https://fastly.jsdelivr.net/gh/$owner/$repo@$branch/$path"
-    val githack = "https://raw.githack.com/$owner/$repo/$branch/$path"
-    return if (preferCdnFirst) listOf(jsd, fastly, githack, raw) else listOf(raw, jsd, fastly, githack)
-  }
-}
+data class SingboxParseResult(
+  val country: SingboxCountry,
+  val totalScraped: Int,
+  val totalAlive: Int,
+  val keys: List<ParsedVlessKey>,
+  val sourcesOk: Int,
+  val sourcesTotal: Int
+)
 
-object SingboxCountryProfiles {
-
-  // --- RU: Whitelists (CIDR/SNI) + mobile VLESS Reality ---
-  private val RU_SOURCES = listOf(
-    GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "Vless-Reality-White-Lists-Rus-Mobile.txt", priorityBonus = 45, tag = "RU-WL-Mob"),
-    GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "WHITE-CIDR-RU-all.txt", priorityBonus = 40, tag = "RU-CIDR"),
-    GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", priorityBonus = 38, tag = "RU-SNI"),
-    GitHubSubSource("zieng2", "wl", "main", "vless_universal.txt", priorityBonus = 35, tag = "RU-WL"),
-    GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", priorityBonus = 25, tag = "RU-Mob"),
-    GitHubSubSource("AvenCores", "goida-vpn-configs", "main", "four_file_vpn.txt", priorityBonus = 20, tag = "RU-Pool")
-  )
-
-  // --- IR: High-uptime Iranian aggregators (Reality + WS/gRPC TLS) ---
-  private val IR_SOURCES = listOf(
-    GitHubSubSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", priorityBonus = 35, tag = "IR-VLESS"),
-    GitHubSubSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", priorityBonus = 32, tag = "IR-TVC"),
-    GitHubSubSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", priorityBonus = 30, tag = "IR-Port"),
-    GitHubSubSource("mahdibland", "V2RayAggregator", "master", "sub/sub_merge", priorityBonus = 22, tag = "IR-Agg")
-  )
-
-  // --- CN: GFW-resilient nodes (Reality + WS/TLS, Asia-Pacific and US gateways) ---
-  private val CN_SOURCES = listOf(
-    GitHubSubSource("free-nodes", "v2rayfree", "main", "sub", priorityBonus = 38, tag = "CN-Free"),
-    GitHubSubSource("Pawdroid", "Free-servers", "main", "sub", priorityBonus = 34, tag = "CN-Paw"),
-    GitHubSubSource("peasoft", "NoMoreWalls", "master", "list.txt", priorityBonus = 30, tag = "CN-NMW"),
-    GitHubSubSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", priorityBonus = 20, tag = "CN-VLESS")
-  )
-
-  // --- TR / BY / TM / GLOBAL ---
-  private val BY_SOURCES = RU_SOURCES.take(4) + IR_SOURCES.take(1)
-  private val TR_SOURCES = listOf(
-    GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", priorityBonus = 30, tag = "EU-VLESS"),
-    GitHubSubSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", priorityBonus = 30, tag = "TR-VLESS"),
-    GitHubSubSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", priorityBonus = 25, tag = "TR-TVC")
-  )
-  private val TM_SOURCES = listOf(
-    GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", priorityBonus = 38, tag = "TM-SNI"),
-    GitHubSubSource("zieng2", "wl", "main", "vless_universal.txt", priorityBonus = 35, tag = "TM-WL"),
-    GitHubSubSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", priorityBonus = 30, tag = "TM-VLESS"),
-    GitHubSubSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", priorityBonus = 28, tag = "TM-Port")
-  )
-  private val GLOBAL_SOURCES = listOf(
-    GitHubSubSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", priorityBonus = 30, tag = "GL-VLESS"),
-    GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", priorityBonus = 30, tag = "GL-Reality"),
-    GitHubSubSource("free-nodes", "v2rayfree", "main", "sub", priorityBonus = 25, tag = "GL-Asia"),
-    GitHubSubSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", priorityBonus = 25, tag = "GL-TVC")
-  )
-
-  fun sourcesFor(country: SingboxCountry): List<GitHubSubSource> = when (country) {
-    SingboxCountry.RU -> RU_SOURCES
-    SingboxCountry.IR -> IR_SOURCES
-    SingboxCountry.CN -> CN_SOURCES
-    SingboxCountry.TR -> TR_SOURCES
-    SingboxCountry.BY -> BY_SOURCES
-    SingboxCountry.TM -> TM_SOURCES
-    SingboxCountry.GLOBAL -> GLOBAL_SOURCES
-  }
-
-  private val RU_PREFERRED_SNI_HINTS = listOf(
-    "yandex", "vk.com", "ozon", "wildberries", "sber", "tbank", "gosuslugi", "mail.ru",
-    "max.ru", "avito", "kinopoisk", "rutube", "yahoo", "microsoft", "apple", "samsung", "cloudflare"
-  )
-  private val EU_REMARK_HINTS = listOf("DE", "NL", "FI", "SE", "EE", "LV", "LT", "PL", "FR", "GB", "CH", "AT", "🇩🇪", "🇳🇱", "🇫🇮", "🇸🇪")
-  private val ASIA_REMARK_HINTS = listOf("JP", "SG", "HK", "TW", "KR", "US", "🇯🇵", "🇸🇬", "🇭🇰", "🇹🇼", "🇰🇷", "🇺🇸")
-  private val IR_TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
+object SingboxRegionalVlessParser {
 
   /**
-   * Scores a parsed VLESS key for the target country's censorship profile.
-   * Returns Int.MIN_VALUE if the key is unusable and should be discarded before probing.
+   * Fetches, filters, and latency-probes the best VLESS keys for the selected country.
+   * @param maxCandidatesToProbe number of top DPI-scored keys to TCP-probe (default 120)
+   * @param maxReturn maximum number of live keys to return to the UI / Sing-box
    */
-  fun scoreKeyForCountry(key: ParsedVlessKey, country: SingboxCountry): Int {
-    // Discard unencrypted VLESS configs — any DPI blocks them immediately
-    if (key.security == "none" || key.security.isBlank()) return Int.MIN_VALUE
-    if (key.security == "reality" && key.publicKey.length < 20) return Int.MIN_VALUE
+  suspend fun fetchBestKeysForCountry(
+    country: SingboxCountry,
+    maxCandidatesToProbe: Int = 120,
+    maxReturn: Int = 25,
+    onProgress: (String) -> Unit = {}
+  ): SingboxParseResult = withContext(Dispatchers.IO) {
+    val sources = SingboxCountryProfiles.sourcesFor(country)
+    onProgress("${country.flag} ${country.code}: loading ${sources.size} sources...")
 
-    var score = key.sourceBonus
+    val sourcesOk = AtomicInteger(0)
 
-    // Baseline protocol score
-    when (key.security) {
-      "reality" -> score += 50
-      "tls" -> score += 25
-      else -> return Int.MIN_VALUE
-    }
-
-    if (key.port == 443) score += 18
-    if (key.fingerprint in setOf("chrome", "firefox", "safari", "ios", "android", "randomized", "random")) {
-      score += 10
-    }
-    if (key.allowInsecure) score -= 20
-
-    val sniLow = key.sni.lowercase()
-    val remarkUp = key.remark.uppercase()
-
-    when (country) {
-      SingboxCountry.RU, SingboxCountry.BY -> {
-        if (key.security == "reality") score += 35
-        if (key.flow.equals("xtls-rprx-vision", ignoreCase = true)) score += 20
-        if (key.transport == "tcp" || key.transport == "grpc" || key.transport == "xhttp") score += 10
-        if (RU_PREFERRED_SNI_HINTS.any { sniLow.contains(it) }) score += 18
-        if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 12
-        // Penalize domestic Russian exit nodes when bypassing RU censorship
-        if (country == SingboxCountry.RU && (remarkUp.contains("🇷🇺") || remarkUp.contains("RUSSIA"))) {
-          score -= 15
+    // 1. Download all country sources concurrently with automatic mirror fallback
+    val rawPerSource = sources.map { src ->
+      async {
+        val text = downloadWithMirrors(src, country.preferCdnMirrorsFirst)
+        if (!text.isNullOrBlank()) {
+          sourcesOk.incrementAndGet()
+          extractVlessKeys(text, src.tag, src.priorityBonus)
+        } else {
+          emptyList()
         }
       }
+    }.awaitAll().flatten()
 
-      SingboxCountry.IR -> {
-        if (key.security == "reality") score += 30
-        if (key.transport == "ws" && key.security == "tls") score += 26
-        if (key.transport == "grpc" && key.security == "tls") score += 22
-        if (key.port in IR_TLS_PORTS) score += 14
-        if (key.fingerprint in setOf("chrome", "firefox", "randomized", "random")) score += 10
-      }
-
-      SingboxCountry.CN -> {
-        if (key.security == "reality" && key.flow.equals("xtls-rprx-vision", ignoreCase = true)) score += 40
-        else if (key.security == "reality") score += 25
-        if (key.transport in setOf("ws", "grpc", "xhttp") && key.security == "tls" && key.port == 443) score += 20
-        if (key.allowInsecure) score -= 35 // GFW actively flags self-signed / insecure TLS certificates
-        if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
-      }
-
-      SingboxCountry.TM -> {
-        if (key.security == "reality" && key.port == 443) score += 40
-        if (key.transport in setOf("ws", "grpc") && key.port in IR_TLS_PORTS) score += 20
-      }
-
-      SingboxCountry.TR, SingboxCountry.GLOBAL -> {
-        if (key.security == "reality") score += 25
-        if (key.flow.equals("xtls-rprx-vision", ignoreCase = true)) score += 15
-        if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 8
+    // 2. Deduplicate and score keys against the target country's DPI profile
+    val uniqueScored = LinkedHashMap<String, ParsedVlessKey>(rawPerSource.size)
+    for (k in rawPerSource) {
+      val score = SingboxCountryProfiles.scoreKeyForCountry(k, country)
+      if (score == Int.MIN_VALUE) continue
+      val scored = k.copy(countryScore = score)
+      val prev = uniqueScored[scored.dedupKey]
+      if (prev == null || scored.countryScore > prev.countryScore) {
+        uniqueScored[scored.dedupKey] = scored
       }
     }
 
-    return score
+    val candidates = uniqueScored.values
+      .sortedByDescending { it.countryScore }
+      .take(maxCandidatesToProbe)
+
+    if (candidates.isEmpty()) {
+      return@withContext SingboxParseResult(
+        country = country,
+        totalScraped = rawPerSource.size,
+        totalAlive = 0,
+        keys = emptyList(),
+        sourcesOk = sourcesOk.get(),
+        sourcesTotal = sources.size
+      )
+    }
+
+    onProgress("${country.flag} ${country.code}: probing ${candidates.size} keys (TCP RTT)...")
+
+    // 3. Parallel TCP probing (capped at 28 concurrent sockets to keep mobile sockets responsive)
+    val sem = Semaphore(28)
+    val timeoutMs = country.maxLatencyMs.coerceAtLeast(350)
+    val probed = candidates.map { key ->
+      async {
+        sem.withPermit {
+          val rtt = measureTcpLatency(key.host, key.port, timeoutMs)
+          if (rtt in 1..country.maxLatencyMs) key.copy(latencyMs = rtt) else null
+        }
+      }
+    }.awaitAll().filterNotNull()
+
+    // 4. Final ranking balancing DPI resilience score and measured latency
+    val best = probed
+      .sortedByDescending { key ->
+        key.countryScore * 3 - key.latencyMs / 3
+      }
+      .take(maxReturn)
+
+    onProgress("${country.flag} ${country.code}: found ${best.size} working VLESS keys")
+
+    SingboxParseResult(
+      country = country,
+      totalScraped = rawPerSource.size,
+      totalAlive = probed.size,
+      keys = best,
+      sourcesOk = sourcesOk.get(),
+      sourcesTotal = sources.size
+    )
+  }
+
+  private fun downloadWithMirrors(source: GitHubSubSource, preferCdnFirst: Boolean): String? {
+    for (urlStr in source.mirrorUrls(preferCdnFirst)) {
+      val body = runCatching {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+          requestMethod = "GET"
+          connectTimeout = 5_000
+          readTimeout = 7_000
+          instanceFollowRedirects = true
+          setRequestProperty("User-Agent", "SimpleX-FLEX/3.0 SingboxParser")
+        }
+        try {
+          if (conn.responseCode in 200..299) {
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+          } else null
+        } finally {
+          conn.disconnect()
+        }
+      }.getOrNull()
+
+      if (!body.isNullOrBlank()) return body
+    }
+    return null
+  }
+
+  private fun extractVlessKeys(rawBody: String, sourceTag: String, sourceBonus: Int): List<ParsedVlessKey> {
+    val decodedText = maybeDecodeBase64Subscription(rawBody)
+    val lines = decodedText.lineSequence()
+      .map { it.trim() }
+      .filter { it.startsWith("vless://", ignoreCase = true) }
+
+    val out = ArrayList<ParsedVlessKey>()
+    for (line in lines) {
+      parseSingleVlessUri(line, sourceTag, sourceBonus)?.let { out.add(it) }
+    }
+    return out
+  }
+
+  private fun maybeDecodeBase64Subscription(body: String): String {
+    val trimmed = body.trim()
+    if (trimmed.contains("vless://", ignoreCase = true)) return trimmed
+    val compact = trimmed.replace("\n", "").replace("\r", "").replace(" ", "")
+    if (compact.length < 24) return trimmed
+    return runCatching {
+      val padded = compact + "=".repeat((4 - compact.length % 4) % 4)
+      val bytes = if (padded.contains('-') || padded.contains('_')) {
+        Base64.getUrlDecoder().decode(padded)
+      } else {
+        Base64.getDecoder().decode(padded)
+      }
+      val text = String(bytes, Charsets.UTF_8)
+      if (text.contains("://")) text else trimmed
+    }.getOrDefault(trimmed)
+  }
+
+  fun parseSingleVlessUri(uriStr: String, sourceTag: String = "", sourceBonus: Int = 0): ParsedVlessKey? =
+    runCatching {
+      val uri = URI(uriStr.trim())
+      if (!uri.scheme.equals("vless", ignoreCase = true)) return null
+      val uuid = uri.userInfo?.trim()?.takeIf { it.length >= 8 } ?: return null
+      val host = uri.host?.trim()?.trim('[', ']')?.takeIf { it.isNotEmpty() } ?: return null
+      val port = if (uri.port in 1..65535) uri.port else 443
+
+      val params = parseQueryParams(uri.rawQuery.orEmpty())
+      val security = params["security"]?.lowercase().orEmpty().ifBlank { "none" }
+      val transport = params["type"]?.lowercase().orEmpty().ifBlank { "tcp" }
+      val sni = params["sni"].orEmpty().ifBlank { params["host"].orEmpty() }
+      val pbk = params["pbk"].orEmpty()
+      val sid = params["sid"].orEmpty()
+      val fp = params["fp"]?.lowercase().orEmpty().ifBlank { "chrome" }
+      val flow = params["flow"].orEmpty()
+      val wsPath = params["path"].orEmpty().ifBlank { "/" }
+      val wsHost = params["host"].orEmpty()
+      val serviceName = params["serviceName"].orEmpty()
+      val allowInsecure = params["allowInsecure"] == "1" || params["insecure"] == "1"
+      val remark = uri.rawFragment?.let { safeUrlDecode(it) }.orEmpty()
+
+      ParsedVlessKey(
+        rawUri = uriStr.trim(),
+        uuid = uuid,
+        host = host,
+        port = port,
+        security = security,
+        transport = transport,
+        sni = sni,
+        publicKey = pbk,
+        shortId = sid,
+        fingerprint = fp,
+        flow = flow,
+        wsPath = wsPath,
+        wsHost = wsHost,
+        grpcServiceName = serviceName,
+        allowInsecure = allowInsecure,
+        remark = remark,
+        sourceTag = sourceTag,
+        sourceBonus = sourceBonus
+      )
+    }.getOrNull()
+
+  private fun parseQueryParams(rawQuery: String): Map<String, String> {
+    if (rawQuery.isBlank()) return emptyMap()
+    val map = HashMap<String, String>()
+    for (pair in rawQuery.split('&')) {
+      val idx = pair.indexOf('=')
+      if (idx <= 0) continue
+      val k = safeUrlDecode(pair.substring(0, idx))
+      val v = safeUrlDecode(pair.substring(idx + 1))
+      map[k] = v
+    }
+    return map
+  }
+
+  private fun safeUrlDecode(s: String): String =
+    runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+  private fun measureTcpLatency(host: String, port: Int, timeoutMs: Int): Int {
+    val start = System.currentTimeMillis()
+    return runCatching {
+      Socket().use { sock ->
+        sock.connect(InetSocketAddress(host, port), timeoutMs)
+        (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+      }
+    }.getOrDefault(-1)
   }
 }
