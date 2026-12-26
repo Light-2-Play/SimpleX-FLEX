@@ -64,9 +64,7 @@ enum class DesktopSingboxCountry(
   val flag: String,
   val preferCdnFirst: Boolean,
   val maxLatencyMs: Int,
-  val directDnsAddress: String,
-  val strictWhitelistRegion: Boolean,
-  val domesticProbeHosts: List<String>
+  val directDnsAddress: String
 ) {
   RU(
     code = "RU",
@@ -74,9 +72,7 @@ enum class DesktopSingboxCountry(
     flag = "🇷🇺",
     preferCdnFirst = false,
     maxLatencyMs = 600,
-    directDnsAddress = "77.88.8.8",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("ya.ru", "vk.com", "gosuslugi.ru")
+    directDnsAddress = "77.88.8.8"
   ),
   IR(
     code = "IR",
@@ -84,9 +80,7 @@ enum class DesktopSingboxCountry(
     flag = "🇮🇷",
     preferCdnFirst = true,
     maxLatencyMs = 800,
-    directDnsAddress = "local",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("www.digikala.com", "www.aparat.com", "www.varzesh3.com")
+    directDnsAddress = "local"
   ),
   CN(
     code = "CN",
@@ -94,9 +88,7 @@ enum class DesktopSingboxCountry(
     flag = "🇨🇳",
     preferCdnFirst = true,
     maxLatencyMs = 750,
-    directDnsAddress = "223.5.5.5",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("www.baidu.com", "www.qq.com", "www.aliyun.com")
+    directDnsAddress = "223.5.5.5"
   ),
   TR(
     code = "TR",
@@ -104,9 +96,7 @@ enum class DesktopSingboxCountry(
     flag = "🇹🇷",
     preferCdnFirst = false,
     maxLatencyMs = 650,
-    directDnsAddress = "195.175.39.39",
-    strictWhitelistRegion = false,
-    domesticProbeHosts = listOf("www.turkiye.gov.tr", "www.trendyol.com", "www.hepsiburada.com")
+    directDnsAddress = "195.175.39.39"
   ),
   BY(
     code = "BY",
@@ -114,9 +104,7 @@ enum class DesktopSingboxCountry(
     flag = "🇧🇾",
     preferCdnFirst = false,
     maxLatencyMs = 600,
-    directDnsAddress = "77.88.8.8",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("yandex.by", "vk.com", "www.belta.by")
+    directDnsAddress = "77.88.8.8"
   ),
   TM(
     code = "TM",
@@ -124,9 +112,7 @@ enum class DesktopSingboxCountry(
     flag = "🇹🇲",
     preferCdnFirst = true,
     maxLatencyMs = 850,
-    directDnsAddress = "local",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("telecom.tm", "ya.ru", "vk.com")
+    directDnsAddress = "local"
   ),
   GLOBAL(
     code = "ALL",
@@ -134,9 +120,7 @@ enum class DesktopSingboxCountry(
     flag = "🌐",
     preferCdnFirst = false,
     maxLatencyMs = 650,
-    directDnsAddress = "8.8.8.8",
-    strictWhitelistRegion = false,
-    domesticProbeHosts = listOf("www.cloudflare.com", "www.wikipedia.org")
+    directDnsAddress = "8.8.8.8"
   );
 
   companion object {
@@ -158,13 +142,6 @@ object DesktopSingBoxService {
   private const val AUTO_REFRESH_INTERVAL_MS = 30L * 60L * 1000L
   private const val HEALTH_CHECK_INTERVAL_MS = 2L * 60L * 1000L
   const val DEFAULT_SERVER_LIMIT = 25
-
-  private val FOREIGN_REGIME_PROBE_HOSTS = listOf(
-    "api.github.com",
-    "cp.cloudflare.com",
-    "connectivitycheck.gstatic.com",
-    "cdn.jsdelivr.net"
-  )
 
   private val SUBSCRIPTION_URLS = listOf(
     "https://cdn.jsdelivr.net/gh/Au1rxx/free-vpn-subscriptions@main/output/singbox.json",
@@ -436,6 +413,7 @@ object DesktopSingBoxService {
   val isConnectingState = mutableStateOf(false)
   val statusDetailState = mutableStateOf("")
   val detectedRegimeState = mutableStateOf<DesktopBlockingRegime?>(null)
+  val lastDiagnosisState = mutableStateOf<BlockingDiagnosis?>(null)
 
   val serverLimitState = mutableStateOf(DEFAULT_SERVER_LIMIT)
   val customModeState = mutableStateOf(false)
@@ -506,8 +484,12 @@ object DesktopSingBoxService {
       if (running != null) ByeDpiBridge.isRunning.value = running
       if (connecting != null) isConnectingState.value = connecting
       if (detail != null) statusDetailState.value = detail
-      if (clearRegime) detectedRegimeState.value = null
-      else if (regime != null) detectedRegimeState.value = regime
+      if (clearRegime) {
+        detectedRegimeState.value = null
+        lastDiagnosisState.value = null
+      } else if (regime != null) {
+        detectedRegimeState.value = regime
+      }
     }
   }
 
@@ -557,16 +539,17 @@ object DesktopSingBoxService {
         val savedLimit = serverLimitState.value
         val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
 
-        // Step 1: Automatically detect Blacklist vs Whitelist regime for the selected country
+        // Step 1: Automatically diagnose Blacklist vs Whitelist (SNI / CIDR) for the selected country
         val detectedRegime = if (customMode) {
           DesktopBlockingRegime.BLACKLIST
         } else {
-          updateUiState(detail = "${country.flag} ${country.code}: detecting Blacklist / Whitelist...")
+          updateUiState(detail = "${country.flag} ${country.code}: testing Blacklist / Whitelist...")
           detectBlockingRegime(country, myGen).also { regime ->
             if (sessionGen.get() == myGen) {
+              val diagLabel = lastDiagnosisState.value?.type?.displayName ?: regime.displayName
               updateUiState(
                 regime = regime,
-                detail = "${country.flag} ${country.code}: ${regime.displayName} detected"
+                detail = "${country.flag} ${country.code}: $diagLabel detected"
               )
             }
           }
@@ -574,7 +557,8 @@ object DesktopSingBoxService {
 
         if (sessionGen.get() != myGen) return@thread
 
-        val modeLabel = if (customMode) "Custom" else "${country.code} • ${detectedRegime.shortCode}"
+        val detectedShortTag = lastDiagnosisState.value?.type?.shortCode ?: detectedRegime.shortCode
+        val modeLabel = if (customMode) "Custom" else "${country.code} • $detectedShortTag"
 
         var pool = if (customMode) {
           updateUiState(detail = "Parsing custom VLESS / subscription...")
@@ -668,7 +652,7 @@ object DesktopSingBoxService {
           val batch = pool.subList(offset, batchEnd)
           offset = batchEnd
 
-          val configFile = writeSingboxConfig(country, activeRegime, batch, preserveOrder = !customMode)
+          val configFile = writeSingboxConfig(country, batch, preserveOrder = !customMode)
           val roundBudgetMs = if (customMode) {
             (deadlineMs - System.currentTimeMillis()).coerceAtLeast(6_000L)
           } else {
@@ -729,52 +713,17 @@ object DesktopSingBoxService {
     }
   }
 
+  /**
+   * Runs the 4-bucket BlockingRegimeDetector (Domestic / Neutral Foreign / Censored Foreign / SNI Spoof)
+   * and maps the diagnosis into Whitelist or Blacklist key selection.
+   */
   private fun detectBlockingRegime(country: DesktopSingboxCountry, myGen: Int): DesktopBlockingRegime {
-    if (country == DesktopSingboxCountry.GLOBAL) return DesktopBlockingRegime.BLACKLIST
-
-    val foreignHosts = FOREIGN_REGIME_PROBE_HOSTS
-    val domesticHosts = country.domesticProbeHosts
-    val pool = Executors.newFixedThreadPool(minOf(8, foreignHosts.size + domesticHosts.size))
-    val probeTimeoutMs = 2200
-
-    return try {
-      val foreignFutures = foreignHosts.map { host ->
-        pool.submit(Callable {
-          if (sessionGen.get() != myGen) return@Callable false
-          probeDomainTlsReachable(host, 443, probeTimeoutMs)
-        })
-      }
-      val domesticFutures = domesticHosts.map { host ->
-        pool.submit(Callable {
-          if (sessionGen.get() != myGen) return@Callable false
-          probeDomainTlsReachable(host, 443, probeTimeoutMs)
-        })
-      }
-
-      val foreignPass = foreignFutures.count { f ->
-        runCatching { f.get(2800, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-      }
-      val domesticPass = domesticFutures.count { f ->
-        runCatching { f.get(2800, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-      }
-
-      when {
-        foreignPass == 0 && domesticPass >= 1 -> DesktopBlockingRegime.WHITELIST
-        country.strictWhitelistRegion && foreignPass <= 1 && domesticPass >= 2 -> DesktopBlockingRegime.WHITELIST
-        country == DesktopSingboxCountry.TM && foreignPass <= 1 -> DesktopBlockingRegime.WHITELIST
-        else -> DesktopBlockingRegime.BLACKLIST
-      }
-    } catch (_: Exception) {
-      DesktopBlockingRegime.BLACKLIST
-    } finally {
-      pool.shutdownNow()
-    }
-  }
-
-  private fun probeDomainTlsReachable(host: String, port: Int, timeoutMs: Int): Boolean {
-    val ip = resolveIpv4(host) ?: return false
-    if (isBogonOrLocalHost(ip)) return false
-    return probeTlsLatency(ip, port, host, timeoutMs) > 0
+    val diag = BlockingRegimeDetector.diagnose(
+      countryCode = country.code,
+      isCancelled = { sessionGen.get() != myGen }
+    )
+    withApi { lastDiagnosisState.value = diag }
+    return if (diag.type.isWhitelist) DesktopBlockingRegime.WHITELIST else DesktopBlockingRegime.BLACKLIST
   }
 
   private fun onVerifiedConnected(
@@ -841,7 +790,8 @@ object DesktopSingBoxService {
 
             val savedLimit = serverLimitState.value
             val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
-            val modeLabel = "${country.code} • ${regime.shortCode}"
+            val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
+            val modeLabel = "${country.code} • $shortTag"
             val freshPool = fetchRegimeRegionalPool(
               country = country,
               regime = regime,
@@ -854,7 +804,7 @@ object DesktopSingBoxService {
             if (freshPool.isNotEmpty()) {
               val binaryFile = resolveSingBoxBinary() ?: return@runCatching
               val batch = freshPool.take(roundSize)
-              val configFile = writeSingboxConfig(country, regime, batch, preserveOrder = true)
+              val configFile = writeSingboxConfig(country, batch, preserveOrder = true)
               destroyActiveProcess()
               waitForPortClosed(1_500L)
               val launch = launchAndVerifyConfig(
@@ -1119,7 +1069,6 @@ object DesktopSingBoxService {
 
   private fun writeSingboxConfig(
     country: DesktopSingboxCountry,
-    regime: DesktopBlockingRegime,
     batchOutbounds: List<JsonObject>,
     preserveOrder: Boolean
   ): File {
@@ -1132,7 +1081,6 @@ object DesktopSingBoxService {
       put("tag", "direct")
     })
 
-    val directDns = if (regime == DesktopBlockingRegime.WHITELIST) country.directDnsAddress else country.directDnsAddress
     val root = buildJsonObject {
       putJsonObject("log") {
         put("level", "info")
@@ -1156,7 +1104,7 @@ object DesktopSingBoxService {
           }
           addJsonObject {
             put("tag", "direct-dns")
-            put("address", directDns)
+            put("address", country.directDnsAddress)
             put("detour", "direct")
           }
         }
@@ -1180,14 +1128,23 @@ object DesktopSingBoxService {
   private fun sourcesForCountryAndRegime(
     country: DesktopSingboxCountry,
     regime: DesktopBlockingRegime
-  ): List<RegionalSource> = when (country) {
-    DesktopSingboxCountry.RU -> if (regime == DesktopBlockingRegime.WHITELIST) RU_WHITELIST_SOURCES else RU_BLACKLIST_SOURCES
-    DesktopSingboxCountry.IR -> if (regime == DesktopBlockingRegime.WHITELIST) IR_WHITELIST_SOURCES else IR_BLACKLIST_SOURCES
-    DesktopSingboxCountry.CN -> if (regime == DesktopBlockingRegime.WHITELIST) CN_WHITELIST_SOURCES else CN_BLACKLIST_SOURCES
-    DesktopSingboxCountry.TR -> if (regime == DesktopBlockingRegime.WHITELIST) TR_WHITELIST_SOURCES else TR_BLACKLIST_SOURCES
-    DesktopSingboxCountry.BY -> if (regime == DesktopBlockingRegime.WHITELIST) BY_WHITELIST_SOURCES else BY_BLACKLIST_SOURCES
-    DesktopSingboxCountry.TM -> if (regime == DesktopBlockingRegime.WHITELIST) TM_WHITELIST_SOURCES else TM_BLACKLIST_SOURCES
-    DesktopSingboxCountry.GLOBAL -> GLOBAL_SOURCES
+  ): List<RegionalSource> {
+    val base = when (country) {
+      DesktopSingboxCountry.RU -> if (regime == DesktopBlockingRegime.WHITELIST) RU_WHITELIST_SOURCES else RU_BLACKLIST_SOURCES
+      DesktopSingboxCountry.IR -> if (regime == DesktopBlockingRegime.WHITELIST) IR_WHITELIST_SOURCES else IR_BLACKLIST_SOURCES
+      DesktopSingboxCountry.CN -> if (regime == DesktopBlockingRegime.WHITELIST) CN_WHITELIST_SOURCES else CN_BLACKLIST_SOURCES
+      DesktopSingboxCountry.TR -> if (regime == DesktopBlockingRegime.WHITELIST) TR_WHITELIST_SOURCES else TR_BLACKLIST_SOURCES
+      DesktopSingboxCountry.BY -> if (regime == DesktopBlockingRegime.WHITELIST) BY_WHITELIST_SOURCES else BY_BLACKLIST_SOURCES
+      DesktopSingboxCountry.TM -> if (regime == DesktopBlockingRegime.WHITELIST) TM_WHITELIST_SOURCES else TM_BLACKLIST_SOURCES
+      DesktopSingboxCountry.GLOBAL -> GLOBAL_SOURCES
+    }
+    if (regime == DesktopBlockingRegime.WHITELIST && lastDiagnosisState.value?.type == BlockingType.WHITELIST_SNI) {
+      return base.sortedByDescending { src ->
+        val isSniFocused = src.path.contains("SNI", ignoreCase = true) || src.repo == "wl"
+        src.priorityBonus + if (isSniFocused) 25 else 0
+      }
+    }
+    return base
   }
 
   private fun fetchRegimeRegionalPool(
@@ -2011,6 +1968,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
   val isConnecting = DesktopSingBoxService.isConnectingState.value
   val statusDetail = DesktopSingBoxService.statusDetailState.value
   val detectedRegime = DesktopSingBoxService.detectedRegimeState.value
+  val lastDiagnosis = DesktopSingBoxService.lastDiagnosisState.value
 
   var customMode by remember { mutableStateOf(DesktopSingBoxService.customModeState.value) }
   var customKey by remember { mutableStateOf(DesktopSingBoxService.customKeyState.value) }
@@ -2130,7 +2088,8 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                 fontSize = 12.5.sp,
                 color = MaterialTheme.colors.secondary
               )
-              val regimeSuffix = detectedRegime?.let { " • ${it.displayName}" }.orEmpty()
+              val regimeSuffix = lastDiagnosis?.let { " • ${it.type.displayName} (${it.confidencePercent}%)" }
+                ?: detectedRegime?.let { " • ${it.displayName}" }.orEmpty()
               Text(
                 text = "${selectedCountry.flag} ${selectedCountry.displayName}$regimeSuffix",
                 fontSize = 12.5.sp,
