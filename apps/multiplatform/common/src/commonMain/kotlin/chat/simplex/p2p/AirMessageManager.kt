@@ -67,7 +67,8 @@ data class AirMessageChat(
   val isPeerTyping: Boolean = false,
   val disappearingSeconds: Int = 0,
   val isVerified: Boolean = false,
-  val isMuted: Boolean = false
+  val isMuted: Boolean = false,
+  val keyChangedWarning: Boolean = false
 
 )
 
@@ -90,6 +91,8 @@ object AirMessageManager {
   private const val FRAME_TYPING: Byte = 0x09
   private const val FRAME_CHUNK: Byte = 0x0A
   private const val FRAME_DISAPPEARING: Byte = 0x0B
+  private const val FRAME_IDENTITY_PROOF: Byte = 0x0C
+
 
   private const val RECEIPT_DELIVERED: Byte = 1
   private const val RECEIPT_READ: Byte = 2
@@ -126,7 +129,9 @@ object AirMessageManager {
   private var backgroundJob: Job? = null
   private val typingClearJobs = ConcurrentHashMap<String, Job>()
   private val incomingChunks = ConcurrentHashMap<String, ChunkBuffer>()
+  private val activeTranscriptHashes = ConcurrentHashMap<String, ByteArray>()
 
+  
   private val initDeferred = CompletableDeferred<Unit>()
 
   private class ChunkBuffer(
@@ -211,7 +216,7 @@ object AirMessageManager {
       scope.launch {
         runCatching {
           val ext = runCatching {
-            node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, secret)
+            node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, secret, node.localPort)
           }.getOrNull()
           runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
           val extStr = ext?.let { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
@@ -296,7 +301,7 @@ object AirMessageManager {
         if (chat.isHost) {
           updateChat(chatId) { it.copy(isConnecting = true, statusLabel = "Refreshing AirMessage beacon...") }
           val ext = runCatching {
-            node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret)
+           node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, secret, node.localPort)
           }.getOrNull()
           runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
           val rvAddr = runCatching { node.dht.pollRendezvous(chat.dhtSecret) }.getOrNull()
@@ -622,19 +627,38 @@ fun setMuted(chatId: String, muted: Boolean) {
     updateChat(chatId, persist = true) { it.copy(isMuted = !it.isMuted) }
   }
 
-  fun securityFingerprint(chat: AirMessageChat): String {
-    val md = MessageDigest.getInstance("SHA-256")
-    val myPub = identity?.ed25519Pub ?: ByteArray(0)
-    val peerPub = chat.peerEd25519Pub
-    val first = if (myPub.contentToString() <= peerPub.contentToString()) myPub else peerPub
-    val second = if (first === myPub) peerPub else myPub
-    md.update(first)
-    md.update(second)
-    md.update(chat.dhtSecret)
-    return md.digest().take(16).chunked(2).joinToString(" ") { pair ->
-      pair.joinToString("") { b -> "%02X".format(b.toInt() and 0xFF) }
-    }
+   fun safetyCodeFor(chat: AirMessageChat): AirMessageSecurity.SafetyCode? {
+    val id = identity ?: return null
+    return AirMessageSecurity.computeSafetyCode(
+      myEd25519Pub = id.ed25519Pub,
+      myX25519Pub = id.x25519Pub,
+      peerEd25519Pub = chat.peerEd25519Pub,
+      peerX25519Pub = chat.peerX25519Pub,
+      dhtSecret = chat.dhtSecret,
+      sessionTranscriptHash = activeTranscriptHashes[chat.id]
+        ?: transport?.getSessionTranscriptHash(chat.id)
+    )
   }
+
+  fun verifySafetyCodeInput(chatId: String, input: String): Boolean {
+    val chat = _state.value.chats.firstOrNull { it.id == chatId } ?: return false
+    val localCode = safetyCodeFor(chat) ?: return false
+    val ok = AirMessageSecurity.verifyScannedCode(localCode, input)
+    if (ok) {
+      updateChat(chatId, persist = true) {
+        it.copy(isVerified = true, keyChangedWarning = false)
+      }
+    }
+    return ok
+  }
+
+  fun dismissKeyChangedWarning(chatId: String) {
+    updateChat(chatId, persist = true) { it.copy(keyChangedWarning = false) }
+  }
+
+  fun securityFingerprint(chat: AirMessageChat): String =
+    safetyCodeFor(chat)?.hexFingerprint ?: "Waiting for peer handshake..."
+
 
   
   fun clearHistory(chatId: String) {
@@ -753,6 +777,19 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
   }
 
+    private suspend fun sendIdentityProof(node: FlexUdpTransport, chatId: String, transcriptHash: ByteArray) {
+    val id = identity ?: return
+    val signData = "AMSS-v1:bind".toByteArray(Charsets.US_ASCII) + transcriptHash + id.x25519Pub
+    val sig = FlexPqeCrypto.ed25519Sign(id.ed25519Priv, signData)
+    val payload = encodeFrame(FRAME_IDENTITY_PROOF) { out ->
+      writeBytes(out, id.ed25519Pub)
+      writeBytes(out, id.x25519Pub)
+      writeBytes(out, sig)
+    }
+    runCatching { node.sendReliableMessage(chatId, payload) }
+  }
+
+
   private suspend fun sendChunkedBytes(
     node: FlexUdpTransport,
     chatId: String,
@@ -790,7 +827,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     return true
   }
 
-  private suspend fun connectClientChannel(
+   private suspend fun connectClientChannel(
     node: FlexUdpTransport,
     chat: AirMessageChat,
     peer: FlexPqeCrypto.AirInvite,
@@ -800,31 +837,54 @@ fun setMuted(chatId: String, muted: Boolean) {
       it.copy(
         isConnecting = true,
         statusLabel = if (directHostPort.isNotBlank()) "Connecting to $directHostPort..."
-        else "Resolving AirMessage beacon in DHT..."
+        else "Searching LAN & DHT for AirMessage peer..."
       )
     }
 
     runCatching {
-      val targetAddr = if (directHostPort.isNotBlank()) {
+      val candidates = ArrayList<InetSocketAddress>()
+      if (directHostPort.isNotBlank()) {
         val parts = directHostPort.trim().split(":")
         require(parts.size == 2) { "Expected host:port" }
-        InetSocketAddress(parts[0].trim(), parts[1].trim().toInt())
+        candidates.add(InetSocketAddress(parts[0].trim(), parts[1].trim().toInt()))
       } else {
-        val rvDeferred = scope.async { runCatching { node.dht.publishRendezvous(peer.dhtSecret) }.getOrNull() }
-        val resolved = node.dht.resolvePeerBeacon(peer.ed25519Pub, peer.dhtSecret)
-          ?: error("Peer beacon not found in DHT")
+        // 1. Быстрый LAN-поиск (Wi-Fi / локальная сеть)
+        val lanDeferred = scope.async { node.discoverPeerOnLan(peer.dhtSecret, timeoutMs = 1500L) }
+        // 2. Параллельно публикуем rendezvous и ищем маяк в DHT
+        val rvDeferred = scope.async {
+          runCatching { node.dht.publishRendezvous(peer.dhtSecret, node.localPort) }.getOrNull()
+        }
+        val dhtDeferred = scope.async {
+          runCatching { node.dht.resolvePeerEndpoints(peer.ed25519Pub, peer.dhtSecret) }.getOrDefault(emptyList())
+        }
+
+        val lanHit = lanDeferred.await()
+        if (lanHit != null) {
+          candidates.add(lanHit)
+          // Пробуем подключиться по LAN сразу, не дожидаясь долгого DHT
+          val quickRes = runCatching { node.connectAny(chat.id, peer, listOf(lanHit)) }.getOrNull()
+          if (quickRes != null) {
+            rvDeferred.cancel()
+            dhtDeferred.cancel()
+            return@runCatching quickRes
+          }
+        }
+
+        val dhtEndpoints = dhtDeferred.await()
         rvDeferred.await()
         runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
-        resolved
+        candidates.addAll(dhtEndpoints)
+        if (candidates.isEmpty()) error("Peer not found on LAN or DHT")
       }
 
-      val addrStr = "${targetAddr.address?.hostAddress ?: targetAddr.hostString}:${targetAddr.port}"
+      val firstStr = "${candidates.first().address?.hostAddress ?: candidates.first().hostString}:${candidates.first().port}"
       updateChat(chat.id) {
-        it.copy(statusLabel = "Running ML-KEM-768 handshake ($addrStr)...")
+        it.copy(statusLabel = "Running ML-KEM-768 handshake ($firstStr)...")
       }
-      node.connect(chat.id, peer, targetAddr)
-      addrStr
-    }.onSuccess { addrStr ->
+      node.connectAny(chat.id, peer, candidates)
+    }.onSuccess { (connectedAddr, session) ->
+      val addrStr = "${connectedAddr.address?.hostAddress ?: connectedAddr.hostString}:${connectedAddr.port}"
+      activeTranscriptHashes[chat.id] = session.transcriptHash
       updateChat(chat.id, persist = true) {
         it.copy(
           isConnecting = false,
@@ -833,6 +893,7 @@ fun setMuted(chatId: String, muted: Boolean) {
           statusLabel = "PQE encrypted ($addrStr)"
         )
       }
+      sendIdentityProof(node, chat.id, session.transcriptHash)
       sendLocalProfile(node, chat.id)
     }.onFailure { err ->
       updateChat(chat.id) {
@@ -845,6 +906,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
   }
 
+
   private fun startNodeInternal(
     id: FlexPqeCrypto.NodeIdentity,
     chats: List<AirMessageChat>
@@ -856,21 +918,24 @@ fun setMuted(chatId: String, muted: Boolean) {
 
     val node = FlexUdpTransport(
       identity = id,
-      onPeerConnected = { channelId, from, _ ->
-        val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
-        updateChat(channelId, persist = true) {
-          it.copy(
-            isConnected = true,
-            isConnecting = false,
-            peerAddr = addrStr,
-            statusLabel = "PQE encrypted ($addrStr)"
-          )
-        }
-        scope.launch {
-          val activeNode = transport ?: return@launch
-          sendLocalProfile(activeNode, channelId)
-        }
-      },
+        onPeerConnected = { channelId, from, session ->
+     val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
+     activeTranscriptHashes[channelId] = session.transcriptHash
+     updateChat(channelId, persist = true) {
+       it.copy(
+         isConnected = true,
+         isConnecting = false,
+         peerAddr = addrStr,
+         statusLabel = "PQE encrypted ($addrStr)"
+       )
+     }
+     scope.launch {
+       val activeNode = transport ?: return@launch
+       sendIdentityProof(activeNode, channelId, session.transcriptHash)
+       sendLocalProfile(activeNode, channelId)
+     }
+   },
+
       onMessageReceived = { channelId, from, raw ->
         if (raw.isEmpty()) return@FlexUdpTransport
         val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
@@ -892,6 +957,20 @@ fun setMuted(chatId: String, muted: Boolean) {
 
     backgroundJob?.cancel()
     backgroundJob = scope.launch {
+             if (tick % 2 == 0) {
+         for (chat in hostChats) {
+           if (!node.hasActiveSession(chat.id)) {
+             val peerAddrs = runCatching { node.dht.pollRendezvousEndpoints(chat.dhtSecret) }.getOrDefault(emptyList())
+             for (peerAddr in peerAddrs) {
+               repeat(3) {
+                 node.punch(peerAddr)
+                 delay(100L)
+               }
+             }
+           }
+         }
+       }
+
       var tick = 0
       while (isActive) {
         runCatching {
@@ -902,7 +981,7 @@ fun setMuted(chatId: String, muted: Boolean) {
             var latestExt: String? = null
             for (chat in hostChats) {
               val ext = runCatching {
-                node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret)
+              node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, secret, node.localPort)
               }.getOrNull()
               if (ext != null) latestExt = "${ext.address?.hostAddress ?: ext.hostString}:${ext.port}"
             }
@@ -987,6 +1066,45 @@ fun setMuted(chatId: String, muted: Boolean) {
         }
       }
 
+   FRAME_IDENTITY_PROOF -> {
+     DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+       val remoteEd = readBytes(inp)
+       val remoteX = readBytes(inp)
+       val sig = readBytes(inp)
+       val transcriptHash = activeTranscriptHashes[channelId]
+         ?: transport?.getSessionTranscriptHash(channelId)
+         ?: return
+       val signData = "AMSS-v1:bind".toByteArray(Charsets.US_ASCII) + transcriptHash + remoteX
+       if (!FlexPqeCrypto.ed25519Verify(remoteEd, signData, sig)) return
+
+       updateChat(channelId, persist = true) { cur ->
+         val check = AirMessageSecurity.checkPinnedKeys(
+           savedEd25519Pub = cur.peerEd25519Pub,
+           savedX25519Pub = cur.peerX25519Pub,
+           incomingEd25519Pub = remoteEd,
+           incomingX25519Pub = remoteX
+         )
+         when (check) {
+           AirMessageSecurity.KeyPinCheck.FIRST_SEEN -> cur.copy(
+             peerEd25519Pub = remoteEd,
+             peerX25519Pub = remoteX,
+             keyChangedWarning = false
+           )
+           AirMessageSecurity.KeyPinCheck.MATCHED -> cur.copy(
+             keyChangedWarning = false
+           )
+           AirMessageSecurity.KeyPinCheck.CHANGED -> cur.copy(
+             peerEd25519Pub = remoteEd,
+             peerX25519Pub = remoteX,
+             isVerified = false,
+             keyChangedWarning = true
+           )
+         }
+       }
+     }
+   }
+
+      
       FRAME_MSG_V2 -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
           val msgId = readString(inp)
