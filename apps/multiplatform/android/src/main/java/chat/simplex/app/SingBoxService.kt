@@ -12,6 +12,9 @@ import chat.simplex.common.model.ChatModel.controller
 import chat.simplex.common.model.NetCfg
 import chat.simplex.common.model.NetworkProxy
 import chat.simplex.common.model.NetworkProxyAuth
+import chat.simplex.common.platform.BlockingDiagnosis
+import chat.simplex.common.platform.BlockingRegimeDetector
+import chat.simplex.common.platform.BlockingType
 import chat.simplex.common.platform.HapticPattern
 import chat.simplex.common.platform.RichHaptics
 import chat.simplex.common.views.chatlist.ByeDpiBridge
@@ -42,10 +45,6 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
-import chat.simplex.common.platform.BlockingDiagnosis
-import chat.simplex.common.platform.BlockingRegimeDetector
-import chat.simplex.common.platform.BlockingType
-
 
 enum class BlockingRegime(
   val shortCode: String,
@@ -55,16 +54,13 @@ enum class BlockingRegime(
   WHITELIST("WL", "Whitelist")
 }
 
-
 enum class SingboxCountry(
   val code: String,
   val displayName: String,
   val flag: String,
   val preferCdnFirst: Boolean,
   val maxLatencyMs: Int,
-  val directDnsAddress: String,
-  val strictWhitelistRegion: Boolean,
-  val domesticProbeHosts: List<String>
+  val directDnsAddress: String
 ) {
   RU(
     code = "RU",
@@ -72,9 +68,7 @@ enum class SingboxCountry(
     flag = "🇷🇺",
     preferCdnFirst = false,
     maxLatencyMs = 600,
-    directDnsAddress = "77.88.8.8",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("ya.ru", "vk.com", "gosuslugi.ru")
+    directDnsAddress = "77.88.8.8"
   ),
   IR(
     code = "IR",
@@ -82,9 +76,7 @@ enum class SingboxCountry(
     flag = "🇮🇷",
     preferCdnFirst = true,
     maxLatencyMs = 800,
-    directDnsAddress = "local",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("www.digikala.com", "www.aparat.com", "www.varzesh3.com")
+    directDnsAddress = "local"
   ),
   CN(
     code = "CN",
@@ -92,9 +84,7 @@ enum class SingboxCountry(
     flag = "🇨🇳",
     preferCdnFirst = true,
     maxLatencyMs = 750,
-    directDnsAddress = "223.5.5.5",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("www.baidu.com", "www.qq.com", "www.aliyun.com")
+    directDnsAddress = "223.5.5.5"
   ),
   TR(
     code = "TR",
@@ -102,9 +92,7 @@ enum class SingboxCountry(
     flag = "🇹🇷",
     preferCdnFirst = false,
     maxLatencyMs = 650,
-    directDnsAddress = "195.175.39.39",
-    strictWhitelistRegion = false,
-    domesticProbeHosts = listOf("www.turkiye.gov.tr", "www.trendyol.com", "www.hepsiburada.com")
+    directDnsAddress = "195.175.39.39"
   ),
   BY(
     code = "BY",
@@ -112,9 +100,7 @@ enum class SingboxCountry(
     flag = "🇧🇾",
     preferCdnFirst = false,
     maxLatencyMs = 600,
-    directDnsAddress = "77.88.8.8",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("yandex.by", "vk.com", "www.belta.by")
+    directDnsAddress = "77.88.8.8"
   ),
   TM(
     code = "TM",
@@ -122,9 +108,7 @@ enum class SingboxCountry(
     flag = "🇹🇲",
     preferCdnFirst = true,
     maxLatencyMs = 850,
-    directDnsAddress = "local",
-    strictWhitelistRegion = true,
-    domesticProbeHosts = listOf("telecom.tm", "ya.ru", "vk.com")
+    directDnsAddress = "local"
   ),
   GLOBAL(
     code = "ALL",
@@ -132,9 +116,7 @@ enum class SingboxCountry(
     flag = "🌐",
     preferCdnFirst = false,
     maxLatencyMs = 650,
-    directDnsAddress = "8.8.8.8",
-    strictWhitelistRegion = false,
-    domesticProbeHosts = listOf("www.cloudflare.com", "www.wikipedia.org")
+    directDnsAddress = "8.8.8.8"
   );
 
   companion object {
@@ -154,14 +136,6 @@ object SingBoxService {
   @Volatile
   private var process: Process? = null
   private val sessionGen = AtomicInteger(0)
-
-  // Foreign endpoints probed over TLS+SNI to distinguish Blacklist vs Whitelist filtering
-  private val FOREIGN_REGIME_PROBE_HOSTS = listOf(
-    "api.github.com",
-    "cp.cloudflare.com",
-    "connectivitycheck.gstatic.com",
-    "cdn.jsdelivr.net"
-  )
 
   // Verified prebuilt sing-box JSON pools (used in Blacklist mode & last-resort fallback)
   private val SUBSCRIPTION_URLS = listOf(
@@ -479,13 +453,12 @@ object SingBoxService {
     private set
 
   // Reactive states for Material 3 Expressive UI
-   val isConnectingState = mutableStateOf(false)
+  val isConnectingState = mutableStateOf(false)
   val statusDetailState = mutableStateOf("")
   val selectedCountryState = mutableStateOf(SingboxCountry.RU)
   val detectedRegimeState = mutableStateOf<BlockingRegime?>(null)
   val lastDiagnosisState = mutableStateOf<BlockingDiagnosis?>(null)
 
-  
   private fun updateUiState(
     running: Boolean? = null,
     connecting: Boolean? = null,
@@ -498,8 +471,12 @@ object SingBoxService {
       if (running != null) ByeDpiBridge.isRunning.value = running
       if (connecting != null) isConnectingState.value = connecting
       if (detail != null) statusDetailState.value = detail
-      if (clearRegime) detectedRegimeState.value = null
-      else if (regime != null) detectedRegimeState.value = regime
+      if (clearRegime) {
+        detectedRegimeState.value = null
+        lastDiagnosisState.value = null
+      } else if (regime != null) {
+        detectedRegimeState.value = regime
+      }
       if (haptic != null) RichHaptics.perform(haptic)
     }
   }
@@ -558,16 +535,17 @@ object SingBoxService {
         val savedLimit = getServerLimit(appCtx)
         val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
 
-        // Step 1: Automatically detect Blacklist vs Whitelist regime for the selected country
+        // Step 1: Automatically diagnose Blacklist vs Whitelist (SNI / CIDR) for the selected country
         val detectedRegime = if (customMode) {
           BlockingRegime.BLACKLIST
         } else {
-          updateUiState(detail = "${country.flag} ${country.code}: detecting Blacklist / Whitelist...")
+          updateUiState(detail = "${country.flag} ${country.code}: testing Blacklist / Whitelist...")
           detectBlockingRegime(country, myGen).also { regime ->
             if (sessionGen.get() == myGen) {
+              val diagLabel = lastDiagnosisState.value?.type?.displayName ?: regime.displayName
               updateUiState(
                 regime = regime,
-                detail = "${country.flag} ${country.code}: ${regime.displayName} detected"
+                detail = "${country.flag} ${country.code}: $diagLabel detected"
               )
             }
           }
@@ -575,7 +553,8 @@ object SingBoxService {
 
         if (sessionGen.get() != myGen) return@thread
 
-        val modeLabel = if (customMode) "Custom" else "${country.code} • ${detectedRegime.shortCode}"
+        val detectedShortTag = lastDiagnosisState.value?.type?.shortCode ?: detectedRegime.shortCode
+        val modeLabel = if (customMode) "Custom" else "${country.code} • $detectedShortTag"
 
         var pool = if (customMode) {
           updateUiState(detail = "Parsing custom VLESS / subscription...")
@@ -642,7 +621,7 @@ object SingBoxService {
               val remainingMs = deadlineMs - System.currentTimeMillis()
               if (remainingMs < 10_000L) break
 
-              // If the primary detected regime pool yielded no working server, automatically cross-check the alternate regime
+              // If the primary detected regime pool yielded no working server, cross-check the alternate regime
               val nextRegime = if (!triedAlternateRegime && country != SingboxCountry.GLOBAL) {
                 triedAlternateRegime = true
                 if (activeRegime == BlockingRegime.WHITELIST) BlockingRegime.BLACKLIST else BlockingRegime.WHITELIST
@@ -678,7 +657,7 @@ object SingBoxService {
           val batch = pool.subList(offset, batchEnd)
           offset = batchEnd
 
-          val configFile = writeSingboxConfig(appCtx, country, activeRegime, batch, preserveOrder = !customMode)
+          val configFile = writeSingboxConfig(appCtx, country, batch, preserveOrder = !customMode)
           val roundBudgetMs = if (customMode) {
             (deadlineMs - System.currentTimeMillis()).coerceAtLeast(6_000L)
           } else {
@@ -749,62 +728,17 @@ object SingBoxService {
   }
 
   /**
-   * Automatically probes foreign vs. domestic TLS+SNI reachability to classify
-   * the current network as Blacklist or Whitelist before selecting VLESS keys.
+   * Runs the 4-bucket BlockingRegimeDetector (Domestic / Neutral Foreign / Censored Foreign / SNI Spoof)
+   * and maps the diagnosis into Whitelist or Blacklist key selection.
    */
   private fun detectBlockingRegime(country: SingboxCountry, myGen: Int): BlockingRegime {
-    if (country == SingboxCountry.GLOBAL) return BlockingRegime.BLACKLIST
-
-    val foreignHosts = FOREIGN_REGIME_PROBE_HOSTS
-    val domesticHosts = country.domesticProbeHosts
-    val pool = Executors.newFixedThreadPool(minOf(8, foreignHosts.size + domesticHosts.size))
-    val probeTimeoutMs = 2200
-
-    return try {
-      val foreignFutures = foreignHosts.map { host ->
-        pool.submit(Callable {
-          if (sessionGen.get() != myGen) return@Callable false
-          probeDomainTlsReachable(host, 443, probeTimeoutMs)
-        })
-      }
-      val domesticFutures = domesticHosts.map { host ->
-        pool.submit(Callable {
-          if (sessionGen.get() != myGen) return@Callable false
-          probeDomainTlsReachable(host, 443, probeTimeoutMs)
-        })
-      }
-
-      val foreignPass = foreignFutures.count { f ->
-        try { f.get(2800, TimeUnit.MILLISECONDS) } catch (_: Exception) { false }
-      }
-      val domesticPass = domesticFutures.count { f ->
-        try { f.get(2800, TimeUnit.MILLISECONDS) } catch (_: Exception) { false }
-      }
-
-      val regime = when {
-        foreignPass == 0 && domesticPass >= 1 -> BlockingRegime.WHITELIST
-        country.strictWhitelistRegion && foreignPass <= 1 && domesticPass >= 2 -> BlockingRegime.WHITELIST
-        country == SingboxCountry.TM && foreignPass <= 1 -> BlockingRegime.WHITELIST
-        else -> BlockingRegime.BLACKLIST
-      }
-
-      Log.i(
-        TAG,
-        "Regime probe (${country.code}): foreign=$foreignPass/${foreignHosts.size}, domestic=$domesticPass/${domesticHosts.size} -> ${regime.displayName}"
-      )
-      regime
-    } catch (e: Exception) {
-      Log.w(TAG, "Regime detection failed (${country.code}): ${e.message}")
-      BlockingRegime.BLACKLIST
-    } finally {
-      pool.shutdownNow()
-    }
-  }
-
-  private fun probeDomainTlsReachable(host: String, port: Int, timeoutMs: Int): Boolean {
-    val ip = resolveIpv4(host) ?: return false
-    if (isBogonOrLocalHost(ip)) return false
-    return probeTlsLatency(ip, port, host, timeoutMs) > 0
+    val diag = BlockingRegimeDetector.diagnose(
+      countryCode = country.code,
+      isCancelled = { sessionGen.get() != myGen }
+    )
+    Log.i(TAG, "Blocking diagnosis: ${diag.summary}")
+    Handler(Looper.getMainLooper()).post { lastDiagnosisState.value = diag }
+    return if (diag.type.isWhitelist) BlockingRegime.WHITELIST else BlockingRegime.BLACKLIST
   }
 
   private fun onVerifiedConnected(
@@ -870,21 +804,13 @@ object SingBoxService {
           lastRefreshAtMs = now
           try {
             val country = getCountry(appCtx)
-        
-            private fun detectBlockingRegime(country: SingboxCountry, myGen: Int): BlockingRegime {
-             val diag = BlockingRegimeDetector.diagnose(
-                        countryCode = country.code,
-                        isCancelled = { sessionGen.get() != myGen }
-                       )
-                          Log.i(TAG, "Blocking diagnosis: ${diag.summary}")
-                        Handler(Looper.getMainLooper()).post { lastDiagnosisState.value = diag }
-                return if (diag.type.isWhitelist) BlockingRegime.WHITELIST else BlockingRegime.BLACKLIST
-                }
-
+            val regime = detectBlockingRegime(country, myGen)
+            if (!isRunning || sessionGen.get() != myGen) break
 
             val savedLimit = getServerLimit(appCtx)
             val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
-            val modeLabel = "${country.code} • ${regime.shortCode}"
+            val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
+            val modeLabel = "${country.code} • $shortTag"
             Log.i(TAG, "Auto-updating subscription links for $modeLabel...")
 
             val freshPool = fetchRegimeRegionalPool(
@@ -901,7 +827,7 @@ object SingBoxService {
               val batch = freshPool.take(roundSize)
               val binaryFile = File(appCtx.applicationInfo.nativeLibraryDir, "libsingbox.so")
               if (binaryFile.exists()) {
-                val configFile = writeSingboxConfig(appCtx, country, regime, batch, preserveOrder = true)
+                val configFile = writeSingboxConfig(appCtx, country, batch, preserveOrder = true)
                 destroyActiveProcess()
                 waitForPortClosed(1_500L)
                 val launch = launchAndVerifyConfig(
@@ -1163,7 +1089,6 @@ object SingBoxService {
   private fun writeSingboxConfig(
     context: Context,
     country: SingboxCountry,
-    regime: BlockingRegime,
     batchOutbounds: List<JSONObject>,
     preserveOrder: Boolean
   ): File {
@@ -1193,9 +1118,7 @@ object SingBoxService {
 
     root.put("outbounds", cleanOutbounds)
 
-    // Route DNS through the active tunnel so ISP/TSPU/whitelist blocking of foreign DNS cannot stall queries.
-    // In Whitelist mode, direct-dns strictly uses domestic/ISP DNS (no Google/Cloudflare direct DNS).
-    val directDns = if (regime == BlockingRegime.WHITELIST) country.directDnsAddress else country.directDnsAddress
+    // Route DNS through the active tunnel so ISP/TSPU/whitelist blocking of foreign DNS cannot stall queries
     val dns = JSONObject().apply {
       val servers = JSONArray().apply {
         put(JSONObject().apply {
@@ -1205,7 +1128,7 @@ object SingBoxService {
         })
         put(JSONObject().apply {
           put("tag", "direct-dns")
-          put("address", directDns)
+          put("address", country.directDnsAddress)
           put("detour", "direct")
         })
       }
@@ -1233,14 +1156,23 @@ object SingBoxService {
   private fun sourcesForCountryAndRegime(
     country: SingboxCountry,
     regime: BlockingRegime
-  ): List<RegionalSource> = when (country) {
-    SingboxCountry.RU -> if (regime == BlockingRegime.WHITELIST) RU_WHITELIST_SOURCES else RU_BLACKLIST_SOURCES
-    SingboxCountry.IR -> if (regime == BlockingRegime.WHITELIST) IR_WHITELIST_SOURCES else IR_BLACKLIST_SOURCES
-    SingboxCountry.CN -> if (regime == BlockingRegime.WHITELIST) CN_WHITELIST_SOURCES else CN_BLACKLIST_SOURCES
-    SingboxCountry.TR -> if (regime == BlockingRegime.WHITELIST) TR_WHITELIST_SOURCES else TR_BLACKLIST_SOURCES
-    SingboxCountry.BY -> if (regime == BlockingRegime.WHITELIST) BY_WHITELIST_SOURCES else BY_BLACKLIST_SOURCES
-    SingboxCountry.TM -> if (regime == BlockingRegime.WHITELIST) TM_WHITELIST_SOURCES else TM_BLACKLIST_SOURCES
-    SingboxCountry.GLOBAL -> GLOBAL_SOURCES
+  ): List<RegionalSource> {
+    val base = when (country) {
+      SingboxCountry.RU -> if (regime == BlockingRegime.WHITELIST) RU_WHITELIST_SOURCES else RU_BLACKLIST_SOURCES
+      SingboxCountry.IR -> if (regime == BlockingRegime.WHITELIST) IR_WHITELIST_SOURCES else IR_BLACKLIST_SOURCES
+      SingboxCountry.CN -> if (regime == BlockingRegime.WHITELIST) CN_WHITELIST_SOURCES else CN_BLACKLIST_SOURCES
+      SingboxCountry.TR -> if (regime == BlockingRegime.WHITELIST) TR_WHITELIST_SOURCES else TR_BLACKLIST_SOURCES
+      SingboxCountry.BY -> if (regime == BlockingRegime.WHITELIST) BY_WHITELIST_SOURCES else BY_BLACKLIST_SOURCES
+      SingboxCountry.TM -> if (regime == BlockingRegime.WHITELIST) TM_WHITELIST_SOURCES else TM_BLACKLIST_SOURCES
+      SingboxCountry.GLOBAL -> GLOBAL_SOURCES
+    }
+    if (regime == BlockingRegime.WHITELIST && lastDiagnosisState.value?.type == BlockingType.WHITELIST_SNI) {
+      return base.sortedByDescending { src ->
+        val isSniFocused = src.path.contains("SNI", ignoreCase = true) || src.repo == "wl"
+        src.priorityBonus + if (isSniFocused) 25 else 0
+      }
+    }
+    return base
   }
 
   private fun fetchRegimeRegionalPool(
@@ -1581,7 +1513,6 @@ object SingBoxService {
           if (parsed.safeFlow != null) score += 22
           if (RU_WL_SNI_HINTS.any { sniLow.contains(it) }) score += 32
           if (parsed.transport == "tcp" || isGrpc) score += 14
-          // In RU/BY Whitelist mode, domestic CIDR relay nodes are intentionally allowed — do not penalize RU remarks
         } else {
           if (parsed.security == "reality") score += 35
           if (parsed.safeFlow != null) score += 20
