@@ -139,7 +139,6 @@ actual fun openPlatformVpnDialog() {
 object DesktopSingBoxService {
   private const val LOCAL_PORT = 20808
   private const val SEARCH_TIMEOUT_MS = 60_000L
-  private const val AUTO_REFRESH_INTERVAL_MS = 30L * 60L * 1000L
   private const val HEALTH_CHECK_INTERVAL_MS = 2L * 60L * 1000L
   const val DEFAULT_SERVER_LIMIT = 25
 
@@ -780,31 +779,49 @@ object DesktopSingBoxService {
           }
         }
 
-        // 2. Scheduled auto-update of subscription links every 30 minutes
-        if (!customMode && now - lastRefreshAtMs >= AUTO_REFRESH_INTERVAL_MS) {
+               // 2. Scheduled auto-update of VLESS links/subscriptions (3h / 6h / 12h from FLEX Settings)
+        val rawCustomKey = if (customMode) customKeyState.value else ""
+        val isCustomSubUrl = customMode && (
+          rawCustomKey.startsWith("http://", ignoreCase = true) ||
+            rawCustomKey.startsWith("https://", ignoreCase = true)
+        )
+        val refreshIntervalMs = FlexVlessRefreshConfig.intervalMs
+
+        if ((!customMode || isCustomSubUrl) && now - lastRefreshAtMs >= refreshIntervalMs) {
           lastRefreshAtMs = now
           runCatching {
             val country = countryState.value
-            val regime = detectBlockingRegime(country, myGen)
-            if (!isRunning || sessionGen.get() != myGen) return@runCatching
-
             val savedLimit = serverLimitState.value
             val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
-            val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
-            val modeLabel = "${country.code} • $shortTag"
-            val freshPool = fetchRegimeRegionalPool(
-              country = country,
-              regime = regime,
-              desiredPoolSize = maxOf(roundSize * 2, 60),
-              myGen = myGen,
-              silent = true
-            )
+            val binaryFile = resolveSingBoxBinary() ?: return@runCatching
+
+            val regime: DesktopBlockingRegime
+            val modeLabel: String
+            val freshPool: List<JsonObject>
+
+            if (isCustomSubUrl) {
+              regime = DesktopBlockingRegime.BLACKLIST
+              modeLabel = "Custom"
+              freshPool = resolveCustomOutbounds(rawCustomKey)
+            } else {
+              regime = detectBlockingRegime(country, myGen)
+              if (!isRunning || sessionGen.get() != myGen) return@runCatching
+              val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
+              modeLabel = "${country.code} • $shortTag"
+              freshPool = fetchRegimeRegionalPool(
+                country = country,
+                regime = regime,
+                desiredPoolSize = maxOf(roundSize * 2, 60),
+                myGen = myGen,
+                silent = true
+              )
+            }
+
             if (!isRunning || sessionGen.get() != myGen) return@runCatching
 
             if (freshPool.isNotEmpty()) {
-              val binaryFile = resolveSingBoxBinary() ?: return@runCatching
               val batch = freshPool.take(roundSize)
-              val configFile = writeSingboxConfig(country, batch, preserveOrder = true)
+              val configFile = writeSingboxConfig(country, batch, preserveOrder = !isCustomSubUrl)
               destroyActiveProcess()
               waitForPortClosed(1_500L)
               val launch = launchAndVerifyConfig(
@@ -823,7 +840,7 @@ object DesktopSingBoxService {
                 updateUiState(
                   running = true,
                   connecting = false,
-                  regime = regime,
+                  regime = if (isCustomSubUrl) null else regime,
                   detail = "Verified ($modeLabel) • Updated • SOCKS5 127.0.0.1:$LOCAL_PORT"
                 )
               } else {
@@ -832,9 +849,7 @@ object DesktopSingBoxService {
             }
           }
         }
-      }
-    }
-  }
+
 
   private fun launchAndVerifyConfig(
     binaryFile: File,
