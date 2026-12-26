@@ -290,9 +290,10 @@ object AirMessageBridge {
     return sentItem?.let { toNativeChatItem(airChat, it) }
   }
 
-  private fun syncChatsToModel(st: AirMessageState) {
+   private fun syncChatsToModel(st: AirMessageState) {
     val rhId = chatModel.remoteHostId()
     val mappedAir = st.chats
+      .distinctBy { it.id }
       .sortedByDescending { it.updatedAtMs }
       .map { toNativeChat(it, rhId) }
 
