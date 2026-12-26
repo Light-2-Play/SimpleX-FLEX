@@ -1576,7 +1576,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           rimWidth = 8.dp,
           backgroundColor = chatCardColor
         ) {
-         MaterialTheme(colors = chatCardColors) {
+        MaterialTheme(colors = chatCardColors) {
   val airChat = AirMessageBridge.airChatFor(chat.chatInfo)
   if (airChat != null) {
     AirMessageChatListRow(
@@ -1598,6 +1598,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     ChatListNavLinkView(chat, nextChatSelected)
   }
 }
+
 
         }
       }
