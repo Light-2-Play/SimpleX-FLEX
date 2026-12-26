@@ -42,6 +42,10 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
+import chat.simplex.common.platform.BlockingDiagnosis
+import chat.simplex.common.platform.BlockingRegimeDetector
+import chat.simplex.common.platform.BlockingType
+
 
 enum class BlockingRegime(
   val shortCode: String,
@@ -50,6 +54,7 @@ enum class BlockingRegime(
   BLACKLIST("BL", "Blacklist"),
   WHITELIST("WL", "Whitelist")
 }
+
 
 enum class SingboxCountry(
   val code: String,
@@ -474,11 +479,13 @@ object SingBoxService {
     private set
 
   // Reactive states for Material 3 Expressive UI
-  val isConnectingState = mutableStateOf(false)
+   val isConnectingState = mutableStateOf(false)
   val statusDetailState = mutableStateOf("")
   val selectedCountryState = mutableStateOf(SingboxCountry.RU)
   val detectedRegimeState = mutableStateOf<BlockingRegime?>(null)
+  val lastDiagnosisState = mutableStateOf<BlockingDiagnosis?>(null)
 
+  
   private fun updateUiState(
     running: Boolean? = null,
     connecting: Boolean? = null,
@@ -863,8 +870,17 @@ object SingBoxService {
           lastRefreshAtMs = now
           try {
             val country = getCountry(appCtx)
-            val regime = detectBlockingRegime(country, myGen)
-            if (!isRunning || sessionGen.get() != myGen) break
+        
+            private fun detectBlockingRegime(country: SingboxCountry, myGen: Int): BlockingRegime {
+             val diag = BlockingRegimeDetector.diagnose(
+                        countryCode = country.code,
+                        isCancelled = { sessionGen.get() != myGen }
+                       )
+                          Log.i(TAG, "Blocking diagnosis: ${diag.summary}")
+                        Handler(Looper.getMainLooper()).post { lastDiagnosisState.value = diag }
+                return if (diag.type.isWhitelist) BlockingRegime.WHITELIST else BlockingRegime.BLACKLIST
+                }
+
 
             val savedLimit = getServerLimit(appCtx)
             val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
