@@ -45,6 +45,8 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
+import chat.simplex.common.platform.FlexVlessRefreshConfig
+
 
 enum class BlockingRegime(
   val shortCode: String,
@@ -130,7 +132,6 @@ object SingBoxService {
   private const val TAG = "SingBoxService"
   private const val LOCAL_PORT = 20808
   private const val SEARCH_TIMEOUT_MS = 60_000L
-  private const val AUTO_REFRESH_INTERVAL_MS = 30L * 60L * 1000L
   private const val HEALTH_CHECK_INTERVAL_MS = 2L * 60L * 1000L
 
   @Volatile
@@ -799,71 +800,86 @@ object SingBoxService {
           }
         }
 
-        // 2. Scheduled auto-update of subscription links every 30 minutes
-        if (!customMode && now - lastRefreshAtMs >= AUTO_REFRESH_INTERVAL_MS) {
+               // 2. Scheduled auto-update of VLESS links/subscriptions (3h / 6h / 12h from FLEX Settings)
+        val rawCustomKey = if (customMode) getCustomKey(appCtx) else ""
+        val isCustomSubUrl = customMode && (
+          rawCustomKey.startsWith("http://", ignoreCase = true) ||
+            rawCustomKey.startsWith("https://", ignoreCase = true)
+        )
+        val refreshIntervalMs = FlexVlessRefreshConfig.intervalMs
+
+        if ((!customMode || isCustomSubUrl) && now - lastRefreshAtMs >= refreshIntervalMs) {
           lastRefreshAtMs = now
           try {
             val country = getCountry(appCtx)
-            val regime = detectBlockingRegime(country, myGen)
-            if (!isRunning || sessionGen.get() != myGen) break
-
             val savedLimit = getServerLimit(appCtx)
             val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
-            val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
-            val modeLabel = "${country.code} • $shortTag"
-            Log.i(TAG, "Auto-updating subscription links for $modeLabel...")
+            val binaryFile = File(appCtx.applicationInfo.nativeLibraryDir, "libsingbox.so")
+            if (!binaryFile.exists()) continue
 
-            val freshPool = fetchRegimeRegionalPool(
-              context = appCtx,
-              country = country,
-              regime = regime,
-              desiredPoolSize = maxOf(roundSize * 2, 60),
-              myGen = myGen,
-              silent = true
-            )
+            val regime: BlockingRegime
+            val modeLabel: String
+            val freshPool: List<JSONObject>
+
+            if (isCustomSubUrl) {
+              regime = BlockingRegime.BLACKLIST
+              modeLabel = "Custom"
+              Log.i(TAG, "Auto-updating custom VLESS subscription (every ${FlexVlessRefreshConfig.interval.label})...")
+              freshPool = resolveCustomOutbounds(rawCustomKey)
+            } else {
+              regime = detectBlockingRegime(country, myGen)
+              if (!isRunning || sessionGen.get() != myGen) break
+              val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
+              modeLabel = "${country.code} • $shortTag"
+              Log.i(TAG, "Auto-updating VLESS links for $modeLabel (every ${FlexVlessRefreshConfig.interval.label})...")
+              freshPool = fetchRegimeRegionalPool(
+                context = appCtx,
+                country = country,
+                regime = regime,
+                desiredPoolSize = maxOf(roundSize * 2, 60),
+                myGen = myGen,
+                silent = true
+              )
+            }
+
             if (!isRunning || sessionGen.get() != myGen) break
 
             if (freshPool.isNotEmpty()) {
               val batch = freshPool.take(roundSize)
-              val binaryFile = File(appCtx.applicationInfo.nativeLibraryDir, "libsingbox.so")
-              if (binaryFile.exists()) {
-                val configFile = writeSingboxConfig(appCtx, country, batch, preserveOrder = true)
-                destroyActiveProcess()
-                waitForPortClosed(1_500L)
-                val launch = launchAndVerifyConfig(
-                  binaryFile = binaryFile,
-                  configFile = configFile,
-                  roundDeadlineMs = System.currentTimeMillis() + 18_000L,
-                  myGen = myGen,
-                  modeLabel = modeLabel,
-                  round = 1,
-                  searchStartMs = System.currentTimeMillis(),
-                  silent = true
+              val configFile = writeSingboxConfig(appCtx, country, batch, preserveOrder = !isCustomSubUrl)
+              destroyActiveProcess()
+              waitForPortClosed(1_500L)
+              val launch = launchAndVerifyConfig(
+                binaryFile = binaryFile,
+                configFile = configFile,
+                roundDeadlineMs = System.currentTimeMillis() + 18_000L,
+                myGen = myGen,
+                modeLabel = modeLabel,
+                round = 1,
+                searchStartMs = System.currentTimeMillis(),
+                silent = true
+              )
+              if (sessionGen.get() != myGen) break
+              if (launch.verified) {
+                consecutiveHealthFailures = 0
+                updateUiState(
+                  running = true,
+                  connecting = false,
+                  regime = if (isCustomSubUrl) null else regime,
+                  detail = "Verified ($modeLabel) • Updated • SOCKS5 :$LOCAL_PORT"
                 )
-                if (sessionGen.get() != myGen) break
-                if (launch.verified) {
-                  consecutiveHealthFailures = 0
-                  updateUiState(
-                    running = true,
-                    connecting = false,
-                    regime = regime,
-                    detail = "Verified ($modeLabel) • Updated • SOCKS5 :$LOCAL_PORT"
-                  )
-                  Log.i(TAG, "Subscription links auto-updated and verified ($modeLabel)")
-                } else {
-                  Log.w(TAG, "Auto-update reload failed verification — triggering full search")
-                  restart(appCtx)
-                  return@thread
-                }
+                Log.i(TAG, "VLESS subscription auto-updated and verified ($modeLabel)")
+              } else {
+                Log.w(TAG, "Auto-update reload failed verification — triggering full search")
+                restart(appCtx)
+                return@thread
               }
             }
           } catch (e: Exception) {
             Log.w(TAG, "Auto-refresh cycle failed: ${e.message}")
           }
         }
-      }
-    }
-  }
+
 
   private fun launchAndVerifyConfig(
     binaryFile: File,
