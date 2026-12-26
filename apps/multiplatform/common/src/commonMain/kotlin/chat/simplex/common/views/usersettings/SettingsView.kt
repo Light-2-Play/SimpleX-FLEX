@@ -714,8 +714,8 @@ fun FlexSettingsView() {
     val supportsHeadTracking = WebRtcHeadTracking.isPlatformSupported
     val headTrackingEnabled = WebRtcHeadTracking.enabledState.value
     val headTrackerAvailable = WebRtcHeadTracking.headTrackerAvailableState.value
-      val seasonalThemesEnabled = FrozenHolidayConfig.enabledState.value
-
+    val seasonalThemesEnabled = SeasonalThemesConfig.enabledState.value
+  
 
       LaunchedEffect(Unit) {
         FrozenHolidayConfig.refreshDateWindow()
@@ -760,10 +760,10 @@ fun FlexSettingsView() {
         backdropState?.pushMotionDelta(if (newVal) -160f else 160f)
     }
 
-        fun toggleSeasonalThemes(newVal: Boolean) {
-        FrozenHolidayConfig.enabled = newVal
-        FrozenHolidayConfig.refreshDateWindow()
+            fun toggleSeasonalThemes(newVal: Boolean) {
+        SeasonalThemesConfig.enabled = newVal
     }
+
 
 
     EnsureLiquidSettingsHost {
@@ -893,7 +893,9 @@ fun FlexSettingsView() {
                 )
             }
 
-            SectionDividerSpaced()
+                      if (appPlatform.isAndroid || supportsLiquid) {
+                SectionDividerSpaced()
+            }
 
             SectionView(title = "SEASONAL THEMES") {
                 SettingsActionItemWithContent(
@@ -915,6 +917,7 @@ fun FlexSettingsView() {
             SectionTextFooter(
                 "Automatically apply seasonal holiday themes during active dates."
             )
+
                        
                        SectionDividerSpaced()
             val webAiCfg = FlexWebAiStore.configState.value
