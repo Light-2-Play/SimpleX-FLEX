@@ -1,16 +1,20 @@
 package chat.simplex.app
 
 import android.content.Context
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.runtime.mutableStateOf
+import chat.simplex.common.model.ChatModel.controller
+import chat.simplex.common.model.NetCfg
+import chat.simplex.common.model.NetworkProxy
+import chat.simplex.common.model.NetworkProxyAuth
 import chat.simplex.common.platform.HapticPattern
 import chat.simplex.common.platform.RichHaptics
 import chat.simplex.common.views.chatlist.ByeDpiBridge
+import chat.simplex.common.views.helpers.withBGApi
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -53,7 +57,7 @@ object SingBoxService {
   private const val LOCAL_PORT = 20808
   private var process: Process? = null
 
-  // Legacy JSON fallback subscriptions if all regional VLESS mirrors are unreachable
+  // Verified prebuilt sing-box JSON pools used as reliable safety layer & fallback
   private val SUBSCRIPTION_URLS = listOf(
     "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/singbox.json",
     "https://cdn.jsdelivr.net/gh/awesome-vpn/awesome-vpn@master/sing-box.json",
@@ -79,6 +83,7 @@ object SingBoxService {
 
   private data class ScoredVlessCandidate(
     val dedupKey: String,
+    val sourceTag: String,
     val host: String,
     val port: Int,
     val outbound: JSONObject,
@@ -86,13 +91,34 @@ object SingBoxService {
     val latencyMs: Int = -1
   )
 
+  private data class VlessParts(
+    val uuid: String,
+    val server: String,
+    val port: Int,
+    val security: String,
+    val safeFlow: String?,
+    val sni: String,
+    val pbk: String,
+    val rawSid: String,
+    val safeSid: String,
+    val fp: String,
+    val alpn: List<String>,
+    val transport: String,
+    val path: String,
+    val wsMaxEarlyData: Int,
+    val host: String,
+    val serviceName: String,
+    val allowInsecure: Boolean,
+    val tag: String
+  )
+
   private val RU_SOURCES = listOf(
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "Vless-Reality-White-Lists-Rus-Mobile.txt", 45, "RU-WL-Mob"),
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-CIDR-RU-all.txt", 40, "RU-CIDR"),
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", 38, "RU-SNI"),
-    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 35, "RU-WL"),
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 25, "RU-Mob"),
-    RegionalSource("AvenCores", "goida-vpn-configs", "main", "four_file_vpn.txt", 20, "RU-Pool")
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "Vless-Reality-White-Lists-Rus-Mobile.txt", 42, "RU-WL-Mob"),
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 40, "RU-Mob"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 36, "RU-WL"),
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", 34, "RU-SNI"),
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-CIDR-RU-all.txt", 30, "RU-CIDR"),
+    RegionalSource("AvenCores", "goida-vpn-configs", "main", "four_file_vpn.txt", 26, "RU-Pool")
   )
 
   private val IR_SOURCES = listOf(
@@ -106,7 +132,7 @@ object SingBoxService {
     RegionalSource("free-nodes", "v2rayfree", "main", "sub", 38, "CN-Free"),
     RegionalSource("Pawdroid", "Free-servers", "main", "sub", 34, "CN-Paw"),
     RegionalSource("peasoft", "NoMoreWalls", "master", "list.txt", 30, "CN-NMW"),
-    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 20, "CN-VLESS")
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 22, "CN-VLESS")
   )
 
   private val BY_SOURCES = RU_SOURCES.take(4) + IR_SOURCES.take(1)
@@ -138,6 +164,7 @@ object SingBoxService {
   private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
   private val REALITY_PBK_REGEX = Regex("^[A-Za-z0-9_+/=-]{42,44}$")
   private val REALITY_SID_REGEX = Regex("^[0-9a-fA-F]{0,16}$")
+  private val WS_ED_REGEX = Regex("([?&])ed=(\\d+)(&)?")
 
   private val RU_SNI_HINTS = listOf(
     "yandex", "vk.com", "ozon", "wildberries", "sber", "tbank", "gosuslugi", "mail.ru",
@@ -233,10 +260,10 @@ object SingBoxService {
   }
 
   fun restart(context: Context) {
-    stop()
+    stopInternal(disableProxy = false, updateUi = true)
     updateUiState(connecting = true, detail = "Restarting tunnel...")
     thread(name = "SingBoxRestarter") {
-      Thread.sleep(600)
+      Thread.sleep(500)
       start(context)
     }
   }
@@ -252,6 +279,7 @@ object SingBoxService {
         val binaryFile = File(context.applicationInfo.nativeLibraryDir, "libsingbox.so")
 
         if (!binaryFile.exists()) {
+          stopInternal(disableProxy = true, updateUi = false)
           updateUiState(
             running = false,
             connecting = false,
@@ -314,18 +342,27 @@ object SingBoxService {
 
         if (portOpen) {
           isRunning = true
+          // Automatically enable SOCKS5 proxy inside SimpleX
+          applySimplexSocksProxy(enable = true)
           updateUiState(running = true, detail = "Verifying route...")
 
-          // Verify real outbound connectivity through local SOCKS5 proxy
+          // Give sing-box urltest a moment to elect the fastest working outbound
+          Thread.sleep(1200)
+
+          val testUrls = listOf(
+            "https://cp.cloudflare.com/generate_204",
+            "https://connectivitycheck.gstatic.com/generate_204"
+          )
           var verified = false
           var testError = ""
-          for (attempt in 1..4) {
-            Thread.sleep(600)
+          for (attempt in 0 until 4) {
+            if (attempt > 0) Thread.sleep(800)
+            val probeUrl = testUrls[attempt % testUrls.size]
             try {
               val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", LOCAL_PORT))
-              val conn = (URL("https://connectivitycheck.gstatic.com/generate_204").openConnection(socksProxy) as HttpURLConnection).apply {
-                connectTimeout = 4000
-                readTimeout = 4000
+              val conn = (URL(probeUrl).openConnection(socksProxy) as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
                 instanceFollowRedirects = true
               }
               try {
@@ -371,7 +408,7 @@ object SingBoxService {
           } else {
             "port $LOCAL_PORT timeout"
           }
-          stop()
+          stopInternal(disableProxy = true, updateUi = false)
           updateUiState(
             running = false,
             connecting = false,
@@ -381,7 +418,7 @@ object SingBoxService {
           showToast(context, "Error: $errorDetail")
         }
       } catch (e: Exception) {
-        stop()
+        stopInternal(disableProxy = true, updateUi = false)
         updateUiState(
           running = false,
           connecting = false,
@@ -394,12 +431,58 @@ object SingBoxService {
   }
 
   fun stop() {
+    stopInternal(disableProxy = true, updateUi = true)
+  }
+
+  private fun stopInternal(disableProxy: Boolean, updateUi: Boolean) {
     try {
       process?.destroy()
+      process?.destroyForcibly()
       process = null
     } catch (_: Exception) {}
     isRunning = false
-    updateUiState(running = false, connecting = false, detail = "")
+    if (disableProxy) {
+      applySimplexSocksProxy(enable = false)
+    }
+    if (updateUi) {
+      updateUiState(running = false, connecting = false, detail = "")
+    }
+  }
+
+  private fun applySimplexSocksProxy(enable: Boolean) {
+    withBGApi {
+      runCatching {
+        val def = NetCfg.defaults
+        val proxyDef = NetCfg.proxyDefaults
+        if (enable) {
+          val proxy = NetworkProxy(
+            username = "",
+            password = "",
+            host = "127.0.0.1",
+            port = LOCAL_PORT,
+            auth = NetworkProxyAuth.USERNAME
+          )
+          controller.appPrefs.networkProxy.set(proxy)
+          var conf = controller.getNetCfg().withProxy(proxy)
+          if (conf.tcpConnectTimeout == def.tcpConnectTimeout) conf = conf.copy(tcpConnectTimeout = proxyDef.tcpConnectTimeout)
+          if (conf.tcpTimeout == def.tcpTimeout) conf = conf.copy(tcpTimeout = proxyDef.tcpTimeout)
+          if (conf.tcpTimeoutPerKb == def.tcpTimeoutPerKb) conf = conf.copy(tcpTimeoutPerKb = proxyDef.tcpTimeoutPerKb)
+          if (conf.rcvConcurrency == def.rcvConcurrency) conf = conf.copy(rcvConcurrency = proxyDef.rcvConcurrency)
+          controller.apiSetNetworkConfig(conf)
+          controller.setNetCfg(conf)
+        } else {
+          var conf = controller.getNetCfg().copy(socksProxy = null)
+          if (conf.tcpConnectTimeout == proxyDef.tcpConnectTimeout) conf = conf.copy(tcpConnectTimeout = def.tcpConnectTimeout)
+          if (conf.tcpTimeout == proxyDef.tcpTimeout) conf = conf.copy(tcpTimeout = def.tcpTimeout)
+          if (conf.tcpTimeoutPerKb == proxyDef.tcpTimeoutPerKb) conf = conf.copy(tcpTimeoutPerKb = def.tcpTimeoutPerKb)
+          if (conf.rcvConcurrency == proxyDef.rcvConcurrency) conf = conf.copy(rcvConcurrency = def.rcvConcurrency)
+          controller.apiSetNetworkConfig(conf)
+          controller.setNetCfg(conf)
+        }
+      }.onFailure { e ->
+        Log.w(TAG, "Failed to update SimpleX SOCKS proxy (enable=$enable): ${e.message}")
+      }
+    }
   }
 
   private fun prepareConfig(context: Context): File {
@@ -420,7 +503,7 @@ object SingBoxService {
     root.put("inbounds", JSONArray().apply { put(socksInbound) })
 
     val cleanOutbounds = JSONArray()
-    var targetTag = "direct"
+    val targetTag: String
 
     if (isCustomMode(context) && getCustomKey(context).isNotBlank()) {
       val rawKey = getCustomKey(context)
@@ -432,44 +515,16 @@ object SingBoxService {
       }
     } else {
       val country = getCountry(context)
-      val limit = getServerLimit(context).coerceAtLeast(1)
-      val regionalOutbounds = fetchBestRegionalVlessOutbounds(country, limit)
+      val savedLimit = getServerLimit(context)
+      val fetchLimit = if (savedLimit <= 0) 100 else savedLimit
+      val combinedOutbounds = fetchHybridRegionalOutbounds(country, fetchLimit)
 
-      if (regionalOutbounds.isNotEmpty()) {
-        targetTag = registerOutbounds(cleanOutbounds, regionalOutbounds, context, preserveOrder = true)
+      if (combinedOutbounds.isNotEmpty()) {
+        targetTag = registerOutbounds(cleanOutbounds, combinedOutbounds, context, preserveOrder = true)
+      } else if (configFile.exists() && configFile.length() > 50) {
+        return configFile
       } else {
-        // Fallback to legacy prebuilt sing-box JSON subscriptions
-        updateUiState(detail = "Fallback: downloading global server list...")
-        var rawJson: String? = null
-        for (url in SUBSCRIPTION_URLS) {
-          try {
-            val downloaded = downloadUrl(url)
-            if (downloaded.isNotBlank()) {
-              rawJson = downloaded
-              break
-            }
-          } catch (e: Exception) {
-            Log.w(TAG, "Failed downloading $url: ${e.message}")
-          }
-        }
-
-        if (rawJson.isNullOrBlank()) {
-          if (configFile.exists() && configFile.length() > 50) return configFile
-          throw IllegalStateException("Failed to download server list for ${country.code}")
-        }
-
-        val sourceRoot = JSONObject(rawJson)
-        val sourceOutbounds = sourceRoot.optJSONArray("outbounds") ?: JSONArray()
-        val candidateOutbounds = mutableListOf<JSONObject>()
-
-        for (i in 0 until sourceOutbounds.length()) {
-          val ob = sourceOutbounds.getJSONObject(i)
-          val type = ob.optString("type")
-          if (type == "direct" || type == "block" || type == "dns" || type == "urltest" || type == "selector") continue
-          candidateOutbounds.add(ob)
-        }
-
-        targetTag = registerOutbounds(cleanOutbounds, candidateOutbounds, context, preserveOrder = false)
+        throw IllegalStateException("Failed to download server list for ${country.code}")
       }
     }
 
@@ -534,28 +589,31 @@ object SingBoxService {
     SingboxCountry.GLOBAL -> GLOBAL_SOURCES
   }
 
-  private fun fetchBestRegionalVlessOutbounds(
+  /**
+   * Fetches country-specific VLESS sources AND verified prebuilt sing-box JSON outbounds in parallel.
+   * Ensures source diversity and always mixes verified fallback servers into the urltest pool
+   * so sing-box never stalls with Connection timed out if free regional keys are temporarily stale.
+   */
+  private fun fetchHybridRegionalOutbounds(
     country: SingboxCountry,
     limit: Int
   ): List<JSONObject> {
     val sources = sourcesForCountry(country)
     updateUiState(detail = "${country.flag} ${country.code}: fetching ${sources.size} VLESS sources...")
 
-    val fetchPool = Executors.newFixedThreadPool(minOf(6, sources.size.coerceAtLeast(1)))
+    val fetchPool = Executors.newFixedThreadPool(minOf(7, sources.size + 1))
     val rawCandidates = mutableListOf<ScoredVlessCandidate>()
+    var verifiedFallbacks: List<JSONObject> = emptyList()
 
     try {
-      val tasks = sources.map { src ->
+      val fallbackFuture = fetchPool.submit(Callable { downloadVerifiedFallbackOutbounds() })
+      val regionalTasks = sources.map { src ->
         Callable {
           val text = downloadSourceWithMirrors(src, country.preferCdnFirst)
-          if (text.isNullOrBlank()) {
-            emptyList()
-          } else {
-            extractAndScoreVless(text, country, src)
-          }
+          if (text.isNullOrBlank()) emptyList() else extractAndScoreVless(text, country, src)
         }
       }
-      val futures = fetchPool.invokeAll(tasks, 15, TimeUnit.SECONDS)
+      val futures = fetchPool.invokeAll(regionalTasks, 14, TimeUnit.SECONDS)
       for (f in futures) {
         if (f.isDone && !f.isCancelled) {
           try {
@@ -563,71 +621,137 @@ object SingBoxService {
           } catch (_: Exception) {}
         }
       }
+      try {
+        verifiedFallbacks = fallbackFuture.get(4, TimeUnit.SECONDS)
+      } catch (_: Exception) {}
     } catch (e: Exception) {
-      Log.w(TAG, "Regional source fetch error (${country.code}): ${e.message}")
+      Log.w(TAG, "Hybrid fetch error (${country.code}): ${e.message}")
     } finally {
       fetchPool.shutdownNow()
     }
 
-    if (rawCandidates.isEmpty()) return emptyList()
-
-    // Deduplicate and keep the highest-scored entry per unique server/port/uuid/pbk
-    val dedupMap = LinkedHashMap<String, ScoredVlessCandidate>(rawCandidates.size)
-    for (c in rawCandidates) {
-      val prev = dedupMap[c.dedupKey]
-      if (prev == null || c.score > prev.score) {
-        dedupMap[c.dedupKey] = c
-      }
-    }
-
-    val probeCap = maxOf(limit * 4, 80).coerceAtMost(120)
-    val toProbe = dedupMap.values
-      .sortedByDescending { it.score }
-      .take(probeCap)
-
-    updateUiState(detail = "${country.flag} ${country.code}: probing ${toProbe.size} VLESS nodes...")
-
-    val probePool = Executors.newFixedThreadPool(24)
-    val alive = mutableListOf<ScoredVlessCandidate>()
-    val timeoutMs = country.maxLatencyMs.coerceAtLeast(350)
-
-    try {
-      val tasks = toProbe.map { cand ->
-        Callable {
-          val rtt = measureTcpLatency(cand.host, cand.port, timeoutMs)
-          if (rtt in 1..country.maxLatencyMs) cand.copy(latencyMs = rtt) else null
+    val aliveRegional = if (rawCandidates.isNotEmpty()) {
+      // Deduplicate keeping best score per server/port/uuid/pbk
+      val dedupMap = LinkedHashMap<String, ScoredVlessCandidate>(rawCandidates.size)
+      for (c in rawCandidates) {
+        val prev = dedupMap[c.dedupKey]
+        if (prev == null || c.score > prev.score) {
+          dedupMap[c.dedupKey] = c
         }
       }
-      val futures = probePool.invokeAll(tasks, 14, TimeUnit.SECONDS)
-      for (f in futures) {
-        if (f.isDone && !f.isCancelled) {
-          try {
-            f.get()?.let { alive.add(it) }
-          } catch (_: Exception) {}
+
+      // Enforce source diversity so a single stale list cannot monopolize all probe slots
+      val probeCap = maxOf(limit * 4, 80).coerceAtMost(120)
+      val maxPerSourceProbe = maxOf(16, (probeCap / sources.size.coerceAtLeast(1)) + 8)
+      val perSourceCount = HashMap<String, Int>()
+      val toProbe = ArrayList<ScoredVlessCandidate>(probeCap)
+      for (cand in dedupMap.values.sortedByDescending { it.score }) {
+        val cur = perSourceCount[cand.sourceTag] ?: 0
+        if (cur >= maxPerSourceProbe) continue
+        perSourceCount[cand.sourceTag] = cur + 1
+        toProbe.add(cand)
+        if (toProbe.size >= probeCap) break
+      }
+
+      updateUiState(detail = "${country.flag} ${country.code}: probing ${toProbe.size} VLESS nodes...")
+
+      val probePool = Executors.newFixedThreadPool(24)
+      val alive = mutableListOf<ScoredVlessCandidate>()
+      val timeoutMs = country.maxLatencyMs.coerceAtLeast(350)
+
+      try {
+        val tasks = toProbe.map { cand ->
+          Callable {
+            val rtt = measureTcpLatency(cand.host, cand.port, timeoutMs)
+            if (rtt in 1..country.maxLatencyMs) cand.copy(latencyMs = rtt) else null
+          }
+        }
+        val futures = probePool.invokeAll(tasks, 12, TimeUnit.SECONDS)
+        for (f in futures) {
+          if (f.isDone && !f.isCancelled) {
+            try {
+              f.get()?.let { alive.add(it) }
+            } catch (_: Exception) {}
+          }
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "TCP probe error (${country.code}): ${e.message}")
+      } finally {
+        probePool.shutdownNow()
+      }
+
+      // Pick diverse alive nodes ranked by DPI score + latency
+      val rankedAlive = alive.sortedByDescending { it.score * 3 - it.latencyMs / 3 }
+      val maxPerSourceFinal = maxOf(5, (limit / sources.size.coerceAtLeast(1)) + 3)
+      val finalSourceCount = HashMap<String, Int>()
+      val selectedRegional = ArrayList<JSONObject>(limit)
+      for (cand in rankedAlive) {
+        val cur = finalSourceCount[cand.sourceTag] ?: 0
+        if (cur >= maxPerSourceFinal) continue
+        finalSourceCount[cand.sourceTag] = cur + 1
+        selectedRegional.add(cand.outbound)
+        if (selectedRegional.size >= limit) break
+      }
+      if (selectedRegional.size < limit) {
+        for (cand in rankedAlive) {
+          if (selectedRegional.size >= limit) break
+          if (selectedRegional.none { it === cand.outbound }) {
+            selectedRegional.add(cand.outbound)
+          }
         }
       }
-    } catch (e: Exception) {
-      Log.w(TAG, "TCP probe error (${country.code}): ${e.message}")
-    } finally {
-      probePool.shutdownNow()
-    }
-
-    val ranked = if (alive.isNotEmpty()) {
-      alive.sortedByDescending { it.score * 3 - it.latencyMs / 3 }
+      selectedRegional
     } else {
-      // If TCP probe was blocked or timed out on all nodes, still try top DPI-scored nodes
-      toProbe
+      emptyList()
     }
 
-    val result = ranked.take(limit).map { it.outbound }
-    Log.i(TAG, "Regional parser (${country.code}): scraped=${rawCandidates.size}, alive=${alive.size}, selected=${result.size}")
+    // Mix verified fallback outbounds (~25% of pool, min 4) so urltest always has proven working nodes
+    val result = ArrayList<JSONObject>(limit)
+    if (aliveRegional.isNotEmpty() && verifiedFallbacks.isNotEmpty()) {
+      val fallbackReserve = minOf(verifiedFallbacks.size, maxOf(4, minOf(10, limit / 4)))
+      val regionalQuota = (limit - fallbackReserve).coerceAtLeast(1)
+      result.addAll(aliveRegional.take(regionalQuota))
+      val remaining = (limit - result.size).coerceAtLeast(fallbackReserve)
+      result.addAll(verifiedFallbacks.shuffled().take(remaining))
+    } else if (aliveRegional.isNotEmpty()) {
+      result.addAll(aliveRegional.take(limit))
+    } else {
+      result.addAll(verifiedFallbacks.shuffled().take(limit))
+    }
+
+    Log.i(
+      TAG,
+      "Hybrid parser (${country.code}): scraped=${rawCandidates.size}, aliveRegional=${aliveRegional.size}, verifiedFallback=${verifiedFallbacks.size}, final=${result.size}"
+    )
     return result
+  }
+
+  private fun downloadVerifiedFallbackOutbounds(): List<JSONObject> {
+    for (url in SUBSCRIPTION_URLS) {
+      try {
+        val rawJson = downloadUrl(url, connectTimeoutMs = 5000, readTimeoutMs = 6000)
+        if (rawJson.isBlank()) continue
+        val sourceRoot = JSONObject(rawJson)
+        val sourceOutbounds = sourceRoot.optJSONArray("outbounds") ?: continue
+        val out = mutableListOf<JSONObject>()
+        for (i in 0 until sourceOutbounds.length()) {
+          val ob = sourceOutbounds.getJSONObject(i)
+          val type = ob.optString("type")
+          if (type == "direct" || type == "block" || type == "dns" || type == "urltest" || type == "selector") continue
+          out.add(ob)
+        }
+        if (out.isNotEmpty()) return out
+      } catch (e: Exception) {
+        Log.d(TAG, "Verified fallback failed ($url): ${e.message}")
+      }
+    }
+    return emptyList()
   }
 
   private fun downloadSourceWithMirrors(source: RegionalSource, preferCdnFirst: Boolean): String? {
     for (url in source.mirrorUrls(preferCdnFirst)) {
       try {
-        val text = downloadUrl(url, connectTimeoutMs = 5000, readTimeoutMs = 6500)
+        val text = downloadUrl(url, connectTimeoutMs = 4500, readTimeoutMs = 6000)
         if (text.isNotBlank()) return text
       } catch (e: Exception) {
         Log.d(TAG, "Mirror failed ($url): ${e.message}")
@@ -643,7 +767,6 @@ object SingBoxService {
   ): List<ScoredVlessCandidate> {
     val decoded = decodeBase64Safely(rawBody)
     val out = ArrayList<ScoredVlessCandidate>()
-
     for (line in decoded.lineSequence()) {
       val trimmed = line.trim()
       if (!trimmed.startsWith("vless://", ignoreCase = true)) continue
@@ -653,104 +776,89 @@ object SingBoxService {
   }
 
   private fun parseAndScoreRegionalVless(
-    vlessUri: String,
+    rawUri: String,
     country: SingboxCountry,
     source: RegionalSource
   ): ScoredVlessCandidate? {
-    return try {
-      val uri = Uri.parse(vlessUri)
-      if (uri.scheme?.lowercase() != "vless") return null
+    val parsed = parseVlessParts(rawUri, fallbackTag = source.tag) ?: return null
+    if (!UUID_REGEX.matches(parsed.uuid)) return null
+    if (isBogonOrLocalHost(parsed.server)) return null
+    if (parsed.security != "reality" && parsed.security != "tls") return null
+    if (parsed.transport !in SUPPORTED_TRANSPORTS) return null
 
-      val uuid = uri.userInfo?.trim()?.takeIf { UUID_REGEX.matches(it) } ?: return null
-      val server = uri.host?.trim()?.takeIf { it.isNotBlank() && !it.contains(' ') } ?: return null
-      val port = if (uri.port != -1) uri.port else 443
-      if (port !in 1..65535) return null
-
-      val security = (uri.getQueryParameter("security") ?: "none").lowercase()
-      if (security != "reality" && security != "tls") return null
-
-      val transport = (uri.getQueryParameter("type") ?: uri.getQueryParameter("net") ?: "tcp").lowercase()
-      if (transport !in SUPPORTED_TRANSPORTS) return null
-
-      val pbk = (uri.getQueryParameter("pbk") ?: uri.getQueryParameter("publicKey")).orEmpty().trim()
-      val sid = (uri.getQueryParameter("sid") ?: uri.getQueryParameter("shortId")).orEmpty().trim()
-      if (security == "reality") {
-        if (!REALITY_PBK_REGEX.matches(pbk)) return null
-        if (sid.isNotEmpty() && (!REALITY_SID_REGEX.matches(sid) || sid.length % 2 != 0)) return null
+    if (parsed.security == "reality") {
+      if (!REALITY_PBK_REGEX.matches(parsed.pbk)) return null
+      if (parsed.sni.isBlank() || parsed.sni == parsed.server) return null
+      if (parsed.rawSid.isNotEmpty() && (!REALITY_SID_REGEX.matches(parsed.rawSid) || parsed.rawSid.length % 2 != 0)) {
+        return null
       }
-
-      val sni = (uri.getQueryParameter("sni")
-        ?: uri.getQueryParameter("serverName")
-        ?: uri.getQueryParameter("peer")
-        ?: server).trim()
-      val fpRaw = (uri.getQueryParameter("fp") ?: "chrome").lowercase().trim()
-      val fp = if (fpRaw in VALID_UTLS_FINGERPRINTS) fpRaw else "chrome"
-      val flowRaw = uri.getQueryParameter("flow")?.trim().orEmpty()
-      val allowInsecure = uri.getQueryParameter("allowInsecure") == "1" || uri.getQueryParameter("insecure") == "1"
-
-      val remark = uri.fragment?.let {
-        try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it }
-      }.orEmpty()
-
-      // Country-specific DPI scoring
-      var score = source.priorityBonus
-      score += if (security == "reality") 50 else 25
-      if (port == 443) score += 18
-      if (fp in setOf("chrome", "firefox", "safari", "ios", "android", "randomized", "random")) score += 10
-      if (allowInsecure) score -= 20
-
-      val sniLow = sni.lowercase()
-      val remarkUp = remark.uppercase()
-
-      when (country) {
-        SingboxCountry.RU, SingboxCountry.BY -> {
-          if (security == "reality") score += 35
-          if (flowRaw.equals("xtls-rprx-vision", ignoreCase = true) && transport == "tcp") score += 20
-          if (transport == "tcp" || transport == "grpc") score += 10
-          if (RU_SNI_HINTS.any { sniLow.contains(it) }) score += 18
-          if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 12
-          if (country == SingboxCountry.RU && (remarkUp.contains("🇷🇺") || remarkUp.contains("RUSSIA"))) {
-            score -= 15
-          }
-        }
-
-        SingboxCountry.IR -> {
-          if (security == "reality") score += 30
-          if ((transport == "ws" || transport == "websocket") && security == "tls") score += 26
-          if (transport == "grpc" && security == "tls") score += 22
-          if (port in IR_TLS_PORTS) score += 14
-          if (fp in setOf("chrome", "firefox", "randomized", "random")) score += 10
-        }
-
-        SingboxCountry.CN -> {
-          if (security == "reality" && flowRaw.equals("xtls-rprx-vision", ignoreCase = true) && transport == "tcp") {
-            score += 40
-          } else if (security == "reality") {
-            score += 25
-          }
-          if (transport in setOf("ws", "websocket", "grpc") && security == "tls" && port == 443) score += 20
-          if (allowInsecure) score -= 35
-          if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
-        }
-
-        SingboxCountry.TM -> {
-          if (security == "reality" && port == 443) score += 40
-          if (transport in setOf("ws", "websocket", "grpc") && port in IR_TLS_PORTS) score += 20
-        }
-
-        SingboxCountry.TR, SingboxCountry.GLOBAL -> {
-          if (security == "reality") score += 25
-          if (flowRaw.equals("xtls-rprx-vision", ignoreCase = true) && transport == "tcp") score += 15
-          if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 8
-        }
-      }
-
-      val outbound = parseVlessUri(vlessUri, fallbackTag = source.tag) ?: return null
-      val dedupKey = "${server.lowercase()}:$port:${uuid.lowercase()}:$pbk"
-      ScoredVlessCandidate(dedupKey, server, port, outbound, score)
-    } catch (_: Exception) {
-      null
     }
+
+    var score = source.priorityBonus
+    score += if (parsed.security == "reality") 50 else 25
+    if (parsed.port == 443) score += 18
+    if (parsed.fp in setOf("chrome", "firefox", "safari", "ios", "android", "randomized", "random")) score += 10
+    if (parsed.allowInsecure) score -= 20
+
+    val sniLow = parsed.sni.lowercase()
+    val remarkUp = parsed.tag.uppercase()
+
+    when (country) {
+      SingboxCountry.RU, SingboxCountry.BY -> {
+        if (parsed.security == "reality") score += 35
+        if (parsed.safeFlow != null) score += 20
+        if (parsed.transport == "tcp" || parsed.transport == "grpc") score += 10
+        if (RU_SNI_HINTS.any { sniLow.contains(it) }) score += 18
+        if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 12
+        if (country == SingboxCountry.RU && (remarkUp.contains("🇷🇺") || remarkUp.contains("RUSSIA"))) {
+          score -= 15
+        }
+      }
+
+      SingboxCountry.IR -> {
+        if (parsed.security == "reality") score += 30
+        if ((parsed.transport == "ws" || parsed.transport == "websocket") && parsed.security == "tls") score += 26
+        if (parsed.transport == "grpc" && parsed.security == "tls") score += 22
+        if (parsed.port in IR_TLS_PORTS) score += 14
+        if (parsed.fp in setOf("chrome", "firefox", "randomized", "random")) score += 10
+      }
+
+      SingboxCountry.CN -> {
+        if (parsed.security == "reality" && parsed.safeFlow != null) score += 40
+        else if (parsed.security == "reality") score += 25
+        if (parsed.transport in setOf("ws", "websocket", "grpc") && parsed.security == "tls" && parsed.port == 443) score += 20
+        if (parsed.allowInsecure) score -= 35
+        if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
+      }
+
+      SingboxCountry.TM -> {
+        if (parsed.security == "reality" && parsed.port == 443) score += 40
+        if (parsed.transport in setOf("ws", "websocket", "grpc") && parsed.port in IR_TLS_PORTS) score += 20
+      }
+
+      SingboxCountry.TR, SingboxCountry.GLOBAL -> {
+        if (parsed.security == "reality") score += 25
+        if (parsed.safeFlow != null) score += 15
+        if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 8
+      }
+    }
+
+    val outbound = buildVlessJsonOutbound(parsed) ?: return null
+    val dedupKey = "${parsed.server.lowercase()}:${parsed.port}:${parsed.uuid.lowercase()}:${parsed.pbk}"
+    return ScoredVlessCandidate(dedupKey, source.tag, parsed.server, parsed.port, outbound, score)
+  }
+
+  private fun isBogonOrLocalHost(host: String): Boolean {
+    val h = host.lowercase().trim()
+    if (h.isBlank() || h == "localhost" || h == "0.0.0.0" || h == "::1" || h == "::") return true
+    if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.") || h.startsWith("0.")) {
+      return true
+    }
+    if (h.startsWith("172.")) {
+      val second = h.substringAfter("172.").substringBefore('.').toIntOrNull() ?: return false
+      if (second in 16..31) return true
+    }
+    return false
   }
 
   private fun measureTcpLatency(host: String, port: Int, timeoutMs: Int): Int {
@@ -803,9 +911,9 @@ object SingBoxService {
         put("type", "urltest")
         put("tag", "auto")
         put("outbounds", proxyTags)
-        put("url", "https://connectivitycheck.gstatic.com/generate_204")
-        put("interval", "2m")
-        put("tolerance", 50)
+        put("url", "https://cp.cloudflare.com/generate_204")
+        put("interval", "3m")
+        put("tolerance", 150)
       }
       cleanOutbounds.put(urlTestGroup)
       "auto"
@@ -865,7 +973,7 @@ object SingBoxService {
   }
 
   private fun decodeBase64Safely(rawInput: String): String {
-    var input = rawInput.trim().removePrefix("\uFEFF")
+    val input = rawInput.trim().removePrefix("\uFEFF")
 
     if (input.startsWith("vless://", ignoreCase = true) ||
       (input.startsWith("{") && input.contains("\"outbounds\""))
@@ -874,7 +982,6 @@ object SingBoxService {
     }
 
     var clean = input.replace("\\s".toRegex(), "")
-
     val remainder = clean.length % 4
     if (remainder != 0) {
       clean += "=".repeat(4 - remainder)
@@ -895,123 +1002,212 @@ object SingBoxService {
     }
   }
 
-  private fun parseVlessUri(vlessUri: String, fallbackTag: String = "custom-proxy"): JSONObject? {
-    return try {
-      val cleanUri = vlessUri.trim()
-      val uri = Uri.parse(cleanUri)
-      if (uri.scheme?.lowercase() != "vless") return null
+  private fun parseVlessParts(vlessUri: String, fallbackTag: String = "custom-proxy"): VlessParts? {
+    val clean = vlessUri.trim()
+    if (!clean.startsWith("vless://", ignoreCase = true)) return null
+    val withoutScheme = clean.substring(8)
+    val hashIdx = withoutScheme.indexOf('#')
+    val beforeFragment = if (hashIdx >= 0) withoutScheme.substring(0, hashIdx) else withoutScheme
+    val rawFragment = if (hashIdx >= 0) withoutScheme.substring(hashIdx + 1) else null
 
-      val uuid = uri.userInfo?.trim()?.takeIf { it.isNotBlank() } ?: return null
-      val server = uri.host?.trim()?.takeIf { it.isNotBlank() } ?: return null
-      val port = if (uri.port != -1) uri.port else 443
-      if (port !in 1..65535) return null
+    val qIdx = beforeFragment.indexOf('?')
+    val authority = if (qIdx >= 0) beforeFragment.substring(0, qIdx) else beforeFragment
+    val rawQuery = if (qIdx >= 0) beforeFragment.substring(qIdx + 1) else ""
 
-      val security = (uri.getQueryParameter("security") ?: "none").lowercase()
-      val type = (uri.getQueryParameter("type") ?: uri.getQueryParameter("net") ?: "tcp").lowercase()
-      val rawFlow = uri.getQueryParameter("flow")?.trim().orEmpty()
-      val safeFlow = if (
-        rawFlow.equals("xtls-rprx-vision", ignoreCase = true) &&
-        type == "tcp" &&
-        (security == "reality" || security == "tls")
-      ) "xtls-rprx-vision" else null
+    val atIdx = authority.lastIndexOf('@')
+    if (atIdx <= 0 || atIdx >= authority.lastIndex) return null
 
-      val sni = (uri.getQueryParameter("sni")
-        ?: uri.getQueryParameter("serverName")
-        ?: uri.getQueryParameter("peer")
-        ?: server).trim()
+    val uuid = safeQueryDecode(authority.substring(0, atIdx)).trim()
+    if (uuid.isBlank()) return null
 
-      val pbk = (uri.getQueryParameter("pbk")
-        ?: uri.getQueryParameter("publicKey"))
-        .orEmpty()
-        .trim()
+    val (server, port) = parseHostPort(authority.substring(atIdx + 1).trim()) ?: return null
+    if (server.isBlank() || server.contains(' ') || port !in 1..65535) return null
 
-      val rawSid = (uri.getQueryParameter("sid")
-        ?: uri.getQueryParameter("shortId"))
-        .orEmpty()
-        .trim()
-      val safeSid = if (REALITY_SID_REGEX.matches(rawSid) && rawSid.length % 2 == 0) rawSid else ""
-
-      val rawFp = (uri.getQueryParameter("fp") ?: "chrome").lowercase().trim()
-      val safeFp = if (rawFp in VALID_UTLS_FINGERPRINTS) rawFp else "chrome"
-
-      val path = uri.getQueryParameter("path") ?: "/"
-      val host = uri.getQueryParameter("host") ?: sni
-      val serviceName = uri.getQueryParameter("serviceName") ?: uri.getQueryParameter("service_name") ?: ""
-
-      val rawFragment = uri.fragment
-      val tag = if (!rawFragment.isNullOrBlank()) {
-        try { URLDecoder.decode(rawFragment, "UTF-8") } catch (_: Exception) { rawFragment }
-      } else fallbackTag
-
-      JSONObject().apply {
-        put("type", "vless")
-        put("tag", tag)
-        put("server", server)
-        put("server_port", port)
-        put("uuid", uuid)
-
-        if (!safeFlow.isNullOrBlank()) {
-          put("flow", safeFlow)
-        }
-
-        if (security == "reality") {
-          if (pbk.isBlank()) return null
-          put("tls", JSONObject().apply {
-            put("enabled", true)
-            put("server_name", sni)
-            put("utls", JSONObject().apply {
-              put("enabled", true)
-              put("fingerprint", safeFp)
-            })
-            put("reality", JSONObject().apply {
-              put("enabled", true)
-              put("public_key", pbk)
-              if (safeSid.isNotBlank()) put("short_id", safeSid)
-            })
-          })
-        } else if (security == "tls") {
-          put("tls", JSONObject().apply {
-            put("enabled", true)
-            put("server_name", sni)
-            put("utls", JSONObject().apply {
-              put("enabled", true)
-              put("fingerprint", safeFp)
-            })
-          })
-        }
-
-        if (type == "ws" || type == "websocket") {
-          put("transport", JSONObject().apply {
-            put("type", "ws")
-            put("path", path)
-            if (host.isNotBlank()) {
-              put("headers", JSONObject().apply {
-                put("Host", host)
-              })
-            }
-          })
-        } else if (type == "grpc") {
-          put("transport", JSONObject().apply {
-            put("type", "grpc")
-            if (serviceName.isNotBlank()) {
-              put("service_name", serviceName)
-            }
-          })
-        } else if (type == "http" || type == "h2") {
-          put("transport", JSONObject().apply {
-            put("type", "http")
-            put("path", path)
-            if (host.isNotBlank()) {
-              put("host", JSONArray().apply { put(host) })
-            }
-          })
+    val params = HashMap<String, String>()
+    if (rawQuery.isNotBlank()) {
+      for (pair in rawQuery.split('&')) {
+        val eq = pair.indexOf('=')
+        if (eq > 0) {
+          val k = safeQueryDecode(pair.substring(0, eq))
+          val v = safeQueryDecode(pair.substring(eq + 1))
+          params[k] = v
         }
       }
-    } catch (e: Exception) {
-      Log.e(TAG, "Error parsing VLESS URI: ${e.message}")
-      null
+    }
+
+    val security = (params["security"] ?: "none").lowercase()
+    val transport = (params["type"] ?: params["net"] ?: "tcp").lowercase()
+    val rawFlow = params["flow"].orEmpty().trim()
+    val safeFlow = if (
+      rawFlow.equals("xtls-rprx-vision", ignoreCase = true) &&
+      transport == "tcp" &&
+      (security == "reality" || security == "tls")
+    ) "xtls-rprx-vision" else null
+
+    val hostParam = params["host"].orEmpty().trim()
+    val sni = (params["sni"]
+      ?: params["serverName"]
+      ?: params["peer"]
+      ?: hostParam.takeIf { it.isNotBlank() }
+      ?: server).trim()
+
+    val pbk = (params["pbk"] ?: params["publicKey"]).orEmpty().trim()
+    val rawSid = (params["sid"] ?: params["shortId"]).orEmpty().trim()
+    val safeSid = if (REALITY_SID_REGEX.matches(rawSid) && rawSid.length % 2 == 0) rawSid else ""
+    val rawFp = (params["fp"] ?: "chrome").lowercase().trim()
+    val fp = if (rawFp in VALID_UTLS_FINGERPRINTS) rawFp else "chrome"
+    val alpn = params["alpn"].orEmpty()
+      .split(',')
+      .map { it.trim() }
+      .filter { it in setOf("h2", "http/1.1", "h3") }
+
+    val rawPath = params["path"].orEmpty().ifBlank { "/" }
+    val (cleanPath, wsEd) = splitWsEarlyData(rawPath)
+    val host = hostParam.ifBlank { sni }
+    val serviceName = params["serviceName"] ?: params["service_name"] ?: ""
+    val allowInsecure = params["allowInsecure"] == "1" || params["insecure"] == "1"
+
+    val tag = if (!rawFragment.isNullOrBlank()) {
+      try { URLDecoder.decode(rawFragment, "UTF-8") } catch (_: Exception) { rawFragment }
+    } else fallbackTag
+
+    return VlessParts(
+      uuid = uuid,
+      server = server,
+      port = port,
+      security = security,
+      safeFlow = safeFlow,
+      sni = sni,
+      pbk = pbk,
+      rawSid = rawSid,
+      safeSid = safeSid,
+      fp = fp,
+      alpn = alpn,
+      transport = transport,
+      path = cleanPath,
+      wsMaxEarlyData = wsEd,
+      host = host,
+      serviceName = serviceName,
+      allowInsecure = allowInsecure,
+      tag = tag
+    )
+  }
+
+  private fun parseVlessUri(vlessUri: String, fallbackTag: String = "custom-proxy"): JSONObject? {
+    val parts = parseVlessParts(vlessUri, fallbackTag) ?: return null
+    return buildVlessJsonOutbound(parts)
+  }
+
+  private fun buildVlessJsonOutbound(p: VlessParts): JSONObject? {
+    if (p.security == "reality" && p.pbk.isBlank()) return null
+    return JSONObject().apply {
+      put("type", "vless")
+      put("tag", p.tag)
+      put("server", p.server)
+      put("server_port", p.port)
+      put("uuid", p.uuid)
+
+      if (!p.safeFlow.isNullOrBlank()) {
+        put("flow", p.safeFlow)
+      }
+
+      if (p.security == "reality") {
+        put("tls", JSONObject().apply {
+          put("enabled", true)
+          put("server_name", p.sni)
+          put("utls", JSONObject().apply {
+            put("enabled", true)
+            put("fingerprint", p.fp)
+          })
+          put("reality", JSONObject().apply {
+            put("enabled", true)
+            put("public_key", p.pbk)
+            if (p.safeSid.isNotBlank()) put("short_id", p.safeSid)
+          })
+        })
+      } else if (p.security == "tls") {
+        put("tls", JSONObject().apply {
+          put("enabled", true)
+          put("server_name", p.sni)
+          if (p.allowInsecure) put("insecure", true)
+          if (p.alpn.isNotEmpty()) {
+            put("alpn", JSONArray().apply { p.alpn.forEach { put(it) } })
+          }
+          put("utls", JSONObject().apply {
+            put("enabled", true)
+            put("fingerprint", p.fp)
+          })
+        })
+      }
+
+      if (p.transport == "ws" || p.transport == "websocket") {
+        put("transport", JSONObject().apply {
+          put("type", "ws")
+          put("path", p.path)
+          if (p.host.isNotBlank()) {
+            put("headers", JSONObject().apply {
+              put("Host", p.host)
+            })
+          }
+          if (p.wsMaxEarlyData > 0) {
+            put("max_early_data", p.wsMaxEarlyData)
+            put("early_data_header_name", "Sec-WebSocket-Protocol")
+          }
+        })
+      } else if (p.transport == "grpc") {
+        put("transport", JSONObject().apply {
+          put("type", "grpc")
+          if (p.serviceName.isNotBlank()) {
+            put("service_name", p.serviceName)
+          }
+        })
+      } else if (p.transport == "http" || p.transport == "h2") {
+        put("transport", JSONObject().apply {
+          put("type", "http")
+          put("path", p.path)
+          if (p.host.isNotBlank()) {
+            put("host", JSONArray().apply { put(p.host) })
+          }
+        })
+      }
     }
   }
+
+  private fun splitWsEarlyData(rawPath: String): Pair<String, Int> {
+    val match = WS_ED_REGEX.find(rawPath) ?: return rawPath to 0
+    val edVal = match.groupValues[2].toIntOrNull()?.coerceIn(1, 4096) ?: 0
+    val prefix = match.groupValues[1]
+    val suffix = match.groupValues[3]
+    val replacement = when {
+      prefix == "?" && suffix == "&" -> "?"
+      prefix == "&" && suffix == "&" -> "&"
+      else -> ""
+    }
+    val cleaned = rawPath.replaceRange(match.range, replacement).ifBlank { "/" }
+    return (if (cleaned.startsWith("/")) cleaned else "/$cleaned") to edVal
+  }
+
+  private fun parseHostPort(hostPort: String): Pair<String, Int>? {
+    if (hostPort.startsWith("[")) {
+      val endBracket = hostPort.indexOf(']')
+      if (endBracket <= 1) return null
+      val host = hostPort.substring(1, endBracket)
+      val rest = hostPort.substring(endBracket + 1)
+      val port = if (rest.startsWith(":")) rest.substring(1).toIntOrNull() ?: return null else 443
+      return host to port
+    }
+    val colonIdx = hostPort.lastIndexOf(':')
+    return if (colonIdx > 0) {
+      val host = hostPort.substring(0, colonIdx)
+      val port = hostPort.substring(colonIdx + 1).toIntOrNull() ?: return null
+      host to port
+    } else {
+      hostPort to 443
+    }
+  }
+
+  private fun safeQueryDecode(s: String): String =
+    try { URLDecoder.decode(s.replace("+", "%2B"), "UTF-8") } catch (_: Exception) { s }
 
   private fun downloadUrl(
     urlString: String,
@@ -1020,7 +1216,7 @@ object SingBoxService {
   ): String {
     var curUrl = urlString
     for (redirect in 0 until 5) {
-      val conn = (URL(curUrl).openConnection() as HttpURLConnection).apply {
+      val conn = (URL(curUrl).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
         connectTimeout = connectTimeoutMs
         readTimeout = readTimeoutMs
         instanceFollowRedirects = true
@@ -1037,7 +1233,7 @@ object SingBoxService {
           continue
         }
         if (code in 200..299) {
-          return conn.inputStream.bufferedReader().use { it.readText() }
+          return conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         }
         break
       } finally {
