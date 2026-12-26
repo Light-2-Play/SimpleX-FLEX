@@ -10,25 +10,27 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class Bep44DhtClient(
+  private val regionProvider: () -> AirCountryRegion = { AirCountryRegion.AUTO },
   private val sendUdp: (InetSocketAddress, ByteArray) -> Unit
 ) {
   private val selfNodeId = FlexPqeCrypto.randomBytes(20)
-  private val bootstrapHosts = listOf(
-    "router.bittorrent.com" to 6881,
-    "dht.transmissionbt.com" to 6881,
-    "router.utorrent.com" to 6881,
-    "dht.libtorrent.org" to 25401,
-    "dht.aelitis.com" to 6881
-  )
 
   data class DhtNode(val id: ByteArray, val addr: InetSocketAddress, var token: ByteArray? = null)
   data class Bep44Item(val k: ByteArray, val seq: Long, val sig: ByteArray, val v: ByteArray)
+  data class BeaconInfo(val endpoints: List<InetSocketAddress>, val natPortDelta: Int = 0)
 
   private val knownNodes = ConcurrentHashMap<String, DhtNode>()
   private val pendingQueries = ConcurrentHashMap<String, (Map<String, Any>) -> Unit>()
 
   @Volatile var observedExternalAddr: InetSocketAddress? = null
     private set
+
+  fun setExternalAddrHint(addr: InetSocketAddress) {
+    val ip = addr.address?.address
+    if (ip != null && ip.size == 4 && addr.port in 1..65535) {
+      observedExternalAddr = addr
+    }
+  }
 
   fun onIncomingDhtPacket(raw: ByteArray, length: Int) {
     @Suppress("UNCHECKED_CAST")
@@ -70,17 +72,14 @@ class Bep44DhtClient(
     }
   }
 
+  fun clearRoutingCache() {
+    knownNodes.clear()
+  }
+
   private suspend fun ensureBootstrapped(target: ByteArray) {
     if (knownNodes.size >= 24 && observedExternalAddr != null) return
 
-    val seeds = ArrayList<InetSocketAddress>()
-    for ((host, port) in bootstrapHosts) {
-      runCatching {
-        InetAddress.getAllByName(host)
-          .filterIsInstance<Inet4Address>()
-          .forEach { ip -> seeds.add(InetSocketAddress(ip, port)) }
-      }
-    }
+    val seeds = AirRegionRouter.resolveRandomizedDhtEndpoints(regionProvider(), limit = 8)
     if (seeds.isEmpty()) return
 
     val txKeys = ArrayList<String>()
@@ -109,7 +108,7 @@ class Bep44DhtClient(
         }
         sendUdp(seed, packet)
       }
-      delay(750L)
+      delay(700L)
       if (knownNodes.size >= 24 && observedExternalAddr != null) return@repeat
     }
     txKeys.forEach { pendingQueries.remove(it) }
@@ -127,18 +126,10 @@ class Bep44DhtClient(
     val withTokens = ConcurrentHashMap<String, DhtNode>()
     var bestItem: Bep44Item? = null
 
-
     candidates.putAll(knownNodes)
     if (candidates.isEmpty()) {
-      for ((host, port) in bootstrapHosts) {
-        runCatching {
-          InetAddress.getAllByName(host)
-            .filterIsInstance<Inet4Address>()
-            .forEach { ip ->
-              val addr = InetSocketAddress(ip, port)
-              candidates[addrKey(addr)] = DhtNode(ByteArray(20), addr)
-            }
-        }
+      AirRegionRouter.resolveRandomizedDhtEndpoints(regionProvider(), limit = 8).forEach { addr ->
+        candidates[addrKey(addr)] = DhtNode(ByteArray(20), addr)
       }
     }
 
@@ -198,7 +189,7 @@ class Bep44DhtClient(
         sendUdp(node.addr, packet)
       }
 
-      delay(550L)
+      delay(500L)
       roundTxKeys.forEach { pendingQueries.remove(it) }
 
       if (stopOnItem && bestItem != null) break
@@ -221,7 +212,8 @@ class Bep44DhtClient(
     ed25519Pub: ByteArray,
     ed25519Priv: ByteArray,
     dhtSecret: ByteArray,
-    localUdpPort: Int = 0
+    localUdpPort: Int = 0,
+    natPortDelta: Int = 0
   ): InetSocketAddress? {
     val epochHour = System.currentTimeMillis() / 3_600_000L
     val salt = FlexPqeCrypto.deriveHourlySalt(dhtSecret, epochHour)
@@ -234,14 +226,16 @@ class Bep44DhtClient(
 
     val lanIpBytes = detectLocalLanIpv4()?.address ?: ByteArray(4)
     val lanPort = if (lanIpBytes.any { it != 0.toByte() } && localUdpPort in 1..65535) localUdpPort else 0
+    val clampedDelta = natPortDelta.coerceIn(-32, 32).toByte()
 
-    // 20 bytes: extIp(4) + extPort(2) + tsSec(8) + lanIp(4) + lanPort(2)
-    val plain = ByteBuffer.allocate(20)
+    // 21 bytes: extIp(4) + extPort(2) + tsSec(8) + lanIp(4) + lanPort(2) + natDelta(1)
+    val plain = ByteBuffer.allocate(21)
       .put(extIpBytes)
       .putShort(ext.port.toShort())
       .putLong(System.currentTimeMillis() / 1000L)
       .put(lanIpBytes)
       .putShort(lanPort.toShort())
+      .put(clampedDelta)
       .array()
     val encryptedV = FlexPqeCrypto.encryptBeacon(dhtSecret, salt, plain)
 
@@ -274,10 +268,10 @@ class Bep44DhtClient(
     return ext
   }
 
-  suspend fun resolvePeerEndpoints(
+  suspend fun resolvePeerBeaconInfo(
     ed25519Pub: ByteArray,
     dhtSecret: ByteArray
-  ): List<InetSocketAddress> {
+  ): BeaconInfo {
     val nowHour = System.currentTimeMillis() / 3_600_000L
     for (hour in listOf(nowHour, nowHour - 1L)) {
       val salt = FlexPqeCrypto.deriveHourlySalt(dhtSecret, hour)
@@ -288,23 +282,27 @@ class Bep44DhtClient(
       val signBuf = buildBep44SignBuffer(salt, item.seq, item.v)
       if (!FlexPqeCrypto.ed25519Verify(ed25519Pub, signBuf, item.sig)) continue
       val plain = FlexPqeCrypto.decryptBeacon(dhtSecret, salt, item.v) ?: continue
-      val endpoints = parseBeaconEndpoints(plain, maxAgeSec = null)
-      if (endpoints.isNotEmpty()) return endpoints
+      val info = parseBeaconInfo(plain, maxAgeSec = null)
+      if (info.endpoints.isNotEmpty()) return info
     }
-    return emptyList()
+    return BeaconInfo(emptyList(), 0)
   }
 
-  suspend fun resolvePeerBeacon(
+  suspend fun resolvePeerEndpoints(
     ed25519Pub: ByteArray,
     dhtSecret: ByteArray
-  ): InetSocketAddress? = resolvePeerEndpoints(ed25519Pub, dhtSecret).firstOrNull()
+  ): List<InetSocketAddress> = resolvePeerBeaconInfo(ed25519Pub, dhtSecret).endpoints
 
-  suspend fun publishRendezvous(dhtSecret: ByteArray, localUdpPort: Int = 0): InetSocketAddress? {
+  suspend fun publishRendezvous(
+    dhtSecret: ByteArray,
+    localUdpPort: Int = 0,
+    natPortDelta: Int = 0
+  ): InetSocketAddress? {
     val (rvPub, rvPriv) = FlexPqeCrypto.deriveRendezvousEd25519(dhtSecret)
-    return publishBeacon(rvPub, rvPriv, dhtSecret, localUdpPort)
+    return publishBeacon(rvPub, rvPriv, dhtSecret, localUdpPort, natPortDelta)
   }
 
-  suspend fun pollRendezvousEndpoints(dhtSecret: ByteArray): List<InetSocketAddress> {
+  suspend fun pollRendezvousBeaconInfo(dhtSecret: ByteArray): BeaconInfo {
     val (rvPub, _) = FlexPqeCrypto.deriveRendezvousEd25519(dhtSecret)
     val nowHour = System.currentTimeMillis() / 3_600_000L
     for (hour in listOf(nowHour, nowHour - 1L)) {
@@ -316,24 +314,24 @@ class Bep44DhtClient(
       val signBuf = buildBep44SignBuffer(salt, item.seq, item.v)
       if (!FlexPqeCrypto.ed25519Verify(rvPub, signBuf, item.sig)) continue
       val plain = FlexPqeCrypto.decryptBeacon(dhtSecret, salt, item.v) ?: continue
-      val endpoints = parseBeaconEndpoints(plain, maxAgeSec = 900L)
-      if (endpoints.isNotEmpty()) return endpoints
+      val info = parseBeaconInfo(plain, maxAgeSec = 900L)
+      if (info.endpoints.isNotEmpty()) return info
     }
-    return emptyList()
+    return BeaconInfo(emptyList(), 0)
   }
 
-  suspend fun pollRendezvous(dhtSecret: ByteArray): InetSocketAddress? =
-    pollRendezvousEndpoints(dhtSecret).firstOrNull()
+  suspend fun pollRendezvousEndpoints(dhtSecret: ByteArray): List<InetSocketAddress> =
+    pollRendezvousBeaconInfo(dhtSecret).endpoints
 
-  private fun parseBeaconEndpoints(plain: ByteArray, maxAgeSec: Long?): List<InetSocketAddress> {
-    if (plain.size < 14) return emptyList()
+  private fun parseBeaconInfo(plain: ByteArray, maxAgeSec: Long?): BeaconInfo {
+    if (plain.size < 14) return BeaconInfo(emptyList(), 0)
     val buf = ByteBuffer.wrap(plain)
     val extIpBytes = ByteArray(4).also { buf.get(it) }
     val extPort = buf.short.toInt() and 0xFFFF
     val tsSec = buf.long
     if (maxAgeSec != null) {
       val ageSec = (System.currentTimeMillis() / 1000L) - tsSec
-      if (ageSec !in -120L..maxAgeSec) return emptyList()
+      if (ageSec !in -120L..maxAgeSec) return BeaconInfo(emptyList(), 0)
     }
 
     val result = ArrayList<InetSocketAddress>(2)
@@ -350,7 +348,8 @@ class Bep44DhtClient(
         result.add(extAddr)
       }
     }
-    return result
+    val natDelta = if (plain.size >= 21) buf.get().toInt() else 0
+    return BeaconInfo(result, natDelta)
   }
 
   private fun detectLocalLanIpv4(): Inet4Address? = runCatching {
