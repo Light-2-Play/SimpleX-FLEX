@@ -2196,17 +2196,23 @@ fun filteredChats(
       chats.filter { chat ->
         chat.id == chatModel.chatId.value ||
           when (val cInfo = chat.chatInfo) {
-              is ChatInfo.Direct -> {
+            is ChatInfo.Direct -> {
               val peerNum = LocalNumberManager.getPeerNumber(cInfo.contact.contactId)
               val normQ = LocalNumberManager.normalize(s)
               val matchesLocalNum = peerNum != null && normQ.length >= 3 && peerNum.contains(normQ, ignoreCase = true)
               !cInfo.contact.chatDeleted && !chat.chatInfo.contactCard && (cInfo.anyNameContains(s) || matchesLocalNum)
             }
+            is ChatInfo.Group -> cInfo.anyNameContains(s)
+            is ChatInfo.Local -> cInfo.anyNameContains(s)
+            is ChatInfo.ContactRequest -> cInfo.anyNameContains(s)
+            is ChatInfo.ContactConnection -> cInfo.contactConnection.localAlias.lowercase().contains(s)
+            is ChatInfo.InvalidJSON -> false
           }
       }
     }
   }
 }
+
 
 private fun filtered(chat: Chat, activeFilter: ActiveFilter?): Boolean =
   when (activeFilter) {
