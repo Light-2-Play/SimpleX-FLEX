@@ -1530,38 +1530,6 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-               items(filteredAirChats, key = { "air_${it.id}" }) { airChat ->
-        val openAir = {
-          RichHaptics.perform(HapticPattern.CLICK)
-          openAirMessageChat(airChat.id)
-        }
-        val confirmDelete = {
-          RichHaptics.perform(HapticPattern.HEAVY_CLICK)
-          AlertManager.shared.showAlertMsg(
-            title = "Delete Air Message chat?",
-            text = "Remove local Air Message chat with ${airChat.displayName}?",
-            onConfirm = { AirMessageManager.deleteChat(airChat.id) }
-          )
-        }
-        LiquidSettingsCard(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 3.dp)
-            .onRightClick(confirmDelete),
-          cornerRadius = 24.dp,
-          rimWidth = 8.dp,
-          backgroundColor = chatCardColor
-        ) {
-          MaterialTheme(colors = chatCardColors) {
-            AirMessageChatListRow(
-              chat = airChat,
-              onClick = openAir,
-              onLongClick = confirmDelete
-            )
-          }
-        }
-      }
-
 
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
 
