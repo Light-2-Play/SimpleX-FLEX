@@ -8,10 +8,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.*
 import java.net.InetSocketAddress
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.security.MessageDigest
-
 
 enum class AirDeliveryStatus {
   SENDING,
@@ -69,7 +68,6 @@ data class AirMessageChat(
   val isVerified: Boolean = false,
   val isMuted: Boolean = false,
   val keyChangedWarning: Boolean = false
-
 )
 
 data class AirMessageState(
@@ -93,7 +91,6 @@ object AirMessageManager {
   private const val FRAME_DISAPPEARING: Byte = 0x0B
   private const val FRAME_IDENTITY_PROOF: Byte = 0x0C
 
-
   private const val RECEIPT_DELIVERED: Byte = 1
   private const val RECEIPT_READ: Byte = 2
 
@@ -110,9 +107,6 @@ object AirMessageManager {
 
   private fun resolveBaseDir(): File =
     File(getAppFilePath("flex_settings_dir"), "air_message").apply { mkdirs() }
-
-  private fun resolveMediaDir(): File =
-    File(resolveBaseDir(), "media").apply { mkdirs() }
 
   private val identityFile get() = File(resolveBaseDir(), "identity_v2.bin")
   private val chatsFile get() = File(resolveBaseDir(), "chats_v2.bin")
@@ -131,7 +125,6 @@ object AirMessageManager {
   private val incomingChunks = ConcurrentHashMap<String, ChunkBuffer>()
   private val activeTranscriptHashes = ConcurrentHashMap<String, ByteArray>()
 
-  
   private val initDeferred = CompletableDeferred<Unit>()
 
   private class ChunkBuffer(
@@ -284,6 +277,8 @@ object AirMessageManager {
         if (!node.hasActiveSession(chat.id)) {
           connectClientChannel(node, chat, parsed, directHostPort)
         } else {
+          val th = activeTranscriptHashes[chat.id] ?: node.getSessionTranscriptHash(chat.id)
+          if (th != null) sendIdentityProof(node, chat.id, th)
           sendLocalProfile(node, chat.id)
         }
       }
@@ -300,15 +295,15 @@ object AirMessageManager {
 
         if (chat.isHost) {
           updateChat(chatId) { it.copy(isConnecting = true, statusLabel = "Refreshing AirMessage beacon...") }
-        val ext = runCatching {
-          node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret, node.localPort)
-        }.getOrNull()
+          val ext = runCatching {
+            node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret, node.localPort)
+          }.getOrNull()
           runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
-          val rvAddr = runCatching { node.dht.pollRendezvous(chat.dhtSecret) }.getOrNull()
-          if (rvAddr != null) {
+          val rvAddrs = runCatching { node.dht.pollRendezvousEndpoints(chat.dhtSecret) }.getOrDefault(emptyList())
+          for (rvAddr in rvAddrs) {
             repeat(3) {
               node.punch(rvAddr)
-              delay(120L)
+              delay(100L)
             }
           }
           val extStr = ext?.let { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
@@ -402,7 +397,7 @@ object AirMessageManager {
         )
       }
     }
-  return msg
+    return msg
   }
 
   fun retryMessage(chatId: String, msgId: String) {
@@ -505,33 +500,37 @@ object AirMessageManager {
     }
   }
 
-fun setReaction(chatId: String, msgId: String, emoji: String, add: Boolean) {
-  updateChat(chatId, persist = true) { cur ->
-    cur.copy(
-      messages = cur.messages.map { m ->
-        if (m.id == msgId && !m.isDeleted) {
-          val next = if (add) m.myReactions + emoji else m.myReactions - emoji
-          m.copy(myReactions = next)
-        } else m
+  fun deleteMessages(chatId: String, msgIds: Set<String>, forEveryone: Boolean) {
+    if (msgIds.isEmpty()) return
+    updateChat(chatId, persist = true) { cur ->
+      val updatedMsgs = if (forEveryone) {
+        cur.messages.map { m ->
+          if (m.id in msgIds) m.copy(
+            text = "",
+            isDeleted = true,
+            myReactions = emptySet(),
+            peerReactions = emptySet(),
+            attachmentName = null,
+            attachmentPath = null,
+            attachmentKind = 0
+          ) else m
+        }
+      } else {
+        cur.messages.filterNot { it.id in msgIds }
       }
-    )
-  }
-  val node = transport ?: return
-  scope.launch {
-    val payload = encodeFrame(FRAME_REACTION) { out ->
-      writeString(out, msgId)
-      writeString(out, emoji)
-      out.writeBoolean(add)
+      cur.copy(messages = updatedMsgs)
     }
-    runCatching { node.sendReliableMessage(chatId, payload) }
+    if (forEveryone) {
+      val node = transport ?: return
+      scope.launch {
+        for (id in msgIds) {
+          val payload = encodeFrame(FRAME_DELETE) { out -> writeString(out, id) }
+          runCatching { node.sendReliableMessage(chatId, payload) }
+        }
+      }
+    }
   }
-}
 
-fun setMuted(chatId: String, muted: Boolean) {
-  updateChat(chatId, persist = true) { it.copy(isMuted = muted) }
-}
-
-  
   fun toggleReaction(chatId: String, msgId: String, emoji: String) {
     val node = transport
     var added = true
@@ -564,6 +563,28 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
   }
 
+  fun setReaction(chatId: String, msgId: String, emoji: String, add: Boolean) {
+    updateChat(chatId, persist = true) { cur ->
+      cur.copy(
+        messages = cur.messages.map { m ->
+          if (m.id == msgId && !m.isDeleted) {
+            val next = if (add) m.myReactions + emoji else m.myReactions - emoji
+            m.copy(myReactions = next)
+          } else m
+        }
+      )
+    }
+    val node = transport ?: return
+    scope.launch {
+      val payload = encodeFrame(FRAME_REACTION) { out ->
+        writeString(out, msgId)
+        writeString(out, emoji)
+        out.writeBoolean(add)
+      }
+      runCatching { node.sendReliableMessage(chatId, payload) }
+    }
+  }
+
   fun sendTyping(chatId: String, isTyping: Boolean) {
     val node = transport ?: return
     val chat = _state.value.chats.firstOrNull { it.id == chatId } ?: return
@@ -588,46 +609,25 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
   }
 
-  fun deleteMessages(chatId: String, msgIds: Set<String>, forEveryone: Boolean) {
-    if (msgIds.isEmpty()) return
-    updateChat(chatId, persist = true) { cur ->
-      val updatedMsgs = if (forEveryone) {
-        cur.messages.map { m ->
-          if (m.id in msgIds) m.copy(
-            text = "",
-            isDeleted = true,
-            myReactions = emptySet(),
-            peerReactions = emptySet(),
-            attachmentName = null,
-            attachmentPath = null,
-            attachmentKind = 0
-          ) else m
-        }
-      } else {
-        cur.messages.filterNot { it.id in msgIds }
-      }
-      cur.copy(messages = updatedMsgs)
-    }
-    if (forEveryone) {
-      val node = transport ?: return
-      scope.launch {
-        for (id in msgIds) {
-          val payload = encodeFrame(FRAME_DELETE) { out -> writeString(out, id) }
-          runCatching { node.sendReliableMessage(chatId, payload) }
-        }
-      }
-    }
-  }
-
   fun setVerified(chatId: String, verified: Boolean) {
-    updateChat(chatId, persist = true) { it.copy(isVerified = verified) }
+    updateChat(chatId, persist = true) {
+      it.copy(isVerified = verified, keyChangedWarning = if (verified) false else it.keyChangedWarning)
+    }
   }
 
   fun toggleMute(chatId: String) {
     updateChat(chatId, persist = true) { it.copy(isMuted = !it.isMuted) }
   }
 
-   fun safetyCodeFor(chat: AirMessageChat): AirMessageSecurity.SafetyCode? {
+  fun setMuted(chatId: String, muted: Boolean) {
+    updateChat(chatId, persist = true) { it.copy(isMuted = muted) }
+  }
+
+  fun clearHistory(chatId: String) {
+    updateChat(chatId, persist = true) { it.copy(messages = emptyList(), unreadCount = 0) }
+  }
+
+  fun safetyCodeFor(chat: AirMessageChat): AirMessageSecurity.SafetyCode? {
     val id = identity ?: return null
     return AirMessageSecurity.computeSafetyCode(
       myEd25519Pub = id.ed25519Pub,
@@ -659,13 +659,7 @@ fun setMuted(chatId: String, muted: Boolean) {
   fun securityFingerprint(chat: AirMessageChat): String =
     safetyCodeFor(chat)?.hexFingerprint ?: "Waiting for peer handshake..."
 
-
-  
-  fun clearHistory(chatId: String) {
-    updateChat(chatId, persist = true) { it.copy(messages = emptyList(), unreadCount = 0) }
-  }
-
- fun sendBinaryAttachment(
+  fun sendBinaryAttachment(
     chatId: String,
     kind: Byte,
     fileName: String,
@@ -679,7 +673,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES) return null
     val msgId = UUID.randomUUID().toString()
     val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "attachment" }
-   val savedFile = File(getAppFilePath("air_${msgId}_$safeName"))
+    val savedFile = File(getAppFilePath("air_${msgId}_$safeName"))
     runCatching { savedFile.writeBytes(bytes) }
 
     val cleanCaption = caption.trim()
@@ -718,7 +712,7 @@ fun setMuted(chatId: String, muted: Boolean) {
         cur.copy(messages = cur.messages.map { if (it.id == msgId) it.copy(status = status) else it })
       }
     }
-  return msg
+    return msg
   }
 
   fun renameChat(chatId: String, newName: String) {
@@ -729,6 +723,7 @@ fun setMuted(chatId: String, muted: Boolean) {
 
   fun deleteChat(chatId: String) {
     transport?.unregisterHostChannel(chatId)
+    activeTranscriptHashes.remove(chatId)
     val updated = _state.value.chats.filterNot { it.id == chatId }
     _state.update { it.copy(chats = updated) }
     scope.launch { saveChats(updated) }
@@ -760,6 +755,18 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
   }
 
+  private suspend fun sendIdentityProof(node: FlexUdpTransport, chatId: String, transcriptHash: ByteArray) {
+    val id = identity ?: return
+    val signData = "AMSS-v1:bind".toByteArray(Charsets.US_ASCII) + transcriptHash + id.x25519Pub
+    val sig = FlexPqeCrypto.ed25519Sign(id.ed25519Priv, signData)
+    val payload = encodeFrame(FRAME_IDENTITY_PROOF) { out ->
+      writeBytes(out, id.ed25519Pub)
+      writeBytes(out, id.x25519Pub)
+      writeBytes(out, sig)
+    }
+    runCatching { node.sendReliableMessage(chatId, payload) }
+  }
+
   private suspend fun sendLocalProfile(node: FlexUdpTransport, chatId: String) {
     val profile = currentLocalProfile()
     val payload = encodeFrame(FRAME_PROFILE) { out ->
@@ -776,19 +783,6 @@ fun setMuted(chatId: String, muted: Boolean) {
       sendChunkedBytes(node, chatId, CHUNK_AVATAR, "avatar", "avatar.txt", "text/plain", bytes)
     }
   }
-
-    private suspend fun sendIdentityProof(node: FlexUdpTransport, chatId: String, transcriptHash: ByteArray) {
-    val id = identity ?: return
-    val signData = "AMSS-v1:bind".toByteArray(Charsets.US_ASCII) + transcriptHash + id.x25519Pub
-    val sig = FlexPqeCrypto.ed25519Sign(id.ed25519Priv, signData)
-    val payload = encodeFrame(FRAME_IDENTITY_PROOF) { out ->
-      writeBytes(out, id.ed25519Pub)
-      writeBytes(out, id.x25519Pub)
-      writeBytes(out, sig)
-    }
-    runCatching { node.sendReliableMessage(chatId, payload) }
-  }
-
 
   private suspend fun sendChunkedBytes(
     node: FlexUdpTransport,
@@ -827,7 +821,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     return true
   }
 
-   private suspend fun connectClientChannel(
+    private suspend fun connectClientChannel(
     node: FlexUdpTransport,
     chat: AirMessageChat,
     peer: FlexPqeCrypto.AirInvite,
@@ -848,9 +842,7 @@ fun setMuted(chatId: String, muted: Boolean) {
         require(parts.size == 2) { "Expected host:port" }
         candidates.add(InetSocketAddress(parts[0].trim(), parts[1].trim().toInt()))
       } else {
-        // 1. Быстрый LAN-поиск (Wi-Fi / локальная сеть)
         val lanDeferred = scope.async { node.discoverPeerOnLan(peer.dhtSecret, timeoutMs = 1500L) }
-        // 2. Параллельно публикуем rendezvous и ищем маяк в DHT
         val rvDeferred = scope.async {
           runCatching { node.dht.publishRendezvous(peer.dhtSecret, node.localPort) }.getOrNull()
         }
@@ -861,7 +853,6 @@ fun setMuted(chatId: String, muted: Boolean) {
         val lanHit = lanDeferred.await()
         if (lanHit != null) {
           candidates.add(lanHit)
-          // Пробуем подключиться по LAN сразу, не дожидаясь долгого DHT
           val quickRes = runCatching { node.connectAny(chat.id, peer, listOf(lanHit)) }.getOrNull()
           if (quickRes != null) {
             rvDeferred.cancel()
@@ -906,7 +897,6 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
   }
 
-
   private fun startNodeInternal(
     id: FlexPqeCrypto.NodeIdentity,
     chats: List<AirMessageChat>
@@ -918,24 +908,23 @@ fun setMuted(chatId: String, muted: Boolean) {
 
     val node = FlexUdpTransport(
       identity = id,
-        onPeerConnected = { channelId, from, session ->
-     val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
-     activeTranscriptHashes[channelId] = session.transcriptHash
-     updateChat(channelId, persist = true) {
-       it.copy(
-         isConnected = true,
-         isConnecting = false,
-         peerAddr = addrStr,
-         statusLabel = "PQE encrypted ($addrStr)"
-       )
-     }
-     scope.launch {
-       val activeNode = transport ?: return@launch
-       sendIdentityProof(activeNode, channelId, session.transcriptHash)
-       sendLocalProfile(activeNode, channelId)
-     }
-   },
-
+      onPeerConnected = { channelId, from, session ->
+        val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
+        activeTranscriptHashes[channelId] = session.transcriptHash
+        updateChat(channelId, persist = true) {
+          it.copy(
+            isConnected = true,
+            isConnecting = false,
+            peerAddr = addrStr,
+            statusLabel = "PQE encrypted ($addrStr)"
+          )
+        }
+        scope.launch {
+          val activeNode = transport ?: return@launch
+          sendIdentityProof(activeNode, channelId, session.transcriptHash)
+          sendLocalProfile(activeNode, channelId)
+        }
+      },
       onMessageReceived = { channelId, from, raw ->
         if (raw.isEmpty()) return@FlexUdpTransport
         val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
@@ -955,7 +944,7 @@ fun setMuted(chatId: String, muted: Boolean) {
       )
     }
 
-       backgroundJob?.cancel()
+    backgroundJob?.cancel()
     backgroundJob = scope.launch {
       var tick = 0
       while (isActive) {
@@ -1006,7 +995,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
 
     return node
-
+  }
 
   private fun handleIncomingFrame(channelId: String, addrStr: String, raw: ByteArray) {
     when (raw[0]) {
@@ -1034,6 +1023,44 @@ fun setMuted(chatId: String, muted: Boolean) {
         }
       }
 
+      FRAME_IDENTITY_PROOF -> {
+        DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
+          val remoteEd = readBytes(inp)
+          val remoteX = readBytes(inp)
+          val sig = readBytes(inp)
+          val transcriptHash = activeTranscriptHashes[channelId]
+            ?: transport?.getSessionTranscriptHash(channelId)
+            ?: return
+          val signData = "AMSS-v1:bind".toByteArray(Charsets.US_ASCII) + transcriptHash + remoteX
+          if (!FlexPqeCrypto.ed25519Verify(remoteEd, signData, sig)) return
+
+          updateChat(channelId, persist = true) { cur ->
+            val check = AirMessageSecurity.checkPinnedKeys(
+              savedEd25519Pub = cur.peerEd25519Pub,
+              savedX25519Pub = cur.peerX25519Pub,
+              incomingEd25519Pub = remoteEd,
+              incomingX25519Pub = remoteX
+            )
+            when (check) {
+              AirMessageSecurity.KeyPinCheck.FIRST_SEEN -> cur.copy(
+                peerEd25519Pub = remoteEd,
+                peerX25519Pub = remoteX,
+                keyChangedWarning = false
+              )
+              AirMessageSecurity.KeyPinCheck.MATCHED -> cur.copy(
+                keyChangedWarning = false
+              )
+              AirMessageSecurity.KeyPinCheck.CHANGED -> cur.copy(
+                peerEd25519Pub = remoteEd,
+                peerX25519Pub = remoteX,
+                isVerified = false,
+                keyChangedWarning = true
+              )
+            }
+          }
+        }
+      }
+
       FRAME_PROFILE -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
           val remoteName = readString(inp).trim()
@@ -1052,45 +1079,6 @@ fun setMuted(chatId: String, muted: Boolean) {
         }
       }
 
-   FRAME_IDENTITY_PROOF -> {
-     DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
-       val remoteEd = readBytes(inp)
-       val remoteX = readBytes(inp)
-       val sig = readBytes(inp)
-       val transcriptHash = activeTranscriptHashes[channelId]
-         ?: transport?.getSessionTranscriptHash(channelId)
-         ?: return
-       val signData = "AMSS-v1:bind".toByteArray(Charsets.US_ASCII) + transcriptHash + remoteX
-       if (!FlexPqeCrypto.ed25519Verify(remoteEd, signData, sig)) return
-
-       updateChat(channelId, persist = true) { cur ->
-         val check = AirMessageSecurity.checkPinnedKeys(
-           savedEd25519Pub = cur.peerEd25519Pub,
-           savedX25519Pub = cur.peerX25519Pub,
-           incomingEd25519Pub = remoteEd,
-           incomingX25519Pub = remoteX
-         )
-         when (check) {
-           AirMessageSecurity.KeyPinCheck.FIRST_SEEN -> cur.copy(
-             peerEd25519Pub = remoteEd,
-             peerX25519Pub = remoteX,
-             keyChangedWarning = false
-           )
-           AirMessageSecurity.KeyPinCheck.MATCHED -> cur.copy(
-             keyChangedWarning = false
-           )
-           AirMessageSecurity.KeyPinCheck.CHANGED -> cur.copy(
-             peerEd25519Pub = remoteEd,
-             peerX25519Pub = remoteX,
-             isVerified = false,
-             keyChangedWarning = true
-           )
-         }
-       }
-     }
-   }
-
-      
       FRAME_MSG_V2 -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
           val msgId = readString(inp)
@@ -1254,7 +1242,7 @@ fun setMuted(chatId: String, muted: Boolean) {
               updateChat(channelId, persist = true) { it.copy(peerAvatar = avatarStr) }
             } else {
               val safeName = buf.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file" }
-             val outFile = File(getAppFilePath("air_${buf.msgId}_$safeName"))
+              val outFile = File(getAppFilePath("air_${buf.msgId}_$safeName"))
               runCatching { outFile.writeBytes(fullBytes) }
               val msg = AirMessageItem(
                 id = buf.msgId,
@@ -1376,7 +1364,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     if (!f.exists() || f.length() == 0L) return@runCatching emptyList()
     DataInputStream(BufferedInputStream(f.inputStream())).use { inp ->
       val version = inp.readByte().toInt()
-     if (version !in 2..5) return@use emptyList()
+      if (version !in 2..6) return@use emptyList()
       val count = inp.readInt().coerceIn(0, 500)
       val result = ArrayList<AirMessageChat>(count)
       repeat(count) {
@@ -1394,7 +1382,7 @@ fun setMuted(chatId: String, muted: Boolean) {
         val disappearingSeconds = if (version >= 3) inp.readInt().coerceAtLeast(0) else 0
         val isVerified = if (version >= 5) inp.readBoolean() else false
         val isMuted = if (version >= 5) inp.readBoolean() else false
-
+        val keyChangedWarning = if (version >= 6) inp.readBoolean() else false
 
         val msgCount = inp.readInt().coerceIn(0, 5000)
         val messages = ArrayList<AirMessageItem>(msgCount)
@@ -1456,7 +1444,7 @@ fun setMuted(chatId: String, muted: Boolean) {
             )
           }
         }
-               result.add(
+        result.add(
           AirMessageChat(
             id = id,
             displayName = displayName,
@@ -1473,7 +1461,8 @@ fun setMuted(chatId: String, muted: Boolean) {
             peerAvatar = peerAvatar,
             disappearingSeconds = disappearingSeconds,
             isVerified = isVerified,
-            isMuted = isMuted
+            isMuted = isMuted,
+            keyChangedWarning = keyChangedWarning
           )
         )
       }
@@ -1486,7 +1475,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     runCatching {
       val tmp = File(resolveBaseDir(), "chats_v2.bin.tmp")
       DataOutputStream(BufferedOutputStream(tmp.outputStream())).use { out ->
-        out.writeByte(5)
+        out.writeByte(6)
         out.writeInt(chats.size)
         for (c in chats) {
           writeString(out, c.id)
@@ -1503,7 +1492,7 @@ fun setMuted(chatId: String, muted: Boolean) {
           out.writeInt(c.disappearingSeconds)
           out.writeBoolean(c.isVerified)
           out.writeBoolean(c.isMuted)
-
+          out.writeBoolean(c.keyChangedWarning)
 
           val recentMsgs = c.messages.takeLast(500)
           out.writeInt(recentMsgs.size)
