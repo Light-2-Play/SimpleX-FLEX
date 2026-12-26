@@ -74,8 +74,11 @@ data class AirMessageState(
   val isNodeRunning: Boolean = false,
   val localPort: Int = 0,
   val externalAddr: String? = null,
+  val natType: AirNatType = AirNatType.UNKNOWN,
+  val selectedRegion: AirCountryRegion = AirCountryRegion.AUTO,
   val chats: List<AirMessageChat> = emptyList()
 )
+
 
 object AirMessageManager {
   private const val FRAME_TEXT: Byte = 0x01
@@ -114,6 +117,8 @@ object AirMessageManager {
 
   private val _state = MutableStateFlow(AirMessageState())
   val state: StateFlow<AirMessageState> = _state.asStateFlow()
+  private val regionFile get() = File(resolveBaseDir(), "region.txt")
+
 
   @Volatile private var loaded = false
   @Volatile private var identity: FlexPqeCrypto.NodeIdentity? = null
@@ -124,6 +129,10 @@ object AirMessageManager {
   private val typingClearJobs = ConcurrentHashMap<String, Job>()
   private val incomingChunks = ConcurrentHashMap<String, ChunkBuffer>()
   private val activeTranscriptHashes = ConcurrentHashMap<String, ByteArray>()
+ private val reconnectNextAtMs = ConcurrentHashMap<String, Long>()
+  private val reconnectAttempts = ConcurrentHashMap<String, Int>()
+  private val connectingChatIds = ConcurrentHashMap.newKeySet<String>()
+
 
   private val initDeferred = CompletableDeferred<Unit>()
 
@@ -160,8 +169,13 @@ object AirMessageManager {
         runCatching {
           val id = loadOrCreateIdentity()
           val savedChats = loadChats()
+         val savedRegion = runCatching {
+            if (regionFile.exists()) AirCountryRegion.fromCode(regionFile.readText())
+            else AirCountryRegion.AUTO
+          }.getOrDefault(AirCountryRegion.AUTO)
           identity = id
           _state.update { cur ->
+            selectedRegion = savedRegion
             val existingIds = cur.chats.map { it.id }.toSet()
             cur.copy(chats = cur.chats + savedChats.filterNot { it.id in existingIds })
           }
@@ -323,6 +337,31 @@ object AirMessageManager {
     }
   }
 
+  fun setRegion(region: AirCountryRegion) {
+    _state.update { it.copy(selectedRegion = region) }
+    scope.launch {
+      runCatching { regionFile.writeText(region.code) }
+      val node = transport ?: return@launch
+      val id = identity ?: return@launch
+      node.dht.clearRoutingCache()
+      val probe = node.probeExternalViaStun()
+      if (probe != null) {
+        val extStr = "${probe.externalAddr.address?.hostAddress ?: probe.externalAddr.hostString}:${probe.externalAddr.port}"
+        _state.update { it.copy(externalAddr = extStr, natType = probe.natType) }
+      }
+      val delta = probe?.portDelta ?: 0
+      for (chat in _state.value.chats) {
+        if (chat.isHost) {
+          runCatching { node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret, node.localPort, delta) }
+        } else if (!node.hasActiveSession(chat.id)) {
+          reconnectNextAtMs[chat.id] = 0L
+          reconnectAttempts[chat.id] = 0
+        }
+      }
+    }
+  }
+
+  
   fun syncLocalProfile(chatId: String) {
     val node = transport ?: return
     scope.launch { sendLocalProfile(node, chatId) }
@@ -821,79 +860,127 @@ object AirMessageManager {
     return true
   }
 
-    private suspend fun connectClientChannel(
+     private suspend fun connectClientChannel(
     node: FlexUdpTransport,
     chat: AirMessageChat,
     peer: FlexPqeCrypto.AirInvite,
     directHostPort: String
   ) {
-    updateChat(chat.id) {
-      it.copy(
-        isConnecting = true,
-        statusLabel = if (directHostPort.isNotBlank()) "Connecting to $directHostPort..."
-        else "Searching LAN & DHT for AirMessage peer..."
-      )
-    }
+    if (!connectingChatIds.add(chat.id)) return
+    try {
+      updateChat(chat.id) {
+        it.copy(
+          isConnecting = true,
+          statusLabel = if (directHostPort.isNotBlank()) "Connecting to $directHostPort..."
+          else "STUN & searching LAN / WAN (${_state.value.selectedRegion.code})..."
+        )
+      }
 
-    runCatching {
-      val candidates = ArrayList<InetSocketAddress>()
-      if (directHostPort.isNotBlank()) {
-        val parts = directHostPort.trim().split(":")
-        require(parts.size == 2) { "Expected host:port" }
-        candidates.add(InetSocketAddress(parts[0].trim(), parts[1].trim().toInt()))
-      } else {
-        val lanDeferred = scope.async { node.discoverPeerOnLan(peer.dhtSecret, timeoutMs = 1500L) }
-        val rvDeferred = scope.async {
-          runCatching { node.dht.publishRendezvous(peer.dhtSecret, node.localPort) }.getOrNull()
-        }
-        val dhtDeferred = scope.async {
-          runCatching { node.dht.resolvePeerEndpoints(peer.ed25519Pub, peer.dhtSecret) }.getOrDefault(emptyList())
-        }
+      runCatching {
+        val candidates = ArrayList<InetSocketAddress>()
+        var peerNatDelta = 0
 
-        val lanHit = lanDeferred.await()
-        if (lanHit != null) {
-          candidates.add(lanHit)
-          val quickRes = runCatching { node.connectAny(chat.id, peer, listOf(lanHit)) }.getOrNull()
-          if (quickRes != null) {
-            rvDeferred.cancel()
-            dhtDeferred.cancel()
-            return@runCatching quickRes
+        if (directHostPort.isNotBlank()) {
+          val parts = directHostPort.trim().split(":")
+          require(parts.size == 2) { "Expected host:port" }
+          candidates.add(InetSocketAddress(parts[0].trim(), parts[1].trim().toInt()))
+        } else {
+          // 1. Сначала пробиваем STUN (чтобы точно знать наш внешний IP:port и тип NAT)
+          val stunDeferred = scope.async { node.probeExternalViaStun() }
+          // 2. Параллельно ищем хоста в локальной Wi-Fi сети
+          val lanDeferred = scope.async { node.discoverPeerOnLan(peer.dhtSecret, timeoutMs = 1400L) }
+          // 3. Параллельно ищем маяк хоста в DHT
+          val dhtDeferred = scope.async {
+            runCatching { node.dht.resolvePeerBeaconInfo(peer.ed25519Pub, peer.dhtSecret) }
+              .getOrDefault(Bep44DhtClient.BeaconInfo(emptyList(), 0))
           }
+
+          val lanHit = lanDeferred.await()
+          if (lanHit != null) {
+            val quickRes = runCatching { node.connectAny(chat.id, peer, listOf(lanHit), 0) }.getOrNull()
+            if (quickRes != null) {
+              dhtDeferred.cancel()
+              stunDeferred.await()?.let { st ->
+                val extStr = "${st.externalAddr.address?.hostAddress ?: st.externalAddr.hostString}:${st.externalAddr.port}"
+                _state.update { it.copy(externalAddr = extStr, natType = st.natType) }
+              }
+              return@runCatching quickRes
+            }
+            candidates.add(lanHit)
+          }
+
+          val stun = stunDeferred.await()
+          if (stun != null) {
+            val extStr = "${stun.externalAddr.address?.hostAddress ?: stun.externalAddr.hostString}:${stun.externalAddr.port}"
+            _state.update { it.copy(externalAddr = extStr, natType = stun.natType) }
+          }
+
+          // Публикуем наш rendezvous-маяк с точным STUN-адресом, чтобы хост пробил свой NAT нам навстречу
+          val rvJob = scope.launch {
+            runCatching {
+              node.dht.publishRendezvous(peer.dhtSecret, node.localPort, stun?.portDelta ?: 0)
+            }
+          }
+
+          val beaconInfo = dhtDeferred.await()
+          peerNatDelta = beaconInfo.natPortDelta
+          candidates.addAll(beaconInfo.endpoints)
+
+          // Добавляем последний известный рабочий адрес как резерв (полезно при быстром реконнекте)
+          chat.peerAddr?.split(":")?.takeIf { it.size == 2 }?.let { p ->
+            val port = p[1].toIntOrNull()
+            if (port != null && port in 1..65535) {
+              runCatching { InetSocketAddress(p[0], port) }.getOrNull()?.let { saved ->
+                candidates.add(saved)
+              }
+            }
+          }
+
+          rvJob.join()
+          runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
+          if (candidates.isEmpty()) error("Peer not found on LAN or DHT")
         }
 
-        val dhtEndpoints = dhtDeferred.await()
-        rvDeferred.await()
-        runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
-        candidates.addAll(dhtEndpoints)
-        if (candidates.isEmpty()) error("Peer not found on LAN or DHT")
+        val firstStr = "${candidates.first().address?.hostAddress ?: candidates.first().hostString}:${candidates.first().port}"
+        updateChat(chat.id) {
+          it.copy(statusLabel = "WAN ML-KEM-768 handshake ($firstStr)...")
+        }
+        node.connectAny(chat.id, peer, candidates, peerNatDelta)
+      }.onSuccess { (connectedAddr, session) ->
+        reconnectAttempts.remove(chat.id)
+        reconnectNextAtMs.remove(chat.id)
+        val addrStr = "${connectedAddr.address?.hostAddress ?: connectedAddr.hostString}:${connectedAddr.port}"
+        activeTranscriptHashes[chat.id] = session.transcriptHash
+        updateChat(chat.id, persist = true) {
+          it.copy(
+            isConnecting = false,
+            isConnected = true,
+            peerAddr = addrStr,
+            statusLabel = "PQE encrypted ($addrStr)"
+          )
+        }
+        sendIdentityProof(node, chat.id, session.transcriptHash)
+        sendLocalProfile(node, chat.id)
+      }.onFailure { err ->
+        val attempts = (reconnectAttempts[chat.id] ?: 0) + 1
+        reconnectAttempts[chat.id] = attempts
+        val backoffMs = when {
+          attempts <= 1 -> 4_000L
+          attempts == 2 -> 8_000L
+          attempts == 3 -> 15_000L
+          else -> 25_000L
+        }
+        reconnectNextAtMs[chat.id] = System.currentTimeMillis() + backoffMs
+        updateChat(chat.id) {
+          it.copy(
+            isConnecting = false,
+            isConnected = false,
+            statusLabel = "Reconnecting (${err.message ?: "offline"})..."
+          )
+        }
       }
-
-      val firstStr = "${candidates.first().address?.hostAddress ?: candidates.first().hostString}:${candidates.first().port}"
-      updateChat(chat.id) {
-        it.copy(statusLabel = "Running ML-KEM-768 handshake ($firstStr)...")
-      }
-      node.connectAny(chat.id, peer, candidates)
-    }.onSuccess { (connectedAddr, session) ->
-      val addrStr = "${connectedAddr.address?.hostAddress ?: connectedAddr.hostString}:${connectedAddr.port}"
-      activeTranscriptHashes[chat.id] = session.transcriptHash
-      updateChat(chat.id, persist = true) {
-        it.copy(
-          isConnecting = false,
-          isConnected = true,
-          peerAddr = addrStr,
-          statusLabel = "PQE encrypted ($addrStr)"
-        )
-      }
-      sendIdentityProof(node, chat.id, session.transcriptHash)
-      sendLocalProfile(node, chat.id)
-    }.onFailure { err ->
-      updateChat(chat.id) {
-        it.copy(
-          isConnecting = false,
-          isConnected = false,
-          statusLabel = "Offline: ${err.message ?: "handshake failed"}"
-        )
-      }
+    } finally {
+      connectingChatIds.remove(chat.id)
     }
   }
 
@@ -908,7 +995,10 @@ object AirMessageManager {
 
     val node = FlexUdpTransport(
       identity = id,
+      regionProvider = { _state.value.selectedRegion },
       onPeerConnected = { channelId, from, session ->
+        reconnectAttempts.remove(channelId)
+        reconnectNextAtMs.remove(channelId)
         val addrStr = "${from.address?.hostAddress ?: from.hostString}:${from.port}"
         activeTranscriptHashes[channelId] = session.transcriptHash
         updateChat(channelId, persist = true) {
@@ -923,6 +1013,22 @@ object AirMessageManager {
           val activeNode = transport ?: return@launch
           sendIdentityProof(activeNode, channelId, session.transcriptHash)
           sendLocalProfile(activeNode, channelId)
+        }
+      },
+      onPeerDisconnected = { channelId, reason ->
+        val chat = _state.value.chats.firstOrNull { it.id == channelId }
+        updateChat(channelId) {
+          it.copy(
+            isConnected = false,
+            isConnecting = false,
+            isPeerTyping = false,
+            statusLabel = if (it.isHost) "Peer disconnected • Waiting for reconnect..."
+            else "Disconnected ($reason) • Reconnecting..."
+          )
+        }
+        if (chat != null && !chat.isHost) {
+          reconnectAttempts[channelId] = 0
+          reconnectNextAtMs[channelId] = System.currentTimeMillis() + 1_500L
         }
       },
       onMessageReceived = { channelId, from, raw ->
@@ -947,26 +1053,46 @@ object AirMessageManager {
     backgroundJob?.cancel()
     backgroundJob = scope.launch {
       var tick = 0
+      var lastPublishedExt: String? = null
       while (isActive) {
         runCatching {
           pruneExpiredMessages()
 
-          val hostChats = _state.value.chats.filter { it.isHost }
-          if (tick % 120 == 0 && hostChats.isNotEmpty()) {
+          // 1. Периодически проверяем внешний IP и тип NAT через STUN (каждые 30 сек и сразу при старте)
+          var ipChanged = false
+          if (tick % 6 == 0) {
+            val probe = node.probeExternalViaStun()
+            if (probe != null) {
+              val extStr = "${probe.externalAddr.address?.hostAddress ?: probe.externalAddr.hostString}:${probe.externalAddr.port}"
+              if (extStr != lastPublishedExt) {
+                ipChanged = true
+              }
+              _state.update { it.copy(externalAddr = extStr, natType = probe.natType) }
+            }
+          }
+
+          val currentChats = _state.value.chats
+          val hostChats = currentChats.filter { it.isHost }
+          val natDelta = node.lastStunProbe?.portDelta ?: 0
+
+          // 2. Устойчивый хостинг: репаблиш маяка каждые 3 мин ИЛИ мгновенно при смене IP/сети
+          if (hostChats.isNotEmpty() && (tick % 36 == 0 || ipChanged)) {
             var latestExt: String? = null
             for (chat in hostChats) {
+              node.registerHostChannel(chat.id, chat.dhtSecret)
               val ext = runCatching {
-                node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret, node.localPort)
+                node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret, node.localPort, natDelta)
               }.getOrNull()
               if (ext != null) latestExt = "${ext.address?.hostAddress ?: ext.hostString}:${ext.port}"
             }
-            runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
             if (latestExt != null) {
+              lastPublishedExt = latestExt
+              runCatching { saveDhtNodes(node.dht.exportKnownNodes()) }
               _state.update { cur ->
                 cur.copy(
                   externalAddr = latestExt,
                   chats = cur.chats.map { c ->
-                    if (c.isHost && !c.isConnected) c.copy(statusLabel = "Waiting for peer ($latestExt)")
+                    if (c.isHost && !c.isConnected) c.copy(statusLabel = "Hosting • Waiting ($latestExt)")
                     else c
                   }
                 )
@@ -974,15 +1100,27 @@ object AirMessageManager {
             }
           }
 
-          if (tick % 2 == 0) {
-            for (chat in hostChats) {
-              if (!node.hasActiveSession(chat.id)) {
-                val peerAddrs = runCatching { node.dht.pollRendezvousEndpoints(chat.dhtSecret) }.getOrDefault(emptyList())
-                for (peerAddr in peerAddrs) {
-                  repeat(3) {
-                    node.punch(peerAddr)
-                    delay(100L)
-                  }
+          // 3. Хост каждые 5 сек проверяет rendezvous для всех отключённых каналов и бьёт NAT навстречу
+          for (chat in hostChats) {
+            if (!node.hasActiveSession(chat.id)) {
+              val rvInfo = runCatching { node.dht.pollRendezvousBeaconInfo(chat.dhtSecret) }
+                .getOrDefault(Bep44DhtClient.BeaconInfo(emptyList(), 0))
+              for (peerAddr in rvInfo.endpoints) {
+                node.punchBurst(peerAddr, rvInfo.natPortDelta)
+              }
+            }
+          }
+
+          // 4. Авто-переподключение клиентов (в том числе после смены сети или перезапуска хоста)
+          val now = System.currentTimeMillis()
+          val clientChats = currentChats.filter { !it.isHost }
+          for (chat in clientChats) {
+            if (!node.hasActiveSession(chat.id) && !connectingChatIds.contains(chat.id)) {
+              val nextAt = reconnectNextAtMs[chat.id] ?: 0L
+              if (now >= nextAt) {
+                val parsed = runCatching { FlexPqeCrypto.parseInvite(chat.inviteUri) }.getOrNull()
+                if (parsed != null) {
+                  launch { connectClientChannel(node, chat, parsed, "") }
                 }
               }
             }
