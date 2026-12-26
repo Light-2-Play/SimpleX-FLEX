@@ -50,21 +50,94 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 
+enum class DesktopBlockingRegime(
+  val shortCode: String,
+  val displayName: String
+) {
+  BLACKLIST("BL", "Blacklist"),
+  WHITELIST("WL", "Whitelist")
+}
+
 enum class DesktopSingboxCountry(
   val code: String,
   val displayName: String,
   val flag: String,
   val preferCdnFirst: Boolean,
   val maxLatencyMs: Int,
-  val directDnsIp: String
+  val directDnsAddress: String,
+  val strictWhitelistRegion: Boolean,
+  val domesticProbeHosts: List<String>
 ) {
-  RU("RU", "Russia", "🇷🇺", preferCdnFirst = false, maxLatencyMs = 600, directDnsIp = "77.88.8.8"),
-  IR("IR", "Iran", "🇮🇷", preferCdnFirst = true, maxLatencyMs = 800, directDnsIp = "8.8.8.8"),
-  CN("CN", "China", "🇨🇳", preferCdnFirst = true, maxLatencyMs = 750, directDnsIp = "223.5.5.5"),
-  TR("TR", "Turkey", "🇹🇷", preferCdnFirst = false, maxLatencyMs = 650, directDnsIp = "8.8.8.8"),
-  BY("BY", "Belarus", "🇧🇾", preferCdnFirst = false, maxLatencyMs = 600, directDnsIp = "77.88.8.8"),
-  TM("TM", "Turkmenistan", "🇹🇲", preferCdnFirst = true, maxLatencyMs = 850, directDnsIp = "8.8.8.8"),
-  GLOBAL("ALL", "Global", "🌐", preferCdnFirst = false, maxLatencyMs = 650, directDnsIp = "8.8.8.8");
+  RU(
+    code = "RU",
+    displayName = "Russia",
+    flag = "🇷🇺",
+    preferCdnFirst = false,
+    maxLatencyMs = 600,
+    directDnsAddress = "77.88.8.8",
+    strictWhitelistRegion = true,
+    domesticProbeHosts = listOf("ya.ru", "vk.com", "gosuslugi.ru")
+  ),
+  IR(
+    code = "IR",
+    displayName = "Iran",
+    flag = "🇮🇷",
+    preferCdnFirst = true,
+    maxLatencyMs = 800,
+    directDnsAddress = "local",
+    strictWhitelistRegion = true,
+    domesticProbeHosts = listOf("www.digikala.com", "www.aparat.com", "www.varzesh3.com")
+  ),
+  CN(
+    code = "CN",
+    displayName = "China",
+    flag = "🇨🇳",
+    preferCdnFirst = true,
+    maxLatencyMs = 750,
+    directDnsAddress = "223.5.5.5",
+    strictWhitelistRegion = true,
+    domesticProbeHosts = listOf("www.baidu.com", "www.qq.com", "www.aliyun.com")
+  ),
+  TR(
+    code = "TR",
+    displayName = "Turkey",
+    flag = "🇹🇷",
+    preferCdnFirst = false,
+    maxLatencyMs = 650,
+    directDnsAddress = "195.175.39.39",
+    strictWhitelistRegion = false,
+    domesticProbeHosts = listOf("www.turkiye.gov.tr", "www.trendyol.com", "www.hepsiburada.com")
+  ),
+  BY(
+    code = "BY",
+    displayName = "Belarus",
+    flag = "🇧🇾",
+    preferCdnFirst = false,
+    maxLatencyMs = 600,
+    directDnsAddress = "77.88.8.8",
+    strictWhitelistRegion = true,
+    domesticProbeHosts = listOf("yandex.by", "vk.com", "www.belta.by")
+  ),
+  TM(
+    code = "TM",
+    displayName = "Turkmenistan",
+    flag = "🇹🇲",
+    preferCdnFirst = true,
+    maxLatencyMs = 850,
+    directDnsAddress = "local",
+    strictWhitelistRegion = true,
+    domesticProbeHosts = listOf("telecom.tm", "ya.ru", "vk.com")
+  ),
+  GLOBAL(
+    code = "ALL",
+    displayName = "Global",
+    flag = "🌐",
+    preferCdnFirst = false,
+    maxLatencyMs = 650,
+    directDnsAddress = "8.8.8.8",
+    strictWhitelistRegion = false,
+    domesticProbeHosts = listOf("www.cloudflare.com", "www.wikipedia.org")
+  );
 
   companion object {
     fun fromCode(code: String?): DesktopSingboxCountry =
@@ -86,7 +159,13 @@ object DesktopSingBoxService {
   private const val HEALTH_CHECK_INTERVAL_MS = 2L * 60L * 1000L
   const val DEFAULT_SERVER_LIMIT = 25
 
-  // Verified prebuilt sing-box JSON pools (with CDN mirrors) used alongside regional VLESS pools
+  private val FOREIGN_REGIME_PROBE_HOSTS = listOf(
+    "api.github.com",
+    "cp.cloudflare.com",
+    "connectivitycheck.gstatic.com",
+    "cdn.jsdelivr.net"
+  )
+
   private val SUBSCRIPTION_URLS = listOf(
     "https://cdn.jsdelivr.net/gh/Au1rxx/free-vpn-subscriptions@main/output/singbox.json",
     "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/singbox.json",
@@ -108,16 +187,164 @@ object DesktopSingBoxService {
     val branch: String,
     val path: String,
     val priorityBonus: Int,
-    val tag: String
+    val tag: String,
+    val whitelistMirrorsFirst: List<String> = emptyList(),
+    val extraFallbackMirrors: List<String> = emptyList()
   ) {
-    fun mirrorUrls(preferCdnFirst: Boolean): List<String> {
+    fun mirrorUrls(preferCdnFirst: Boolean, regime: DesktopBlockingRegime): List<String> {
       val raw = "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
       val jsd = "https://cdn.jsdelivr.net/gh/$owner/$repo@$branch/$path"
       val fastly = "https://fastly.jsdelivr.net/gh/$owner/$repo@$branch/$path"
       val githack = "https://raw.githack.com/$owner/$repo/$branch/$path"
-      return if (preferCdnFirst) listOf(jsd, fastly, githack, raw) else listOf(raw, jsd, fastly, githack)
+      val std = if (preferCdnFirst) listOf(jsd, fastly, githack, raw) else listOf(raw, jsd, fastly, githack)
+      return if (regime == DesktopBlockingRegime.WHITELIST && whitelistMirrorsFirst.isNotEmpty()) {
+        (whitelistMirrorsFirst + std + extraFallbackMirrors).distinct()
+      } else {
+        (std + extraFallbackMirrors + whitelistMirrorsFirst).distinct()
+      }
     }
   }
+
+  private fun igareckSource(path: String, priorityBonus: Int, tag: String): RegionalSource {
+    val bb = "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/$path"
+    val gl = "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/$path"
+    val cb = "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/$path"
+    val yaProxy = "https://translate.yandex.ru/translate?url=$bb&lang=de-de"
+    return RegionalSource(
+      owner = "igareck",
+      repo = "vpn-configs-for-russia",
+      branch = "main",
+      path = path,
+      priorityBonus = priorityBonus,
+      tag = tag,
+      whitelistMirrorsFirst = listOf(yaProxy, bb, gl, cb),
+      extraFallbackMirrors = listOf(gl, bb, cb)
+    )
+  }
+
+  private fun avencoresSource(path: String, priorityBonus: Int, tag: String): RegionalSource {
+    val gl = "https://gitlab.com/avencores/goida-vpn-configs/-/raw/main/$path"
+    return RegionalSource(
+      owner = "AvenCores",
+      repo = "goida-vpn-configs",
+      branch = "main",
+      path = path,
+      priorityBonus = priorityBonus,
+      tag = tag,
+      extraFallbackMirrors = listOf(gl)
+    )
+  }
+
+  // --- RUSSIA (RU) ---
+  private val RU_WHITELIST_SOURCES = listOf(
+    igareckSource("WHITE-CIDR-RU-checked.txt", 54, "RU-WL-CIDR"),
+    igareckSource("Vless-Reality-White-Lists-Rus-Mobile.txt", 50, "RU-WL-Mob"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 46, "RU-WL-Zng"),
+    RegionalSource("zieng2", "wl", "main", "vless_lite.txt", 42, "RU-WL-Lite"),
+    igareckSource("WHITE-CIDR-RU-all.txt", 38, "RU-WL-All"),
+    igareckSource("WHITE-SNI-RU-all.txt", 36, "RU-WL-SNI")
+  )
+
+  private val RU_BLACKLIST_SOURCES = listOf(
+    igareckSource("BLACK_VLESS_RUS_mobile.txt", 46, "RU-BL-Mob"),
+    igareckSource("BLACK_VLESS_RUS.txt", 42, "RU-BL-All"),
+    avencoresSource("githubmirror/26.txt", 36, "RU-BL-G26"),
+    avencoresSource("githubmirror/6.txt", 32, "RU-BL-G6"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 30, "RU-BL-Zng"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 24, "RU-BL-BF")
+  )
+
+  // --- IRAN (IR) ---
+  private val IR_WHITELIST_SOURCES = listOf(
+    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 48, "IR-WL-Port"),
+    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 44, "IR-WL-TVC"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 40, "IR-WL-BF"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub1.txt", 36, "IR-WL-Ep1"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub2.txt", 32, "IR-WL-Ep2")
+  )
+
+  private val IR_BLACKLIST_SOURCES = listOf(
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 44, "IR-BL-BF"),
+    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 40, "IR-BL-TVC"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub1.txt", 36, "IR-BL-Ep1"),
+    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 34, "IR-BL-Port"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub3.txt", 30, "IR-BL-Ep3")
+  )
+
+  // --- CHINA (CN) ---
+  private val CN_WHITELIST_SOURCES = listOf(
+    RegionalSource("free-nodes", "v2rayfree", "main", "sub", 48, "CN-WL-Free"),
+    RegionalSource("Pawdroid", "Free-servers", "main", "sub", 44, "CN-WL-Paw"),
+    RegionalSource("peasoft", "NoMoreWalls", "master", "list.txt", 40, "CN-WL-NMW"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 32, "CN-WL-BF"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub1.txt", 28, "CN-WL-Ep1")
+  )
+
+  private val CN_BLACKLIST_SOURCES = listOf(
+    RegionalSource("free-nodes", "v2rayfree", "main", "sub", 44, "CN-BL-Free"),
+    RegionalSource("Pawdroid", "Free-servers", "main", "sub", 40, "CN-BL-Paw"),
+    RegionalSource("peasoft", "NoMoreWalls", "master", "list.txt", 36, "CN-BL-NMW"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "CN-BL-BF"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub1.txt", 28, "CN-BL-Ep1")
+  )
+
+  // --- TURKEY (TR) ---
+  private val TR_WHITELIST_SOURCES = listOf(
+    igareckSource("BLACK_VLESS_RUS_mobile.txt", 44, "TR-WL-EU"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 42, "TR-WL-BF"),
+    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 38, "TR-WL-TVC"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub1.txt", 34, "TR-WL-Ep1"),
+    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 30, "TR-WL-Port")
+  )
+
+  private val TR_BLACKLIST_SOURCES = listOf(
+    igareckSource("BLACK_VLESS_RUS_mobile.txt", 44, "TR-BL-EU"),
+    igareckSource("BLACK_VLESS_RUS.txt", 40, "TR-BL-All"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 36, "TR-BL-BF"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub1.txt", 32, "TR-BL-Ep1")
+  )
+
+  // --- BELARUS (BY) ---
+  private val BY_WHITELIST_SOURCES = listOf(
+    igareckSource("WHITE-CIDR-RU-checked.txt", 50, "BY-WL-CIDR"),
+    igareckSource("Vless-Reality-White-Lists-Rus-Mobile.txt", 46, "BY-WL-Mob"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 44, "BY-WL-Zng"),
+    RegionalSource("zieng2", "wl", "main", "vless_lite.txt", 38, "BY-WL-Lite"),
+    igareckSource("WHITE-CIDR-RU-all.txt", 34, "BY-WL-All")
+  )
+
+  private val BY_BLACKLIST_SOURCES = listOf(
+    igareckSource("BLACK_VLESS_RUS_mobile.txt", 46, "BY-BL-Mob"),
+    igareckSource("BLACK_VLESS_RUS.txt", 42, "BY-BL-All"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 34, "BY-BL-Zng"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "BY-BL-BF")
+  )
+
+  // --- TURKMENISTAN (TM) ---
+  private val TM_WHITELIST_SOURCES = listOf(
+    igareckSource("WHITE-CIDR-RU-checked.txt", 50, "TM-WL-CIDR"),
+    igareckSource("Vless-Reality-White-Lists-Rus-Mobile.txt", 46, "TM-WL-Mob"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 44, "TM-WL-Zng"),
+    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 42, "TM-WL-Port"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 36, "TM-WL-BF"),
+    igareckSource("WHITE-SNI-RU-all.txt", 34, "TM-WL-SNI")
+  )
+
+  private val TM_BLACKLIST_SOURCES = listOf(
+    igareckSource("BLACK_VLESS_RUS_mobile.txt", 42, "TM-BL-Mob"),
+    igareckSource("Vless-Reality-White-Lists-Rus-Mobile.txt", 40, "TM-BL-WL"),
+    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 36, "TM-BL-Port"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 34, "TM-BL-BF")
+  )
+
+  // --- GLOBAL (ALL) ---
+  private val GLOBAL_SOURCES = listOf(
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 38, "GL-BF"),
+    igareckSource("BLACK_VLESS_RUS_mobile.txt", 38, "GL-EU"),
+    RegionalSource("free-nodes", "v2rayfree", "main", "sub", 34, "GL-Asia"),
+    RegionalSource("Epodonios", "v2ray-configs", "main", "Sub1.txt", 32, "GL-Ep1"),
+    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 30, "GL-TVC")
+  )
 
   private data class VlessParts(
     val uuid: String,
@@ -156,51 +383,6 @@ object DesktopSingBoxService {
     val lastError: String
   )
 
-  private val RU_SOURCES = listOf(
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "Vless-Reality-White-Lists-Rus-Mobile.txt", 42, "RU-WL-Mob"),
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 40, "RU-Mob"),
-    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 36, "RU-WL"),
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", 34, "RU-SNI"),
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-CIDR-RU-all.txt", 30, "RU-CIDR"),
-    RegionalSource("AvenCores", "goida-vpn-configs", "main", "four_file_vpn.txt", 26, "RU-Pool")
-  )
-
-  private val IR_SOURCES = listOf(
-    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 35, "IR-VLESS"),
-    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 32, "IR-TVC"),
-    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 30, "IR-Port"),
-    RegionalSource("mahdibland", "V2RayAggregator", "master", "sub/sub_merge", 22, "IR-Agg")
-  )
-
-  private val CN_SOURCES = listOf(
-    RegionalSource("free-nodes", "v2rayfree", "main", "sub", 38, "CN-Free"),
-    RegionalSource("Pawdroid", "Free-servers", "main", "sub", 34, "CN-Paw"),
-    RegionalSource("peasoft", "NoMoreWalls", "master", "list.txt", 30, "CN-NMW"),
-    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 22, "CN-VLESS")
-  )
-
-  private val BY_SOURCES = RU_SOURCES.take(4) + IR_SOURCES.take(1)
-
-  private val TR_SOURCES = listOf(
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 30, "EU-VLESS"),
-    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "TR-VLESS"),
-    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 25, "TR-TVC")
-  )
-
-  private val TM_SOURCES = listOf(
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", 38, "TM-SNI"),
-    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 35, "TM-WL"),
-    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "TM-VLESS"),
-    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 28, "TM-Port")
-  )
-
-  private val GLOBAL_SOURCES = listOf(
-    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "GL-VLESS"),
-    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 30, "GL-Reality"),
-    RegionalSource("free-nodes", "v2rayfree", "main", "sub", 25, "GL-Asia"),
-    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 25, "GL-TVC")
-  )
-
   private val VALID_UTLS_FINGERPRINTS = setOf(
     "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"
   )
@@ -210,16 +392,21 @@ object DesktopSingBoxService {
   private val REALITY_SID_REGEX = Regex("^[0-9a-fA-F]{0,16}$")
   private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
   private val WS_ED_REGEX = Regex("([?&])ed=(\\d+)(&)?")
+  private val VLESS_EXTRACT_REGEX = Regex("vless://[^\\s<>\"'\\\\]+", RegexOption.IGNORE_CASE)
 
-  private val RU_SNI_HINTS = listOf(
-    "yandex", "vk.com", "ozon", "wildberries", "sber", "tbank", "gosuslugi", "mail.ru",
-    "max.ru", "avito", "kinopoisk", "rutube", "yahoo", "microsoft", "apple", "samsung", "cloudflare"
+  private val RU_WL_SNI_HINTS = listOf(
+    "yandex", "ya.ru", "vk.com", "vk.ru", "ozon", "wildberries", "sber", "tbank", "tinkoff",
+    "gosuslugi", "mail.ru", "max.ru", "avito", "kinopoisk", "rutube", "mts", "megafon",
+    "beeline", "tele2", "t2.ru", "dzen", "2gis", "rbc.ru", "kp.ru", "ok.ru", "rambler", "selectel"
   )
-  private val EU_REMARK_HINTS = listOf("DE", "NL", "FI", "SE", "EE", "LV", "LT", "PL", "FR", "GB", "CH", "AT", "🇩🇪", "🇳🇱", "🇫🇮", "🇸🇪")
+  private val CN_CLEAN_SNI_HINTS = listOf(
+    "microsoft", "apple", "icloud", "bing", "yahoo", "amd", "intel", "amazon", "cloudflare", "samsung", "azure"
+  )
+  private val EU_REMARK_HINTS = listOf("DE", "NL", "FI", "SE", "EE", "LV", "LT", "PL", "FR", "GB", "CH", "AT", "🇩🇪", "🇳🇱", "🇫🇮", "🇸🇪", "🇵🇱")
+  private val TR_NEAR_REMARK_HINTS = listOf("DE", "NL", "BG", "RO", "AT", "IT", "FR", "GB", "GR", "CH", "🇩🇪", "🇳🇱", "🇧🇬", "🇷🇴", "🇦🇹")
   private val ASIA_REMARK_HINTS = listOf("JP", "SG", "HK", "TW", "KR", "US", "🇯🇵", "🇸🇬", "🇭🇰", "🇹🇼", "🇰🇷", "🇺🇸")
-  private val IR_TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
+  private val CDN_TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
 
-  // Dedicated throwaway SSLContext used strictly for DPI/TLS ServerHello reachability probing
   private val probeSslContext: SSLContext by lazy {
     SSLContext.getInstance("TLS").apply {
       init(null, arrayOf<TrustManager>(object : X509TrustManager {
@@ -248,6 +435,7 @@ object DesktopSingBoxService {
 
   val isConnectingState = mutableStateOf(false)
   val statusDetailState = mutableStateOf("")
+  val detectedRegimeState = mutableStateOf<DesktopBlockingRegime?>(null)
 
   val serverLimitState = mutableStateOf(DEFAULT_SERVER_LIMIT)
   val customModeState = mutableStateOf(false)
@@ -310,12 +498,16 @@ object DesktopSingBoxService {
   private fun updateUiState(
     running: Boolean? = null,
     connecting: Boolean? = null,
-    detail: String? = null
+    detail: String? = null,
+    regime: DesktopBlockingRegime? = null,
+    clearRegime: Boolean = false
   ) {
     withApi {
       if (running != null) ByeDpiBridge.isRunning.value = running
       if (connecting != null) isConnectingState.value = connecting
       if (detail != null) statusDetailState.value = detail
+      if (clearRegime) detectedRegimeState.value = null
+      else if (regime != null) detectedRegimeState.value = regime
     }
   }
 
@@ -341,7 +533,7 @@ object DesktopSingBoxService {
     ensureLoaded()
     if (isRunning) return
     val myGen = sessionGen.incrementAndGet()
-    updateUiState(connecting = true, detail = "Preparing fresh server links...")
+    updateUiState(connecting = true, detail = "Checking network censorship mode...", clearRegime = true)
 
     thread(name = "DesktopSingBoxStarter", isDaemon = true) {
       try {
@@ -362,15 +554,38 @@ object DesktopSingBoxService {
         val deadlineMs = searchStartMs + SEARCH_TIMEOUT_MS
         val customMode = customModeState.value && customKeyState.value.isNotBlank()
         val country = countryState.value
-        val countryTag = if (customMode) "Custom" else country.code
         val savedLimit = serverLimitState.value
         val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
+
+        // Step 1: Automatically detect Blacklist vs Whitelist regime for the selected country
+        val detectedRegime = if (customMode) {
+          DesktopBlockingRegime.BLACKLIST
+        } else {
+          updateUiState(detail = "${country.flag} ${country.code}: detecting Blacklist / Whitelist...")
+          detectBlockingRegime(country, myGen).also { regime ->
+            if (sessionGen.get() == myGen) {
+              updateUiState(
+                regime = regime,
+                detail = "${country.flag} ${country.code}: ${regime.displayName} detected"
+              )
+            }
+          }
+        }
+
+        if (sessionGen.get() != myGen) return@thread
+
+        val modeLabel = if (customMode) "Custom" else "${country.code} • ${detectedRegime.shortCode}"
 
         var pool = if (customMode) {
           updateUiState(detail = "Parsing custom VLESS / subscription...")
           resolveCustomOutbounds(customKeyState.value)
         } else {
-          fetchHybridRegionalPool(country, desiredPoolSize = maxOf(roundSize * 3, 90), myGen = myGen)
+          fetchRegimeRegionalPool(
+            country = country,
+            regime = detectedRegime,
+            desiredPoolSize = maxOf(roundSize * 3, 90),
+            myGen = myGen
+          )
         }
 
         if (sessionGen.get() != myGen) return@thread
@@ -384,26 +599,29 @@ object DesktopSingBoxService {
               configFile = cachedConfig,
               roundDeadlineMs = deadlineMs,
               myGen = myGen,
-              countryTag = countryTag,
+              modeLabel = modeLabel,
               round = 1,
               searchStartMs = searchStartMs
             )
             if (sessionGen.get() != myGen) return@thread
             if (launch.verified) {
-              onVerifiedConnected(myGen, countryTag, customMode)
+              onVerifiedConnected(myGen, modeLabel, customMode, detectedRegime)
               return@thread
             }
           }
           stopInternal(disableProxy = true, updateUi = false)
           val errMsg = if (customMode) "Could not parse VLESS link, JSON, or subscription"
-          else "Failed to download server list for ${country.code}"
+          else "Failed to download ${detectedRegime.displayName} VLESS list for ${country.code}"
           updateUiState(running = false, connecting = false, detail = "Error: $errMsg")
           return@thread
         }
 
-        // Search up to 60 seconds across server batches; connect immediately once a working node responds
+        // Step 2: Search up to 60 seconds across server batches; connect immediately once a working node responds
         var offset = 0
         var round = 1
+        var activeRegime = detectedRegime
+        var activeLabel = modeLabel
+        var triedAlternateRegime = false
         var lastError = "timeout"
         var lastLog = ""
         var verified = false
@@ -415,9 +633,27 @@ object DesktopSingBoxService {
             } else {
               val remainingMs = deadlineMs - System.currentTimeMillis()
               if (remainingMs < 10_000L) break
+
+              val nextRegime = if (!triedAlternateRegime && country != DesktopSingboxCountry.GLOBAL) {
+                triedAlternateRegime = true
+                if (activeRegime == DesktopBlockingRegime.WHITELIST) DesktopBlockingRegime.BLACKLIST else DesktopBlockingRegime.WHITELIST
+              } else {
+                activeRegime
+              }
+              activeRegime = nextRegime
+              activeLabel = "${country.code} • ${activeRegime.shortCode}"
               val elapsedSec = ((System.currentTimeMillis() - searchStartMs) / 1000L).toInt()
-              updateUiState(detail = "${country.flag} ${country.code}: refreshing links (${elapsedSec}s/60s)...")
-              val refreshed = fetchHybridRegionalPool(country, desiredPoolSize = maxOf(roundSize * 2, 60), myGen = myGen)
+              updateUiState(
+                regime = activeRegime,
+                detail = "${country.flag} $activeLabel: refreshing keys (${elapsedSec}s/60s)..."
+              )
+
+              val refreshed = fetchRegimeRegionalPool(
+                country = country,
+                regime = activeRegime,
+                desiredPoolSize = maxOf(roundSize * 2, 60),
+                myGen = myGen
+              )
               if (sessionGen.get() != myGen) return@thread
               if (refreshed.isNotEmpty()) {
                 pool = refreshed
@@ -432,7 +668,7 @@ object DesktopSingBoxService {
           val batch = pool.subList(offset, batchEnd)
           offset = batchEnd
 
-          val configFile = writeSingboxConfig(country, batch, preserveOrder = !customMode)
+          val configFile = writeSingboxConfig(country, activeRegime, batch, preserveOrder = !customMode)
           val roundBudgetMs = if (customMode) {
             (deadlineMs - System.currentTimeMillis()).coerceAtLeast(6_000L)
           } else {
@@ -445,7 +681,7 @@ object DesktopSingBoxService {
             configFile = configFile,
             roundDeadlineMs = roundDeadlineMs,
             myGen = myGen,
-            countryTag = countryTag,
+            modeLabel = activeLabel,
             round = round,
             searchStartMs = searchStartMs
           )
@@ -474,14 +710,14 @@ object DesktopSingBoxService {
         }
 
         if (verified) {
-          onVerifiedConnected(myGen, countryTag, customMode)
+          onVerifiedConnected(myGen, activeLabel, customMode, activeRegime)
         } else {
           stopInternal(disableProxy = true, updateUi = false)
           val logNote = if (lastLog.isNotBlank()) " | $lastLog" else ""
           updateUiState(
             running = false,
             connecting = false,
-            detail = "Error: No working server in 60s ($lastError)$logNote"
+            detail = "Error: No working server in 60s ($activeLabel: $lastError)$logNote"
           )
         }
       } catch (e: Exception) {
@@ -493,10 +729,59 @@ object DesktopSingBoxService {
     }
   }
 
+  private fun detectBlockingRegime(country: DesktopSingboxCountry, myGen: Int): DesktopBlockingRegime {
+    if (country == DesktopSingboxCountry.GLOBAL) return DesktopBlockingRegime.BLACKLIST
+
+    val foreignHosts = FOREIGN_REGIME_PROBE_HOSTS
+    val domesticHosts = country.domesticProbeHosts
+    val pool = Executors.newFixedThreadPool(minOf(8, foreignHosts.size + domesticHosts.size))
+    val probeTimeoutMs = 2200
+
+    return try {
+      val foreignFutures = foreignHosts.map { host ->
+        pool.submit(Callable {
+          if (sessionGen.get() != myGen) return@Callable false
+          probeDomainTlsReachable(host, 443, probeTimeoutMs)
+        })
+      }
+      val domesticFutures = domesticHosts.map { host ->
+        pool.submit(Callable {
+          if (sessionGen.get() != myGen) return@Callable false
+          probeDomainTlsReachable(host, 443, probeTimeoutMs)
+        })
+      }
+
+      val foreignPass = foreignFutures.count { f ->
+        runCatching { f.get(2800, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+      }
+      val domesticPass = domesticFutures.count { f ->
+        runCatching { f.get(2800, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+      }
+
+      when {
+        foreignPass == 0 && domesticPass >= 1 -> DesktopBlockingRegime.WHITELIST
+        country.strictWhitelistRegion && foreignPass <= 1 && domesticPass >= 2 -> DesktopBlockingRegime.WHITELIST
+        country == DesktopSingboxCountry.TM && foreignPass <= 1 -> DesktopBlockingRegime.WHITELIST
+        else -> DesktopBlockingRegime.BLACKLIST
+      }
+    } catch (_: Exception) {
+      DesktopBlockingRegime.BLACKLIST
+    } finally {
+      pool.shutdownNow()
+    }
+  }
+
+  private fun probeDomainTlsReachable(host: String, port: Int, timeoutMs: Int): Boolean {
+    val ip = resolveIpv4(host) ?: return false
+    if (isBogonOrLocalHost(ip)) return false
+    return probeTlsLatency(ip, port, host, timeoutMs) > 0
+  }
+
   private fun onVerifiedConnected(
     myGen: Int,
-    countryTag: String,
-    customMode: Boolean
+    modeLabel: String,
+    customMode: Boolean,
+    regime: DesktopBlockingRegime
   ) {
     isRunning = true
     if (autoRouteSimplexState.value) {
@@ -505,15 +790,12 @@ object DesktopSingBoxService {
     updateUiState(
       running = true,
       connecting = false,
-      detail = "Verified ($countryTag) • SOCKS5 127.0.0.1:$LOCAL_PORT"
+      regime = if (customMode) null else regime,
+      detail = "Verified ($modeLabel) • SOCKS5 127.0.0.1:$LOCAL_PORT"
     )
     startAutoRefreshAndWatchdog(myGen, customMode)
   }
 
-  /**
-   * Keeps the tunnel healthy and automatically refreshes subscription links every 30 minutes.
-   * If the active server drops during a 2-minute health check, automatically reconnects with fresh links.
-   */
   private fun startAutoRefreshAndWatchdog(
     myGen: Int,
     customMode: Boolean
@@ -554,10 +836,15 @@ object DesktopSingBoxService {
           lastRefreshAtMs = now
           runCatching {
             val country = countryState.value
+            val regime = detectBlockingRegime(country, myGen)
+            if (!isRunning || sessionGen.get() != myGen) return@runCatching
+
             val savedLimit = serverLimitState.value
             val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
-            val freshPool = fetchHybridRegionalPool(
+            val modeLabel = "${country.code} • ${regime.shortCode}"
+            val freshPool = fetchRegimeRegionalPool(
               country = country,
+              regime = regime,
               desiredPoolSize = maxOf(roundSize * 2, 60),
               myGen = myGen,
               silent = true
@@ -567,7 +854,7 @@ object DesktopSingBoxService {
             if (freshPool.isNotEmpty()) {
               val binaryFile = resolveSingBoxBinary() ?: return@runCatching
               val batch = freshPool.take(roundSize)
-              val configFile = writeSingboxConfig(country, batch, preserveOrder = true)
+              val configFile = writeSingboxConfig(country, regime, batch, preserveOrder = true)
               destroyActiveProcess()
               waitForPortClosed(1_500L)
               val launch = launchAndVerifyConfig(
@@ -575,7 +862,7 @@ object DesktopSingBoxService {
                 configFile = configFile,
                 roundDeadlineMs = System.currentTimeMillis() + 18_000L,
                 myGen = myGen,
-                countryTag = country.code,
+                modeLabel = modeLabel,
                 round = 1,
                 searchStartMs = System.currentTimeMillis(),
                 silent = true
@@ -586,7 +873,8 @@ object DesktopSingBoxService {
                 updateUiState(
                   running = true,
                   connecting = false,
-                  detail = "Verified (${country.code}) • Updated • SOCKS5 127.0.0.1:$LOCAL_PORT"
+                  regime = regime,
+                  detail = "Verified ($modeLabel) • Updated • SOCKS5 127.0.0.1:$LOCAL_PORT"
                 )
               } else {
                 restart()
@@ -603,7 +891,7 @@ object DesktopSingBoxService {
     configFile: File,
     roundDeadlineMs: Long,
     myGen: Int,
-    countryTag: String,
+    modeLabel: String,
     round: Int,
     searchStartMs: Long,
     silent: Boolean = false
@@ -612,7 +900,7 @@ object DesktopSingBoxService {
 
     if (!silent) {
       val elapsed = ((System.currentTimeMillis() - searchStartMs) / 1000L).toInt()
-      updateUiState(detail = "Searching $countryTag (${elapsed}s/60s) • batch #$round...")
+      updateUiState(detail = "Searching $modeLabel (${elapsed}s/60s) • batch #$round...")
     }
 
     val pb = ProcessBuilder(
@@ -648,7 +936,6 @@ object DesktopSingBoxService {
       }
     }
 
-    // 1. Wait for local SOCKS5 port to open (up to 6s)
     var portOpen = false
     for (i in 0 until 24) {
       if (sessionGen.get() != myGen || !proc.isAlive) break
@@ -673,20 +960,18 @@ object DesktopSingBoxService {
       return CoreLaunchResult(verified = false, portOpen = false, lastLog = lastLog.get(), lastError = err)
     }
 
-    // 2. Give sing-box urltest up to 3.5s to pick its fastest outbound
     for (w in 0 until 14) {
       if (urlTestReady.get() || !proc.isAlive || sessionGen.get() != myGen) break
       if (System.currentTimeMillis() >= roundDeadlineMs) break
       Thread.sleep(250)
     }
 
-    // 3. Verify real outbound traffic through SOCKS5 until verified or round deadline reached
     var lastErr = "timeout"
     var attempt = 0
     while (System.currentTimeMillis() < roundDeadlineMs && proc.isAlive && sessionGen.get() == myGen) {
       if (!silent) {
         val elapsed = ((System.currentTimeMillis() - searchStartMs) / 1000L).toInt().coerceAtMost(60)
-        updateUiState(detail = "Verifying $countryTag (${elapsed}s/60s) • batch #$round...")
+        updateUiState(detail = "Verifying $modeLabel (${elapsed}s/60s) • batch #$round...")
       }
       val probeUrl = VERIFY_PROBE_URLS[attempt % VERIFY_PROBE_URLS.size]
       attempt++
@@ -778,7 +1063,7 @@ object DesktopSingBoxService {
       applySimplexSocksProxy(enable = false)
     }
     if (updateUi) {
-      updateUiState(running = false, connecting = false, detail = "Disconnected")
+      updateUiState(running = false, connecting = false, detail = "Disconnected", clearRegime = true)
     }
   }
 
@@ -834,6 +1119,7 @@ object DesktopSingBoxService {
 
   private fun writeSingboxConfig(
     country: DesktopSingboxCountry,
+    regime: DesktopBlockingRegime,
     batchOutbounds: List<JsonObject>,
     preserveOrder: Boolean
   ): File {
@@ -846,6 +1132,7 @@ object DesktopSingBoxService {
       put("tag", "direct")
     })
 
+    val directDns = if (regime == DesktopBlockingRegime.WHITELIST) country.directDnsAddress else country.directDnsAddress
     val root = buildJsonObject {
       putJsonObject("log") {
         put("level", "info")
@@ -869,7 +1156,7 @@ object DesktopSingBoxService {
           }
           addJsonObject {
             put("tag", "direct-dns")
-            put("address", country.directDnsIp)
+            put("address", directDns)
             put("detour", "direct")
           }
         }
@@ -890,25 +1177,29 @@ object DesktopSingBoxService {
     return configFile
   }
 
-  private fun sourcesForCountry(country: DesktopSingboxCountry): List<RegionalSource> = when (country) {
-    DesktopSingboxCountry.RU -> RU_SOURCES
-    DesktopSingboxCountry.IR -> IR_SOURCES
-    DesktopSingboxCountry.CN -> CN_SOURCES
-    DesktopSingboxCountry.TR -> TR_SOURCES
-    DesktopSingboxCountry.BY -> BY_SOURCES
-    DesktopSingboxCountry.TM -> TM_SOURCES
+  private fun sourcesForCountryAndRegime(
+    country: DesktopSingboxCountry,
+    regime: DesktopBlockingRegime
+  ): List<RegionalSource> = when (country) {
+    DesktopSingboxCountry.RU -> if (regime == DesktopBlockingRegime.WHITELIST) RU_WHITELIST_SOURCES else RU_BLACKLIST_SOURCES
+    DesktopSingboxCountry.IR -> if (regime == DesktopBlockingRegime.WHITELIST) IR_WHITELIST_SOURCES else IR_BLACKLIST_SOURCES
+    DesktopSingboxCountry.CN -> if (regime == DesktopBlockingRegime.WHITELIST) CN_WHITELIST_SOURCES else CN_BLACKLIST_SOURCES
+    DesktopSingboxCountry.TR -> if (regime == DesktopBlockingRegime.WHITELIST) TR_WHITELIST_SOURCES else TR_BLACKLIST_SOURCES
+    DesktopSingboxCountry.BY -> if (regime == DesktopBlockingRegime.WHITELIST) BY_WHITELIST_SOURCES else BY_BLACKLIST_SOURCES
+    DesktopSingboxCountry.TM -> if (regime == DesktopBlockingRegime.WHITELIST) TM_WHITELIST_SOURCES else TM_BLACKLIST_SOURCES
     DesktopSingboxCountry.GLOBAL -> GLOBAL_SOURCES
   }
 
-  private fun fetchHybridRegionalPool(
+  private fun fetchRegimeRegionalPool(
     country: DesktopSingboxCountry,
+    regime: DesktopBlockingRegime,
     desiredPoolSize: Int,
     myGen: Int,
     silent: Boolean = false
   ): List<JsonObject> {
-    val sources = sourcesForCountry(country)
+    val sources = sourcesForCountryAndRegime(country, regime)
     if (!silent) {
-      updateUiState(detail = "${country.flag} ${country.code}: updating server links...")
+      updateUiState(detail = "${country.flag} ${country.code} [${regime.displayName}]: fetching VLESS...")
     }
 
     val fetchPool = Executors.newFixedThreadPool(minOf(7, sources.size + 1))
@@ -916,12 +1207,15 @@ object DesktopSingBoxService {
     var rawFallbacks: List<JsonObject> = emptyList()
 
     try {
-      val fallbackFuture = fetchPool.submit(Callable { downloadVerifiedFallbackOutbounds() })
+      val fallbackFuture = if (regime == DesktopBlockingRegime.BLACKLIST) {
+        fetchPool.submit(Callable { downloadVerifiedFallbackOutbounds() })
+      } else null
+
       val tasks = sources.map { src ->
         Callable {
           if (sessionGen.get() != myGen) return@Callable emptyList<ScoredVlessCandidate>()
-          val body = downloadSourceWithMirrors(src, country.preferCdnFirst)
-          if (body.isNullOrBlank()) emptyList() else extractAndScoreVless(body, country, src)
+          val body = downloadSourceWithMirrors(src, country.preferCdnFirst, regime)
+          if (body.isNullOrBlank()) emptyList() else extractAndScoreVless(body, country, regime, src)
         }
       }
       val futures = fetchPool.invokeAll(tasks, 12, TimeUnit.SECONDS)
@@ -930,7 +1224,9 @@ object DesktopSingBoxService {
           runCatching { rawCandidates.addAll(f.get()) }
         }
       }
-      runCatching { rawFallbacks = fallbackFuture.get(5, TimeUnit.SECONDS) }
+      if (fallbackFuture != null) {
+        runCatching { rawFallbacks = fallbackFuture.get(5, TimeUnit.SECONDS) }
+      }
     } catch (_: Exception) {
     } finally {
       fetchPool.shutdownNow()
@@ -960,7 +1256,7 @@ object DesktopSingBoxService {
       }
 
       if (!silent) {
-        updateUiState(detail = "${country.flag} ${country.code}: testing TLS on ${toProbe.size} nodes...")
+        updateUiState(detail = "${country.flag} ${country.code} [${regime.shortCode}]: TLS probe (${toProbe.size})...")
       }
 
       val probePool = Executors.newFixedThreadPool(20)
@@ -1019,6 +1315,14 @@ object DesktopSingBoxService {
     }
 
     if (sessionGen.get() != myGen) return emptyList()
+
+    if (regime == DesktopBlockingRegime.WHITELIST && aliveRegional.isNotEmpty()) {
+      return aliveRegional
+    }
+
+    if (rawFallbacks.isEmpty() && aliveRegional.isEmpty()) {
+      rawFallbacks = downloadVerifiedFallbackOutbounds()
+    }
 
     val aliveFallbacks = if (rawFallbacks.isNotEmpty()) {
       probeAndPrepareFallbacks(rawFallbacks.shuffled().take(48), maxOf(16, desiredPoolSize / 2), country.maxLatencyMs, myGen)
@@ -1136,10 +1440,16 @@ object DesktopSingBoxService {
     return emptyList()
   }
 
-  private fun downloadSourceWithMirrors(source: RegionalSource, preferCdnFirst: Boolean): String? {
-    for (url in source.mirrorUrls(preferCdnFirst)) {
+  private fun downloadSourceWithMirrors(
+    source: RegionalSource,
+    preferCdnFirst: Boolean,
+    regime: DesktopBlockingRegime
+  ): String? {
+    for (url in source.mirrorUrls(preferCdnFirst, regime)) {
       val text = runCatching { downloadUrl(url, connectTimeoutMs = 4500, readTimeoutMs = 6000) }.getOrNull()
-      if (!text.isNullOrBlank()) return text
+      if (!text.isNullOrBlank() && (text.contains("vless://", ignoreCase = true) || !text.trimStart().startsWith("<"))) {
+        return text
+      }
     }
     return null
   }
@@ -1147,14 +1457,16 @@ object DesktopSingBoxService {
   private fun extractAndScoreVless(
     rawBody: String,
     country: DesktopSingboxCountry,
+    regime: DesktopBlockingRegime,
     source: RegionalSource
   ): List<ScoredVlessCandidate> {
     val decoded = decodeBase64Safely(rawBody)
+    val normalizedBody = if (decoded.contains("&amp;")) decoded.replace("&amp;", "&") else decoded
     val out = ArrayList<ScoredVlessCandidate>()
-    for (line in decoded.lineSequence()) {
-      val trimmed = line.trim()
-      if (!trimmed.startsWith("vless://", ignoreCase = true)) continue
-      parseAndScoreRegionalVless(trimmed, country, source)?.let { out.add(it) }
+
+    for (match in VLESS_EXTRACT_REGEX.findAll(normalizedBody)) {
+      val uri = match.value.trimEnd(',', ';', ')')
+      parseAndScoreRegionalVless(uri, country, regime, source)?.let { out.add(it) }
     }
     return out
   }
@@ -1162,6 +1474,7 @@ object DesktopSingBoxService {
   private fun parseAndScoreRegionalVless(
     rawUri: String,
     country: DesktopSingboxCountry,
+    regime: DesktopBlockingRegime,
     source: RegionalSource
   ): ScoredVlessCandidate? {
     val parsed = parseVlessParts(rawUri, fallbackTag = source.tag) ?: return null
@@ -1186,42 +1499,86 @@ object DesktopSingBoxService {
 
     val sniLow = parsed.sni.lowercase()
     val remarkUp = parsed.tag.uppercase()
+    val isWs = parsed.transport == "ws" || parsed.transport == "websocket"
+    val isGrpc = parsed.transport == "grpc"
+    val isCdnFronted = !isIpLiteral(parsed.host) && !parsed.host.equals(parsed.server, ignoreCase = true)
 
     when (country) {
       DesktopSingboxCountry.RU, DesktopSingboxCountry.BY -> {
-        if (parsed.security == "reality") score += 35
-        if (parsed.safeFlow != null) score += 20
-        if (parsed.transport == "tcp" || parsed.transport == "grpc") score += 10
-        if (RU_SNI_HINTS.any { sniLow.contains(it) }) score += 18
-        if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 12
-        if (country == DesktopSingboxCountry.RU && (remarkUp.contains("🇷🇺") || remarkUp.contains("RUSSIA"))) {
-          score -= 15
+        if (regime == DesktopBlockingRegime.WHITELIST) {
+          if (parsed.security == "reality") score += 45
+          if (parsed.safeFlow != null) score += 22
+          if (RU_WL_SNI_HINTS.any { sniLow.contains(it) }) score += 32
+          if (parsed.transport == "tcp" || isGrpc) score += 14
+        } else {
+          if (parsed.security == "reality") score += 35
+          if (parsed.safeFlow != null) score += 20
+          if (parsed.transport == "tcp" || isGrpc) score += 10
+          if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
+          if (country == DesktopSingboxCountry.RU && (remarkUp.contains("🇷🇺") || remarkUp.contains("RUSSIA"))) {
+            score -= 18
+          }
         }
       }
 
       DesktopSingboxCountry.IR -> {
-        if (parsed.security == "reality") score += 30
-        if ((parsed.transport == "ws" || parsed.transport == "websocket") && parsed.security == "tls") score += 26
-        if (parsed.transport == "grpc" && parsed.security == "tls") score += 22
-        if (parsed.port in IR_TLS_PORTS) score += 14
-        if (parsed.fp in setOf("chrome", "firefox", "randomized", "random")) score += 10
+        if (regime == DesktopBlockingRegime.WHITELIST) {
+          if ((isWs || isGrpc) && parsed.security == "tls") score += 38
+          if (isCdnFronted) score += 24
+          if (parsed.port in CDN_TLS_PORTS) score += 18
+          if (parsed.security == "reality" && parsed.port == 443) score += 32
+          if (parsed.fp in setOf("chrome", "firefox", "randomized", "random")) score += 12
+        } else {
+          if (parsed.security == "reality") score += 32
+          if (isWs && parsed.security == "tls") score += 26
+          if (isGrpc && parsed.security == "tls") score += 22
+          if (parsed.port in CDN_TLS_PORTS) score += 14
+        }
       }
 
       DesktopSingboxCountry.CN -> {
-        if (parsed.security == "reality" && parsed.safeFlow != null) score += 40
-        else if (parsed.security == "reality") score += 25
-        if (parsed.transport in setOf("ws", "websocket", "grpc") && parsed.security == "tls" && parsed.port == 443) score += 20
-        if (parsed.allowInsecure) score -= 35
-        if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
+        if (regime == DesktopBlockingRegime.WHITELIST) {
+          if (parsed.security == "reality" && parsed.safeFlow != null && parsed.port == 443) score += 48
+          else if (parsed.security == "reality") score += 30
+          if (CN_CLEAN_SNI_HINTS.any { sniLow.contains(it) }) score += 24
+          if ((isWs || isGrpc) && parsed.security == "tls" && parsed.port == 443) score += 24
+          if (parsed.allowInsecure) score -= 45
+          if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 20
+        } else {
+          if (parsed.security == "reality" && parsed.safeFlow != null) score += 40
+          else if (parsed.security == "reality") score += 25
+          if ((isWs || isGrpc) && parsed.security == "tls" && parsed.port == 443) score += 20
+          if (parsed.allowInsecure) score -= 35
+          if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
+        }
+      }
+
+      DesktopSingboxCountry.TR -> {
+        if (regime == DesktopBlockingRegime.WHITELIST) {
+          if (parsed.security == "reality" && parsed.port == 443) score += 42
+          if ((isWs || isGrpc) && parsed.security == "tls" && parsed.port == 443) score += 24
+          if (TR_NEAR_REMARK_HINTS.any { remarkUp.contains(it) }) score += 16
+        } else {
+          if (parsed.security == "reality") score += 30
+          if (parsed.safeFlow != null) score += 16
+          if (TR_NEAR_REMARK_HINTS.any { remarkUp.contains(it) }) score += 14
+        }
       }
 
       DesktopSingboxCountry.TM -> {
-        if (parsed.security == "reality" && parsed.port == 443) score += 40
-        if (parsed.transport in setOf("ws", "websocket", "grpc") && parsed.port in IR_TLS_PORTS) score += 20
+        if (regime == DesktopBlockingRegime.WHITELIST) {
+          if (parsed.security == "reality" && parsed.port == 443) score += 46
+          if ((isWs || isGrpc) && parsed.security == "tls" && parsed.port in CDN_TLS_PORTS) score += 30
+          if (isCdnFronted) score += 20
+          if (RU_WL_SNI_HINTS.any { sniLow.contains(it) } || CN_CLEAN_SNI_HINTS.any { sniLow.contains(it) }) score += 18
+        } else {
+          if (parsed.security == "reality" && parsed.port == 443) score += 38
+          if ((isWs || isGrpc) && parsed.port in CDN_TLS_PORTS) score += 22
+        }
       }
 
-      DesktopSingboxCountry.TR, DesktopSingboxCountry.GLOBAL -> {
-        if (parsed.security == "reality") score += 25
+      DesktopSingboxCountry.GLOBAL -> {
+        if (parsed.security == "reality") score += 28
         if (parsed.safeFlow != null) score += 15
         if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 8
       }
@@ -1383,13 +1740,12 @@ object DesktopSingBoxService {
       if (results.isNotEmpty()) return results
     }
 
-    for (line in content.lines()) {
-      val trimmed = line.trim()
-      if (trimmed.startsWith("vless://", ignoreCase = true)) {
-        parseVlessParts(trimmed)?.let { parts ->
-          val resolved = resolveIpv4(parts.server)
-          buildVlessJsonOutbound(parts, resolvedIp = resolved)?.let { results.add(it) }
-        }
+    val normalized = if (content.contains("&amp;")) content.replace("&amp;", "&") else content
+    for (match in VLESS_EXTRACT_REGEX.findAll(normalized)) {
+      val uri = match.value.trimEnd(',', ';', ')')
+      parseVlessParts(uri)?.let { parts ->
+        val resolved = resolveIpv4(parts.server)
+        buildVlessJsonOutbound(parts, resolvedIp = resolved)?.let { results.add(it) }
       }
     }
     return results
@@ -1397,7 +1753,7 @@ object DesktopSingBoxService {
 
   private fun decodeBase64Safely(rawInput: String): String {
     val input = rawInput.trim().removePrefix("\uFEFF")
-    if (input.startsWith("vless://", ignoreCase = true) ||
+    if (input.contains("vless://", ignoreCase = true) ||
       (input.startsWith("{") && input.contains("\"outbounds\""))
     ) return input
 
@@ -1446,7 +1802,6 @@ object DesktopSingBoxService {
       }
     }
 
-    // Reject Xray-specific VLESS encryption (not supported by sing-box)
     val encryption = (params["encryption"] ?: "none").lowercase().trim()
     if (encryption.isNotEmpty() && encryption != "none") return null
 
@@ -1469,7 +1824,6 @@ object DesktopSingBoxService {
       ?: hostParam.takeIf { it.isNotBlank() }
       ?: server).trim()
 
-    // sing-box requires RawURLEncoding (no '+', '/', or '=') for reality.public_key
     val rawPbk = (params["pbk"] ?: params["publicKey"]).orEmpty().trim()
     val pbk = rawPbk.replace('+', '-').replace('/', '_').trimEnd('=')
 
@@ -1656,6 +2010,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
   val isRunning = ByeDpiBridge.isRunning.value
   val isConnecting = DesktopSingBoxService.isConnectingState.value
   val statusDetail = DesktopSingBoxService.statusDetailState.value
+  val detectedRegime = DesktopSingBoxService.detectedRegimeState.value
 
   var customMode by remember { mutableStateOf(DesktopSingBoxService.customModeState.value) }
   var customKey by remember { mutableStateOf(DesktopSingBoxService.customKeyState.value) }
@@ -1762,7 +2117,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
           }
         }
 
-        // Regional VLESS parser country selector
+        // Regional VLESS parser country selector + auto-detected blocking mode
         AnimatedVisibility(visible = !customMode) {
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
@@ -1775,8 +2130,9 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                 fontSize = 12.5.sp,
                 color = MaterialTheme.colors.secondary
               )
+              val regimeSuffix = detectedRegime?.let { " • ${it.displayName}" }.orEmpty()
               Text(
-                text = "${selectedCountry.flag} ${selectedCountry.displayName}",
+                text = "${selectedCountry.flag} ${selectedCountry.displayName}$regimeSuffix",
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colors.primary
