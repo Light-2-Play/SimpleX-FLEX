@@ -39,7 +39,7 @@ fun UserProfileView(chatModel: ChatModel, close: () -> Unit) {
     close()
   }
 
-   if (user != null) {
+  if (user != null) {
     var profile by remember { mutableStateOf(user.profile.toProfile()) }
     val activeRh = chatModel.remoteHostId()
     val availableContacts = remember(chatModel.chats.value, activeRh) {
@@ -87,6 +87,8 @@ fun UserProfileView(chatModel: ChatModel, close: () -> Unit) {
       }
     )
   }
+}
+
 
 
 @Composable
