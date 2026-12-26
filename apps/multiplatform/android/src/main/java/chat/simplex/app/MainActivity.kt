@@ -73,6 +73,9 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.horizontalScroll
+
 
 var showSingBoxDialogState = mutableStateOf(false)
 var openByeDpiDialog: (() -> Unit)? = null
@@ -628,7 +631,35 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                 .verticalScroll(rememberScrollState())
                 .padding(24.dp)
             ) {
-              val modeLabel = if (SingBoxService.isCustomMode(activity)) "Custom VLESS" else "Auto Selection"
+              var selectedCountry by remember {
+                mutableStateOf(SingBoxService.getCountry(activity))
+              }
+
+              val limits = listOf(25, 50, 100, 0, -1)
+              val options = listOf(
+                "25 Servers (Lite)",
+                "50 Servers (Mid)",
+                "100 Servers (High)",
+                "All available (Ultra)",
+                "Custom VLESS / Subscription"
+              )
+
+              var selectedIndex by remember {
+                val isCustom = SingBoxService.isCustomMode(activity)
+                val curLim = SingBoxService.getServerLimit(activity)
+                mutableStateOf(
+                  if (isCustom) 4 else {
+                    val idx = limits.indexOf(curLim)
+                    if (idx == -1) 0 else idx
+                  }
+                )
+              }
+
+              val modeLabel = if (SingBoxService.isCustomMode(activity)) {
+                "Custom VLESS"
+              } else {
+                "Auto • ${SingBoxService.selectedCountryState.value.code}"
+              }
               val statusTitle = when {
                 isConnecting -> statusDetail.ifBlank { "Connecting..." }
                 isRunning -> statusDetail.ifBlank { "VLESS active ($modeLabel)" }
@@ -674,7 +705,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
               )
               Spacer(modifier = Modifier.height(10.dp))
 
-              // Жидкая статусная капсула
+              // Liquid status pill
               Row(
                 modifier = Modifier
                   .clip(CircleShape)
@@ -704,27 +735,83 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                 )
               }
 
-              Spacer(modifier = Modifier.height(16.dp))
-
-              val limits = listOf(25, 50, 100, 0, -1)
-              val options = listOf(
-                "25 Servers (Lite)",
-                "50 Servers (Mid)",
-                "100 Servers (High)",
-                "All available (Ultra)",
-                "Custom VLESS / Subscription"
-              )
-
-              var selectedIndex by remember {
-                val isCustom = SingBoxService.isCustomMode(activity)
-                val curLim = SingBoxService.getServerLimit(activity)
-                mutableStateOf(
-                  if (isCustom) 4 else {
-                    val idx = limits.indexOf(curLim)
-                    if (idx == -1) 0 else idx
+              // Regional VLESS parser country selector
+              AnimatedVisibility(visible = selectedIndex != 4) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                  Spacer(modifier = Modifier.height(14.dp))
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Text(
+                      text = "VLESS Parser Country",
+                      color = monet.onSurfaceVariant,
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                      text = "${selectedCountry.flag} ${selectedCountry.displayName}",
+                      color = monet.primary,
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.SemiBold
+                    )
                   }
-                )
+                  Spacer(modifier = Modifier.height(8.dp))
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    SingboxCountry.entries.forEach { country ->
+                      val isChipSelected = selectedCountry == country
+                      val chipInteraction = remember { MutableInteractionSource() }
+                      val chipBg by animateColorAsState(
+                        targetValue = if (isChipSelected) {
+                          monet.primary.copy(alpha = 0.92f)
+                        } else {
+                          if (isLight) Color.White.copy(alpha = 0.34f) else Color.White.copy(alpha = 0.06f)
+                        },
+                        animationSpec = spring(dampingRatio = 0.85f, stiffness = 460f)
+                      )
+                      Box(
+                        modifier = Modifier
+                          .expressivePress(chipInteraction, targetScale = 0.94f)
+                          .clip(CircleShape)
+                          .background(chipBg)
+                          .border(
+                            width = if (isChipSelected) 0.85.dp else 0.6.dp,
+                            color = if (isChipSelected) Color.White.copy(alpha = 0.35f) else monet.outline.copy(alpha = 0.25f),
+                            shape = CircleShape
+                          )
+                          .clickable(
+                            interactionSource = chipInteraction,
+                            indication = LocalIndication.current
+                          ) {
+                            if (selectedCountry != country) {
+                              RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                              selectedCountry = country
+                            } else {
+                              RichHaptics.perform(HapticPattern.TICK)
+                            }
+                          }
+                          .padding(horizontal = 12.dp, vertical = 7.dp)
+                      ) {
+                        Text(
+                          text = "${country.flag} ${country.code}",
+                          color = if (isChipSelected) monet.onPrimary else monet.onSurface,
+                          fontSize = 12.5.sp,
+                          fontWeight = if (isChipSelected) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                      }
+                    }
+                  }
+                }
               }
+
+              Spacer(modifier = Modifier.height(16.dp))
 
               options.forEachIndexed { index, text ->
                 val isSelected = selectedIndex == index
@@ -825,7 +912,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                     RichHaptics.perform(HapticPattern.TOGGLE_OFF)
                     SingBoxService.stop()
                     activity.getSharedPreferences("flex_proxy_prefs", android.content.Context.MODE_PRIVATE)
-  .edit().putBoolean("singbox_auto_start", false).apply()
+                      .edit().putBoolean("singbox_auto_start", false).apply()
                     showSingBoxDialogState.value = false
                   },
                   interactionSource = disableInteraction,
@@ -856,12 +943,13 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                       showCustomInputDialog = true
                     } else {
                       RichHaptics.perform(HapticPattern.TOGGLE_ON)
+                      SingBoxService.setCountry(activity, selectedCountry)
                       SingBoxService.setCustomMode(activity, false)
                       SingBoxService.setServerLimit(activity, limits[selectedIndex])
                       if (SingBoxService.isRunning) SingBoxService.restart(activity)
                       else SingBoxService.start(activity)
                       activity.getSharedPreferences("flex_proxy_prefs", android.content.Context.MODE_PRIVATE)
-  .edit().putBoolean("singbox_auto_start", true).apply()
+                        .edit().putBoolean("singbox_auto_start", true).apply()
                       showSingBoxDialogState.value = false
                     }
                   },
@@ -1023,7 +1111,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                       if (SingBoxService.isRunning) SingBoxService.restart(activity)
                       else SingBoxService.start(activity)
                       activity.getSharedPreferences("flex_proxy_prefs", android.content.Context.MODE_PRIVATE)
-  .edit().putBoolean("singbox_auto_start", true).apply()
+                        .edit().putBoolean("singbox_auto_start", true).apply()
                       showCustomInputDialog = false
                       showSingBoxDialogState.value = false
                     } else {
@@ -1051,6 +1139,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
     }
   }
 }
+
 
 // =====================================================================
 // APP INTENTS
