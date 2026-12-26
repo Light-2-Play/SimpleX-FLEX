@@ -39,10 +39,26 @@ fun UserProfileView(chatModel: ChatModel, close: () -> Unit) {
     close()
   }
 
-  if (user != null) {
+   if (user != null) {
     var profile by remember { mutableStateOf(user.profile.toProfile()) }
+    val activeRh = chatModel.remoteHostId()
+    val availableContacts = remember(chatModel.chats.value, activeRh) {
+      chatModel.chats.value.mapNotNull { chat ->
+        val ci = chat.chatInfo
+        if (chat.remoteHostId == activeRh && ci is ChatInfo.Direct && !ci.isAirMessage && ci.contact.active && !ci.contact.chatDeleted) {
+          LocalNumberContactTarget(
+            contactId = ci.contact.contactId,
+            displayName = ci.contact.displayName,
+            isVerified = ci.contact.verified
+          )
+        } else null
+      }.sortedBy { it.displayName.lowercase() }
+    }
+
     UserProfileLayout(
       profile = profile,
+      availableContacts = availableContacts,
+      onLocalNumberChanged = { StorySyncManager.syncLocalNumberNow(chatModel) },
       close = close,
       saveProfile = { displayName, fullName, shortDescr, description, image ->
         withBGApi {
@@ -56,29 +72,32 @@ fun UserProfileView(chatModel: ChatModel, close: () -> Unit) {
           val updated = chatModel.controller.apiUpdateProfile(user.remoteHostId, updatedProfile)
           if (updated != null) {
             val (newProfile, _) = updated
-       val prevHadGif = HdGifAvatarManager.getGifFileSync(profile.image) != null
-       val newGifFile = HdGifAvatarManager.getGifFileSync(newProfile.image)
-       if (newGifFile != null && newProfile.image != null) {
-         StorySyncManager.broadcastGifAvatar(chatModel, newGifFile, avatarKey(newProfile.image), newProfile.image)
-       } else if (prevHadGif) {
-         StorySyncManager.broadcastGifAvatarDeletion(chatModel)
-       }
-       chatModel.updateCurrentUser(user.remoteHostId, newProfile)
-       profile = newProfile
-       close()
-     }
+            val prevHadGif = HdGifAvatarManager.getGifFileSync(profile.image) != null
+            val newGifFile = HdGifAvatarManager.getGifFileSync(newProfile.image)
+            if (newGifFile != null && newProfile.image != null) {
+              StorySyncManager.broadcastGifAvatar(chatModel, newGifFile, avatarKey(newProfile.image), newProfile.image)
+            } else if (prevHadGif) {
+              StorySyncManager.broadcastGifAvatarDeletion(chatModel)
+            }
+            chatModel.updateCurrentUser(user.remoteHostId, newProfile)
+            profile = newProfile
+            close()
+          }
         }
       }
     )
   }
-}
+
 
 @Composable
 fun UserProfileLayout(
   profile: Profile,
+  availableContacts: List<LocalNumberContactTarget> = emptyList(),
+  onLocalNumberChanged: () -> Unit = {},
   close: () -> Unit,
   saveProfile: (String, String, String, String, String?) -> Unit,
 ) {
+
   val bottomSheetModalState = rememberModalBottomSheetState(initialValue = ModalBottomSheetValue.Hidden)
   val displayName = remember { mutableStateOf(profile.displayName) }
   val fullName = remember { mutableStateOf(profile.fullName) }
@@ -329,6 +348,19 @@ fun UserProfileLayout(
             modifier = saveModifier,
             color = saveColor
           )
+                    Spacer(Modifier.height(22.dp))
+          LiquidSettingsCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 24.dp,
+            rimWidth = 7.5.dp,
+            backgroundColor = MaterialTheme.colors.surface
+          ) {
+            LocalNumberProfileSection(
+              availableContacts = availableContacts,
+              onConfigChanged = onLocalNumberChanged
+            )
+          }
+
         }
         Spacer(Modifier.height(DEFAULT_BOTTOM_BUTTON_PADDING))
         if (savedKeyboardState != keyboardState) {
