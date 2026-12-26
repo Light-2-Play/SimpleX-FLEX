@@ -15,6 +15,7 @@ import chat.simplex.common.model.NetworkProxyAuth
 import chat.simplex.common.platform.BlockingDiagnosis
 import chat.simplex.common.platform.BlockingRegimeDetector
 import chat.simplex.common.platform.BlockingType
+import chat.simplex.common.platform.FlexVlessRefreshConfig
 import chat.simplex.common.platform.HapticPattern
 import chat.simplex.common.platform.RichHaptics
 import chat.simplex.common.views.chatlist.ByeDpiBridge
@@ -45,8 +46,6 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
-import chat.simplex.common.platform.FlexVlessRefreshConfig
-
 
 enum class BlockingRegime(
   val shortCode: String,
@@ -133,10 +132,15 @@ object SingBoxService {
   private const val LOCAL_PORT = 20808
   private const val SEARCH_TIMEOUT_MS = 60_000L
   private const val HEALTH_CHECK_INTERVAL_MS = 2L * 60L * 1000L
+  private const val OFFLINE_SCHEDULER_TICK_MS = 60_000L
+  private const val OFFLINE_RETRY_BACKOFF_MS = 10L * 60L * 1000L
+  private const val POOL_CACHE_FILE_NAME = "vless_cached_pool.json"
 
   @Volatile
   private var process: Process? = null
   private val sessionGen = AtomicInteger(0)
+  private val updatingFlag = AtomicBoolean(false)
+  private val autoUpdaterStarted = AtomicBoolean(false)
 
   // Verified prebuilt sing-box JSON pools (used in Blacklist mode & last-resort fallback)
   private val SUBSCRIPTION_URLS = listOf(
@@ -380,7 +384,6 @@ object SingBoxService {
   private val ASIA_REMARK_HINTS = listOf("JP", "SG", "HK", "TW", "KR", "US", "🇯🇵", "🇸🇬", "🇭🇰", "🇹🇼", "🇰🇷", "🇺🇸")
   private val CDN_TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
 
-  // Dedicated throwaway SSLContext used strictly for DPI/TLS ServerHello reachability probing
   private val probeSslContext: SSLContext by lazy {
     SSLContext.getInstance("TLS").apply {
       init(null, arrayOf<TrustManager>(object : X509TrustManager {
@@ -396,25 +399,28 @@ object SingBoxService {
   private const val KEY_CUSTOM_MODE = "custom_mode"
   private const val KEY_CUSTOM_KEY = "custom_key"
   private const val KEY_COUNTRY_CODE = "parser_country_code"
-  private const val KEY_LAST_SUBS_UPDATE_MS = "last_subs_update_ms"
   const val DEFAULT_SERVER_LIMIT = 25
 
   fun getServerLimit(context: Context): Int {
+    ensureAutoUpdaterStarted(context)
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     return sp.getInt(KEY_SERVER_LIMIT, DEFAULT_SERVER_LIMIT)
   }
 
   fun setServerLimit(context: Context, limit: Int) {
+    ensureAutoUpdaterStarted(context)
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     sp.edit().putInt(KEY_SERVER_LIMIT, limit).apply()
   }
 
   fun isCustomMode(context: Context): Boolean {
+    ensureAutoUpdaterStarted(context)
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     return sp.getBoolean(KEY_CUSTOM_MODE, false)
   }
 
   fun setCustomMode(context: Context, enabled: Boolean) {
+    ensureAutoUpdaterStarted(context)
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     sp.edit().putBoolean(KEY_CUSTOM_MODE, enabled).apply()
   }
@@ -430,6 +436,7 @@ object SingBoxService {
   }
 
   fun getCountry(context: Context): SingboxCountry {
+    ensureAutoUpdaterStarted(context)
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val country = SingboxCountry.fromCode(sp.getString(KEY_COUNTRY_CODE, SingboxCountry.RU.code))
     if (selectedCountryState.value != country) {
@@ -439,14 +446,10 @@ object SingBoxService {
   }
 
   fun setCountry(context: Context, country: SingboxCountry) {
+    ensureAutoUpdaterStarted(context)
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     sp.edit().putString(KEY_COUNTRY_CODE, country.code).apply()
     Handler(Looper.getMainLooper()).post { selectedCountryState.value = country }
-  }
-
-  private fun markSubscriptionsUpdated(context: Context) {
-    val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    sp.edit().putLong(KEY_LAST_SUBS_UPDATE_MS, System.currentTimeMillis()).apply()
   }
 
   @Volatile
@@ -455,6 +458,8 @@ object SingBoxService {
 
   // Reactive states for Material 3 Expressive UI
   val isConnectingState = mutableStateOf(false)
+  val isUpdatingState = mutableStateOf(false)
+  val cachedCountState = mutableStateOf(0)
   val statusDetailState = mutableStateOf("")
   val selectedCountryState = mutableStateOf(SingboxCountry.RU)
   val detectedRegimeState = mutableStateOf<BlockingRegime?>(null)
@@ -463,6 +468,8 @@ object SingBoxService {
   private fun updateUiState(
     running: Boolean? = null,
     connecting: Boolean? = null,
+    updating: Boolean? = null,
+    cachedCount: Int? = null,
     detail: String? = null,
     regime: BlockingRegime? = null,
     clearRegime: Boolean = false,
@@ -471,6 +478,8 @@ object SingBoxService {
     Handler(Looper.getMainLooper()).post {
       if (running != null) ByeDpiBridge.isRunning.value = running
       if (connecting != null) isConnectingState.value = connecting
+      if (updating != null) isUpdatingState.value = updating
+      if (cachedCount != null) cachedCountState.value = cachedCount
       if (detail != null) statusDetailState.value = detail
       if (clearRegime) {
         detectedRegimeState.value = null
@@ -479,6 +488,279 @@ object SingBoxService {
         detectedRegimeState.value = regime
       }
       if (haptic != null) RichHaptics.perform(haptic)
+    }
+  }
+
+  /**
+   * Starts a background scheduler that auto-updates VLESS subscriptions every 3h / 6h / 12h
+   * strictly while In-App VPN is OFF (disconnected).
+   */
+  fun ensureAutoUpdaterStarted(context: Context) {
+    val appCtx = context.applicationContext
+    FlexVlessRefreshConfig.ensureLoaded()
+    if (!autoUpdaterStarted.compareAndSet(false, true)) return
+
+    // Hydrate cached count badge on first init
+    val initialCount = readCachedPoolCount(appCtx)
+    if (initialCount > 0) {
+      updateUiState(cachedCount = initialCount)
+    }
+
+    thread(name = "SingBoxOfflineAutoUpdater", isDaemon = true) {
+      var nextRetryAllowedAtMs = 0L
+      // Brief initial grace period after app launch
+      try {
+        Thread.sleep(15_000L)
+      } catch (_: InterruptedException) {
+        return@thread
+      }
+
+      while (true) {
+        try {
+          val now = System.currentTimeMillis()
+          // Only run scheduled auto-update while In-App VPN is OFF
+          if (!isRunning && !isConnectingState.value && !updatingFlag.get() && now >= nextRetryAllowedAtMs) {
+            val intervalMs = FlexVlessRefreshConfig.intervalMs
+            val lastUpdatedMs = FlexVlessRefreshConfig.lastUpdatedMs
+            val cacheMissing = !poolCacheFile(appCtx).exists()
+            val due = cacheMissing || lastUpdatedMs <= 0L || (now - lastUpdatedMs >= intervalMs)
+
+            if (due) {
+              val customMode = isCustomModeRaw(appCtx)
+              val rawCustomKey = if (customMode) getCustomKey(appCtx) else ""
+              val isCustomSubUrl = customMode && (
+                rawCustomKey.startsWith("http://", ignoreCase = true) ||
+                  rawCustomKey.startsWith("https://", ignoreCase = true)
+              )
+              if (!customMode || isCustomSubUrl) {
+                val ok = performPoolUpdate(appCtx, manual = false)
+                if (!ok) {
+                  nextRetryAllowedAtMs = System.currentTimeMillis() + OFFLINE_RETRY_BACKOFF_MS
+                }
+              }
+            }
+          }
+        } catch (e: Exception) {
+          Log.w(TAG, "Offline auto-updater tick error: ${e.message}")
+          nextRetryAllowedAtMs = System.currentTimeMillis() + OFFLINE_RETRY_BACKOFF_MS
+        }
+
+        try {
+          Thread.sleep(OFFLINE_SCHEDULER_TICK_MS)
+        } catch (_: InterruptedException) {
+          break
+        }
+      }
+    }
+  }
+
+  /**
+   * Manually refreshes all VLESS keys for the currently selected country (or custom subscription URL).
+   * Called by the "Update" button in the In-App VPN dialog.
+   */
+  fun updateKeysManually(context: Context) {
+    val appCtx = context.applicationContext
+    ensureAutoUpdaterStarted(appCtx)
+    if (isConnectingState.value) {
+      showToast(appCtx, "Wait until connection finishes")
+      return
+    }
+    if (updatingFlag.get()) return
+
+    RichHaptics.perform(HapticPattern.CLICK)
+    thread(name = "SingBoxManualUpdater", isDaemon = true) {
+      performPoolUpdate(appCtx, manual = true)
+    }
+  }
+
+  private fun performPoolUpdate(appCtx: Context, manual: Boolean): Boolean {
+    if (!updatingFlag.compareAndSet(false, true)) return false
+    val myGen = sessionGen.get()
+
+    try {
+      val customMode = isCustomModeRaw(appCtx) && getCustomKey(appCtx).isNotBlank()
+      val rawCustomKey = if (customMode) getCustomKey(appCtx) else ""
+      val country = getCountryRaw(appCtx)
+      val savedLimit = getServerLimitRaw(appCtx)
+      val desiredPoolSize = maxOf((if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)) * 3, 90)
+
+      if (manual) {
+        updateUiState(
+          updating = true,
+          detail = if (customMode) "Updating custom VLESS subscription..."
+          else "${country.flag} ${country.code}: checking censorship & updating keys..."
+        )
+      } else {
+        updateUiState(updating = true)
+      }
+
+      val regime: BlockingRegime
+      val freshPool: List<JSONObject>
+
+      if (customMode) {
+        regime = BlockingRegime.BLACKLIST
+        freshPool = resolveCustomOutbounds(rawCustomKey)
+      } else {
+        regime = detectBlockingRegime(country, myGen)
+        if (manual && sessionGen.get() != myGen) return false
+        freshPool = fetchRegimeRegionalPool(
+          context = appCtx,
+          country = country,
+          regime = regime,
+          desiredPoolSize = desiredPoolSize,
+          myGen = myGen,
+          silent = !manual
+        )
+      }
+
+      if (freshPool.isNotEmpty()) {
+        saveCachedPool(
+          context = appCtx,
+          country = country,
+          regime = regime,
+          customMode = customMode,
+          customKey = rawCustomKey,
+          outbounds = freshPool
+        )
+        FlexVlessRefreshConfig.markUpdated()
+        val shortTag = if (customMode) "Custom" else (lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode)
+        val label = if (customMode) "Custom" else "${country.code} • $shortTag"
+        val updatedMsg = if (isRunning) {
+          "Updated $label (${freshPool.size} keys) • Tap Restart to apply"
+        } else {
+          "Updated $label • ${freshPool.size} VLESS keys ready"
+        }
+
+        if (manual) {
+          updateUiState(
+            updating = false,
+            cachedCount = freshPool.size,
+            regime = if (customMode) null else regime,
+            detail = updatedMsg,
+            haptic = HapticPattern.SUCCESS
+          )
+          showToast(appCtx, updatedMsg)
+        } else {
+          updateUiState(
+            updating = false,
+            cachedCount = freshPool.size,
+            regime = if (customMode) null else regime
+          )
+          Log.i(TAG, "Background offline auto-update complete: $label (${freshPool.size} keys)")
+        }
+        return true
+      } else {
+        if (manual) {
+          val errMsg = if (customMode) "Failed to update custom VLESS subscription"
+          else "Failed to update VLESS keys for ${country.code}"
+          updateUiState(
+            updating = false,
+            detail = errMsg,
+            haptic = HapticPattern.ERROR
+          )
+          showToast(appCtx, errMsg)
+        } else {
+          updateUiState(updating = false)
+        }
+        return false
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Pool update error (manual=$manual): ${e.message}")
+      if (manual) {
+        updateUiState(
+          updating = false,
+          detail = "Update failed: ${e.message}",
+          haptic = HapticPattern.ERROR
+        )
+        showToast(appCtx, "Update failed: ${e.message}")
+      } else {
+        updateUiState(updating = false)
+      }
+      return false
+    } finally {
+      updatingFlag.set(false)
+      updateUiState(updating = false)
+    }
+  }
+
+  private fun isCustomModeRaw(context: Context): Boolean =
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_CUSTOM_MODE, false)
+
+  private fun getCountryRaw(context: Context): SingboxCountry =
+    SingboxCountry.fromCode(
+      context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_COUNTRY_CODE, SingboxCountry.RU.code)
+    )
+
+  private fun getServerLimitRaw(context: Context): Int =
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_SERVER_LIMIT, DEFAULT_SERVER_LIMIT)
+
+  private fun poolCacheFile(context: Context): File = File(context.filesDir, POOL_CACHE_FILE_NAME)
+
+  private fun readCachedPoolCount(context: Context): Int {
+    return try {
+      val f = poolCacheFile(context)
+      if (!f.exists()) return 0
+      val root = JSONObject(f.readText())
+      root.optJSONArray("outbounds")?.length() ?: 0
+    } catch (_: Exception) {
+      0
+    }
+  }
+
+  private fun saveCachedPool(
+    context: Context,
+    country: SingboxCountry,
+    regime: BlockingRegime,
+    customMode: Boolean,
+    customKey: String,
+    outbounds: List<JSONObject>
+  ) {
+    try {
+      val root = JSONObject().apply {
+        put("country", country.code)
+        put("regime", regime.shortCode)
+        put("customMode", customMode)
+        put("customKeyHash", if (customMode) customKey.hashCode() else 0)
+        put("updatedAtMs", System.currentTimeMillis())
+        put("outbounds", JSONArray().apply { outbounds.forEach { put(it) } })
+      }
+      poolCacheFile(context).writeText(root.toString())
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed writing VLESS pool cache: ${e.message}")
+    }
+  }
+
+  private fun loadFreshCachedPool(
+    context: Context,
+    country: SingboxCountry,
+    regime: BlockingRegime,
+    customMode: Boolean,
+    customKey: String
+  ): List<JSONObject> {
+    return try {
+      val f = poolCacheFile(context)
+      if (!f.exists()) return emptyList()
+      val root = JSONObject(f.readText())
+      val cachedCustom = root.optBoolean("customMode", false)
+      if (cachedCustom != customMode) return emptyList()
+      if (customMode) {
+        if (root.optInt("customKeyHash", 0) != customKey.hashCode()) return emptyList()
+      } else {
+        if (!root.optString("country").equals(country.code, ignoreCase = true)) return emptyList()
+        if (!root.optString("regime").equals(regime.shortCode, ignoreCase = true)) return emptyList()
+      }
+      val updatedAt = root.optLong("updatedAtMs", 0L)
+      val maxAgeMs = FlexVlessRefreshConfig.intervalMs
+      if (updatedAt <= 0L || (System.currentTimeMillis() - updatedAt) > maxAgeMs) return emptyList()
+
+      val arr = root.optJSONArray("outbounds") ?: return emptyList()
+      val list = ArrayList<JSONObject>(arr.length())
+      for (i in 0 until arr.length()) {
+        list.add(arr.getJSONObject(i))
+      }
+      list
+    } catch (_: Exception) {
+      emptyList()
     }
   }
 
@@ -505,6 +787,7 @@ object SingBoxService {
   fun start(context: Context) {
     if (isRunning) return
     val appCtx = context.applicationContext
+    ensureAutoUpdaterStarted(appCtx)
     val myGen = sessionGen.incrementAndGet()
 
     updateUiState(connecting = true, detail = "Checking network censorship mode...", clearRegime = true)
@@ -531,9 +814,10 @@ object SingBoxService {
 
         val searchStartMs = System.currentTimeMillis()
         val deadlineMs = searchStartMs + SEARCH_TIMEOUT_MS
-        val customMode = isCustomMode(appCtx) && getCustomKey(appCtx).isNotBlank()
-        val country = getCountry(appCtx)
-        val savedLimit = getServerLimit(appCtx)
+        val customMode = isCustomModeRaw(appCtx) && getCustomKey(appCtx).isNotBlank()
+        val rawCustomKey = if (customMode) getCustomKey(appCtx) else ""
+        val country = getCountryRaw(appCtx)
+        val savedLimit = getServerLimitRaw(appCtx)
         val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
 
         // Step 1: Automatically diagnose Blacklist vs Whitelist (SNI / CIDR) for the selected country
@@ -557,9 +841,23 @@ object SingBoxService {
         val detectedShortTag = lastDiagnosisState.value?.type?.shortCode ?: detectedRegime.shortCode
         val modeLabel = if (customMode) "Custom" else "${country.code} • $detectedShortTag"
 
-        var pool = if (customMode) {
+        // Step 2: Use fresh pre-updated cache if available, otherwise fetch live from network
+        val cachedPool = loadFreshCachedPool(appCtx, country, detectedRegime, customMode, rawCustomKey)
+        var pool = if (cachedPool.isNotEmpty()) {
+          updateUiState(
+            cachedCount = cachedPool.size,
+            detail = "${country.flag} $modeLabel: using ${cachedPool.size} cached keys..."
+          )
+          cachedPool
+        } else if (customMode) {
           updateUiState(detail = "Parsing custom VLESS / subscription...")
-          resolveCustomOutbounds(getCustomKey(appCtx))
+          resolveCustomOutbounds(rawCustomKey).also { fresh ->
+            if (fresh.isNotEmpty()) {
+              saveCachedPool(appCtx, country, detectedRegime, true, rawCustomKey, fresh)
+              FlexVlessRefreshConfig.markUpdated()
+              updateUiState(cachedCount = fresh.size)
+            }
+          }
         } else {
           fetchRegimeRegionalPool(
             context = appCtx,
@@ -567,7 +865,13 @@ object SingBoxService {
             regime = detectedRegime,
             desiredPoolSize = maxOf(roundSize * 3, 90),
             myGen = myGen
-          )
+          ).also { fresh ->
+            if (fresh.isNotEmpty()) {
+              saveCachedPool(appCtx, country, detectedRegime, false, "", fresh)
+              FlexVlessRefreshConfig.markUpdated()
+              updateUiState(cachedCount = fresh.size)
+            }
+          }
         }
 
         if (sessionGen.get() != myGen) return@thread
@@ -575,7 +879,7 @@ object SingBoxService {
         if (pool.isEmpty()) {
           val cachedConfig = File(appCtx.filesDir, "singbox_active.json")
           if (!customMode && cachedConfig.exists() && cachedConfig.length() > 50) {
-            updateUiState(detail = "Using cached config, verifying route...")
+            updateUiState(detail = "Using last active config, verifying route...")
             val launch = launchAndVerifyConfig(
               binaryFile = binaryFile,
               configFile = cachedConfig,
@@ -604,7 +908,7 @@ object SingBoxService {
           return@thread
         }
 
-        // Step 2: Search up to 60 seconds across server batches; connect immediately once a working node responds
+        // Step 3: Search up to 60 seconds across server batches; connect immediately once a working node responds
         var offset = 0
         var round = 1
         var activeRegime = detectedRegime
@@ -622,7 +926,6 @@ object SingBoxService {
               val remainingMs = deadlineMs - System.currentTimeMillis()
               if (remainingMs < 10_000L) break
 
-              // If the primary detected regime pool yielded no working server, cross-check the alternate regime
               val nextRegime = if (!triedAlternateRegime && country != SingboxCountry.GLOBAL) {
                 triedAlternateRegime = true
                 if (activeRegime == BlockingRegime.WHITELIST) BlockingRegime.BLACKLIST else BlockingRegime.WHITELIST
@@ -646,6 +949,9 @@ object SingBoxService {
               )
               if (sessionGen.get() != myGen) return@thread
               if (refreshed.isNotEmpty()) {
+                saveCachedPool(appCtx, country, activeRegime, false, "", refreshed)
+                FlexVlessRefreshConfig.markUpdated()
+                updateUiState(cachedCount = refreshed.size)
                 pool = refreshed
                 offset = 0
               } else {
@@ -728,10 +1034,6 @@ object SingBoxService {
     }
   }
 
-  /**
-   * Runs the 4-bucket BlockingRegimeDetector (Domestic / Neutral Foreign / Censored Foreign / SNI Spoof)
-   * and maps the diagnosis into Whitelist or Blacklist key selection.
-   */
   private fun detectBlockingRegime(country: SingboxCountry, myGen: Int): BlockingRegime {
     val diag = BlockingRegimeDetector.diagnose(
       countryCode = country.code,
@@ -759,16 +1061,15 @@ object SingBoxService {
       haptic = HapticPattern.SUCCESS
     )
     showToast(appCtx, "Proxy connected & verified ($modeLabel :$LOCAL_PORT)")
-    startAutoRefreshAndWatchdog(appCtx, myGen, customMode)
+    startTunnelWatchdog(appCtx, myGen)
   }
 
-    private fun startAutoRefreshAndWatchdog(
-    appCtx: Context,
-    myGen: Int,
-    customMode: Boolean
-  ) {
-    thread(name = "SingBoxAutoRefresh", isDaemon = true) {
-      var lastRefreshAtMs = System.currentTimeMillis()
+  /**
+   * Monitors tunnel liveness every 2 minutes while VPN is ON.
+   * Scheduled 3h/6h/12h VLESS subscription auto-updates run only when VPN is OFF.
+   */
+  private fun startTunnelWatchdog(appCtx: Context, myGen: Int) {
+    thread(name = "SingBoxWatchdog", isDaemon = true) {
       var lastHealthAtMs = System.currentTimeMillis()
       var consecutiveHealthFailures = 0
 
@@ -781,8 +1082,6 @@ object SingBoxService {
         if (!isRunning || sessionGen.get() != myGen) break
 
         val now = System.currentTimeMillis()
-
-        // 1. Periodic health check every 2 minutes
         if (now - lastHealthAtMs >= HEALTH_CHECK_INTERVAL_MS) {
           lastHealthAtMs = now
           val procAlive = process?.isAlive == true
@@ -793,97 +1092,15 @@ object SingBoxService {
             consecutiveHealthFailures++
             Log.w(TAG, "Health check failed ($consecutiveHealthFailures/2, procAlive=$procAlive)")
             if (consecutiveHealthFailures >= 2 || !procAlive) {
-              Log.i(TAG, "Active tunnel dropped — auto-recovering with fresh server links")
+              Log.i(TAG, "Active tunnel dropped — auto-recovering")
               restart(appCtx)
               return@thread
             }
           }
         }
-
-        // 2. Scheduled auto-update of VLESS links/subscriptions (3h / 6h / 12h from FLEX Settings)
-        val rawCustomKey = if (customMode) getCustomKey(appCtx) else ""
-        val isCustomSubUrl = customMode && (
-          rawCustomKey.startsWith("http://", ignoreCase = true) ||
-            rawCustomKey.startsWith("https://", ignoreCase = true)
-        )
-        val refreshIntervalMs = FlexVlessRefreshConfig.intervalMs
-
-        if ((!customMode || isCustomSubUrl) && now - lastRefreshAtMs >= refreshIntervalMs) {
-          lastRefreshAtMs = now
-          try {
-            val country = getCountry(appCtx)
-            val savedLimit = getServerLimit(appCtx)
-            val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
-            val binaryFile = File(appCtx.applicationInfo.nativeLibraryDir, "libsingbox.so")
-            if (!binaryFile.exists()) continue
-
-            val regime: BlockingRegime
-            val modeLabel: String
-            val freshPool: List<JSONObject>
-
-            if (isCustomSubUrl) {
-              regime = BlockingRegime.BLACKLIST
-              modeLabel = "Custom"
-              Log.i(TAG, "Auto-updating custom VLESS subscription (every ${FlexVlessRefreshConfig.interval.label})...")
-              freshPool = resolveCustomOutbounds(rawCustomKey)
-            } else {
-              regime = detectBlockingRegime(country, myGen)
-              if (!isRunning || sessionGen.get() != myGen) break
-              val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
-              modeLabel = "${country.code} • $shortTag"
-              Log.i(TAG, "Auto-updating VLESS links for $modeLabel (every ${FlexVlessRefreshConfig.interval.label})...")
-              freshPool = fetchRegimeRegionalPool(
-                context = appCtx,
-                country = country,
-                regime = regime,
-                desiredPoolSize = maxOf(roundSize * 2, 60),
-                myGen = myGen,
-                silent = true
-              )
-            }
-
-            if (!isRunning || sessionGen.get() != myGen) break
-
-            if (freshPool.isNotEmpty()) {
-              val batch = freshPool.take(roundSize)
-              val configFile = writeSingboxConfig(appCtx, country, batch, preserveOrder = !isCustomSubUrl)
-              destroyActiveProcess()
-              waitForPortClosed(1_500L)
-              val launch = launchAndVerifyConfig(
-                binaryFile = binaryFile,
-                configFile = configFile,
-                roundDeadlineMs = System.currentTimeMillis() + 18_000L,
-                myGen = myGen,
-                modeLabel = modeLabel,
-                round = 1,
-                searchStartMs = System.currentTimeMillis(),
-                silent = true
-              )
-              if (sessionGen.get() != myGen) break
-              if (launch.verified) {
-                consecutiveHealthFailures = 0
-                updateUiState(
-                  running = true,
-                  connecting = false,
-                  regime = if (isCustomSubUrl) null else regime,
-                  detail = "Verified ($modeLabel) • Updated • SOCKS5 :$LOCAL_PORT"
-                )
-                Log.i(TAG, "VLESS subscription auto-updated and verified ($modeLabel)")
-              } else {
-                Log.w(TAG, "Auto-update reload failed verification — triggering full search")
-                restart(appCtx)
-                return@thread
-              }
-            }
-          } catch (e: Exception) {
-            Log.w(TAG, "Auto-refresh cycle failed: ${e.message}")
-          }
-        }
       }
     }
   }
-
-
 
   private fun launchAndVerifyConfig(
     binaryFile: File,
@@ -936,7 +1153,6 @@ object SingBoxService {
       } catch (_: Exception) {}
     }
 
-    // 1. Wait for local SOCKS5 port to open (up to 6s)
     var portOpen = false
     for (i in 0 until 24) {
       if (sessionGen.get() != myGen || !proc.isAlive) break
@@ -961,14 +1177,12 @@ object SingBoxService {
       return CoreLaunchResult(verified = false, portOpen = false, lastLog = lastLog.get(), lastError = err)
     }
 
-    // 2. Give sing-box urltest up to 3.5s to pick its fastest outbound
     for (w in 0 until 14) {
       if (urlTestReady.get() || !proc.isAlive || sessionGen.get() != myGen) break
       if (System.currentTimeMillis() >= roundDeadlineMs) break
       Thread.sleep(250)
     }
 
-    // 3. Verify real outbound traffic through SOCKS5 until verified or round deadline reached
     var lastErr = "timeout"
     var attempt = 0
     while (System.currentTimeMillis() < roundDeadlineMs && proc.isAlive && sessionGen.get() == myGen) {
@@ -1138,7 +1352,6 @@ object SingBoxService {
 
     root.put("outbounds", cleanOutbounds)
 
-    // Route DNS through the active tunnel so ISP/TSPU/whitelist blocking of foreign DNS cannot stall queries
     val dns = JSONObject().apply {
       val servers = JSONArray().apply {
         put(JSONObject().apply {
@@ -1213,7 +1426,6 @@ object SingBoxService {
     var rawFallbacks: List<JSONObject> = emptyList()
 
     try {
-      // Only fetch generic foreign JSON fallback pools in parallel when in Blacklist mode
       val fallbackFuture = if (regime == BlockingRegime.BLACKLIST) {
         fetchPool.submit(Callable { downloadVerifiedFallbackOutbounds() })
       } else null
@@ -1246,11 +1458,6 @@ object SingBoxService {
 
     if (sessionGen.get() != myGen) return emptyList()
 
-    if (rawCandidates.isNotEmpty() || rawFallbacks.isNotEmpty()) {
-      markSubscriptionsUpdated(context)
-    }
-
-    // 1. Probe specialized regional VLESS candidates with real TLS+SNI handshake
     val aliveRegional = if (rawCandidates.isNotEmpty()) {
       val dedupMap = LinkedHashMap<String, ScoredVlessCandidate>(rawCandidates.size)
       for (c in rawCandidates) {
@@ -1336,12 +1543,8 @@ object SingBoxService {
 
     if (sessionGen.get() != myGen) return emptyList()
 
-    // 2. In Whitelist mode, keep the pool 100% pure Whitelist VLESS unless zero survived probing
     if (regime == BlockingRegime.WHITELIST && aliveRegional.isNotEmpty()) {
-      Log.i(
-        TAG,
-        "Whitelist pool (${country.code}): scraped=${rawCandidates.size}, tlsAlive=${aliveRegional.size}"
-      )
+      Log.i(TAG, "Whitelist pool (${country.code}): scraped=${rawCandidates.size}, tlsAlive=${aliveRegional.size}")
       return aliveRegional
     }
 
@@ -1355,7 +1558,6 @@ object SingBoxService {
       emptyList()
     }
 
-    // 3. In Blacklist mode, interleave TLS-verified regional VLESS nodes with verified fallback outbounds
     val result = ArrayList<JSONObject>(desiredPoolSize)
     var rIdx = 0
     var fIdx = 0
