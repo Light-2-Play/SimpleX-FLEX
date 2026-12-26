@@ -277,9 +277,7 @@ fun LocalNumberSearchCallBanner(
   modifier: Modifier = Modifier
 ) {
   LaunchedEffect(Unit) { LocalNumberManager.ensureLoaded() }
-  val matches = remember(query, LocalNumberManager.peerNumbersByContactId.size) {
-    LocalNumberManager.findPeersByExactNumber(query)
-  }
+    val matches = LocalNumberManager.findPeersByExactNumber(query)
   if (matches.isEmpty()) return
 
   Column(
