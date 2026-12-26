@@ -30,9 +30,9 @@ data class GitHubSubSource(
   val tag: String = ""
 ) {
   /**
-   * Возвращает список зеркал для скачивания.
-   * В Китае и Иране raw.githubusercontent.com часто отравлен по DNS/SNI,
-   * поэтому CDN-зеркала (jsDelivr / GitHack) ставятся первыми.
+   * Returns ordered mirror URLs for fetching the subscription.
+   * In China and Iran, raw.githubusercontent.com is often DNS/SNI-blocked,
+   * so CDN mirrors (jsDelivr / GitHack) are prioritized first.
    */
   fun mirrorUrls(preferCdnFirst: Boolean): List<String> {
     val raw = "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
@@ -45,7 +45,7 @@ data class GitHubSubSource(
 
 object SingboxCountryProfiles {
 
-  // --- RU: Белые списки (CIDR/SNI) + мобильный VLESS Reality ---
+  // --- RU: Whitelists (CIDR/SNI) + mobile VLESS Reality ---
   private val RU_SOURCES = listOf(
     GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "Vless-Reality-White-Lists-Rus-Mobile.txt", priorityBonus = 45, tag = "RU-WL-Mob"),
     GitHubSubSource("igareck", "vpn-configs-for-russia", "main", "WHITE-CIDR-RU-all.txt", priorityBonus = 40, tag = "RU-CIDR"),
@@ -55,7 +55,7 @@ object SingboxCountryProfiles {
     GitHubSubSource("AvenCores", "goida-vpn-configs", "main", "four_file_vpn.txt", priorityBonus = 20, tag = "RU-Pool")
   )
 
-  // --- IR: Крупнейшие живые иранские агрегаторы (Reality + WS/gRPC TLS) ---
+  // --- IR: High-uptime Iranian aggregators (Reality + WS/gRPC TLS) ---
   private val IR_SOURCES = listOf(
     GitHubSubSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", priorityBonus = 35, tag = "IR-VLESS"),
     GitHubSubSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", priorityBonus = 32, tag = "IR-TVC"),
@@ -63,7 +63,7 @@ object SingboxCountryProfiles {
     GitHubSubSource("mahdibland", "V2RayAggregator", "master", "sub/sub_merge", priorityBonus = 22, tag = "IR-Agg")
   )
 
-  // --- CN: GFW-устойчивые ноды (Reality + WS/TLS, азиатские и US шлюзы) ---
+  // --- CN: GFW-resilient nodes (Reality + WS/TLS, Asia-Pacific and US gateways) ---
   private val CN_SOURCES = listOf(
     GitHubSubSource("free-nodes", "v2rayfree", "main", "sub", priorityBonus = 38, tag = "CN-Free"),
     GitHubSubSource("Pawdroid", "Free-servers", "main", "sub", priorityBonus = 34, tag = "CN-Paw"),
@@ -110,17 +110,17 @@ object SingboxCountryProfiles {
   private val IR_TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
 
   /**
-   * Оценивает пригодность распарсенного VLESS-ключа под конкретную страну.
-   * Возвращает Int.MIN_VALUE, если ключ заведомо нежизнеспособен (отбрасывается до пинга).
+   * Scores a parsed VLESS key for the target country's censorship profile.
+   * Returns Int.MIN_VALUE if the key is unusable and should be discarded before probing.
    */
   fun scoreKeyForCountry(key: ParsedVlessKey, country: SingboxCountry): Int {
-    // Отсекаем незащищённый VLESS без шифрования — его режет любой DPI
+    // Discard unencrypted VLESS configs — any DPI blocks them immediately
     if (key.security == "none" || key.security.isBlank()) return Int.MIN_VALUE
     if (key.security == "reality" && key.publicKey.length < 20) return Int.MIN_VALUE
 
     var score = key.sourceBonus
 
-    // Базовые плюсы по протоколу
+    // Baseline protocol score
     when (key.security) {
       "reality" -> score += 50
       "tls" -> score += 25
@@ -143,7 +143,7 @@ object SingboxCountryProfiles {
         if (key.transport == "tcp" || key.transport == "grpc" || key.transport == "xhttp") score += 10
         if (RU_PREFERRED_SNI_HINTS.any { sniLow.contains(it) }) score += 18
         if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 12
-        // Избегаем выходных узлов внутри РФ для обхода блокировок РФ
+        // Penalize domestic Russian exit nodes when bypassing RU censorship
         if (country == SingboxCountry.RU && (remarkUp.contains("🇷🇺") || remarkUp.contains("RUSSIA"))) {
           score -= 15
         }
@@ -161,7 +161,7 @@ object SingboxCountryProfiles {
         if (key.security == "reality" && key.flow.equals("xtls-rprx-vision", ignoreCase = true)) score += 40
         else if (key.security == "reality") score += 25
         if (key.transport in setOf("ws", "grpc", "xhttp") && key.security == "tls" && key.port == 443) score += 20
-        if (key.allowInsecure) score -= 35 // GFW легко детектирует самоподписанные сертификаты
+        if (key.allowInsecure) score -= 35 // GFW actively flags self-signed / insecure TLS certificates
         if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
       }
 
