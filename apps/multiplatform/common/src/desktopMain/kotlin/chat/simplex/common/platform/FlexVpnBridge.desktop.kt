@@ -140,6 +140,8 @@ object DesktopSingBoxService {
   private const val LOCAL_PORT = 20808
   private const val SEARCH_TIMEOUT_MS = 60_000L
   private const val HEALTH_CHECK_INTERVAL_MS = 2L * 60L * 1000L
+  private const val OFFLINE_SCHEDULER_TICK_MS = 60_000L
+  private const val OFFLINE_RETRY_BACKOFF_MS = 10L * 60L * 1000L
   const val DEFAULT_SERVER_LIMIT = 25
 
   private val SUBSCRIPTION_URLS = listOf(
@@ -402,6 +404,8 @@ object DesktopSingBoxService {
   @Volatile
   private var process: Process? = null
   private val sessionGen = AtomicInteger(0)
+  private val updatingFlag = AtomicBoolean(false)
+  private val autoUpdaterStarted = AtomicBoolean(false)
   private var loaded = false
   private var shutdownHookRegistered = false
 
@@ -410,6 +414,8 @@ object DesktopSingBoxService {
     private set
 
   val isConnectingState = mutableStateOf(false)
+  val isUpdatingState = mutableStateOf(false)
+  val cachedCountState = mutableStateOf(0)
   val statusDetailState = mutableStateOf("")
   val detectedRegimeState = mutableStateOf<DesktopBlockingRegime?>(null)
   val lastDiagnosisState = mutableStateOf<BlockingDiagnosis?>(null)
@@ -423,30 +429,238 @@ object DesktopSingBoxService {
   private fun prefsDir(): File = File(getAppFilePath("flex_settings_dir")).apply { mkdirs() }
   private fun prefsFile(): File = File(prefsDir(), "singbox_desktop_prefs.json")
   private fun activeConfigFile(): File = File(prefsDir(), "singbox_active.json")
+  private fun poolCacheFile(): File = File(prefsDir(), "vless_cached_pool.json")
 
   fun ensureLoaded() {
-    if (loaded) return
-    loaded = true
-    if (!shutdownHookRegistered) {
-      shutdownHookRegistered = true
+    FlexVlessRefreshConfig.ensureLoaded()
+    if (!loaded) {
+      loaded = true
+      if (!shutdownHookRegistered) {
+        shutdownHookRegistered = true
+        runCatching {
+          Runtime.getRuntime().addShutdownHook(Thread {
+            sessionGen.incrementAndGet()
+            stopInternal(disableProxy = true, updateUi = false)
+          })
+        }
+      }
       runCatching {
-        Runtime.getRuntime().addShutdownHook(Thread {
-          sessionGen.incrementAndGet()
-          stopInternal(disableProxy = true, updateUi = false)
-        })
+        val f = prefsFile()
+        if (f.exists()) {
+          val obj = json.parseToJsonElement(f.readText()).jsonObject
+          serverLimitState.value = obj["serverLimit"]?.jsonPrimitive?.intOrNull ?: DEFAULT_SERVER_LIMIT
+          customModeState.value = obj["customMode"]?.jsonPrimitive?.booleanOrNull ?: false
+          customKeyState.value = obj["customKey"]?.jsonPrimitive?.contentOrNull ?: ""
+          autoRouteSimplexState.value = obj["autoRouteSimplex"]?.jsonPrimitive?.booleanOrNull ?: true
+          countryState.value = DesktopSingboxCountry.fromCode(obj["countryCode"]?.jsonPrimitive?.contentOrNull)
+        }
+      }
+      cachedCountState.value = readCachedPoolCount()
+    }
+    ensureAutoUpdaterStarted()
+  }
+
+  /**
+   * Background scheduler that auto-updates VLESS subscriptions every 3h / 6h / 12h
+   * strictly while In-App VPN is OFF (disconnected).
+   */
+  fun ensureAutoUpdaterStarted() {
+    if (!autoUpdaterStarted.compareAndSet(false, true)) return
+    thread(name = "DesktopSingBoxOfflineAutoUpdater", isDaemon = true) {
+      var nextRetryAllowedAtMs = 0L
+      try {
+        Thread.sleep(15_000L)
+      } catch (_: InterruptedException) {
+        return@thread
+      }
+
+      while (true) {
+        try {
+          val now = System.currentTimeMillis()
+          if (!isRunning && !isConnectingState.value && !updatingFlag.get() && now >= nextRetryAllowedAtMs) {
+            val intervalMs = FlexVlessRefreshConfig.intervalMs
+            val lastUpdatedMs = FlexVlessRefreshConfig.lastUpdatedMs
+            val cacheMissing = !poolCacheFile().exists()
+            val due = cacheMissing || lastUpdatedMs <= 0L || (now - lastUpdatedMs >= intervalMs)
+
+            if (due) {
+              val customMode = customModeState.value
+              val rawCustomKey = if (customMode) customKeyState.value else ""
+              val isCustomSubUrl = customMode && (
+                rawCustomKey.startsWith("http://", ignoreCase = true) ||
+                  rawCustomKey.startsWith("https://", ignoreCase = true)
+              )
+              if (!customMode || isCustomSubUrl) {
+                val ok = performPoolUpdate(manual = false)
+                if (!ok) {
+                  nextRetryAllowedAtMs = System.currentTimeMillis() + OFFLINE_RETRY_BACKOFF_MS
+                }
+              }
+            }
+          }
+        } catch (_: Exception) {
+          nextRetryAllowedAtMs = System.currentTimeMillis() + OFFLINE_RETRY_BACKOFF_MS
+        }
+
+        try {
+          Thread.sleep(OFFLINE_SCHEDULER_TICK_MS)
+        } catch (_: InterruptedException) {
+          break
+        }
       }
     }
-    runCatching {
-      val f = prefsFile()
-      if (!f.exists()) return
-      val obj = json.parseToJsonElement(f.readText()).jsonObject
-      serverLimitState.value = obj["serverLimit"]?.jsonPrimitive?.intOrNull ?: DEFAULT_SERVER_LIMIT
-      customModeState.value = obj["customMode"]?.jsonPrimitive?.booleanOrNull ?: false
-      customKeyState.value = obj["customKey"]?.jsonPrimitive?.contentOrNull ?: ""
-      autoRouteSimplexState.value = obj["autoRouteSimplex"]?.jsonPrimitive?.booleanOrNull ?: true
-      countryState.value = DesktopSingboxCountry.fromCode(obj["countryCode"]?.jsonPrimitive?.contentOrNull)
+  }
+
+  /**
+   * Manually refreshes all VLESS keys for the currently selected country (or custom subscription URL).
+   */
+  fun updateKeysManually() {
+    ensureLoaded()
+    if (isConnectingState.value || updatingFlag.get()) return
+    thread(name = "DesktopSingBoxManualUpdater", isDaemon = true) {
+      performPoolUpdate(manual = true)
     }
   }
+
+  private fun performPoolUpdate(manual: Boolean): Boolean {
+    if (!updatingFlag.compareAndSet(false, true)) return false
+    val myGen = sessionGen.get()
+
+    try {
+      val customMode = customModeState.value && customKeyState.value.isNotBlank()
+      val rawCustomKey = if (customMode) customKeyState.value else ""
+      val country = countryState.value
+      val savedLimit = serverLimitState.value
+      val desiredPoolSize = maxOf((if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)) * 3, 90)
+
+      if (manual) {
+        updateUiState(
+          updating = true,
+          detail = if (customMode) "Updating custom VLESS subscription..."
+          else "${country.flag} ${country.code}: checking censorship & updating keys..."
+        )
+      } else {
+        updateUiState(updating = true)
+      }
+
+      val regime: DesktopBlockingRegime
+      val freshPool: List<JsonObject>
+
+      if (customMode) {
+        regime = DesktopBlockingRegime.BLACKLIST
+        freshPool = resolveCustomOutbounds(rawCustomKey)
+      } else {
+        regime = detectBlockingRegime(country, myGen)
+        if (manual && sessionGen.get() != myGen) return false
+        freshPool = fetchRegimeRegionalPool(
+          country = country,
+          regime = regime,
+          desiredPoolSize = desiredPoolSize,
+          myGen = myGen,
+          silent = !manual
+        )
+      }
+
+      if (freshPool.isNotEmpty()) {
+        saveCachedPool(country, regime, customMode, rawCustomKey, freshPool)
+        FlexVlessRefreshConfig.markUpdated()
+        val shortTag = if (customMode) "Custom" else (lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode)
+        val label = if (customMode) "Custom" else "${country.code} • $shortTag"
+        val updatedMsg = if (isRunning) {
+          "Updated $label (${freshPool.size} keys) • Click Restart to apply"
+        } else {
+          "Updated $label • ${freshPool.size} VLESS keys ready"
+        }
+
+        if (manual) {
+          updateUiState(
+            updating = false,
+            cachedCount = freshPool.size,
+            regime = if (customMode) null else regime,
+            detail = updatedMsg
+          )
+        } else {
+          updateUiState(
+            updating = false,
+            cachedCount = freshPool.size,
+            regime = if (customMode) null else regime
+          )
+        }
+        return true
+      } else {
+        if (manual) {
+          val errMsg = if (customMode) "Failed to update custom VLESS subscription"
+          else "Failed to update VLESS keys for ${country.code}"
+          updateUiState(updating = false, detail = errMsg)
+        } else {
+          updateUiState(updating = false)
+        }
+        return false
+      }
+    } catch (e: Exception) {
+      if (manual) {
+        updateUiState(updating = false, detail = "Update failed: ${e.message}")
+      } else {
+        updateUiState(updating = false)
+      }
+      return false
+    } finally {
+      updatingFlag.set(false)
+      updateUiState(updating = false)
+    }
+  }
+
+  private fun readCachedPoolCount(): Int = runCatching {
+    val f = poolCacheFile()
+    if (!f.exists()) return 0
+    val obj = json.parseToJsonElement(f.readText()).jsonObject
+    obj["outbounds"]?.jsonArray?.size ?: 0
+  }.getOrDefault(0)
+
+  private fun saveCachedPool(
+    country: DesktopSingboxCountry,
+    regime: DesktopBlockingRegime,
+    customMode: Boolean,
+    customKey: String,
+    outbounds: List<JsonObject>
+  ) {
+    runCatching {
+      val root = buildJsonObject {
+        put("country", country.code)
+        put("regime", regime.shortCode)
+        put("customMode", customMode)
+        put("customKeyHash", if (customMode) customKey.hashCode() else 0)
+        put("updatedAtMs", System.currentTimeMillis())
+        put("outbounds", JsonArray(outbounds))
+      }
+      poolCacheFile().writeText(json.encodeToString(JsonObject.serializer(), root))
+    }
+  }
+
+  private fun loadFreshCachedPool(
+    country: DesktopSingboxCountry,
+    regime: DesktopBlockingRegime,
+    customMode: Boolean,
+    customKey: String
+  ): List<JsonObject> = runCatching {
+    val f = poolCacheFile()
+    if (!f.exists()) return emptyList()
+    val root = json.parseToJsonElement(f.readText()).jsonObject
+    val cachedCustom = root["customMode"]?.jsonPrimitive?.booleanOrNull ?: false
+    if (cachedCustom != customMode) return emptyList()
+    if (customMode) {
+      if ((root["customKeyHash"]?.jsonPrimitive?.intOrNull ?: 0) != customKey.hashCode()) return emptyList()
+    } else {
+      if (!root["country"]?.jsonPrimitive?.contentOrNull.equals(country.code, ignoreCase = true)) return emptyList()
+      if (!root["regime"]?.jsonPrimitive?.contentOrNull.equals(regime.shortCode, ignoreCase = true)) return emptyList()
+    }
+    val updatedAt = root["updatedAtMs"]?.jsonPrimitive?.longOrNull ?: 0L
+    val maxAgeMs = FlexVlessRefreshConfig.intervalMs
+    if (updatedAt <= 0L || (System.currentTimeMillis() - updatedAt) > maxAgeMs) return emptyList()
+
+    val arr = root["outbounds"]?.jsonArray ?: return emptyList()
+    arr.mapNotNull { it as? JsonObject }
+  }.getOrDefault(emptyList())
 
   fun savePrefs(
     serverLimit: Int = serverLimitState.value,
@@ -475,6 +689,8 @@ object DesktopSingBoxService {
   private fun updateUiState(
     running: Boolean? = null,
     connecting: Boolean? = null,
+    updating: Boolean? = null,
+    cachedCount: Int? = null,
     detail: String? = null,
     regime: DesktopBlockingRegime? = null,
     clearRegime: Boolean = false
@@ -482,6 +698,8 @@ object DesktopSingBoxService {
     withApi {
       if (running != null) ByeDpiBridge.isRunning.value = running
       if (connecting != null) isConnectingState.value = connecting
+      if (updating != null) isUpdatingState.value = updating
+      if (cachedCount != null) cachedCountState.value = cachedCount
       if (detail != null) statusDetailState.value = detail
       if (clearRegime) {
         detectedRegimeState.value = null
@@ -534,6 +752,7 @@ object DesktopSingBoxService {
         val searchStartMs = System.currentTimeMillis()
         val deadlineMs = searchStartMs + SEARCH_TIMEOUT_MS
         val customMode = customModeState.value && customKeyState.value.isNotBlank()
+        val rawCustomKey = if (customMode) customKeyState.value else ""
         val country = countryState.value
         val savedLimit = serverLimitState.value
         val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
@@ -559,16 +778,36 @@ object DesktopSingBoxService {
         val detectedShortTag = lastDiagnosisState.value?.type?.shortCode ?: detectedRegime.shortCode
         val modeLabel = if (customMode) "Custom" else "${country.code} • $detectedShortTag"
 
-        var pool = if (customMode) {
+        // Step 2: Use fresh pre-updated cache if available, otherwise fetch live from network
+        val cachedPool = loadFreshCachedPool(country, detectedRegime, customMode, rawCustomKey)
+        var pool = if (cachedPool.isNotEmpty()) {
+          updateUiState(
+            cachedCount = cachedPool.size,
+            detail = "${country.flag} $modeLabel: using ${cachedPool.size} cached keys..."
+          )
+          cachedPool
+        } else if (customMode) {
           updateUiState(detail = "Parsing custom VLESS / subscription...")
-          resolveCustomOutbounds(customKeyState.value)
+          resolveCustomOutbounds(rawCustomKey).also { fresh ->
+            if (fresh.isNotEmpty()) {
+              saveCachedPool(country, detectedRegime, true, rawCustomKey, fresh)
+              FlexVlessRefreshConfig.markUpdated()
+              updateUiState(cachedCount = fresh.size)
+            }
+          }
         } else {
           fetchRegimeRegionalPool(
             country = country,
             regime = detectedRegime,
             desiredPoolSize = maxOf(roundSize * 3, 90),
             myGen = myGen
-          )
+          ).also { fresh ->
+            if (fresh.isNotEmpty()) {
+              saveCachedPool(country, detectedRegime, false, "", fresh)
+              FlexVlessRefreshConfig.markUpdated()
+              updateUiState(cachedCount = fresh.size)
+            }
+          }
         }
 
         if (sessionGen.get() != myGen) return@thread
@@ -576,7 +815,7 @@ object DesktopSingBoxService {
         if (pool.isEmpty()) {
           val cachedConfig = activeConfigFile()
           if (!customMode && cachedConfig.exists() && cachedConfig.length() > 50) {
-            updateUiState(detail = "Using cached config, verifying route...")
+            updateUiState(detail = "Using last active config, verifying route...")
             val launch = launchAndVerifyConfig(
               binaryFile = binaryFile,
               configFile = cachedConfig,
@@ -599,7 +838,7 @@ object DesktopSingBoxService {
           return@thread
         }
 
-        // Step 2: Search up to 60 seconds across server batches; connect immediately once a working node responds
+        // Step 3: Search up to 60 seconds across server batches; connect immediately once a working node responds
         var offset = 0
         var round = 1
         var activeRegime = detectedRegime
@@ -639,6 +878,9 @@ object DesktopSingBoxService {
               )
               if (sessionGen.get() != myGen) return@thread
               if (refreshed.isNotEmpty()) {
+                saveCachedPool(country, activeRegime, false, "", refreshed)
+                FlexVlessRefreshConfig.markUpdated()
+                updateUiState(cachedCount = refreshed.size)
                 pool = refreshed
                 offset = 0
               } else {
@@ -712,10 +954,6 @@ object DesktopSingBoxService {
     }
   }
 
-  /**
-   * Runs the 4-bucket BlockingRegimeDetector (Domestic / Neutral Foreign / Censored Foreign / SNI Spoof)
-   * and maps the diagnosis into Whitelist or Blacklist key selection.
-   */
   private fun detectBlockingRegime(country: DesktopSingboxCountry, myGen: Int): DesktopBlockingRegime {
     val diag = BlockingRegimeDetector.diagnose(
       countryCode = country.code,
@@ -741,15 +979,15 @@ object DesktopSingBoxService {
       regime = if (customMode) null else regime,
       detail = "Verified ($modeLabel) • SOCKS5 127.0.0.1:$LOCAL_PORT"
     )
-    startAutoRefreshAndWatchdog(myGen, customMode)
+    startTunnelWatchdog(myGen)
   }
 
-  private fun startAutoRefreshAndWatchdog(
-    myGen: Int,
-    customMode: Boolean
-  ) {
-    thread(name = "DesktopSingBoxAutoRefresh", isDaemon = true) {
-      var lastRefreshAtMs = System.currentTimeMillis()
+  /**
+   * Monitors tunnel liveness every 2 minutes while VPN is ON.
+   * Scheduled 3h/6h/12h VLESS subscription auto-updates run only when VPN is OFF.
+   */
+  private fun startTunnelWatchdog(myGen: Int) {
+    thread(name = "DesktopSingBoxWatchdog", isDaemon = true) {
       var lastHealthAtMs = System.currentTimeMillis()
       var consecutiveHealthFailures = 0
 
@@ -762,8 +1000,6 @@ object DesktopSingBoxService {
         if (!isRunning || sessionGen.get() != myGen) break
 
         val now = System.currentTimeMillis()
-
-        // 1. Periodic health check every 2 minutes
         if (now - lastHealthAtMs >= HEALTH_CHECK_INTERVAL_MS) {
           lastHealthAtMs = now
           val procAlive = process?.isAlive == true
@@ -778,78 +1014,9 @@ object DesktopSingBoxService {
             }
           }
         }
-
-               // 2. Scheduled auto-update of VLESS links/subscriptions (3h / 6h / 12h from FLEX Settings)
-        val rawCustomKey = if (customMode) customKeyState.value else ""
-        val isCustomSubUrl = customMode && (
-          rawCustomKey.startsWith("http://", ignoreCase = true) ||
-            rawCustomKey.startsWith("https://", ignoreCase = true)
-        )
-        val refreshIntervalMs = FlexVlessRefreshConfig.intervalMs
-
-        if ((!customMode || isCustomSubUrl) && now - lastRefreshAtMs >= refreshIntervalMs) {
-          lastRefreshAtMs = now
-          runCatching {
-            val country = countryState.value
-            val savedLimit = serverLimitState.value
-            val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
-            val binaryFile = resolveSingBoxBinary() ?: return@runCatching
-
-            val regime: DesktopBlockingRegime
-            val modeLabel: String
-            val freshPool: List<JsonObject>
-
-            if (isCustomSubUrl) {
-              regime = DesktopBlockingRegime.BLACKLIST
-              modeLabel = "Custom"
-              freshPool = resolveCustomOutbounds(rawCustomKey)
-            } else {
-              regime = detectBlockingRegime(country, myGen)
-              if (!isRunning || sessionGen.get() != myGen) return@runCatching
-              val shortTag = lastDiagnosisState.value?.type?.shortCode ?: regime.shortCode
-              modeLabel = "${country.code} • $shortTag"
-              freshPool = fetchRegimeRegionalPool(
-                country = country,
-                regime = regime,
-                desiredPoolSize = maxOf(roundSize * 2, 60),
-                myGen = myGen,
-                silent = true
-              )
-            }
-
-            if (!isRunning || sessionGen.get() != myGen) return@runCatching
-
-            if (freshPool.isNotEmpty()) {
-              val batch = freshPool.take(roundSize)
-              val configFile = writeSingboxConfig(country, batch, preserveOrder = !isCustomSubUrl)
-              destroyActiveProcess()
-              waitForPortClosed(1_500L)
-              val launch = launchAndVerifyConfig(
-                binaryFile = binaryFile,
-                configFile = configFile,
-                roundDeadlineMs = System.currentTimeMillis() + 18_000L,
-                myGen = myGen,
-                modeLabel = modeLabel,
-                round = 1,
-                searchStartMs = System.currentTimeMillis(),
-                silent = true
-              )
-              if (sessionGen.get() != myGen) return@runCatching
-              if (launch.verified) {
-                consecutiveHealthFailures = 0
-                updateUiState(
-                  running = true,
-                  connecting = false,
-                  regime = if (isCustomSubUrl) null else regime,
-                  detail = "Verified ($modeLabel) • Updated • SOCKS5 127.0.0.1:$LOCAL_PORT"
-                )
-              } else {
-                restart()
-              }
-            }
-          }
-        }
-
+      }
+    }
+  }
 
   private fun launchAndVerifyConfig(
     binaryFile: File,
@@ -1981,9 +2148,12 @@ object DesktopSingBoxService {
 private fun DesktopVpnDialog(close: () -> Unit) {
   val isRunning = ByeDpiBridge.isRunning.value
   val isConnecting = DesktopSingBoxService.isConnectingState.value
+  val isUpdating = DesktopSingBoxService.isUpdatingState.value
+  val cachedCount = DesktopSingBoxService.cachedCountState.value
   val statusDetail = DesktopSingBoxService.statusDetailState.value
   val detectedRegime = DesktopSingBoxService.detectedRegimeState.value
   val lastDiagnosis = DesktopSingBoxService.lastDiagnosisState.value
+  val lastUpdatedMs = FlexVlessRefreshConfig.lastUpdatedMsState.value
 
   var customMode by remember { mutableStateOf(DesktopSingBoxService.customModeState.value) }
   var customKey by remember { mutableStateOf(DesktopSingBoxService.customKeyState.value) }
@@ -2045,8 +2215,12 @@ private fun DesktopVpnDialog(close: () -> Unit) {
               Text(
                 text = when {
                   isConnecting -> statusDetail.ifBlank { "Connecting..." }
+                  isUpdating -> statusDetail.ifBlank { "Updating VLESS keys..." }
                   isRunning -> statusDetail.ifBlank { "Connected • SOCKS5 :20808" }
-                  else -> statusDetail.ifBlank { "Disconnected" }
+                  else -> statusDetail.ifBlank {
+                    if (cachedCount > 0) "Disconnected • $cachedCount cached (${FlexVlessRefreshConfig.formatLastUpdated(lastUpdatedMs)})"
+                    else "Disconnected"
+                  }
                 },
                 fontSize = 12.5.sp,
                 color = if (isRunning) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
@@ -2073,7 +2247,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                   if (selected) MaterialTheme.colors.primary.copy(alpha = 0.22f)
                   else MaterialTheme.colors.onSurface.copy(alpha = 0.08f)
                 )
-                .clickable(enabled = !isConnecting) {
+                .clickable(enabled = !isConnecting && !isUpdating) {
                   customMode = isCustom
                   DesktopSingBoxService.savePrefs(customMode = isCustom)
                 }
@@ -2133,7 +2307,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                       else MaterialTheme.colors.onSurface.copy(alpha = 0.14f),
                       shape = CircleShape
                     )
-                    .clickable(enabled = !isConnecting) {
+                    .clickable(enabled = !isConnecting && !isUpdating) {
                       selectedCountry = country
                       DesktopSingBoxService.savePrefs(country = country)
                     }
@@ -2195,7 +2369,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                     if (selected) MaterialTheme.colors.primary.copy(alpha = 0.22f)
                     else MaterialTheme.colors.onSurface.copy(alpha = 0.08f)
                   )
-                  .clickable(enabled = !isConnecting) {
+                  .clickable(enabled = !isConnecting && !isUpdating) {
                     serverLimit = limit
                     DesktopSingBoxService.savePrefs(serverLimit = limit)
                   }
@@ -2234,28 +2408,11 @@ private fun DesktopVpnDialog(close: () -> Unit) {
 
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.End,
+          horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          if (isRunning && !isConnecting) {
-            OutlinedButton(
-              onClick = {
-                DesktopSingBoxService.savePrefs(
-                  serverLimit = serverLimit,
-                  customMode = customMode,
-                  customKey = customKey,
-                  autoRouteSimplex = autoRoute,
-                  country = selectedCountry
-                )
-                DesktopSingBoxService.restart()
-              },
-              shape = RoundedCornerShape(14.dp)
-            ) {
-              Text("Restart")
-            }
-            Spacer(Modifier.width(8.dp))
-          }
-          Button(
+          // Manual VLESS subscription update button
+          OutlinedButton(
             onClick = {
               DesktopSingBoxService.savePrefs(
                 serverLimit = serverLimit,
@@ -2264,24 +2421,74 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                 autoRouteSimplex = autoRoute,
                 country = selectedCountry
               )
-              DesktopSingBoxService.toggle()
+              DesktopSingBoxService.updateKeysManually()
             },
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(
-              backgroundColor = if (isRunning || isConnecting) MaterialTheme.colors.error else MaterialTheme.colors.primary,
-              contentColor = Color.White
-            )
+            enabled = !isConnecting && !isUpdating,
+            shape = RoundedCornerShape(14.dp)
           ) {
-            if (isConnecting) {
+            if (isUpdating) {
               CircularProgressIndicator(
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 2.dp,
-                color = Color.White
+                modifier = Modifier.size(15.dp),
+                strokeWidth = 2.dp
               )
-              Spacer(Modifier.width(8.dp))
-              Text("Cancel")
+              Spacer(Modifier.width(6.dp))
+              Text("Updating...")
             } else {
-              Text(if (isRunning) "Disconnect" else "Connect")
+              Text("Update")
+            }
+          }
+
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            if (isRunning && !isConnecting) {
+              OutlinedButton(
+                onClick = {
+                  DesktopSingBoxService.savePrefs(
+                    serverLimit = serverLimit,
+                    customMode = customMode,
+                    customKey = customKey,
+                    autoRouteSimplex = autoRoute,
+                    country = selectedCountry
+                  )
+                  DesktopSingBoxService.restart()
+                },
+                enabled = !isUpdating,
+                shape = RoundedCornerShape(14.dp)
+              ) {
+                Text("Restart")
+              }
+            }
+            Button(
+              onClick = {
+                DesktopSingBoxService.savePrefs(
+                  serverLimit = serverLimit,
+                  customMode = customMode,
+                  customKey = customKey,
+                  autoRouteSimplex = autoRoute,
+                  country = selectedCountry
+                )
+                DesktopSingBoxService.toggle()
+              },
+              enabled = !isUpdating,
+              shape = RoundedCornerShape(14.dp),
+              colors = ButtonDefaults.buttonColors(
+                backgroundColor = if (isRunning || isConnecting) MaterialTheme.colors.error else MaterialTheme.colors.primary,
+                contentColor = Color.White
+              )
+            ) {
+              if (isConnecting) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(16.dp),
+                  strokeWidth = 2.dp,
+                  color = Color.White
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Cancel")
+              } else {
+                Text(if (isRunning) "Disconnect" else "Connect")
+              }
             }
           }
         }
