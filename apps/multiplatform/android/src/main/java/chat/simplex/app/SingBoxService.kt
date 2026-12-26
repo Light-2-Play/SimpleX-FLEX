@@ -33,6 +33,9 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -66,7 +69,13 @@ object SingBoxService {
 
   private const val TAG = "SingBoxService"
   private const val LOCAL_PORT = 20808
+  private const val SEARCH_TIMEOUT_MS = 60_000L
+  private const val AUTO_REFRESH_INTERVAL_MS = 30L * 60L * 1000L
+  private const val HEALTH_CHECK_INTERVAL_MS = 2L * 60L * 1000L
+
+  @Volatile
   private var process: Process? = null
+  private val sessionGen = AtomicInteger(0)
 
   // Verified prebuilt sing-box JSON pools (with CDN mirrors) used alongside regional VLESS pools
   private val SUBSCRIPTION_URLS = listOf(
@@ -75,6 +84,13 @@ object SingBoxService {
     "https://cdn.jsdelivr.net/gh/awesome-vpn/awesome-vpn@master/sing-box.json",
     "https://cdn.jsdelivr.net/gh/0xRadikal/Free-v2ray-Configs@main/verified/singbox.json",
     "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/singbox.json"
+  )
+
+  private val VERIFY_PROBE_URLS = listOf(
+    "https://connectivitycheck.gstatic.com/generate_204",
+    "https://cp.cloudflare.com/generate_204",
+    "https://detectportal.firefox.com/success.txt",
+    "https://www.gstatic.com/generate_204"
   )
 
   private data class RegionalSource(
@@ -122,6 +138,13 @@ object SingBoxService {
     val score: Int,
     val resolvedIp: String? = null,
     val latencyMs: Int = -1
+  )
+
+  private data class CoreLaunchResult(
+    val verified: Boolean,
+    val portOpen: Boolean,
+    val lastLog: String,
+    val lastError: String
   )
 
   private val RU_SOURCES = listOf(
@@ -203,6 +226,7 @@ object SingBoxService {
   private const val KEY_CUSTOM_MODE = "custom_mode"
   private const val KEY_CUSTOM_KEY = "custom_key"
   private const val KEY_COUNTRY_CODE = "parser_country_code"
+  private const val KEY_LAST_SUBS_UPDATE_MS = "last_subs_update_ms"
   const val DEFAULT_SERVER_LIMIT = 25
 
   fun getServerLimit(context: Context): Int {
@@ -250,6 +274,11 @@ object SingBoxService {
     Handler(Looper.getMainLooper()).post { selectedCountryState.value = country }
   }
 
+  private fun markSubscriptionsUpdated(context: Context) {
+    val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    sp.edit().putLong(KEY_LAST_SUBS_UPDATE_MS, System.currentTimeMillis()).apply()
+  }
+
   @Volatile
   var isRunning = false
     private set
@@ -274,7 +303,7 @@ object SingBoxService {
   }
 
   fun toggle(context: Context) {
-    if (isRunning) {
+    if (isRunning || isConnectingState.value) {
       stop()
       RichHaptics.perform(HapticPattern.TOGGLE_OFF)
       showToast(context, "Proxy disconnected")
@@ -284,200 +313,481 @@ object SingBoxService {
   }
 
   fun restart(context: Context) {
+    val appCtx = context.applicationContext
     stopInternal(disableProxy = false, updateUi = true)
     updateUiState(connecting = true, detail = "Restarting tunnel...")
     thread(name = "SingBoxRestarter") {
-      Thread.sleep(500)
-      start(context)
+      Thread.sleep(400)
+      start(appCtx)
     }
   }
 
   fun start(context: Context) {
     if (isRunning) return
+    val appCtx = context.applicationContext
+    val myGen = sessionGen.incrementAndGet()
 
-    updateUiState(connecting = true, detail = "Preparing config...")
+    updateUiState(connecting = true, detail = "Preparing fresh server links...")
 
     thread(name = "SingBoxStarter") {
       try {
-        val configFile = prepareConfig(context)
-        val binaryFile = File(context.applicationInfo.nativeLibraryDir, "libsingbox.so")
-
+        val binaryFile = File(appCtx.applicationInfo.nativeLibraryDir, "libsingbox.so")
         if (!binaryFile.exists()) {
-          stopInternal(disableProxy = true, updateUi = false)
-          updateUiState(
-            running = false,
-            connecting = false,
-            detail = "Error: libsingbox.so not found",
-            haptic = HapticPattern.ERROR
-          )
-          showToast(context, "Error: libsingbox.so not found")
+          if (sessionGen.get() == myGen) {
+            stopInternal(disableProxy = true, updateUi = false)
+            updateUiState(
+              running = false,
+              connecting = false,
+              detail = "Error: libsingbox.so not found",
+              haptic = HapticPattern.ERROR
+            )
+            showToast(appCtx, "Error: libsingbox.so not found")
+          }
           return@thread
         }
-
         try {
           binaryFile.setExecutable(true)
         } catch (_: Exception) {}
 
-        updateUiState(detail = "Starting core...")
+        val searchStartMs = System.currentTimeMillis()
+        val deadlineMs = searchStartMs + SEARCH_TIMEOUT_MS
+        val customMode = isCustomMode(appCtx) && getCustomKey(appCtx).isNotBlank()
+        val country = getCountry(appCtx)
+        val countryTag = if (customMode) "Custom" else country.code
+        val savedLimit = getServerLimit(appCtx)
+        val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
 
-        val pb = ProcessBuilder(
-          binaryFile.absolutePath,
-          "run",
-          "-c",
-          configFile.absolutePath
-        )
-        pb.redirectErrorStream(true)
-        val proc = pb.start()
-        process = proc
-
-        @Volatile var lastLog = ""
-        @Volatile var urlTestReady = false
-        thread(name = "SingBoxLogReader") {
-          try {
-            proc.inputStream.bufferedReader().useLines { lines ->
-              lines.forEach { line ->
-                val clean = line.replace(Regex("\u001B\\[[;\\d]*m"), "").trim()
-                Log.d(TAG, clean)
-                if (clean.contains("available in ", ignoreCase = true)) {
-                  urlTestReady = true
-                }
-                if (clean.contains("FATAL", ignoreCase = true) ||
-                  clean.contains("ERROR", ignoreCase = true) ||
-                  clean.contains("panic", ignoreCase = true)
-                ) {
-                  lastLog = clean
-                } else if (lastLog.isEmpty() && clean.isNotEmpty()) {
-                  lastLog = clean
-                }
-              }
-            }
-          } catch (_: Exception) {}
-        }
-
-        var portOpen = false
-        for (i in 0 until 30) {
-          Thread.sleep(300)
-          try {
-            Socket().use { s ->
-              s.connect(InetSocketAddress("127.0.0.1", LOCAL_PORT), 300)
-              portOpen = true
-            }
-            break
-          } catch (_: Exception) {
-            if (!proc.isAlive) break
-          }
-        }
-
-        if (portOpen) {
-          isRunning = true
-          // Automatically enable SOCKS5 proxy inside SimpleX
-          applySimplexSocksProxy(enable = true)
-          updateUiState(running = true, detail = "Selecting fastest server...")
-
-          // Wait up to 4.5s for sing-box urltest to elect a proven working node
-          for (w in 0 until 18) {
-            if (urlTestReady || !proc.isAlive) break
-            Thread.sleep(250)
-          }
-
-          updateUiState(detail = "Verifying route...")
-
-          val testUrls = listOf(
-            "https://connectivitycheck.gstatic.com/generate_204",
-            "https://www.gstatic.com/generate_204",
-            "https://cp.cloudflare.com/generate_204"
-          )
-          var verified = false
-          var testError = ""
-          for (attempt in 0 until 5) {
-            if (attempt > 0) Thread.sleep(1000)
-            if (!proc.isAlive) {
-              testError = "core exited"
-              break
-            }
-            val probeUrl = testUrls[attempt % testUrls.size]
-            try {
-              val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", LOCAL_PORT))
-              val conn = (URL(probeUrl).openConnection(socksProxy) as HttpURLConnection).apply {
-                connectTimeout = 6000
-                readTimeout = 6000
-                instanceFollowRedirects = true
-              }
-              try {
-                val code = conn.responseCode
-                if (code in 200..299) {
-                  verified = true
-                  break
-                } else {
-                  testError = "HTTP $code"
-                }
-              } finally {
-                conn.disconnect()
-              }
-            } catch (e: Exception) {
-              testError = e.message ?: "timeout"
-            }
-          }
-
-          val countryTag = if (isCustomMode(context)) "Custom" else getCountry(context).code
-          if (verified) {
-            updateUiState(
-              running = true,
-              connecting = false,
-              detail = "Verified ($countryTag) • SOCKS5 :$LOCAL_PORT",
-              haptic = HapticPattern.SUCCESS
-            )
-            showToast(context, "Proxy connected & verified ($countryTag :$LOCAL_PORT)")
-          } else {
-            val logNote = if (lastLog.isNotBlank()) " | Log: $lastLog" else ""
-            updateUiState(
-              running = true,
-              connecting = false,
-              detail = "Open :$LOCAL_PORT (check: $testError)",
-              haptic = HapticPattern.WARNING
-            )
-            showToast(context, "Proxy open, but test failed: $testError$logNote")
-          }
+        var pool = if (customMode) {
+          updateUiState(detail = "Parsing custom VLESS / subscription...")
+          resolveCustomOutbounds(getCustomKey(appCtx))
         } else {
-          val errorDetail = if (!proc.isAlive) {
-            val exitCode = proc.exitValue()
-            val msg = if (lastLog.isNotBlank()) lastLog else "exit code $exitCode"
-            "crashed: $msg"
-          } else {
-            "port $LOCAL_PORT timeout"
+          fetchHybridRegionalPool(appCtx, country, desiredPoolSize = maxOf(roundSize * 3, 90), myGen = myGen)
+        }
+
+        if (sessionGen.get() != myGen) return@thread
+
+        if (pool.isEmpty()) {
+          val cachedConfig = File(appCtx.filesDir, "singbox_active.json")
+          if (!customMode && cachedConfig.exists() && cachedConfig.length() > 50) {
+            updateUiState(detail = "Using cached config, verifying route...")
+            val launch = launchAndVerifyConfig(binaryFile, cachedConfig, deadlineMs, myGen, countryTag, round = 1, searchStartMs = searchStartMs)
+            if (sessionGen.get() != myGen) return@thread
+            if (launch.verified) {
+              onVerifiedConnected(appCtx, myGen, countryTag, customMode)
+              return@thread
+            }
           }
+          stopInternal(disableProxy = true, updateUi = false)
+          val errMsg = if (customMode) "Could not parse VLESS link, JSON, or subscription"
+          else "Failed to download server list for ${country.code}"
+          updateUiState(
+            running = false,
+            connecting = false,
+            detail = "Error: $errMsg",
+            haptic = HapticPattern.ERROR
+          )
+          showToast(appCtx, "Error: $errMsg")
+          return@thread
+        }
+
+        // Search up to 60 seconds across server batches; connect immediately once a working node responds
+        var offset = 0
+        var round = 1
+        var lastError = "timeout"
+        var lastLog = ""
+        var verified = false
+
+        while (System.currentTimeMillis() < deadlineMs && sessionGen.get() == myGen) {
+          if (offset >= pool.size) {
+            if (customMode) {
+              // Retry custom config if time remains
+              offset = 0
+            } else {
+              val remainingMs = deadlineMs - System.currentTimeMillis()
+              if (remainingMs < 10_000L) break
+              val elapsedSec = ((System.currentTimeMillis() - searchStartMs) / 1000L).toInt()
+              updateUiState(detail = "${country.flag} ${country.code}: refreshing links (${elapsedSec}s/60s)...")
+              val refreshed = fetchHybridRegionalPool(appCtx, country, desiredPoolSize = maxOf(roundSize * 2, 60), myGen = myGen)
+              if (sessionGen.get() != myGen) return@thread
+              if (refreshed.isNotEmpty()) {
+                pool = refreshed
+                offset = 0
+              } else {
+                break
+              }
+            }
+          }
+
+          val batchEnd = minOf(offset + roundSize, pool.size)
+          val batch = pool.subList(offset, batchEnd)
+          offset = batchEnd
+
+          val configFile = writeSingboxConfig(appCtx, country, batch, preserveOrder = !customMode)
+          val roundBudgetMs = if (customMode) {
+            (deadlineMs - System.currentTimeMillis()).coerceAtLeast(6_000L)
+          } else {
+            minOf(15_000L, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(5_000L))
+          }
+          val roundDeadlineMs = minOf(deadlineMs, System.currentTimeMillis() + roundBudgetMs)
+
+          val launch = launchAndVerifyConfig(
+            binaryFile = binaryFile,
+            configFile = configFile,
+            roundDeadlineMs = roundDeadlineMs,
+            myGen = myGen,
+            countryTag = countryTag,
+            round = round,
+            searchStartMs = searchStartMs
+          )
+
+          if (sessionGen.get() != myGen) {
+            destroyActiveProcess()
+            return@thread
+          }
+
+          if (launch.verified) {
+            verified = true
+            break
+          }
+
+          lastError = launch.lastError
+          if (launch.lastLog.isNotBlank()) lastLog = launch.lastLog
+
+          // Stop failed batch cleanly before testing next batch
+          destroyActiveProcess()
+          waitForPortClosed(1_500L)
+          round++
+        }
+
+        if (sessionGen.get() != myGen) {
+          destroyActiveProcess()
+          return@thread
+        }
+
+        if (verified) {
+          onVerifiedConnected(appCtx, myGen, countryTag, customMode)
+        } else {
+          stopInternal(disableProxy = true, updateUi = false)
+          val logNote = if (lastLog.isNotBlank()) " | $lastLog" else ""
+          val detail = "Error: No working server in 60s ($lastError)"
+          updateUiState(
+            running = false,
+            connecting = false,
+            detail = detail,
+            haptic = HapticPattern.ERROR
+          )
+          showToast(appCtx, "$detail$logNote")
+        }
+      } catch (e: Exception) {
+        if (sessionGen.get() == myGen) {
           stopInternal(disableProxy = true, updateUi = false)
           updateUiState(
             running = false,
             connecting = false,
-            detail = "Error: $errorDetail",
+            detail = "Failure: ${e.message}",
             haptic = HapticPattern.ERROR
           )
-          showToast(context, "Error: $errorDetail")
+          showToast(appCtx, "Failure: ${e.message}")
         }
-      } catch (e: Exception) {
-        stopInternal(disableProxy = true, updateUi = false)
-        updateUiState(
-          running = false,
-          connecting = false,
-          detail = "Failure: ${e.message}",
-          haptic = HapticPattern.ERROR
-        )
-        showToast(context, "Failure: ${e.message}")
       }
     }
   }
 
-  fun stop() {
-    stopInternal(disableProxy = true, updateUi = true)
+  private fun onVerifiedConnected(
+    appCtx: Context,
+    myGen: Int,
+    countryTag: String,
+    customMode: Boolean
+  ) {
+    isRunning = true
+    applySimplexSocksProxy(enable = true)
+    updateUiState(
+      running = true,
+      connecting = false,
+      detail = "Verified ($countryTag) • SOCKS5 :$LOCAL_PORT",
+      haptic = HapticPattern.SUCCESS
+    )
+    showToast(appCtx, "Proxy connected & verified ($countryTag :$LOCAL_PORT)")
+    startAutoRefreshAndWatchdog(appCtx, myGen, customMode)
   }
 
-  private fun stopInternal(disableProxy: Boolean, updateUi: Boolean) {
+  /**
+   * Keeps the tunnel healthy and automatically refreshes subscription links every 30 minutes.
+   * If the active server drops during a 2-minute health check, immediately switches to fresh links.
+   */
+  private fun startAutoRefreshAndWatchdog(
+    appCtx: Context,
+    myGen: Int,
+    customMode: Boolean
+  ) {
+    thread(name = "SingBoxAutoRefresh", isDaemon = true) {
+      var lastRefreshAtMs = System.currentTimeMillis()
+      var lastHealthAtMs = System.currentTimeMillis()
+      var consecutiveHealthFailures = 0
+
+      while (isRunning && sessionGen.get() == myGen) {
+        try {
+          Thread.sleep(2_000L)
+        } catch (_: InterruptedException) {
+          break
+        }
+        if (!isRunning || sessionGen.get() != myGen) break
+
+        val now = System.currentTimeMillis()
+
+        // 1. Periodic health check every 2 minutes
+        if (now - lastHealthAtMs >= HEALTH_CHECK_INTERVAL_MS) {
+          lastHealthAtMs = now
+          val procAlive = process?.isAlive == true
+          val probeOk = procAlive && probeSocks5Once(timeoutMs = 5_000)
+          if (probeOk) {
+            consecutiveHealthFailures = 0
+          } else {
+            consecutiveHealthFailures++
+            Log.w(TAG, "Health check failed ($consecutiveHealthFailures/2, procAlive=$procAlive)")
+            if (consecutiveHealthFailures >= 2 || !procAlive) {
+              Log.i(TAG, "Active tunnel dropped — auto-recovering with fresh server links")
+              restart(appCtx)
+              return@thread
+            }
+          }
+        }
+
+        // 2. Scheduled auto-update of subscription links every 30 minutes
+        if (!customMode && now - lastRefreshAtMs >= AUTO_REFRESH_INTERVAL_MS) {
+          lastRefreshAtMs = now
+          try {
+            val country = getCountry(appCtx)
+            val savedLimit = getServerLimit(appCtx)
+            val roundSize = if (savedLimit <= 0) 40 else savedLimit.coerceIn(10, 50)
+            Log.i(TAG, "Auto-updating subscription links for ${country.code}...")
+
+            val freshPool = fetchHybridRegionalPool(
+              context = appCtx,
+              country = country,
+              desiredPoolSize = maxOf(roundSize * 2, 60),
+              myGen = myGen,
+              silent = true
+            )
+            if (!isRunning || sessionGen.get() != myGen) break
+
+            if (freshPool.isNotEmpty()) {
+              val batch = freshPool.take(roundSize)
+              val binaryFile = File(appCtx.applicationInfo.nativeLibraryDir, "libsingbox.so")
+              if (binaryFile.exists()) {
+                val configFile = writeSingboxConfig(appCtx, country, batch, preserveOrder = true)
+                destroyActiveProcess()
+                waitForPortClosed(1_500L)
+                val launch = launchAndVerifyConfig(
+                  binaryFile = binaryFile,
+                  configFile = configFile,
+                  roundDeadlineMs = System.currentTimeMillis() + 18_000L,
+                  myGen = myGen,
+                  countryTag = country.code,
+                  round = 1,
+                  searchStartMs = System.currentTimeMillis(),
+                  silent = true
+                )
+                if (sessionGen.get() != myGen) break
+                if (launch.verified) {
+                  consecutiveHealthFailures = 0
+                  updateUiState(
+                    running = true,
+                    connecting = false,
+                    detail = "Verified (${country.code}) • Updated • SOCKS5 :$LOCAL_PORT"
+                  )
+                  Log.i(TAG, "Subscription links auto-updated and verified (${country.code})")
+                } else {
+                  Log.w(TAG, "Auto-update reload failed verification — triggering full search")
+                  restart(appCtx)
+                  return@thread
+                }
+              }
+            }
+          } catch (e: Exception) {
+            Log.w(TAG, "Auto-refresh cycle failed: ${e.message}")
+          }
+        }
+      }
+    }
+  }
+
+  private fun launchAndVerifyConfig(
+    binaryFile: File,
+    configFile: File,
+    roundDeadlineMs: Long,
+    myGen: Int,
+    countryTag: String,
+    round: Int,
+    searchStartMs: Long,
+    silent: Boolean = false
+  ): CoreLaunchResult {
+    destroyActiveProcess()
+
+    if (!silent) {
+      val elapsed = ((System.currentTimeMillis() - searchStartMs) / 1000L).toInt()
+      updateUiState(detail = "Searching $countryTag (${elapsed}s/60s) • batch #$round...")
+    }
+
+    val pb = ProcessBuilder(
+      binaryFile.absolutePath,
+      "run",
+      "-c",
+      configFile.absolutePath
+    )
+    pb.redirectErrorStream(true)
+    val proc = pb.start()
+    process = proc
+
+    val lastLog = AtomicReference("")
+    val urlTestReady = AtomicBoolean(false)
+    thread(name = "SingBoxLogReader", isDaemon = true) {
+      try {
+        proc.inputStream.bufferedReader().useLines { lines ->
+          lines.forEach { line ->
+            val clean = line.replace(Regex("\u001B\\[[;\\d]*m"), "").trim()
+            Log.d(TAG, clean)
+            if (clean.contains("available in ", ignoreCase = true)) {
+              urlTestReady.set(true)
+            }
+            if (clean.contains("FATAL", ignoreCase = true) ||
+              clean.contains("ERROR", ignoreCase = true) ||
+              clean.contains("panic", ignoreCase = true)
+            ) {
+              lastLog.set(clean)
+            } else if (lastLog.get().isEmpty() && clean.isNotEmpty()) {
+              lastLog.set(clean)
+            }
+          }
+        }
+      } catch (_: Exception) {}
+    }
+
+    // 1. Wait for local SOCKS5 port to open (up to 6s)
+    var portOpen = false
+    for (i in 0 until 24) {
+      if (sessionGen.get() != myGen || !proc.isAlive) break
+      try {
+        Socket().use { s ->
+          s.connect(InetSocketAddress("127.0.0.1", LOCAL_PORT), 250)
+          portOpen = true
+        }
+        break
+      } catch (_: Exception) {
+        Thread.sleep(250)
+      }
+    }
+
+    if (!portOpen) {
+      val err = if (!proc.isAlive) {
+        val logText = lastLog.get()
+        if (logText.isNotBlank()) logText else "core exit ${proc.exitValue()}"
+      } else {
+        "port $LOCAL_PORT timeout"
+      }
+      return CoreLaunchResult(verified = false, portOpen = false, lastLog = lastLog.get(), lastError = err)
+    }
+
+    // 2. Give sing-box urltest up to 3.5s to pick its fastest outbound
+    for (w in 0 until 14) {
+      if (urlTestReady.get() || !proc.isAlive || sessionGen.get() != myGen) break
+      if (System.currentTimeMillis() >= roundDeadlineMs) break
+      Thread.sleep(250)
+    }
+
+    // 3. Verify real outbound traffic through SOCKS5 until verified or round deadline reached
+    var lastErr = "timeout"
+    var attempt = 0
+    while (System.currentTimeMillis() < roundDeadlineMs && proc.isAlive && sessionGen.get() == myGen) {
+      if (!silent) {
+        val elapsed = ((System.currentTimeMillis() - searchStartMs) / 1000L).toInt().coerceAtMost(60)
+        updateUiState(detail = "Verifying $countryTag (${elapsed}s/60s) • batch #$round...")
+      }
+      val probeUrl = VERIFY_PROBE_URLS[attempt % VERIFY_PROBE_URLS.size]
+      attempt++
+      try {
+        val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", LOCAL_PORT))
+        val conn = (URL(probeUrl).openConnection(socksProxy) as HttpURLConnection).apply {
+          connectTimeout = 4000
+          readTimeout = 4000
+          useCaches = false
+          instanceFollowRedirects = true
+        }
+        try {
+          val code = conn.responseCode
+          if (code in 200..299) {
+            return CoreLaunchResult(verified = true, portOpen = true, lastLog = lastLog.get(), lastError = "")
+          } else {
+            lastErr = "HTTP $code"
+          }
+        } finally {
+          conn.disconnect()
+        }
+      } catch (e: Exception) {
+        lastErr = e.message ?: "timeout"
+      }
+
+      if (System.currentTimeMillis() + 600L < roundDeadlineMs && sessionGen.get() == myGen) {
+        Thread.sleep(600)
+      } else {
+        break
+      }
+    }
+
+    return CoreLaunchResult(verified = false, portOpen = true, lastLog = lastLog.get(), lastError = lastErr)
+  }
+
+  private fun probeSocks5Once(timeoutMs: Int): Boolean {
+    for (url in VERIFY_PROBE_URLS.take(2)) {
+      try {
+        val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", LOCAL_PORT))
+        val conn = (URL(url).openConnection(socksProxy) as HttpURLConnection).apply {
+          connectTimeout = timeoutMs
+          readTimeout = timeoutMs
+          useCaches = false
+          instanceFollowRedirects = true
+        }
+        try {
+          if (conn.responseCode in 200..299) return true
+        } finally {
+          conn.disconnect()
+        }
+      } catch (_: Exception) {}
+    }
+    return false
+  }
+
+  private fun destroyActiveProcess() {
     try {
       process?.destroy()
       process?.destroyForcibly()
       process = null
     } catch (_: Exception) {}
+  }
+
+  private fun waitForPortClosed(maxWaitMs: Long) {
+    val end = System.currentTimeMillis() + maxWaitMs
+    while (System.currentTimeMillis() < end) {
+      val stillOpen = try {
+        Socket().use { s ->
+          s.connect(InetSocketAddress("127.0.0.1", LOCAL_PORT), 150)
+          true
+        }
+      } catch (_: Exception) {
+        false
+      }
+      if (!stillOpen) return
+      Thread.sleep(150)
+    }
+  }
+
+  fun stop() {
+    sessionGen.incrementAndGet()
+    stopInternal(disableProxy = true, updateUi = true)
+  }
+
+  private fun stopInternal(disableProxy: Boolean, updateUi: Boolean) {
+    destroyActiveProcess()
     isRunning = false
     if (disableProxy) {
       applySimplexSocksProxy(enable = false)
@@ -523,9 +833,13 @@ object SingBoxService {
     }
   }
 
-  private fun prepareConfig(context: Context): File {
+  private fun writeSingboxConfig(
+    context: Context,
+    country: SingboxCountry,
+    batchOutbounds: List<JSONObject>,
+    preserveOrder: Boolean
+  ): File {
     val configFile = File(context.filesDir, "singbox_active.json")
-    val country = getCountry(context)
     val root = JSONObject()
 
     root.put("log", JSONObject().apply {
@@ -542,29 +856,7 @@ object SingBoxService {
     root.put("inbounds", JSONArray().apply { put(socksInbound) })
 
     val cleanOutbounds = JSONArray()
-    val targetTag: String
-
-    if (isCustomMode(context) && getCustomKey(context).isNotBlank()) {
-      val rawKey = getCustomKey(context)
-      val parsedOutbounds = resolveCustomOutbounds(rawKey)
-      if (parsedOutbounds.isNotEmpty()) {
-        targetTag = registerOutbounds(cleanOutbounds, parsedOutbounds, context, preserveOrder = false)
-      } else {
-        throw IllegalArgumentException("Could not parse VLESS link, JSON, or subscription.")
-      }
-    } else {
-      val savedLimit = getServerLimit(context)
-      val fetchLimit = if (savedLimit <= 0) 60 else savedLimit
-      val combinedOutbounds = fetchHybridRegionalOutbounds(country, fetchLimit)
-
-      if (combinedOutbounds.isNotEmpty()) {
-        targetTag = registerOutbounds(cleanOutbounds, combinedOutbounds, context, preserveOrder = true)
-      } else if (configFile.exists() && configFile.length() > 50) {
-        return configFile
-      } else {
-        throw IllegalStateException("Failed to download server list for ${country.code}")
-      }
-    }
+    val targetTag = registerOutbounds(cleanOutbounds, batchOutbounds, preserveOrder = preserveOrder)
 
     cleanOutbounds.put(JSONObject().apply {
       put("type", "direct")
@@ -619,12 +911,17 @@ object SingBoxService {
     SingboxCountry.GLOBAL -> GLOBAL_SOURCES
   }
 
-  private fun fetchHybridRegionalOutbounds(
+  private fun fetchHybridRegionalPool(
+    context: Context,
     country: SingboxCountry,
-    limit: Int
+    desiredPoolSize: Int,
+    myGen: Int,
+    silent: Boolean = false
   ): List<JSONObject> {
     val sources = sourcesForCountry(country)
-    updateUiState(detail = "${country.flag} ${country.code}: fetching server lists...")
+    if (!silent) {
+      updateUiState(detail = "${country.flag} ${country.code}: updating server links...")
+    }
 
     val fetchPool = Executors.newFixedThreadPool(minOf(7, sources.size + 1))
     val rawCandidates = mutableListOf<ScoredVlessCandidate>()
@@ -634,6 +931,7 @@ object SingBoxService {
       val fallbackFuture = fetchPool.submit(Callable { downloadVerifiedFallbackOutbounds() })
       val regionalTasks = sources.map { src ->
         Callable {
+          if (sessionGen.get() != myGen) return@Callable emptyList<ScoredVlessCandidate>()
           val text = downloadSourceWithMirrors(src, country.preferCdnFirst)
           if (text.isNullOrBlank()) emptyList() else extractAndScoreVless(text, country, src)
         }
@@ -655,7 +953,13 @@ object SingBoxService {
       fetchPool.shutdownNow()
     }
 
-    // 1. Probe regional VLESS candidates with real TLS+SNI handshake (eliminates TSPU blackholes)
+    if (sessionGen.get() != myGen) return emptyList()
+
+    if (rawCandidates.isNotEmpty() || rawFallbacks.isNotEmpty()) {
+      markSubscriptionsUpdated(context)
+    }
+
+    // 1. Probe regional VLESS candidates with real TLS+SNI handshake (eliminates DPI/TSPU blackholes)
     val aliveRegional = if (rawCandidates.isNotEmpty()) {
       val dedupMap = LinkedHashMap<String, ScoredVlessCandidate>(rawCandidates.size)
       for (c in rawCandidates) {
@@ -665,8 +969,8 @@ object SingBoxService {
         }
       }
 
-      val probeCap = maxOf(limit * 3, 64).coerceAtMost(96)
-      val maxPerSourceProbe = maxOf(14, (probeCap / sources.size.coerceAtLeast(1)) + 6)
+      val probeCap = maxOf(desiredPoolSize, 96).coerceAtMost(120)
+      val maxPerSourceProbe = maxOf(16, (probeCap / sources.size.coerceAtLeast(1)) + 8)
       val perSourceCount = HashMap<String, Int>()
       val toProbe = ArrayList<ScoredVlessCandidate>(probeCap)
       for (cand in dedupMap.values.sortedByDescending { it.score }) {
@@ -677,7 +981,9 @@ object SingBoxService {
         if (toProbe.size >= probeCap) break
       }
 
-      updateUiState(detail = "${country.flag} ${country.code}: testing TLS on ${toProbe.size} nodes...")
+      if (!silent) {
+        updateUiState(detail = "${country.flag} ${country.code}: testing TLS on ${toProbe.size} nodes...")
+      }
 
       val probePool = Executors.newFixedThreadPool(20)
       val alive = mutableListOf<ScoredVlessCandidate>()
@@ -686,6 +992,7 @@ object SingBoxService {
       try {
         val tasks = toProbe.map { cand ->
           Callable {
+            if (sessionGen.get() != myGen) return@Callable null
             val ip = resolveIpv4(cand.parts.server) ?: return@Callable null
             if (isBogonOrLocalHost(ip)) return@Callable null
             val rtt = probeTlsLatency(ip, cand.parts.port, cand.parts.sni, timeoutMs)
@@ -694,7 +1001,7 @@ object SingBoxService {
             } else null
           }
         }
-        val futures = probePool.invokeAll(tasks, 12, TimeUnit.SECONDS)
+        val futures = probePool.invokeAll(tasks, 10, TimeUnit.SECONDS)
         for (f in futures) {
           if (f.isDone && !f.isCancelled) {
             try {
@@ -709,9 +1016,9 @@ object SingBoxService {
       }
 
       val rankedAlive = alive.sortedByDescending { it.score * 3 - it.latencyMs / 3 }
-      val maxPerSourceFinal = maxOf(5, (limit / sources.size.coerceAtLeast(1)) + 3)
+      val maxPerSourceFinal = maxOf(8, (desiredPoolSize / sources.size.coerceAtLeast(1)) + 6)
       val finalSourceCount = HashMap<String, Int>()
-      val selected = ArrayList<JSONObject>(limit)
+      val selected = ArrayList<JSONObject>(desiredPoolSize)
       val selectedKeys = HashSet<String>()
       for (cand in rankedAlive) {
         val cur = finalSourceCount[cand.sourceTag] ?: 0
@@ -720,11 +1027,11 @@ object SingBoxService {
         finalSourceCount[cand.sourceTag] = cur + 1
         selected.add(ob)
         selectedKeys.add(cand.dedupKey)
-        if (selected.size >= limit) break
+        if (selected.size >= desiredPoolSize) break
       }
-      if (selected.size < limit) {
+      if (selected.size < desiredPoolSize) {
         for (cand in rankedAlive) {
-          if (selected.size >= limit) break
+          if (selected.size >= desiredPoolSize) break
           if (cand.dedupKey in selectedKeys) continue
           val ob = buildVlessJsonOutbound(cand.parts, resolvedIp = cand.resolvedIp) ?: continue
           selected.add(ob)
@@ -736,19 +1043,20 @@ object SingBoxService {
       emptyList()
     }
 
-    // 2. Pre-resolve and TCP-probe verified fallback outbounds so dead fallbacks are skipped
+    if (sessionGen.get() != myGen) return emptyList()
+
+    // 2. Pre-resolve and probe verified fallback outbounds
     val aliveFallbacks = if (rawFallbacks.isNotEmpty()) {
-      probeAndPrepareFallbacks(rawFallbacks.shuffled().take(36), maxOf(8, limit / 2), country.maxLatencyMs)
+      probeAndPrepareFallbacks(rawFallbacks.shuffled().take(48), maxOf(16, desiredPoolSize / 2), country.maxLatencyMs, myGen)
     } else {
       emptyList()
     }
 
-    // 3. Interleave verified fallbacks with TLS-verified regional VLESS nodes
-    // Placing a verified fallback early guarantees urltest never stalls on a stale free key
-    val result = ArrayList<JSONObject>(limit)
+    // 3. Interleave verified fallbacks with TLS-verified regional VLESS nodes across all batches
+    val result = ArrayList<JSONObject>(desiredPoolSize)
     var rIdx = 0
     var fIdx = 0
-    while (result.size < limit && (rIdx < aliveRegional.size || fIdx < aliveFallbacks.size)) {
+    while (result.size < desiredPoolSize && (rIdx < aliveRegional.size || fIdx < aliveFallbacks.size)) {
       if (fIdx < aliveFallbacks.size && (result.size % 3 == 0 || rIdx >= aliveRegional.size)) {
         result.add(aliveFallbacks[fIdx++])
       } else if (rIdx < aliveRegional.size) {
@@ -758,7 +1066,7 @@ object SingBoxService {
 
     Log.i(
       TAG,
-      "Hybrid parser (${country.code}): scraped=${rawCandidates.size}, tlsAliveRegional=${aliveRegional.size}, aliveFallbacks=${aliveFallbacks.size}, final=${result.size}"
+      "Hybrid pool (${country.code}): scraped=${rawCandidates.size}, tlsAliveRegional=${aliveRegional.size}, aliveFallbacks=${aliveFallbacks.size}, pool=${result.size}"
     )
     return result
   }
@@ -766,13 +1074,15 @@ object SingBoxService {
   private fun probeAndPrepareFallbacks(
     candidates: List<JSONObject>,
     maxCount: Int,
-    timeoutMs: Int
+    timeoutMs: Int,
+    myGen: Int
   ): List<JSONObject> {
     val pool = Executors.newFixedThreadPool(16)
     val alive = mutableListOf<Pair<Int, JSONObject>>()
     try {
       val tasks = candidates.map { ob ->
         Callable {
+          if (sessionGen.get() != myGen) return@Callable null
           val server = ob.optString("server").trim()
           val port = ob.optInt("server_port", 0)
           if (server.isBlank() || port !in 1..65535) return@Callable null
@@ -1020,21 +1330,15 @@ object SingBoxService {
   private fun registerOutbounds(
     cleanOutbounds: JSONArray,
     rawOutbounds: List<JSONObject>,
-    context: Context,
     preserveOrder: Boolean
   ): String {
-    val limit = getServerLimit(context)
-    val selected = if (limit in 1 until rawOutbounds.size) {
-      if (preserveOrder) rawOutbounds.take(limit) else rawOutbounds.shuffled().take(limit)
-    } else {
-      rawOutbounds
-    }
-
+    val selected = if (preserveOrder) rawOutbounds else rawOutbounds.shuffled()
     val usedTags = mutableSetOf<String>()
     val proxyTags = JSONArray()
 
     for ((index, ob) in selected.withIndex()) {
-      val rawTag = ob.optString("tag").ifBlank { "proxy" }
+      val copy = JSONObject(ob.toString())
+      val rawTag = copy.optString("tag").ifBlank { "proxy" }
       var cleanTag = rawTag.replace(Regex("[^a-zA-Z0-9_-]"), "_").trim('_')
       if (cleanTag.isBlank()) cleanTag = "proxy"
       if (cleanTag.length > 24) cleanTag = cleanTag.substring(0, 24)
@@ -1044,12 +1348,12 @@ object SingBoxService {
         uniqueTag = "${cleanTag}_$index"
       }
       usedTags.add(uniqueTag)
-      ob.put("tag", uniqueTag)
-      if (!ob.has("connect_timeout")) {
-        ob.put("connect_timeout", "4s")
+      copy.put("tag", uniqueTag)
+      if (!copy.has("connect_timeout")) {
+        copy.put("connect_timeout", "4s")
       }
 
-      cleanOutbounds.put(ob)
+      cleanOutbounds.put(copy)
       proxyTags.put(uniqueTag)
     }
 
@@ -1377,8 +1681,11 @@ object SingBoxService {
       val conn = (URL(curUrl).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
         connectTimeout = connectTimeoutMs
         readTimeout = readTimeoutMs
+        useCaches = false
         instanceFollowRedirects = true
         setRequestProperty("User-Agent", "v2rayNG/1.8.5")
+        setRequestProperty("Cache-Control", "no-cache")
+        setRequestProperty("Pragma", "no-cache")
       }
       try {
         val code = conn.responseCode
