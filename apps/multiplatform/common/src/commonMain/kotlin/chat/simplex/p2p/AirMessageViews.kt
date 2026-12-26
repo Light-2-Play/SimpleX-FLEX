@@ -173,21 +173,25 @@ fun AirMessageInviteTabView(
   var initError by remember { mutableStateOf<String?>(null) }
   var copiedNotice by remember { mutableStateOf(false) }
 
-  val currentChat = airState.chats.firstOrNull { it.id == createdChatId }
+  var localCreatedChatId by rememberSaveable { mutableStateOf(createdChatId) }
+  val effectiveChatId = createdChatId ?: localCreatedChatId
+  val currentChat = airState.chats.firstOrNull { it.id == effectiveChatId }
 
-  LaunchedEffect(createdChatId) {
-    if (createdChatId == null) {
+  LaunchedEffect(effectiveChatId) {
+    if (effectiveChatId == null) {
       initError = null
       runCatching {
         AirMessageManager.ensureLoaded()
         AirMessageManager.createOneTimeInvite(contactLabel)
       }.onSuccess { chat ->
+        localCreatedChatId = chat.id
         onChatCreated(chat.id)
       }.onFailure { err ->
         initError = err.stackTraceToString().lines().take(5).joinToString("\n")
       }
     }
   }
+
 
   LaunchedEffect(currentChat?.isConnected) {
     val chat = currentChat
@@ -224,9 +228,11 @@ fun AirMessageInviteTabView(
             runCatching {
               AirMessageManager.ensureLoaded()
               AirMessageManager.createOneTimeInvite(contactLabel)
-            }.onSuccess { chat ->
-              onChatCreated(chat.id)
-            }.onFailure { err ->
+                   }.onSuccess { chat ->
+               localCreatedChatId = chat.id
+                   onChatCreated(chat.id)
+             }
+              .onFailure { err ->
               initError = err.stackTraceToString().lines().take(5).joinToString("\n")
             }
           }
@@ -344,9 +350,13 @@ fun AirMessageInviteTabView(
           RichHaptics.perform(HapticPattern.CLICK)
           copiedNotice = false
           scope.launch {
-            runCatching { AirMessageManager.createOneTimeInvite(contactLabel) }
-              .onSuccess { fresh -> onChatCreated(fresh.id) }
-              .onFailure { err -> initError = err.message ?: "Failed to create link" }
+           runCatching {
+              AirMessageManager.createOneTimeInvite(contactLabel, replaceChatId = currentChat.id)
+            }.onSuccess { fresh ->
+              localCreatedChatId = fresh.id
+              onChatCreated(fresh.id)
+            }.onFailure { err -> initError = err.message ?: "Failed to create link" }
+
           }
         },
         modifier = Modifier.weight(1f),
