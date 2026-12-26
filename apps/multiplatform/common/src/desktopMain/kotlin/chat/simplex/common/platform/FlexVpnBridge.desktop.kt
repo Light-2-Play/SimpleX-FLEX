@@ -26,16 +26,25 @@ import chat.simplex.common.views.helpers.withBGApi
 import kotlinx.serialization.json.*
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 
 enum class DesktopSingboxCountry(
@@ -43,15 +52,16 @@ enum class DesktopSingboxCountry(
   val displayName: String,
   val flag: String,
   val preferCdnFirst: Boolean,
-  val maxLatencyMs: Int
+  val maxLatencyMs: Int,
+  val directDnsIp: String
 ) {
-  RU("RU", "Russia", "🇷🇺", preferCdnFirst = false, maxLatencyMs = 450),
-  IR("IR", "Iran", "🇮🇷", preferCdnFirst = true, maxLatencyMs = 650),
-  CN("CN", "China", "🇨🇳", preferCdnFirst = true, maxLatencyMs = 600),
-  TR("TR", "Turkey", "🇹🇷", preferCdnFirst = false, maxLatencyMs = 500),
-  BY("BY", "Belarus", "🇧🇾", preferCdnFirst = false, maxLatencyMs = 450),
-  TM("TM", "Turkmenistan", "🇹🇲", preferCdnFirst = true, maxLatencyMs = 750),
-  GLOBAL("ALL", "Global", "🌐", preferCdnFirst = false, maxLatencyMs = 500);
+  RU("RU", "Russia", "🇷🇺", preferCdnFirst = false, maxLatencyMs = 600, directDnsIp = "77.88.8.8"),
+  IR("IR", "Iran", "🇮🇷", preferCdnFirst = true, maxLatencyMs = 800, directDnsIp = "8.8.8.8"),
+  CN("CN", "China", "🇨🇳", preferCdnFirst = true, maxLatencyMs = 750, directDnsIp = "223.5.5.5"),
+  TR("TR", "Turkey", "🇹🇷", preferCdnFirst = false, maxLatencyMs = 650, directDnsIp = "8.8.8.8"),
+  BY("BY", "Belarus", "🇧🇾", preferCdnFirst = false, maxLatencyMs = 600, directDnsIp = "77.88.8.8"),
+  TM("TM", "Turkmenistan", "🇹🇲", preferCdnFirst = true, maxLatencyMs = 850, directDnsIp = "8.8.8.8"),
+  GLOBAL("ALL", "Global", "🌐", preferCdnFirst = false, maxLatencyMs = 650, directDnsIp = "8.8.8.8");
 
   companion object {
     fun fromCode(code: String?): DesktopSingboxCountry =
@@ -70,10 +80,12 @@ object DesktopSingBoxService {
   private const val LOCAL_PORT = 20808
   const val DEFAULT_SERVER_LIMIT = 25
 
-  // Verified prebuilt sing-box JSON pools used as reliable safety layer & fallback
+  // Verified prebuilt sing-box JSON pools (with CDN mirrors) used alongside regional VLESS pools
   private val SUBSCRIPTION_URLS = listOf(
-    "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/singbox.json",
+    "https://cdn.jsdelivr.net/gh/Au1rxx/free-vpn-subscriptions@main/output/singbox.json",
+    "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/singbox.json",
     "https://cdn.jsdelivr.net/gh/awesome-vpn/awesome-vpn@master/sing-box.json",
+    "https://cdn.jsdelivr.net/gh/0xRadikal/Free-v2ray-Configs@main/verified/singbox.json",
     "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/singbox.json"
   )
 
@@ -94,16 +106,6 @@ object DesktopSingBoxService {
     }
   }
 
-  private data class ScoredVlessCandidate(
-    val dedupKey: String,
-    val sourceTag: String,
-    val host: String,
-    val port: Int,
-    val outbound: JsonObject,
-    val score: Int,
-    val latencyMs: Int = -1
-  )
-
   private data class VlessParts(
     val uuid: String,
     val server: String,
@@ -123,6 +125,15 @@ object DesktopSingBoxService {
     val serviceName: String,
     val allowInsecure: Boolean,
     val tag: String
+  )
+
+  private data class ScoredVlessCandidate(
+    val dedupKey: String,
+    val sourceTag: String,
+    val parts: VlessParts,
+    val score: Int,
+    val resolvedIp: String? = null,
+    val latencyMs: Int = -1
   )
 
   private val RU_SOURCES = listOf(
@@ -175,8 +186,9 @@ object DesktopSingBoxService {
   )
   private val SUPPORTED_TRANSPORTS = setOf("tcp", "ws", "websocket", "grpc", "http", "h2")
   private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-  private val REALITY_PBK_REGEX = Regex("^[A-Za-z0-9_+/=-]{42,44}$")
+  private val REALITY_PBK_REGEX = Regex("^[A-Za-z0-9_-]{42,44}$")
   private val REALITY_SID_REGEX = Regex("^[0-9a-fA-F]{0,16}$")
+  private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
   private val WS_ED_REGEX = Regex("([?&])ed=(\\d+)(&)?")
 
   private val RU_SNI_HINTS = listOf(
@@ -186,6 +198,17 @@ object DesktopSingBoxService {
   private val EU_REMARK_HINTS = listOf("DE", "NL", "FI", "SE", "EE", "LV", "LT", "PL", "FR", "GB", "CH", "AT", "🇩🇪", "🇳🇱", "🇫🇮", "🇸🇪")
   private val ASIA_REMARK_HINTS = listOf("JP", "SG", "HK", "TW", "KR", "US", "🇯🇵", "🇸🇬", "🇭🇰", "🇹🇼", "🇰🇷", "🇺🇸")
   private val IR_TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
+
+  // Dedicated throwaway SSLContext used strictly for DPI/TLS ServerHello reachability probing
+  private val probeSslContext: SSLContext by lazy {
+    SSLContext.getInstance("TLS").apply {
+      init(null, arrayOf<TrustManager>(object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+        override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+      }), SecureRandom())
+    }
+  }
 
   private val json = Json {
     ignoreUnknownKeys = true
@@ -321,12 +344,16 @@ object DesktopSingBoxService {
         val proc = pb.start()
         process = proc
 
-        var lastLog = ""
+        @Volatile var lastLog = ""
+        @Volatile var urlTestReady = false
         thread(name = "DesktopSingBoxLogReader", isDaemon = true) {
           runCatching {
             proc.inputStream.bufferedReader().useLines { lines ->
               lines.forEach { line ->
                 val clean = line.replace(Regex("\u001B\\[[;\\d]*m"), "").trim()
+                if (clean.contains("available in ", ignoreCase = true)) {
+                  urlTestReady = true
+                }
                 if (clean.contains("FATAL", ignoreCase = true) ||
                   clean.contains("ERROR", ignoreCase = true) ||
                   clean.contains("panic", ignoreCase = true)
@@ -359,25 +386,35 @@ object DesktopSingBoxService {
           if (autoRouteSimplexState.value) {
             applySimplexSocksProxy(enable = true)
           }
-          updateUiState(running = true, detail = "Verifying route...")
+          updateUiState(running = true, detail = "Selecting fastest server...")
 
-          // Give sing-box urltest a moment to elect the fastest working outbound
-          Thread.sleep(1200)
+          // Wait up to 4.5s for sing-box urltest to elect a proven working node
+          for (w in 0 until 18) {
+            if (urlTestReady || !proc.isAlive) break
+            Thread.sleep(250)
+          }
+
+          updateUiState(detail = "Verifying route...")
 
           val testUrls = listOf(
-            "https://cp.cloudflare.com/generate_204",
-            "https://connectivitycheck.gstatic.com/generate_204"
+            "https://connectivitycheck.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204",
+            "https://cp.cloudflare.com/generate_204"
           )
           var verified = false
           var testError = ""
-          for (attempt in 0 until 4) {
-            if (attempt > 0) Thread.sleep(800)
+          for (attempt in 0 until 5) {
+            if (attempt > 0) Thread.sleep(1000)
+            if (!proc.isAlive) {
+              testError = "core exited"
+              break
+            }
             val probeUrl = testUrls[attempt % testUrls.size]
             try {
               val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", LOCAL_PORT))
               val conn = (URL(probeUrl).openConnection(socksProxy) as HttpURLConnection).apply {
-                connectTimeout = 5000
-                readTimeout = 5000
+                connectTimeout = 6000
+                readTimeout = 6000
                 instanceFollowRedirects = true
               }
               try {
@@ -499,6 +536,7 @@ object DesktopSingBoxService {
 
   private fun prepareConfig(): File {
     val configFile = activeConfigFile()
+    val country = countryState.value
     val cleanOutbounds = mutableListOf<JsonObject>()
     val targetTag: String
 
@@ -510,9 +548,8 @@ object DesktopSingBoxService {
         throw IllegalArgumentException("Could not parse VLESS link, JSON, or subscription.")
       }
     } else {
-      val country = countryState.value
       val savedLimit = serverLimitState.value
-      val fetchLimit = if (savedLimit <= 0) 100 else savedLimit
+      val fetchLimit = if (savedLimit <= 0) 60 else savedLimit
       val combinedOutbounds = fetchHybridRegionalOutbounds(country, fetchLimit)
 
       if (combinedOutbounds.isNotEmpty()) {
@@ -546,23 +583,13 @@ object DesktopSingBoxService {
       putJsonObject("dns") {
         putJsonArray("servers") {
           addJsonObject {
-            put("tag", "cf-doh")
-            put("address", "https://1.1.1.1/dns-query")
-            put("detour", "direct")
+            put("tag", "proxy-dns")
+            put("address", "tcp://8.8.8.8")
+            put("detour", targetTag)
           }
           addJsonObject {
-            put("tag", "quad9-doh")
-            put("address", "https://9.9.9.9/dns-query")
-            put("detour", "direct")
-          }
-          addJsonObject {
-            put("tag", "google-doh")
-            put("address", "https://8.8.8.8/dns-query")
-            put("detour", "direct")
-          }
-          addJsonObject {
-            put("tag", "bootstrap-cf")
-            put("address", "1.1.1.1")
+            put("tag", "direct-dns")
+            put("address", country.directDnsIp)
             put("detour", "direct")
           }
         }
@@ -598,11 +625,11 @@ object DesktopSingBoxService {
     limit: Int
   ): List<JsonObject> {
     val sources = sourcesForCountry(country)
-    updateUiState(detail = "${country.flag} ${country.code}: fetching ${sources.size} VLESS sources...")
+    updateUiState(detail = "${country.flag} ${country.code}: fetching server lists...")
 
     val fetchPool = Executors.newFixedThreadPool(minOf(7, sources.size + 1))
     val rawCandidates = mutableListOf<ScoredVlessCandidate>()
-    var verifiedFallbacks: List<JsonObject> = emptyList()
+    var rawFallbacks: List<JsonObject> = emptyList()
 
     try {
       val fallbackFuture = fetchPool.submit(Callable { downloadVerifiedFallbackOutbounds() })
@@ -612,13 +639,13 @@ object DesktopSingBoxService {
           if (body.isNullOrBlank()) emptyList() else extractAndScoreVless(body, country, src)
         }
       }
-      val futures = fetchPool.invokeAll(tasks, 14, TimeUnit.SECONDS)
+      val futures = fetchPool.invokeAll(tasks, 12, TimeUnit.SECONDS)
       for (f in futures) {
         if (f.isDone && !f.isCancelled) {
           runCatching { rawCandidates.addAll(f.get()) }
         }
       }
-      runCatching { verifiedFallbacks = fallbackFuture.get(4, TimeUnit.SECONDS) }
+      runCatching { rawFallbacks = fallbackFuture.get(5, TimeUnit.SECONDS) }
     } catch (_: Exception) {
     } finally {
       fetchPool.shutdownNow()
@@ -633,8 +660,8 @@ object DesktopSingBoxService {
         }
       }
 
-      val probeCap = maxOf(limit * 4, 80).coerceAtMost(120)
-      val maxPerSourceProbe = maxOf(16, (probeCap / sources.size.coerceAtLeast(1)) + 8)
+      val probeCap = maxOf(limit * 3, 64).coerceAtMost(96)
+      val maxPerSourceProbe = maxOf(14, (probeCap / sources.size.coerceAtLeast(1)) + 6)
       val perSourceCount = HashMap<String, Int>()
       val toProbe = ArrayList<ScoredVlessCandidate>(probeCap)
       for (cand in dedupMap.values.sortedByDescending { it.score }) {
@@ -645,17 +672,21 @@ object DesktopSingBoxService {
         if (toProbe.size >= probeCap) break
       }
 
-      updateUiState(detail = "${country.flag} ${country.code}: probing ${toProbe.size} VLESS nodes...")
+      updateUiState(detail = "${country.flag} ${country.code}: testing TLS on ${toProbe.size} nodes...")
 
-      val probePool = Executors.newFixedThreadPool(24)
+      val probePool = Executors.newFixedThreadPool(20)
       val alive = mutableListOf<ScoredVlessCandidate>()
-      val timeoutMs = country.maxLatencyMs.coerceAtLeast(350)
+      val timeoutMs = country.maxLatencyMs.coerceAtLeast(500)
 
       try {
         val tasks = toProbe.map { cand ->
           Callable {
-            val rtt = measureTcpLatency(cand.host, cand.port, timeoutMs)
-            if (rtt in 1..country.maxLatencyMs) cand.copy(latencyMs = rtt) else null
+            val ip = resolveIpv4(cand.parts.server) ?: return@Callable null
+            if (isBogonOrLocalHost(ip)) return@Callable null
+            val rtt = probeTlsLatency(ip, cand.parts.port, cand.parts.sni, timeoutMs)
+            if (rtt in 1..(timeoutMs + 250)) {
+              cand.copy(resolvedIp = ip, latencyMs = rtt)
+            } else null
           }
         }
         val futures = probePool.invokeAll(tasks, 12, TimeUnit.SECONDS)
@@ -672,47 +703,131 @@ object DesktopSingBoxService {
       val rankedAlive = alive.sortedByDescending { it.score * 3 - it.latencyMs / 3 }
       val maxPerSourceFinal = maxOf(5, (limit / sources.size.coerceAtLeast(1)) + 3)
       val finalSourceCount = HashMap<String, Int>()
-      val selectedRegional = ArrayList<JsonObject>(limit)
+      val selected = ArrayList<JsonObject>(limit)
+      val selectedKeys = HashSet<String>()
       for (cand in rankedAlive) {
         val cur = finalSourceCount[cand.sourceTag] ?: 0
         if (cur >= maxPerSourceFinal) continue
+        val ob = buildVlessJsonOutbound(cand.parts, resolvedIp = cand.resolvedIp) ?: continue
         finalSourceCount[cand.sourceTag] = cur + 1
-        selectedRegional.add(cand.outbound)
-        if (selectedRegional.size >= limit) break
+        selected.add(ob)
+        selectedKeys.add(cand.dedupKey)
+        if (selected.size >= limit) break
       }
-      if (selectedRegional.size < limit) {
+      if (selected.size < limit) {
         for (cand in rankedAlive) {
-          if (selectedRegional.size >= limit) break
-          if (selectedRegional.none { it === cand.outbound }) {
-            selectedRegional.add(cand.outbound)
-          }
+          if (selected.size >= limit) break
+          if (cand.dedupKey in selectedKeys) continue
+          val ob = buildVlessJsonOutbound(cand.parts, resolvedIp = cand.resolvedIp) ?: continue
+          selected.add(ob)
+          selectedKeys.add(cand.dedupKey)
         }
       }
-      selectedRegional
+      selected
+    } else {
+      emptyList()
+    }
+
+    val aliveFallbacks = if (rawFallbacks.isNotEmpty()) {
+      probeAndPrepareFallbacks(rawFallbacks.shuffled().take(36), maxOf(8, limit / 2), country.maxLatencyMs)
     } else {
       emptyList()
     }
 
     val result = ArrayList<JsonObject>(limit)
-    if (aliveRegional.isNotEmpty() && verifiedFallbacks.isNotEmpty()) {
-      val fallbackReserve = minOf(verifiedFallbacks.size, maxOf(4, minOf(10, limit / 4)))
-      val regionalQuota = (limit - fallbackReserve).coerceAtLeast(1)
-      result.addAll(aliveRegional.take(regionalQuota))
-      val remaining = (limit - result.size).coerceAtLeast(fallbackReserve)
-      result.addAll(verifiedFallbacks.shuffled().take(remaining))
-    } else if (aliveRegional.isNotEmpty()) {
-      result.addAll(aliveRegional.take(limit))
-    } else {
-      result.addAll(verifiedFallbacks.shuffled().take(limit))
+    var rIdx = 0
+    var fIdx = 0
+    while (result.size < limit && (rIdx < aliveRegional.size || fIdx < aliveFallbacks.size)) {
+      if (fIdx < aliveFallbacks.size && (result.size % 3 == 0 || rIdx >= aliveRegional.size)) {
+        result.add(aliveFallbacks[fIdx++])
+      } else if (rIdx < aliveRegional.size) {
+        result.add(aliveRegional[rIdx++])
+      }
     }
 
     return result
   }
 
+  private fun probeAndPrepareFallbacks(
+    candidates: List<JsonObject>,
+    maxCount: Int,
+    timeoutMs: Int
+  ): List<JsonObject> {
+    val pool = Executors.newFixedThreadPool(16)
+    val alive = mutableListOf<Pair<Int, JsonObject>>()
+    try {
+      val tasks = candidates.map { ob ->
+        Callable {
+          val server = ob["server"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+          val port = ob["server_port"]?.jsonPrimitive?.intOrNull ?: 0
+          if (server.isBlank() || port !in 1..65535) return@Callable null
+          val ip = resolveIpv4(server) ?: return@Callable null
+          if (isBogonOrLocalHost(ip)) return@Callable null
+          val tlsObj = ob["tls"] as? JsonObject
+          val rtt = if (tlsObj != null && tlsObj["enabled"]?.jsonPrimitive?.booleanOrNull == true) {
+            val sni = tlsObj["server_name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: server
+            probeTlsLatency(ip, port, sni, timeoutMs.coerceAtLeast(500))
+          } else {
+            measureTcpLatency(ip, port, timeoutMs.coerceAtLeast(450))
+          }
+          if (rtt in 1..(timeoutMs + 300)) {
+            rtt to prepareResolvedOutbound(ob, server, ip)
+          } else null
+        }
+      }
+      val futures = pool.invokeAll(tasks, 8, TimeUnit.SECONDS)
+      for (f in futures) {
+        if (f.isDone && !f.isCancelled) {
+          runCatching { f.get()?.let { alive.add(it) } }
+        }
+      }
+    } catch (_: Exception) {
+    } finally {
+      pool.shutdownNow()
+    }
+    return alive.sortedBy { it.first }.take(maxCount).map { it.second }
+  }
+
+  private fun prepareResolvedOutbound(original: JsonObject, originalServer: String, resolvedIp: String): JsonObject {
+    return buildJsonObject {
+      for ((k, v) in original) {
+        when {
+          k == "server" -> put("server", resolvedIp)
+          k == "tls" && v is JsonObject && v["enabled"]?.jsonPrimitive?.booleanOrNull == true &&
+            v["server_name"]?.jsonPrimitive?.contentOrNull.isNullOrBlank() && !isIpLiteral(originalServer) -> {
+            putJsonObject("tls") {
+              for ((tk, tv) in v) put(tk, tv)
+              put("server_name", originalServer)
+            }
+          }
+          k == "transport" && v is JsonObject && v["type"]?.jsonPrimitive?.contentOrNull == "ws" &&
+            !isIpLiteral(originalServer) -> {
+            putJsonObject("transport") {
+              val existingHeaders = v["headers"] as? JsonObject
+              for ((tk, tv) in v) {
+                if (tk != "headers") put(tk, tv)
+              }
+              putJsonObject("headers") {
+                existingHeaders?.forEach { (hk, hv) -> put(hk, hv) }
+                if (existingHeaders?.get("Host")?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+                  put("Host", originalServer)
+                }
+              }
+            }
+          }
+          else -> put(k, v)
+        }
+      }
+      if (!original.containsKey("connect_timeout")) {
+        put("connect_timeout", "4s")
+      }
+    }
+  }
+
   private fun downloadVerifiedFallbackOutbounds(): List<JsonObject> {
     for (url in SUBSCRIPTION_URLS) {
       val out = runCatching {
-        val rawJson = downloadUrl(url, connectTimeoutMs = 5000, readTimeoutMs = 6000)
+        val rawJson = downloadUrl(url, connectTimeoutMs = 4500, readTimeoutMs = 6000)
         if (rawJson.isBlank()) return@runCatching emptyList()
         val sourceRoot = json.parseToJsonElement(rawJson).jsonObject
         val sourceOutbounds = sourceRoot["outbounds"]?.jsonArray ?: return@runCatching emptyList()
@@ -763,7 +878,7 @@ object DesktopSingBoxService {
 
     if (parsed.security == "reality") {
       if (!REALITY_PBK_REGEX.matches(parsed.pbk)) return null
-      if (parsed.sni.isBlank() || parsed.sni == parsed.server) return null
+      if (parsed.sni.isBlank() || isIpLiteral(parsed.sni)) return null
       if (parsed.rawSid.isNotEmpty() && (!REALITY_SID_REGEX.matches(parsed.rawSid) || parsed.rawSid.length % 2 != 0)) {
         return null
       }
@@ -818,9 +933,21 @@ object DesktopSingBoxService {
       }
     }
 
-    val outbound = buildVlessJsonOutbound(parsed) ?: return null
     val dedupKey = "${parsed.server.lowercase()}:${parsed.port}:${parsed.uuid.lowercase()}:${parsed.pbk}"
-    return ScoredVlessCandidate(dedupKey, source.tag, parsed.server, parsed.port, outbound, score)
+    return ScoredVlessCandidate(dedupKey, source.tag, parsed, score)
+  }
+
+  private fun isIpLiteral(host: String): Boolean =
+    IPV4_REGEX.matches(host) || host.contains(':')
+
+  private fun resolveIpv4(host: String): String? {
+    val clean = host.trim().trim('[', ']')
+    if (IPV4_REGEX.matches(clean)) return clean
+    return runCatching {
+      InetAddress.getAllByName(clean)
+        .firstOrNull { it is Inet4Address }
+        ?.hostAddress
+    }.getOrNull()
   }
 
   private fun isBogonOrLocalHost(host: String): Boolean {
@@ -834,6 +961,34 @@ object DesktopSingBoxService {
       if (second in 16..31) return true
     }
     return false
+  }
+
+  private fun probeTlsLatency(ip: String, port: Int, sni: String, timeoutMs: Int): Int {
+    val start = System.currentTimeMillis()
+    val rawSock = Socket()
+    var sslSock: SSLSocket? = null
+    return try {
+      rawSock.connect(InetSocketAddress(ip, port), timeoutMs)
+      rawSock.soTimeout = timeoutMs
+      val factory = probeSslContext.socketFactory
+      val s = factory.createSocket(rawSock, sni.ifBlank { ip }, port, true) as SSLSocket
+      sslSock = s
+      if (sni.isNotBlank() && !isIpLiteral(sni)) {
+        runCatching {
+          val sslParams = s.sslParameters
+          sslParams.serverNames = listOf(SNIHostName(sni))
+          s.sslParameters = sslParams
+        }
+      }
+      s.soTimeout = timeoutMs
+      s.startHandshake()
+      (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+    } catch (_: Exception) {
+      -1
+    } finally {
+      runCatching { sslSock?.close() }
+      runCatching { rawSock.close() }
+    }
   }
 
   private fun measureTcpLatency(host: String, port: Int, timeoutMs: Int): Int {
@@ -874,7 +1029,7 @@ object DesktopSingBoxService {
         uniqueTag = "${cleanTag}_$index"
       }
       usedTags.add(uniqueTag)
-      cleanOutbounds.add(ob.withTag(uniqueTag))
+      cleanOutbounds.add(ob.withTagAndTimeout(uniqueTag))
       proxyTags.add(uniqueTag)
     }
 
@@ -884,8 +1039,8 @@ object DesktopSingBoxService {
           put("type", "urltest")
           put("tag", "auto")
           putJsonArray("outbounds") { proxyTags.forEach { add(it) } }
-          put("url", "https://cp.cloudflare.com/generate_204")
-          put("interval", "3m")
+          put("url", "https://connectivitycheck.gstatic.com/generate_204")
+          put("interval", "2m")
           put("tolerance", 150)
         })
         "auto"
@@ -895,11 +1050,14 @@ object DesktopSingBoxService {
     }
   }
 
-  private fun JsonObject.withTag(newTag: String): JsonObject = buildJsonObject {
-    for ((k, v) in this@withTag) {
+  private fun JsonObject.withTagAndTimeout(newTag: String): JsonObject = buildJsonObject {
+    for ((k, v) in this@withTagAndTimeout) {
       if (k != "tag") put(k, v)
     }
     put("tag", newTag)
+    if (!this@withTagAndTimeout.containsKey("connect_timeout")) {
+      put("connect_timeout", "4s")
+    }
   }
 
   private fun resolveCustomOutbounds(rawInput: String): List<JsonObject> {
@@ -928,7 +1086,9 @@ object DesktopSingBoxService {
           val ob = el as? JsonObject ?: return@forEach
           val type = ob["type"]?.jsonPrimitive?.contentOrNull ?: ""
           if (type !in setOf("direct", "block", "dns", "urltest", "selector")) {
-            results.add(ob)
+            val srv = ob["server"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val resolved = if (srv.isNotBlank()) resolveIpv4(srv) else null
+            results.add(if (resolved != null) prepareResolvedOutbound(ob, srv, resolved) else ob)
           }
         }
       }
@@ -938,7 +1098,10 @@ object DesktopSingBoxService {
     for (line in content.lines()) {
       val trimmed = line.trim()
       if (trimmed.startsWith("vless://", ignoreCase = true)) {
-        parseVlessUri(trimmed)?.let { results.add(it) }
+        parseVlessParts(trimmed)?.let { parts ->
+          val resolved = resolveIpv4(parts.server)
+          buildVlessJsonOutbound(parts, resolvedIp = resolved)?.let { results.add(it) }
+        }
       }
     }
     return results
@@ -995,11 +1158,18 @@ object DesktopSingBoxService {
       }
     }
 
-    val security = (params["security"] ?: "none").lowercase()
+    // Reject Xray-specific VLESS encryption (not supported by sing-box)
+    val encryption = (params["encryption"] ?: "none").lowercase().trim()
+    if (encryption.isNotEmpty() && encryption != "none") return null
+
+    val headerType = params["headerType"]?.lowercase()?.trim().orEmpty()
     val transport = (params["type"] ?: params["net"] ?: "tcp").lowercase()
+    if (transport == "tcp" && headerType == "http") return null
+
+    val security = (params["security"] ?: "none").lowercase()
     val rawFlow = params["flow"].orEmpty().trim()
     val safeFlow = if (
-      rawFlow.equals("xtls-rprx-vision", ignoreCase = true) &&
+      rawFlow.startsWith("xtls-rprx-vision", ignoreCase = true) &&
       transport == "tcp" &&
       (security == "reality" || security == "tls")
     ) "xtls-rprx-vision" else null
@@ -1011,7 +1181,10 @@ object DesktopSingBoxService {
       ?: hostParam.takeIf { it.isNotBlank() }
       ?: server).trim()
 
-    val pbk = (params["pbk"] ?: params["publicKey"]).orEmpty().trim()
+    // sing-box requires RawURLEncoding (no '+', '/', or '=') for reality.public_key
+    val rawPbk = (params["pbk"] ?: params["publicKey"]).orEmpty().trim()
+    val pbk = rawPbk.replace('+', '-').replace('/', '_').trimEnd('=')
+
     val rawSid = (params["sid"] ?: params["shortId"]).orEmpty().trim()
     val safeSid = if (REALITY_SID_REGEX.matches(rawSid) && rawSid.length % 2 == 0) rawSid else ""
     val rawFp = (params["fp"] ?: "chrome").lowercase().trim()
@@ -1053,19 +1226,15 @@ object DesktopSingBoxService {
     )
   }
 
-  private fun parseVlessUri(vlessUri: String, fallbackTag: String = "custom-proxy"): JsonObject? {
-    val parts = parseVlessParts(vlessUri, fallbackTag) ?: return null
-    return buildVlessJsonOutbound(parts)
-  }
-
-  private fun buildVlessJsonOutbound(p: VlessParts): JsonObject? {
+  private fun buildVlessJsonOutbound(p: VlessParts, resolvedIp: String? = null): JsonObject? {
     if (p.security == "reality" && p.pbk.isBlank()) return null
     return buildJsonObject {
       put("type", "vless")
       put("tag", p.tag)
-      put("server", p.server)
+      put("server", resolvedIp ?: p.server)
       put("server_port", p.port)
       put("uuid", p.uuid)
+      put("connect_timeout", "4s")
       if (!p.safeFlow.isNullOrBlank()) put("flow", p.safeFlow)
 
       if (p.security == "reality") {
