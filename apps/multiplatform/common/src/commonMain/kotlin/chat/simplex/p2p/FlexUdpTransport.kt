@@ -1,10 +1,9 @@
 package chat.simplex.p2p
 
 import kotlinx.coroutines.*
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetSocketAddress
+import java.net.*
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -25,9 +24,13 @@ class FlexUdpTransport(
     private const val TYPE_PQ_FINISH_1: Byte = 0xC8.toByte()
     private const val TYPE_PQ_FINISH_2: Byte = 0xC9.toByte()
 
-    private const val KEM_PUB_HALF = FlexPqeCrypto.MLKEM_PUB_SIZE / 2 // 592B
-    private const val KEM_CT_HALF = FlexPqeCrypto.MLKEM_CT_SIZE / 2   // 544B
+    private const val KEM_PUB_HALF = FlexPqeCrypto.MLKEM_PUB_SIZE / 2
+    private const val KEM_CT_HALF = FlexPqeCrypto.MLKEM_CT_SIZE / 2
     private const val MAX_CHUNK_BYTES = 820
+
+    private const val LAN_DISCOVERY_PORT = 41827
+    private val LAN_PROBE_MAGIC = byteArrayOf('A'.code.toByte(), 'M'.code.toByte(), 'L'.code.toByte(), 'D'.code.toByte())
+    private val LAN_REPLY_MAGIC = byteArrayOf('A'.code.toByte(), 'M'.code.toByte(), 'L'.code.toByte(), 'R'.code.toByte())
   }
 
   private data class ActiveChannelSession(
@@ -53,8 +56,9 @@ class FlexUdpTransport(
     val channelId: String,
     val peer: FlexPqeCrypto.AirInvite,
     val bEphX: FlexPqeCrypto.EphemeralX25519,
-    val offerReady: CompletableDeferred<Pair<ByteArray, ByteArray>> = CompletableDeferred(),
+    val offerReady: CompletableDeferred<Triple<InetSocketAddress, ByteArray, ByteArray>> = CompletableDeferred(),
     val ackReady: CompletableDeferred<Boolean> = CompletableDeferred(),
+    @Volatile var respondedFrom: InetSocketAddress? = null,
     @Volatile var aEphXPub: ByteArray? = null,
     @Volatile var kemPubPart1: ByteArray? = null,
     @Volatile var kemPubPart2: ByteArray? = null,
@@ -67,10 +71,10 @@ class FlexUdpTransport(
   }
   val localPort: Int get() = socket.localPort
 
-  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
   val dht = Bep44DhtClient { addr, bytes -> sendRaw(addr, bytes) }
 
-  private val hostChannels = ConcurrentHashMap<String, ByteArray>() // channelId -> dhtSecret
+  private val hostChannels = ConcurrentHashMap<String, ByteArray>()
   private val sessionsById = ConcurrentHashMap<Int, ActiveChannelSession>()
   private val sessionIdByChannel = ConcurrentHashMap<String, Int>()
   private val pendingResponders = ConcurrentHashMap<Int, PendingResponder>()
@@ -79,6 +83,7 @@ class FlexUdpTransport(
   private val incomingAssemblies = ConcurrentHashMap<Long, MutableMap<Int, ByteArray>>()
   private val msgIdGen = AtomicInteger(1)
 
+  @Volatile private var lanSocket: DatagramSocket? = null
   @Volatile private var running = false
 
   fun start() {
@@ -86,11 +91,13 @@ class FlexUdpTransport(
     running = true
     scope.launch { receiveLoop() }
     scope.launch { keepAliveLoop() }
+    scope.launch { lanResponderLoop() }
   }
 
   fun stop() {
     running = false
     runCatching { socket.close() }
+    runCatching { lanSocket?.close() }
     scope.cancel()
   }
 
@@ -106,22 +113,75 @@ class FlexUdpTransport(
   fun hasActiveSession(channelId: String): Boolean =
     sessionIdByChannel[channelId]?.let { sessionsById.containsKey(it) } == true
 
+  fun getSessionTranscriptHash(channelId: String): ByteArray? =
+    sessionIdByChannel[channelId]?.let { sessionsById[it]?.session?.transcriptHash }
+
   fun punch(addr: InetSocketAddress) {
     sendRaw(addr, byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(24))
   }
+
+  /**
+   * Мгновенный поиск хоста в той же Wi-Fi / LAN сети через аутентифицированный UDP-broadcast.
+   */
+  suspend fun discoverPeerOnLan(dhtSecret: ByteArray, timeoutMs: Long = 1600L): InetSocketAddress? =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val probeSock = DatagramSocket(0).apply {
+          broadcast = true
+          soTimeout = 350
+        }
+        probeSock.use { sock ->
+          val nonce = FlexPqeCrypto.randomBytes(16)
+          val tag = FlexPqeCrypto.hmacSha256(dhtSecret, "lan-probe".toByteArray() + nonce).copyOf(16)
+          val probe = LAN_PROBE_MAGIC + nonce + tag
+          val targets = collectLanBroadcastTargets()
+          val deadline = System.currentTimeMillis() + timeoutMs
+          val buf = ByteArray(128)
+          var lastSend = 0L
+
+          while (System.currentTimeMillis() < deadline && isActive) {
+            val now = System.currentTimeMillis()
+            if (now - lastSend >= 400L) {
+              for (bcast in targets) {
+                runCatching { sock.send(DatagramPacket(probe, probe.size, bcast, LAN_DISCOVERY_PORT)) }
+              }
+              lastSend = now
+            }
+            val pkt = DatagramPacket(buf, buf.size)
+            val received = runCatching { sock.receive(pkt); true }.getOrDefault(false)
+            if (!received || pkt.length != 4 + 16 + 2 + 16) continue
+            if (!buf.copyOfRange(0, 4).contentEquals(LAN_REPLY_MAGIC)) continue
+            val rNonce = buf.copyOfRange(4, 20)
+            if (!rNonce.contentEquals(nonce)) continue
+            val hostPort = ((buf[20].toInt() and 0xFF) shl 8) or (buf[21].toInt() and 0xFF)
+            val rTag = buf.copyOfRange(22, 38)
+            val expectedTag = FlexPqeCrypto.hmacSha256(
+              dhtSecret,
+              "lan-reply".toByteArray() + nonce + buf.copyOfRange(20, 22)
+            ).copyOf(16)
+            if (hostPort in 1..65535 && MessageDigest.isEqual(rTag, expectedTag)) {
+              return@withContext InetSocketAddress(pkt.address, hostPort)
+            }
+          }
+          null
+        }
+      }.getOrNull()
+    }
 
   suspend fun connect(
     channelId: String,
     peer: FlexPqeCrypto.AirInvite,
     targetAddr: InetSocketAddress
-  ): PqeSession {
-    // 1. NAT hole punching
-    repeat(3) {
-      punch(targetAddr)
-      delay(120L)
-    }
+  ): PqeSession = connectAny(channelId, peer, listOf(targetAddr)).second
 
-    // 2. Send authenticated PQ_HELLO and await host's signed ephemeral ML-KEM-768 offer
+  suspend fun connectAny(
+    channelId: String,
+    peer: FlexPqeCrypto.AirInvite,
+    candidates: List<InetSocketAddress>
+  ): Pair<InetSocketAddress, PqeSession> {
+    val uniqueTargets = candidates.distinctBy { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
+    require(uniqueTargets.isNotEmpty()) { "No target endpoints" }
+
     val sessionId = ByteBuffer.wrap(FlexPqeCrypto.randomBytes(4)).int
     val bEphX = FlexPqeCrypto.generateEphemeralX25519()
     val initState = PendingInitiator(channelId, peer, bEphX)
@@ -135,19 +195,22 @@ class FlexUdpTransport(
       .put(helloTag)
       .array()
 
-    var offerPair: Pair<ByteArray, ByteArray>? = null
-    for (attempt in 0 until 6) {
-      sendRaw(targetAddr, helloPacket)
-      offerPair = withTimeoutOrNull(650L) { initState.offerReady.await() }
-      if (offerPair != null) break
+    var offerTriple: Triple<InetSocketAddress, ByteArray, ByteArray>? = null
+    for (attempt in 0 until 10) {
+      for (addr in uniqueTargets) {
+        punch(addr)
+        sendRaw(addr, helloPacket)
+      }
+      offerTriple = withTimeoutOrNull(700L) { initState.offerReady.await() }
+      if (offerTriple != null) break
     }
-    if (offerPair == null) {
+    if (offerTriple == null) {
       pendingInitiators.remove(sessionId)
-      error("No Air Message PQE offer from $targetAddr")
+      val desc = uniqueTargets.joinToString(", ") { "${it.address?.hostAddress ?: it.hostString}:${it.port}" }
+      error("No AirMessage PQE offer from $desc")
     }
 
-    // 3. Encapsulate ML-KEM-768 secret and transmit in 2 safe-MTU packets
-    val (aEphXPub, aKemPub) = offerPair
+    val (activeAddr, aEphXPub, aKemPub) = offerTriple
     val encap = FlexPqeCrypto.completeInitiatorHandshake(sessionId, peer, bEphX, aEphXPub, aKemPub)
     val finishTag = FlexPqeCrypto.buildFinishTag(peer.dhtSecret, sessionId, encap.kemCt)
 
@@ -163,14 +226,14 @@ class FlexUdpTransport(
       .put(finishTag)
       .array()
 
-    val active = ActiveChannelSession(channelId, targetAddr, encap.session)
+    val active = ActiveChannelSession(channelId, activeAddr, encap.session)
     sessionsById[sessionId] = active
     sessionIdByChannel[channelId] = sessionId
 
     var acked = false
-    for (attempt in 0 until 6) {
-      sendRaw(targetAddr, fin1)
-      sendRaw(targetAddr, fin2)
+    for (attempt in 0 until 8) {
+      sendRaw(activeAddr, fin1)
+      sendRaw(activeAddr, fin2)
       if (withTimeoutOrNull(650L) { initState.ackReady.await() } == true) {
         acked = true
         break
@@ -180,9 +243,9 @@ class FlexUdpTransport(
     if (!acked) {
       sessionsById.remove(sessionId)
       sessionIdByChannel.remove(channelId)
-      error("Air Message PQE handshake ACK timed out")
+      error("AirMessage PQE handshake ACK timed out")
     }
-    return encap.session
+    return activeAddr to encap.session
   }
 
   suspend fun sendReliableMessage(channelId: String, data: ByteArray): Boolean {
@@ -197,7 +260,6 @@ class FlexUdpTransport(
       val end = minOf(data.size, start + MAX_CHUNK_BYTES)
       val slice = data.copyOfRange(start, end)
 
-      // Random padding (16..95 bytes) to obscure message lengths
       val padLen = 16 + (FlexPqeCrypto.randomBytes(1)[0].toInt() and 0x4F)
       val pad = FlexPqeCrypto.randomBytes(padLen)
 
@@ -232,9 +294,64 @@ class FlexUdpTransport(
     return true
   }
 
+  private fun lanResponderLoop() {
+    val sock = runCatching {
+      DatagramSocket(null).apply {
+        reuseAddress = true
+        broadcast = true
+        bind(InetSocketAddress(LAN_DISCOVERY_PORT))
+      }
+    }.getOrNull() ?: return
+    lanSocket = sock
+
+    val buf = ByteArray(128)
+    while (running) {
+      try {
+        val pkt = DatagramPacket(buf, buf.size)
+        sock.receive(pkt)
+        if (pkt.length != 4 + 16 + 16) continue
+        if (!buf.copyOfRange(0, 4).contentEquals(LAN_PROBE_MAGIC)) continue
+        val nonce = buf.copyOfRange(4, 20)
+        val tag = buf.copyOfRange(20, 36)
+
+        val matchedSecret = hostChannels.values.firstOrNull { secret ->
+          val expected = FlexPqeCrypto.hmacSha256(secret, "lan-probe".toByteArray() + nonce).copyOf(16)
+          MessageDigest.isEqual(tag, expected)
+        } ?: continue
+
+        val portBytes = byteArrayOf(((localPort ushr 8) and 0xFF).toByte(), (localPort and 0xFF).toByte())
+        val replyTag = FlexPqeCrypto.hmacSha256(
+          matchedSecret,
+          "lan-reply".toByteArray() + nonce + portBytes
+        ).copyOf(16)
+        val reply = LAN_REPLY_MAGIC + nonce + portBytes + replyTag
+        runCatching { sock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port)) }
+      } catch (_: Throwable) {
+        if (!running) break
+      }
+    }
+  }
+
+  private fun collectLanBroadcastTargets(): List<InetAddress> {
+    val out = LinkedHashSet<InetAddress>()
+    runCatching {
+      val interfaces = NetworkInterface.getNetworkInterfaces()
+      while (interfaces != null && interfaces.hasMoreElements()) {
+        val nif = interfaces.nextElement()
+        if (!nif.isUp || nif.isLoopback) continue
+        for (ia in nif.interfaceAddresses) {
+          val bcast = ia.broadcast
+          if (bcast is Inet4Address) out.add(bcast)
+        }
+      }
+    }
+    runCatching { out.add(InetAddress.getByName("255.255.255.255")) }
+    return out.toList()
+  }
+
   private suspend fun keepAliveLoop() {
     while (running) {
-      delay(22_000L)
+      delay(20_000L)
       val punch = byteArrayOf(TYPE_PUNCH) + FlexPqeCrypto.randomBytes(12)
       sessionsById.values.forEach { sendRaw(it.addr, punch) }
     }
@@ -323,6 +440,7 @@ class FlexUdpTransport(
         val bb = ByteBuffer.wrap(pkt, 1, pkt.size - 1)
         val sessionId = bb.int
         val st = pendingInitiators[sessionId] ?: return
+        st.respondedFrom = from
         st.aEphXPub = ByteArray(FlexPqeCrypto.X25519_KEY_SIZE).also { bb.get(it) }
         st.kemPubPart1 = ByteArray(KEM_PUB_HALF).also { bb.get(it) }
         tryCompleteOfferOnInitiator(sessionId, st)
@@ -333,6 +451,7 @@ class FlexUdpTransport(
         val bb = ByteBuffer.wrap(pkt, 1, pkt.size - 1)
         val sessionId = bb.int
         val st = pendingInitiators[sessionId] ?: return
+        st.respondedFrom = from
         st.kemPubPart2 = ByteArray(KEM_PUB_HALF).also { bb.get(it) }
         st.offerSig = ByteArray(64).also { bb.get(it) }
         tryCompleteOfferOnInitiator(sessionId, st)
@@ -437,6 +556,7 @@ class FlexUdpTransport(
   }
 
   private fun tryCompleteOfferOnInitiator(sessionId: Int, st: PendingInitiator) {
+    val from = st.respondedFrom ?: return
     val aEphX = st.aEphXPub ?: return
     val p1 = st.kemPubPart1 ?: return
     val p2 = st.kemPubPart2 ?: return
@@ -444,7 +564,7 @@ class FlexUdpTransport(
     val fullKemPub = p1 + p2
     val transcript = FlexPqeCrypto.offerTranscript(sessionId, st.bEphX.pub, aEphX, fullKemPub)
     if (!FlexPqeCrypto.ed25519Verify(st.peer.ed25519Pub, transcript, sig)) return
-    st.offerReady.complete(aEphX to fullKemPub)
+    st.offerReady.complete(Triple(from, aEphX, fullKemPub))
   }
 
   private fun tryCompleteFinishOnResponder(
@@ -465,6 +585,7 @@ class FlexUdpTransport(
       dhtSecret = resp.dhtSecret,
       bEphXPub = resp.bEphXPub,
       aEphX = resp.aEphX,
+      aKemPub = resp.aKem.pub,
       aKemPriv = resp.aKem.priv,
       kemCt = fullCt
     )
