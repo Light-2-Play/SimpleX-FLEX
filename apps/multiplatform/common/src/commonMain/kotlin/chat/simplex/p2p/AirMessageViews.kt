@@ -2907,7 +2907,43 @@ fun AirMessageContactInfoView(
       )
     }
 
-    // Security & Verification card
+       // Security & Verification card (AMSS-v1)
+    val safetyCode = remember(chat.id, chat.peerEd25519Pub, chat.peerX25519Pub, chat.isConnected) {
+      AirMessageManager.safetyCodeFor(chat)
+    }
+    var verifyInput by remember { mutableStateOf("") }
+    var verifyResult by remember { mutableStateOf<Boolean?>(null) }
+
+    if (chat.keyChangedWarning) {
+      Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colors.error.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, MaterialTheme.colors.error),
+        elevation = 0.dp,
+        modifier = Modifier.fillMaxWidth()
+      ) {
+        Column(
+          modifier = Modifier.padding(12.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          Text(
+            text = "⚠ Security keys changed (possible MITM)",
+            color = MaterialTheme.colors.error,
+            fontWeight = FontWeight.Bold,
+            fontSize = 13.5.sp
+          )
+          Text(
+            text = "Peer identity keys changed since the last connection. Compare the AMSS-v1 safety code below with your contact before trusting this chat.",
+            color = MaterialTheme.colors.onSurface,
+            fontSize = 12.sp
+          )
+          TextButton(onClick = { AirMessageManager.dismissKeyChangedWarning(chat.id) }) {
+            Text("Dismiss warning", color = MaterialTheme.colors.error)
+          }
+        }
+      }
+    }
+
     Surface(
       shape = RoundedCornerShape(20.dp),
       color = MaterialTheme.colors.surface,
@@ -2918,35 +2954,156 @@ fun AirMessageContactInfoView(
         modifier = Modifier.padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+          Text(
+            text = "AirMessage Security (${AirMessageSecurity.STANDARD_ID})",
+            fontWeight = FontWeight.SemiBold,
+            color = primary,
+            fontSize = 13.sp
+          )
+          if (chat.isVerified) {
+            Text(
+              text = "Verified",
+              color = Color(0xFF4CAF50),
+              fontWeight = FontWeight.Bold,
+              fontSize = 12.sp
+            )
+          }
+        }
         Text(
-          text = "AirMessage Post-Quantum Security",
-          fontWeight = FontWeight.SemiBold,
-          color = primary,
-          fontSize = 13.sp
-        )
-        Text(
-          text = "ML-KEM-768 + X25519 + ChaCha20-Poly1305",
+          text = if (safetyCode?.sessionBound == true)
+            "ML-KEM-768 + X25519 + Ed25519 • Session-bound"
+          else
+            "ML-KEM-768 + X25519 + Ed25519",
           color = MaterialTheme.colors.secondary,
           fontSize = 12.sp
         )
-        Box(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colors.background)
-            .clickable {
-              clipboard.setText(AnnotatedString(fingerprint))
-              RichHaptics.perform(HapticPattern.CLICK)
-            }
-            .padding(10.dp)
-        ) {
+
+        if (safetyCode == null) {
           Text(
-            text = fingerprint,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp,
-            color = MaterialTheme.colors.onSurface
+            text = "Connect to your peer to complete key exchange and generate the unified AMSS-v1 safety code.",
+            color = MaterialTheme.colors.secondary,
+            fontSize = 12.5.sp
           )
+        } else {
+          // 6-Emoji visual SAS
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(14.dp))
+              .background(MaterialTheme.colors.background)
+              .padding(vertical = 10.dp, horizontal = 12.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            Text(
+              text = safetyCode.emojiSas,
+              fontSize = 24.sp,
+              textAlign = TextAlign.Center
+            )
+          }
+
+          // 60-digit Safety Number (click to copy)
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(MaterialTheme.colors.background)
+              .clickable {
+                clipboard.setText(AnnotatedString(safetyCode.numeric60))
+                RichHaptics.perform(HapticPattern.CLICK)
+              }
+              .padding(10.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            Text(
+              text = safetyCode.numeric60,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 13.sp,
+              lineHeight = 20.sp,
+              textAlign = TextAlign.Center,
+              color = MaterialTheme.colors.onSurface
+            )
+          }
+
+          Text(
+            text = "Hex: ${safetyCode.hexFingerprint}",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            color = MaterialTheme.colors.secondary
+          )
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            OutlinedButton(
+              onClick = {
+                clipboard.setText(AnnotatedString(safetyCode.qrVerifyUri))
+                RichHaptics.perform(HapticPattern.CLICK)
+              },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(percent = 50)
+            ) {
+              Text("Copy Verify Key", fontSize = 12.sp, color = primary)
+            }
+            OutlinedButton(
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                runCatching { clipboard.shareText(safetyCode.qrVerifyUri) }
+              },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(percent = 50)
+            ) {
+              Text("Share Key", fontSize = 12.sp, color = primary)
+            }
+          }
+
+          // Paste peer's safety key (airverify://v1/... or 60 digits) to verify against MITM
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            OutlinedTextField(
+              value = verifyInput,
+              onValueChange = {
+                verifyInput = it
+                verifyResult = null
+              },
+              placeholder = { Text("Paste peer key or 60 digits", fontSize = 12.sp) },
+              singleLine = true,
+              modifier = Modifier.weight(1f)
+            )
+            Button(
+              onClick = {
+                val ok = AirMessageManager.verifySafetyCodeInput(chat.id, verifyInput)
+                verifyResult = ok
+                RichHaptics.perform(if (ok) HapticPattern.SUCCESS else HapticPattern.ERROR)
+              },
+              shape = RoundedCornerShape(percent = 50),
+              colors = ButtonDefaults.buttonColors(
+                backgroundColor = primary,
+                contentColor = MaterialTheme.colors.onPrimary
+              )
+            ) {
+              Text("Verify")
+            }
+          }
+
+          verifyResult?.let { ok ->
+            Text(
+              text = if (ok) "✓ Keys match! Channel is protected against MITM."
+              else "✕ MISMATCH! Possible MITM attack — do not trust this connection.",
+              color = if (ok) Color(0xFF4CAF50) else MaterialTheme.colors.error,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 12.5.sp
+            )
+          }
         }
+
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
@@ -2964,6 +3121,7 @@ fun AirMessageContactInfoView(
         }
       }
     }
+
 
     // Chat Preferences card
     Surface(
