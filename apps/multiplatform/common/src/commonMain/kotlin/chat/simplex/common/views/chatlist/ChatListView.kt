@@ -1393,26 +1393,6 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
 
 
   val airState by AirMessageManager.state.collectAsState()
-  val filteredAirChats = remember(airState.chats, searchText.value.text, activeFilter.value) {
-    val q = searchText.value.text.trim().lowercase()
-    val filterOk = when (val af = activeFilter.value) {
-      null -> true
-      is ActiveFilter.PresetTag -> af.tag == PresetTagKind.CONTACTS
-      is ActiveFilter.Unread -> true
-      else -> false
-    }
-    if (!filterOk) {
-      emptyList()
-    } else {
-      airState.chats.filter { c ->
-        val unreadOk = activeFilter.value != ActiveFilter.Unread || c.unreadCount > 0
-        val queryOk = q.isEmpty() ||
-          c.displayName.lowercase().contains(q) ||
-          "air message".contains(q)
-        unreadOk && queryOk
-      }.sortedByDescending { it.updatedAtMs }
-    }
-  }
   val webAiConfig = FlexWebAiStore.configState.value
   val showAiChatRow = remember(searchText.value.text, activeFilter.value, webAiConfig.activeProvider) {
     val q = searchText.value.text.trim().lowercase()
