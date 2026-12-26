@@ -68,6 +68,9 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.LocalIndication
 import chat.simplex.common.views.ai.*
 import chat.simplex.p2p.*
+import chat.simplex.common.views.call.CallMediaType
+import chat.simplex.common.views.chat.startChatCall
+
 
 
 // Векторная иконка щита в щите с молнией (кэшируется в памяти)
@@ -1193,6 +1196,15 @@ private fun ChatListSearchBar(
               }
               return@collectLatest
             }
+
+            if (LocalNumberManager.findPeersByExactNumber(it).isNotEmpty()) {
+              connectNameCandidate.value = null
+              searchShowingSimplexLink.value = false
+              searchChatFilteredBySimplexLink.value = emptySet()
+              return@collectLatest
+            }
+
+            
             val target = strConnectTarget(it.trim())
             if (target is ConnectTarget.Link) {
               hideKeyboard(view)
@@ -1379,6 +1391,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
       LaunchedEffect(Unit) {
     FlexAiManager.ensureLoaded()
     FlexWebAiStore.ensureLoaded()
+    LocalNumberManager.ensureLoaded()
     AirMessageManager.setLocalProfileProvider {
       val p = chatModel.currentUser.value?.profile
       AirProfile(
@@ -1598,15 +1611,40 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
   ) {
-    Column(Modifier.fillMaxWidth()) {
+       Column(Modifier.fillMaxWidth()) {
+      val localNumberBanner: @Composable () -> Unit = {
+        LocalNumberSearchCallBanner(
+          query = searchText.value.text,
+          resolveDisplayName = { contactId ->
+            val activeRh = chatModel.remoteHostId()
+            chatModel.chats.value.firstOrNull { chat ->
+              chat.remoteHostId == activeRh &&
+                (chat.chatInfo as? ChatInfo.Direct)?.contact?.contactId == contactId
+            }?.chatInfo?.displayName
+          },
+          onStartVoiceCall = { contactId ->
+            startWebRtcCallByLocalNumber(contactId, CallMediaType.Audio) {
+              searchText.value = TextFieldValue()
+            }
+          },
+          onStartVideoCall = { contactId ->
+            startWebRtcCallByLocalNumber(contactId, CallMediaType.Video) {
+              searchText.value = TextFieldValue()
+            }
+          }
+        )
+      }
+
       if (oneHandUI.value) {
         TagsOrConnectByName(searchText, connectNameCandidate) { candidate ->
           TagsView(searchText)
           ConnectByNameRow(candidate, searchText, connectNameCandidate, close = null)
         }
+        localNumberBanner()
         ChatListSearchBar(listState, searchText, searchShowingSimplexLink, searchChatFilteredBySimplexLink, connectNameCandidate)
       } else {
         ChatListSearchBar(listState, searchText, searchShowingSimplexLink, searchChatFilteredBySimplexLink, connectNameCandidate)
+        localNumberBanner()
         TagsOrConnectByName(searchText, connectNameCandidate) { candidate ->
           ConnectByNameRow(candidate, searchText, connectNameCandidate, close = null)
           TagsView(searchText)
@@ -2158,12 +2196,12 @@ fun filteredChats(
       chats.filter { chat ->
         chat.id == chatModel.chatId.value ||
           when (val cInfo = chat.chatInfo) {
-            is ChatInfo.Direct -> !cInfo.contact.chatDeleted && !chat.chatInfo.contactCard && cInfo.anyNameContains(s)
-            is ChatInfo.Group -> cInfo.anyNameContains(s)
-            is ChatInfo.Local -> cInfo.anyNameContains(s)
-            is ChatInfo.ContactRequest -> cInfo.anyNameContains(s)
-            is ChatInfo.ContactConnection -> cInfo.contactConnection.localAlias.lowercase().contains(s)
-            is ChatInfo.InvalidJSON -> false
+              is ChatInfo.Direct -> {
+              val peerNum = LocalNumberManager.getPeerNumber(cInfo.contact.contactId)
+              val normQ = LocalNumberManager.normalize(s)
+              val matchesLocalNum = peerNum != null && normQ.length >= 3 && peerNum.contains(normQ, ignoreCase = true)
+              !cInfo.contact.chatDeleted && !chat.chatInfo.contactCard && (cInfo.anyNameContains(s) || matchesLocalNum)
+            }
           }
       }
     }
@@ -2225,4 +2263,33 @@ private fun presetCanBeCollapsed(tag: PresetTagKind): Boolean = when (tag) {
 
 fun scrollToBottom(scope: CoroutineScope, listState: LazyListState) {
   scope.launch { try { listState.animateScrollToItem(0) } catch (e: Exception) { Log.e(TAG, e.stackTraceToString()) } }
+}
+
+private fun startWebRtcCallByLocalNumber(
+  contactId: Long,
+  mediaType: CallMediaType,
+  onStarted: () -> Unit
+) {
+  val activeRh = chatModel.remoteHostId()
+  val chat = chatModel.chats.value.firstOrNull { c ->
+    c.remoteHostId == activeRh && (c.chatInfo as? ChatInfo.Direct)?.contact?.contactId == contactId
+  } ?: return
+  val contact = (chat.chatInfo as? ChatInfo.Direct)?.contact ?: return
+  if (chatModel.activeCall.value != null) return
+  if (!contact.ready || !contact.active) {
+    AlertManager.shared.showAlertMsg(
+      title = generalGetString(MR.strings.cant_call_contact_alert_title),
+      text = generalGetString(MR.strings.cant_call_contact_connecting_wait_alert_text)
+    )
+    return
+  }
+  if (!contact.mergedPreferences.calls.enabled.forUser) {
+    AlertManager.shared.showAlertMsg(
+      title = generalGetString(MR.strings.calls_prohibited_alert_title),
+      text = generalGetString(MR.strings.calls_prohibited_ask_to_enable_calls_alert_text)
+    )
+    return
+  }
+  onStarted()
+  startChatCall(chat.remoteHostId, chat.chatInfo, mediaType)
 }
