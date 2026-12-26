@@ -955,22 +955,8 @@ fun setMuted(chatId: String, muted: Boolean) {
       )
     }
 
-    backgroundJob?.cancel()
+       backgroundJob?.cancel()
     backgroundJob = scope.launch {
-             if (tick % 2 == 0) {
-         for (chat in hostChats) {
-           if (!node.hasActiveSession(chat.id)) {
-             val peerAddrs = runCatching { node.dht.pollRendezvousEndpoints(chat.dhtSecret) }.getOrDefault(emptyList())
-             for (peerAddr in peerAddrs) {
-               repeat(3) {
-                 node.punch(peerAddr)
-                 delay(100L)
-               }
-             }
-           }
-         }
-       }
-
       var tick = 0
       while (isActive) {
         runCatching {
@@ -981,7 +967,7 @@ fun setMuted(chatId: String, muted: Boolean) {
             var latestExt: String? = null
             for (chat in hostChats) {
               val ext = runCatching {
-              node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, secret, node.localPort)
+                node.dht.publishBeacon(id.ed25519Pub, id.ed25519Priv, chat.dhtSecret, node.localPort)
               }.getOrNull()
               if (ext != null) latestExt = "${ext.address?.hostAddress ?: ext.hostString}:${ext.port}"
             }
@@ -999,14 +985,14 @@ fun setMuted(chatId: String, muted: Boolean) {
             }
           }
 
-          if (tick % 3 == 0) {
+          if (tick % 2 == 0) {
             for (chat in hostChats) {
               if (!node.hasActiveSession(chat.id)) {
-                val peerAddr = runCatching { node.dht.pollRendezvous(chat.dhtSecret) }.getOrNull()
-                if (peerAddr != null) {
+                val peerAddrs = runCatching { node.dht.pollRendezvousEndpoints(chat.dhtSecret) }.getOrDefault(emptyList())
+                for (peerAddr in peerAddrs) {
                   repeat(3) {
                     node.punch(peerAddr)
-                    delay(120L)
+                    delay(100L)
                   }
                 }
               }
@@ -1020,7 +1006,7 @@ fun setMuted(chatId: String, muted: Boolean) {
     }
 
     return node
-  }
+
 
   private fun handleIncomingFrame(channelId: String, addrStr: String, raw: ByteArray) {
     when (raw[0]) {
