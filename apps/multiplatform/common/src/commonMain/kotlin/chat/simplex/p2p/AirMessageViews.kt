@@ -13,7 +13,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -75,6 +74,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.focus.onFocusChanged
+
 
 enum class LinkProtocolMode {
   SIMPLEX,
@@ -2853,14 +2858,19 @@ fun AirMessageContactInfoView(
     AirMessageManager.securityFingerprint(chat)
   }
 
-  Column(
-    modifier = Modifier
-      .fillMaxSize()
-      .verticalScroll(rememberScrollState())
-      .padding(horizontal = 16.dp, vertical = 12.dp),
-    verticalArrangement = Arrangement.spacedBy(14.dp),
-    horizontalAlignment = Alignment.CenterHorizontally
-  ) {
+ val scope = rememberCoroutineScope()
+val verifyBringIntoView = remember { BringIntoViewRequester() }
+
+Column(
+  modifier = Modifier
+    .fillMaxSize()
+    .imePadding()
+    .verticalScroll(rememberScrollState())
+    .padding(horizontal = 16.dp, vertical = 12.dp),
+  verticalArrangement = Arrangement.spacedBy(14.dp),
+  horizontalAlignment = Alignment.CenterHorizontally
+) {
+
     AirPeerAvatar(
       displayName = chat.displayName,
       avatarData = chat.peerAvatar,
@@ -3062,36 +3072,50 @@ fun AirMessageContactInfoView(
             }
           }
 
-          // Paste peer's safety key (airverify://v1/... or 60 digits) to verify against MITM
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            OutlinedTextField(
-              value = verifyInput,
-              onValueChange = {
-                verifyInput = it
-                verifyResult = null
-              },
-              placeholder = { Text("Paste peer key or 60 digits", fontSize = 12.sp) },
-              singleLine = true,
-              modifier = Modifier.weight(1f)
-            )
-            Button(
-              onClick = {
-                val ok = AirMessageManager.verifySafetyCodeInput(chat.id, verifyInput)
-                verifyResult = ok
-                RichHaptics.perform(if (ok) HapticPattern.SUCCESS else HapticPattern.ERROR)
-              },
-              shape = RoundedCornerShape(percent = 50),
-              colors = ButtonDefaults.buttonColors(
-                backgroundColor = primary,
-                contentColor = MaterialTheme.colors.onPrimary
-              )
-            ) {
-              Text("Verify")
-            }
-          }
+               // Динамическое поле ввода секретного ключа (поднимается над клавиатурой при фокусе)
+     Row(
+       modifier = Modifier
+         .fillMaxWidth()
+         .bringIntoViewRequester(verifyBringIntoView),
+       verticalAlignment = Alignment.CenterVertically,
+       horizontalArrangement = Arrangement.spacedBy(8.dp)
+     ) {
+       OutlinedTextField(
+         value = verifyInput,
+         onValueChange = {
+           verifyInput = it
+           verifyResult = null
+           scope.launch { verifyBringIntoView.bringIntoView() }
+         },
+         placeholder = { Text("Paste peer key or 60 digits", fontSize = 12.sp) },
+         singleLine = true,
+         modifier = Modifier
+           .weight(1f)
+           .onFocusChanged { focusState ->
+             if (focusState.isFocused) {
+               scope.launch {
+                 delay(220L)
+                 verifyBringIntoView.bringIntoView()
+               }
+             }
+           }
+       )
+       Button(
+         onClick = {
+           val ok = AirMessageManager.verifySafetyCodeInput(chat.id, verifyInput)
+           verifyResult = ok
+           RichHaptics.perform(if (ok) HapticPattern.SUCCESS else HapticPattern.ERROR)
+         },
+         shape = RoundedCornerShape(percent = 50),
+         colors = ButtonDefaults.buttonColors(
+           backgroundColor = primary,
+           contentColor = MaterialTheme.colors.onPrimary
+         )
+       ) {
+         Text("Verify")
+       }
+     }
+
 
           verifyResult?.let { ok ->
             Text(
@@ -3204,15 +3228,53 @@ fun AirMessageContactInfoView(
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
         Text("P2P Connection & Invite", fontWeight = FontWeight.SemiBold, color = primary, fontSize = 13.sp)
-        Text(
-          text = buildString {
-            append(if (chat.isHost) "Role: Host" else "Role: Peer")
-            if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
-            if (airState.externalAddr != null) append("\nExternal: ${airState.externalAddr}")
-          },
-          color = MaterialTheme.colors.secondary,
-          fontSize = 12.sp
-        )
+           Text(
+     text = buildString {
+       append(if (chat.isHost) "Role: Host (Auto-resilient)" else "Role: Peer (Auto-reconnect)")
+       if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
+       append("\nNAT: ${airState.natType.label}")
+       if (airState.externalAddr != null) append("\nWAN: ${airState.externalAddr}")
+     },
+     color = MaterialTheme.colors.secondary,
+     fontSize = 12.sp
+   )
+
+   Text(
+     text = "Routing Region (randomized STUN / DHT IPs)",
+     fontWeight = FontWeight.Medium,
+     color = MaterialTheme.colors.onSurface,
+     fontSize = 12.5.sp
+   )
+   LazyRow(
+     horizontalArrangement = Arrangement.spacedBy(6.dp),
+     modifier = Modifier.fillMaxWidth()
+   ) {
+     items(AirCountryRegion.entries) { region ->
+       val selected = airState.selectedRegion == region
+       Surface(
+         shape = RoundedCornerShape(percent = 50),
+         color = if (selected) primary else MaterialTheme.colors.background,
+         border = BorderStroke(
+           1.dp,
+           if (selected) primary else MaterialTheme.colors.onSurface.copy(alpha = 0.16f)
+         ),
+         elevation = 0.dp,
+         modifier = Modifier.clickable {
+           RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+           AirMessageManager.setRegion(region)
+         }
+       ) {
+         Text(
+           text = "${region.flag} ${region.code}",
+           color = if (selected) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface,
+           fontSize = 12.sp,
+           fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+           modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+         )
+       }
+     }
+   }
+
         if (!chat.isHost) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
