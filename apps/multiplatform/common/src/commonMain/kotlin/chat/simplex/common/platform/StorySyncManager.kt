@@ -192,9 +192,9 @@ object StorySyncManager {
 
     val activeRhId = chatModel.remoteHostId()
     val openChatId = chatModel.chatId.value
-    val chats = chatModel.chats.value.filter {
+        val chats = chatModel.chats.value.filter {
       val ci = it.chatInfo
-      it.remoteHostId == activeRhId && ci is ChatInfo.Direct && ci.contact.active
+      it.remoteHostId == activeRhId && ci is ChatInfo.Direct && !ci.isAirMessage && ci.contact.active
     }
 
     for (chat in chats) {
@@ -1136,7 +1136,7 @@ object StorySyncManager {
         val activeRh = chatModel.remoteHostId()
         val targetChat = chatModel.chats.value.firstOrNull { chat ->
           val ci = chat.chatInfo
-          chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.contact.contactId == authorId && ci.contact.active && ci.sendMsgEnabled
+          chat.remoteHostId == activeRh && ci is ChatInfo.Direct && !ci.isAirMessage && ci.contact.contactId == authorId && ci.contact.active && ci.sendMsgEnabled
         } ?: return@launch
 
         sendTechnicalMessage(chatModel, targetChat, "$REACT_TAG_PREFIX$originalStoryId|$emoji|$addedFlag]")
@@ -1164,8 +1164,9 @@ object StorySyncManager {
 
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-      chat.remoteHostId == activeRh &&
+            chat.remoteHostId == activeRh &&
         ci is ChatInfo.Direct &&
+        !ci.isAirMessage &&
         ci.contact.contactId in loadedContacts &&
         (story.audience != TemporaryAudience.PRIVATE_SHARE || ci.contact.contactId in story.targetContactIds) &&
         ci.contact.contactId != excludeContactId &&
@@ -1180,6 +1181,7 @@ object StorySyncManager {
   }
 
   private suspend fun sendTechnicalMessage(chatModel: ChatModel, chat: Chat, text: String) {
+    if (chat.chatInfo.isAirMessage) return
     try {
       val cInfo = chat.chatInfo
       val sent = chatModel.controller.apiSendMessages(
@@ -1277,12 +1279,13 @@ object StorySyncManager {
     }
   }
 
-  private fun removeStoryItemFromChat(
+   private fun removeStoryItemFromChat(
     chatModel: ChatModel,
     chat: Chat,
     item: ChatItem,
     delayDbDeleteMs: Long = 0L
   ) {
+    if (chat.chatInfo.isAirMessage) return
     val now = System.currentTimeMillis()
     val prev = deletingItemAt[item.id]
     if (prev != null && now - prev < (delayDbDeleteMs + 1500L)) return
@@ -1352,7 +1355,7 @@ object StorySyncManager {
     val activeRh = chatModel.remoteHostId()
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-      if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct) return@filter false
+          if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || ci.isAirMessage) return@filter false
       if (knownRecipients.isNotEmpty() && ci.contact.contactId !in knownRecipients) return@filter false
       ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
     }
@@ -1391,7 +1394,7 @@ object StorySyncManager {
       val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-        if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct) return@filter false
+        if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || ci.isAirMessage) return@filter false
         val contact = ci.contact
 
         when (item.audience) {
@@ -1582,8 +1585,9 @@ object StorySyncManager {
       val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-        chat.remoteHostId == activeRh &&
+               chat.remoteHostId == activeRh &&
           ci is ChatInfo.Direct &&
+          !ci.isAirMessage &&
           ci.contact.active &&
           ci.contact.ready &&
           ci.contact.sndReady &&
@@ -1642,12 +1646,17 @@ object StorySyncManager {
     }
   }
 
-  fun broadcastGifAvatarDeletion(chatModel: ChatModel) {
+    fun broadcastGifAvatarDeletion(chatModel: ChatModel) {
     scope.launch {
       val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh &&
+          ci is ChatInfo.Direct &&
+          !ci.isAirMessage &&
+          ci.contact.active &&
+          ci.contact.ready &&
+          ci.sendMsgEnabled
       }
       recipients.forEach { chat ->
         sendTechnicalMessage(chatModel, chat, AVATAR_GIF_DELETE_TAG)
@@ -1656,40 +1665,55 @@ object StorySyncManager {
   }
 
   fun sharePortalEntry(chatModel: ChatModel, chatInfo: ChatInfo, entry: PortalMessageEntry) {
-    if (chatInfo !is ChatInfo.Direct || entry.chatId != chatInfo.id) return
+    if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage || entry.chatId != chatInfo.id) return
     MessagePortalManager.markSharedByMe(chatInfo.id, entry)
     val encoded = MessagePortalManager.encodeSharedWirePayload(entry) ?: return
     scope.launch {
       val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
-        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh &&
+          ci is ChatInfo.Direct &&
+          !ci.isAirMessage &&
+          ci.id == chatInfo.id &&
+          ci.contact.active &&
+          ci.sendMsgEnabled
       } ?: return@launch
       sendTechnicalMessage(chatModel, targetChat, "$PORTAL_SHARE_TAG_PREFIX$encoded]")
     }
   }
 
   fun unsharePortalEntry(chatModel: ChatModel, chatInfo: ChatInfo, shareId: String) {
-    if (chatInfo !is ChatInfo.Direct) return
+    if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage) return
     MessagePortalManager.unmarkSharedByMe(chatInfo.id, shareId)
     scope.launch {
       val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
-        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh &&
+          ci is ChatInfo.Direct &&
+          !ci.isAirMessage &&
+          ci.id == chatInfo.id &&
+          ci.contact.active &&
+          ci.sendMsgEnabled
       } ?: return@launch
       sendTechnicalMessage(chatModel, targetChat, "$PORTAL_UNSHARE_TAG_PREFIX$shareId]")
     }
   }
 
   fun clearMySharedPortal(chatModel: ChatModel, chatInfo: ChatInfo) {
-    if (chatInfo !is ChatInfo.Direct) return
+    if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage) return
     MessagePortalManager.clearSharedByMeForChat(chatInfo.id)
     scope.launch {
       val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
-        chat.remoteHostId == activeRh && ci is ChatInfo.Direct && ci.id == chatInfo.id && ci.contact.active && ci.sendMsgEnabled
+        chat.remoteHostId == activeRh &&
+          ci is ChatInfo.Direct &&
+          !ci.isAirMessage &&
+          ci.id == chatInfo.id &&
+          ci.contact.active &&
+          ci.sendMsgEnabled
       } ?: return@launch
       sendTechnicalMessage(chatModel, targetChat, PORTAL_CLEAR_TAG)
     }
