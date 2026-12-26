@@ -66,6 +66,7 @@ object StorySyncManager {
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val scanMutex = Mutex()
+  private val localNumberSyncMutex = Mutex()
   private var observerJob: Job? = null
 
   private val importedItemIds = ConcurrentHashMap.newKeySet<Long>()
@@ -97,13 +98,15 @@ object StorySyncManager {
   private val reactionDebounceJobs = ConcurrentHashMap<String, Job>()
   private val sentLoadedStoryIds: MutableSet<String> by lazy { loadSentLoadedStoryIds() }
 
-  fun isTechnicalText(text: String?): Boolean {
+   fun isTechnicalText(text: String?): Boolean {
     val trimmed = text?.trimStart() ?: return false
     if (trimmed.isEmpty()) return false
     return trimmed.startsWith(STORY_TAG_PREFIX) ||
       trimmed.startsWith(LEGACY_DELETE_TAG_PREFIX) ||
-      trimmed.startsWith(AVATAR_GIF_TAG_PREFIX)
+      trimmed.startsWith(AVATAR_GIF_TAG_PREFIX) ||
+      LocalNumberManager.isLocalNumberPacket(trimmed)
   }
+
 
   fun isTechnicalChatItem(item: ChatItem): Boolean = isTechnicalText(item.content.text)
 
@@ -382,6 +385,16 @@ object StorySyncManager {
         cleanupServiceItem(clearItem)
       }
 
+      // 4.3. LOCAL NUMBER P2P SYNC (SHARE / REVOKE)
+      val localNumberItems = items.filter { LocalNumberManager.isLocalNumberPacket(it.content.text) }
+      for (lnItem in localNumberItems) {
+        if (!lnItem.chatDir.sent && processedServiceItemIds.add(lnItem.id)) {
+          LocalNumberManager.handleIncomingPacket(directContact.contactId, lnItem.content.text)
+        }
+        cleanupServiceItem(lnItem)
+      }
+
+      
       // 4.5. ОБРАБОТКА HD GIF-АВАТАРОК КОНТАКТОВ (ДО 4 МБ ПО XFTP)
       val avatarDeleteItems = items.filter { it.content.text.startsWith(AVATAR_GIF_DELETE_TAG) }
       for (delItem in avatarDeleteItems) {
@@ -660,6 +673,11 @@ object StorySyncManager {
       }
     }
 
+    if (doFullSweep) {
+      syncLocalNumberPending(chatModel)
+    }
+
+    
     // 6. СИНХРОНИЗАЦИЯ PORTAL И TEMPORARY CONTENT ДЛЯ USE WITH DESKTOP (ЧЕРЕЗ CHATINFO.LOCAL)
     if (now >= localSyncBackoffUntilMs && (
         forceFullScan ||
@@ -1180,9 +1198,9 @@ object StorySyncManager {
     }
   }
 
-  private suspend fun sendTechnicalMessage(chatModel: ChatModel, chat: Chat, text: String) {
-    if (chat.chatInfo.isAirMessage) return
-    try {
+   private suspend fun sendTechnicalMessage(chatModel: ChatModel, chat: Chat, text: String): Boolean {
+    if (chat.chatInfo.isAirMessage) return false
+    return try {
       val cInfo = chat.chatInfo
       val sent = chatModel.controller.apiSendMessages(
         rh = chat.remoteHostId,
@@ -1207,8 +1225,10 @@ object StorySyncManager {
         activeTransferChatIds.add(chat.id)
         removeStoryItemFromChat(chatModel, chat, aChatItem.chatItem, delayDbDeleteMs = 1500L)
       }
+      !sent.isNullOrEmpty()
     } catch (e: Exception) {
       Log.e(TAG, "Technical message send error: ${e.message}")
+      false
     }
   }
 
@@ -1701,6 +1721,51 @@ object StorySyncManager {
     }
   }
 
+  fun syncLocalNumberNow(chatModel: ChatModel) {
+    scope.launch {
+      syncLocalNumberPending(chatModel)
+    }
+  }
+
+  private suspend fun syncLocalNumberPending(chatModel: ChatModel) = localNumberSyncMutex.withLock {
+    val activeRh = chatModel.remoteHostId()
+    val directChats = chatModel.chats.value.filter { chat ->
+      val ci = chat.chatInfo
+      chat.remoteHostId == activeRh &&
+        ci is ChatInfo.Direct &&
+        !ci.isAirMessage &&
+        ci.contact.active &&
+        ci.contact.ready &&
+        !ci.contact.chatDeleted &&
+        !ci.chatDeleted &&
+        ci.sendMsgEnabled
+    }
+    if (directChats.isEmpty()) return@withLock
+
+    val chatByContactId = HashMap<Long, Chat>(directChats.size)
+    val targets = ArrayList<LocalNumberContactTarget>(directChats.size)
+    for (chat in directChats) {
+      val contact = (chat.chatInfo as? ChatInfo.Direct)?.contact ?: continue
+      chatByContactId[contact.contactId] = chat
+      targets.add(
+        LocalNumberContactTarget(
+          contactId = contact.contactId,
+          displayName = contact.displayName,
+          isVerified = contact.verified
+        )
+      )
+    }
+
+    val actions = LocalNumberManager.computePendingSyncActions(targets)
+    for (action in actions) {
+      val targetChat = chatByContactId[action.contactId] ?: continue
+      if (sendTechnicalMessage(chatModel, targetChat, action.payload)) {
+        LocalNumberManager.markSynced(action.contactId, action.targetStateSignature)
+      }
+    }
+  }
+
+  
   fun clearMySharedPortal(chatModel: ChatModel, chatInfo: ChatInfo) {
     if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage) return
     MessagePortalManager.clearSharedByMeForChat(chatInfo.id)
