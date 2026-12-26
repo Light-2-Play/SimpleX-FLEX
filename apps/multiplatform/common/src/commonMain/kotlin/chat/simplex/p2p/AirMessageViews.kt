@@ -187,7 +187,7 @@ fun AirMessageInviteTabView(
         localCreatedChatId = chat.id
         onChatCreated(chat.id)
       }.onFailure { err ->
-        initError = err.stackTraceToString().lines().take(5).joinToString("\n")
+        initError = err.message ?: err.stackTraceToString().lines().take(4).joinToString("\n")
       }
     }
   }
@@ -304,7 +304,7 @@ fun AirMessageInviteTabView(
     Text(
       text = buildString {
         append(currentChat.statusLabel)
-        if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
+        append("\n${airState.torStatus}")
       },
       fontSize = 12.sp,
       color = MaterialTheme.colors.secondary
@@ -355,7 +355,9 @@ fun AirMessageInviteTabView(
             }.onSuccess { fresh ->
               localCreatedChatId = fresh.id
               onChatCreated(fresh.id)
-            }.onFailure { err -> initError = err.message ?: "Failed to create link" }
+      }.onFailure { err ->
+        initError = err.message ?: err.stackTraceToString().lines().take(4).joinToString("\n")
+      }
 
           }
         },
@@ -1745,7 +1747,7 @@ fun AirMessageChatView(
                   },
                   {
                     ItemAction(
-                      if (chat.isHost) "Refresh beacon" else "Reconnect via DHT",
+                      if (chat.isHost) "Refresh Onion v3" else "Reconnect via Tor",
                       painterResource(MR.images.ic_link),
                       onClick = {
                         showMenu = false
@@ -2327,7 +2329,7 @@ private fun AirChatBannerView(
 
       Text(
         text = if (isSearchEmpty) "No matching messages"
-        else "Direct P2P chat over AirMessage (ML-KEM-768 + X25519 + ChaCha20-Poly1305).",
+         else "P2P chat over Tor Onion v3 + AirMessage (ML-KEM-768 + X25519 + ChaCha20-Poly1305).",
         style = MaterialTheme.typography.body2,
         textAlign = TextAlign.Center,
         color = MaterialTheme.colors.secondary,
@@ -2353,7 +2355,7 @@ private fun AirChatBannerView(
               contentColor = MaterialTheme.colors.onPrimary
             )
           ) {
-            Text(if (chat.isHost) "Refresh Beacon" else "Reconnect via DHT")
+      Text(if (chat.isHost) "Refresh Onion v3" else "Reconnect via Tor")
           }
         }
       }
@@ -2841,6 +2843,7 @@ private fun AirMessageContextOverlay(
   }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AirMessageContactInfoView(
   chatId: String,
@@ -2859,11 +2862,7 @@ fun AirMessageContactInfoView(
 
   var renameInput by remember(chat.displayName) { mutableStateOf(chat.displayName) }
   var showRenameDialog by remember { mutableStateOf(false) }
-  var directAddrInput by remember(chat.peerAddr) { mutableStateOf(chat.peerAddr.orEmpty()) }
-  val fingerprint = remember(chat.id, chat.peerEd25519Pub, chat.dhtSecret) {
-    AirMessageManager.securityFingerprint(chat)
-  }
-
+  var directAddrInput by remember(chat.id) { mutableStateOf("") }
  val scope = rememberCoroutineScope()
 val verifyBringIntoView = remember { BringIntoViewRequester() }
 
@@ -3222,7 +3221,7 @@ Column(
       }
     }
 
-    // Network & Direct LAN card
+    // Tor Onion v3 & Invite card
     Surface(
       shape = RoundedCornerShape(20.dp),
       color = MaterialTheme.colors.surface,
@@ -3233,53 +3232,60 @@ Column(
         modifier = Modifier.padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
-        Text("P2P Connection & Invite", fontWeight = FontWeight.SemiBold, color = primary, fontSize = 13.sp)
-           Text(
-     text = buildString {
-       append(if (chat.isHost) "Role: Host (Auto-resilient)" else "Role: Peer (Auto-reconnect)")
-       if (airState.localPort > 0) append(" • UDP :${airState.localPort}")
-       append("\nNAT: ${airState.natType.label}")
-       if (airState.externalAddr != null) append("\nWAN: ${airState.externalAddr}")
-     },
-     color = MaterialTheme.colors.secondary,
-     fontSize = 12.sp
-   )
+        Text("Tor Onion v3 & Invite", fontWeight = FontWeight.SemiBold, color = primary, fontSize = 13.sp)
+        Text(
+          text = buildString {
+            append(if (chat.isHost) "Role: Host (Tor Onion v3)" else "Role: Peer (Tor SOCKS5h)")
+            if (airState.localPort > 0) append(" • Loopback :${airState.localPort}")
+            append("\n${airState.torStatus}")
+            if (airState.onionAddress != null) append("\nOnion: ${airState.onionAddress}")
+          },
+          color = MaterialTheme.colors.secondary,
+          fontSize = 12.sp
+        )
 
-   Text(
-     text = "Routing Region (randomized STUN / DHT IPs)",
-     fontWeight = FontWeight.Medium,
-     color = MaterialTheme.colors.onSurface,
-     fontSize = 12.5.sp
-   )
-   LazyRow(
-     horizontalArrangement = Arrangement.spacedBy(6.dp),
-     modifier = Modifier.fillMaxWidth()
-   ) {
-     items(AirCountryRegion.entries) { region ->
-       val selected = airState.selectedRegion == region
-       Surface(
-         shape = RoundedCornerShape(percent = 50),
-         color = if (selected) primary else MaterialTheme.colors.background,
-         border = BorderStroke(
-           1.dp,
-           if (selected) primary else MaterialTheme.colors.onSurface.copy(alpha = 0.16f)
-         ),
-         elevation = 0.dp,
-         modifier = Modifier.clickable {
-           RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-           AirMessageManager.setRegion(region)
-         }
-       ) {
-         Text(
-           text = "${region.flag} ${region.code}",
-           color = if (selected) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface,
-           fontSize = 12.sp,
-           fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-           modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-         )
-       }
-     }
-   }
+        var socksInput by remember(airState.torSocksPort) {
+          mutableStateOf(if (airState.torSocksPort > 0) airState.torSocksPort.toString() else "9050")
+        }
+        var ctrlInput by remember(airState.torControlPort) {
+          mutableStateOf(if (airState.torControlPort > 0) airState.torControlPort.toString() else "9051")
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          OutlinedTextField(
+            value = socksInput,
+            onValueChange = { socksInput = it.filter(Char::isDigit).take(5) },
+            label = { Text("SOCKS5", fontSize = 11.sp) },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+          )
+          OutlinedTextField(
+            value = ctrlInput,
+            onValueChange = { ctrlInput = it.filter(Char::isDigit).take(5) },
+            label = { Text("Control", fontSize = 11.sp) },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+          )
+          Button(
+            onClick = {
+              AirMessageManager.setTorPorts(
+                socksInput.toIntOrNull() ?: 0,
+                ctrlInput.toIntOrNull() ?: 0
+              )
+              RichHaptics.perform(HapticPattern.CLICK)
+            },
+            shape = RoundedCornerShape(percent = 50),
+            colors = ButtonDefaults.buttonColors(
+              backgroundColor = primary,
+              contentColor = MaterialTheme.colors.onPrimary
+            )
+          ) {
+            Text("Apply")
+          }
+        }
 
         if (!chat.isHost) {
           Row(
@@ -3289,7 +3295,7 @@ Column(
             OutlinedTextField(
               value = directAddrInput,
               onValueChange = { directAddrInput = it },
-              placeholder = { Text("LAN IP:PORT (optional)", fontSize = 12.sp) },
+              placeholder = { Text("Override .onion (optional)", fontSize = 12.sp) },
               singleLine = true,
               modifier = Modifier.weight(1f)
             )
@@ -3299,7 +3305,10 @@ Column(
                 AirMessageManager.reconnectChat(chat.id, directAddrInput)
               },
               shape = RoundedCornerShape(percent = 50),
-              colors = ButtonDefaults.buttonColors(backgroundColor = primary, contentColor = MaterialTheme.colors.onPrimary)
+              colors = ButtonDefaults.buttonColors(
+                backgroundColor = primary,
+                contentColor = MaterialTheme.colors.onPrimary
+              )
             ) { Text("Connect") }
           }
         } else {
@@ -3310,9 +3319,13 @@ Column(
             },
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(percent = 50),
-            colors = ButtonDefaults.buttonColors(backgroundColor = primary, contentColor = MaterialTheme.colors.onPrimary)
-          ) { Text("Refresh Beacon & Punch NAT") }
+            colors = ButtonDefaults.buttonColors(
+              backgroundColor = primary,
+              contentColor = MaterialTheme.colors.onPrimary
+            )
+          ) { Text("Refresh Onion v3 Service") }
         }
+
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -3336,6 +3349,7 @@ Column(
         }
       }
     }
+
 
     // Danger zone
     Row(
