@@ -1,10 +1,10 @@
 package chat.simplex.p2p
 
 import kotlinx.coroutines.delay
-import java.net.Inet4Address
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -13,11 +13,15 @@ class Bep44DhtClient(
   private val regionProvider: () -> AirCountryRegion = { AirCountryRegion.AUTO },
   private val sendUdp: (InetSocketAddress, ByteArray) -> Unit
 ) {
+  companion object {
+    private val BEACON_V3_MAGIC = byteArrayOf('A'.code.toByte(), 'M'.code.toByte(), '3'.code.toByte(), '!'.code.toByte())
+  }
+
   private val selfNodeId = FlexPqeCrypto.randomBytes(20)
 
   data class DhtNode(val id: ByteArray, val addr: InetSocketAddress, var token: ByteArray? = null)
   data class Bep44Item(val k: ByteArray, val seq: Long, val sig: ByteArray, val v: ByteArray)
-  data class BeaconInfo(val endpoints: List<InetSocketAddress>, val natPortDelta: Int = 0)
+  data class BeaconInfo(val endpoints: List<ExternalEndpoint>, val natPortDelta: Int = 0)
 
   private val knownNodes = ConcurrentHashMap<String, DhtNode>()
   private val pendingQueries = ConcurrentHashMap<String, (Map<String, Any>) -> Unit>()
@@ -40,7 +44,9 @@ class Bep44DhtClient(
     if (ipField != null && ipField.size == 6) {
       val ip = InetAddress.getByAddress(ipField.copyOfRange(0, 4))
       val port = ((ipField[4].toInt() and 0xFF) shl 8) or (ipField[5].toInt() and 0xFF)
-      if (port in 1..65535) observedExternalAddr = InetSocketAddress(ip, port)
+      if (port in 1..65535 && observedExternalAddr == null) {
+        observedExternalAddr = InetSocketAddress(ip, port)
+      }
     }
 
     val y = (msg["y"] as? ByteArray)?.toString(Charsets.US_ASCII)
@@ -77,7 +83,7 @@ class Bep44DhtClient(
   }
 
   private suspend fun ensureBootstrapped(target: ByteArray) {
-    if (knownNodes.size >= 24 && observedExternalAddr != null) return
+    if (knownNodes.size >= 24) return
 
     val seeds = AirRegionRouter.resolveRandomizedDhtEndpoints(regionProvider(), limit = 8)
     if (seeds.isEmpty()) return
@@ -108,8 +114,8 @@ class Bep44DhtClient(
         }
         sendUdp(seed, packet)
       }
-      delay(700L)
-      if (knownNodes.size >= 24 && observedExternalAddr != null) return@repeat
+      delay(650L)
+      if (knownNodes.size >= 24) return@repeat
     }
     txKeys.forEach { pendingQueries.remove(it) }
   }
@@ -208,35 +214,30 @@ class Bep44DhtClient(
     return bestItem to closest
   }
 
-  suspend fun publishBeacon(
+  /**
+   * Публикует зашифрованный Beacon v3 со списком всех внешних/локальных/ретрансляторных эндпоинтов хоста.
+   */
+  suspend fun publishMultiEndpointBeacon(
     ed25519Pub: ByteArray,
     ed25519Priv: ByteArray,
     dhtSecret: ByteArray,
-    localUdpPort: Int = 0,
+    endpoints: List<ExternalEndpoint>,
     natPortDelta: Int = 0
-  ): InetSocketAddress? {
+  ): Boolean {
+    val cleanEndpoints = endpoints
+      .filter { it.addr.address != null && it.addr.port in 1..65535 }
+      .distinctBy { "${it.kind.wireByte}:${addrKey(it.addr)}" }
+      .take(16)
+    if (cleanEndpoints.isEmpty()) return false
+
     val epochHour = System.currentTimeMillis() / 3_600_000L
     val salt = FlexPqeCrypto.deriveHourlySalt(dhtSecret, epochHour)
     val target = FlexPqeCrypto.sha1(ed25519Pub, salt)
 
     val (_, closestNodes) = lookup(target, rounds = 10, stopOnItem = false)
-    val ext = observedExternalAddr ?: return null
-    val extIpBytes = ext.address?.address ?: return null
-    if (extIpBytes.size != 4) return null
+    if (closestNodes.isEmpty()) return false
 
-    val lanIpBytes = detectLocalLanIpv4()?.address ?: ByteArray(4)
-    val lanPort = if (lanIpBytes.any { it != 0.toByte() } && localUdpPort in 1..65535) localUdpPort else 0
-    val clampedDelta = natPortDelta.coerceIn(-32, 32).toByte()
-
-    // 21 bytes: extIp(4) + extPort(2) + tsSec(8) + lanIp(4) + lanPort(2) + natDelta(1)
-    val plain = ByteBuffer.allocate(21)
-      .put(extIpBytes)
-      .putShort(ext.port.toShort())
-      .putLong(System.currentTimeMillis() / 1000L)
-      .put(lanIpBytes)
-      .putShort(lanPort.toShort())
-      .put(clampedDelta)
-      .array()
+    val plain = encodeBeaconV3(cleanEndpoints, natPortDelta)
     val encryptedV = FlexPqeCrypto.encryptBeacon(dhtSecret, salt, plain)
 
     val seq = System.currentTimeMillis() / 1000L
@@ -265,7 +266,16 @@ class Bep44DhtClient(
       }
       if (pass == 0) delay(250L)
     }
-    return ext
+    return true
+  }
+
+  suspend fun publishRendezvousEndpoints(
+    dhtSecret: ByteArray,
+    endpoints: List<ExternalEndpoint>,
+    natPortDelta: Int = 0
+  ): Boolean {
+    val (rvPub, rvPriv) = FlexPqeCrypto.deriveRendezvousEd25519(dhtSecret)
+    return publishMultiEndpointBeacon(rvPub, rvPriv, dhtSecret, endpoints, natPortDelta)
   }
 
   suspend fun resolvePeerBeaconInfo(
@@ -288,20 +298,6 @@ class Bep44DhtClient(
     return BeaconInfo(emptyList(), 0)
   }
 
-  suspend fun resolvePeerEndpoints(
-    ed25519Pub: ByteArray,
-    dhtSecret: ByteArray
-  ): List<InetSocketAddress> = resolvePeerBeaconInfo(ed25519Pub, dhtSecret).endpoints
-
-  suspend fun publishRendezvous(
-    dhtSecret: ByteArray,
-    localUdpPort: Int = 0,
-    natPortDelta: Int = 0
-  ): InetSocketAddress? {
-    val (rvPub, rvPriv) = FlexPqeCrypto.deriveRendezvousEd25519(dhtSecret)
-    return publishBeacon(rvPub, rvPriv, dhtSecret, localUdpPort, natPortDelta)
-  }
-
   suspend fun pollRendezvousBeaconInfo(dhtSecret: ByteArray): BeaconInfo {
     val (rvPub, _) = FlexPqeCrypto.deriveRendezvousEd25519(dhtSecret)
     val nowHour = System.currentTimeMillis() / 3_600_000L
@@ -320,10 +316,53 @@ class Bep44DhtClient(
     return BeaconInfo(emptyList(), 0)
   }
 
-  suspend fun pollRendezvousEndpoints(dhtSecret: ByteArray): List<InetSocketAddress> =
-    pollRendezvousBeaconInfo(dhtSecret).endpoints
+  private fun encodeBeaconV3(endpoints: List<ExternalEndpoint>, natPortDelta: Int): ByteArray {
+    val baos = ByteArrayOutputStream()
+    DataOutputStream(baos).use { out ->
+      out.write(BEACON_V3_MAGIC)
+      out.writeLong(System.currentTimeMillis() / 1000L)
+      out.writeByte(natPortDelta.coerceIn(-32, 32))
+      out.writeByte(endpoints.size.coerceAtMost(16))
+      for (ep in endpoints.take(16)) {
+        val rawIp = ep.addr.address.address
+        out.writeByte(ep.kind.wireByte.toInt())
+        out.writeByte(rawIp.size)
+        out.write(rawIp)
+        out.writeShort(ep.addr.port)
+      }
+    }
+    return baos.toByteArray()
+  }
 
   private fun parseBeaconInfo(plain: ByteArray, maxAgeSec: Long?): BeaconInfo {
+    // Новый формат Beacon v3 (AM3!)
+    if (plain.size >= 14 && plain.copyOfRange(0, 4).contentEquals(BEACON_V3_MAGIC)) {
+      val buf = ByteBuffer.wrap(plain, 4, plain.size - 4)
+      val tsSec = buf.long
+      if (maxAgeSec != null) {
+        val ageSec = (System.currentTimeMillis() / 1000L) - tsSec
+        if (ageSec !in -120L..maxAgeSec) return BeaconInfo(emptyList(), 0)
+      }
+      val natDelta = buf.get().toInt()
+      val count = buf.get().toInt() and 0xFF
+      val out = ArrayList<ExternalEndpoint>(count)
+      repeat(count) {
+        if (buf.remaining() < 4) return@repeat
+        val kind = EndpointKind.fromWire(buf.get())
+        val ipLen = buf.get().toInt() and 0xFF
+        if ((ipLen != 4 && ipLen != 16) || buf.remaining() < ipLen + 2) return@repeat
+        val ipBytes = ByteArray(ipLen).also { buf.get(it) }
+        val port = buf.short.toInt() and 0xFFFF
+        if (port in 1..65535) {
+          runCatching {
+            out.add(ExternalEndpoint(InetSocketAddress(InetAddress.getByAddress(ipBytes), port), kind))
+          }
+        }
+      }
+      return BeaconInfo(out, natDelta)
+    }
+
+    // Обратная совместимость со старым форматом (14..21 байт)
     if (plain.size < 14) return BeaconInfo(emptyList(), 0)
     val buf = ByteBuffer.wrap(plain)
     val extIpBytes = ByteArray(4).also { buf.get(it) }
@@ -334,43 +373,25 @@ class Bep44DhtClient(
       if (ageSec !in -120L..maxAgeSec) return BeaconInfo(emptyList(), 0)
     }
 
-    val result = ArrayList<InetSocketAddress>(2)
+    val result = ArrayList<ExternalEndpoint>(2)
     if (plain.size >= 20) {
       val lanIpBytes = ByteArray(4).also { buf.get(it) }
       val lanPort = buf.short.toInt() and 0xFFFF
       if (lanPort in 1..65535 && lanIpBytes.any { it != 0.toByte() }) {
-        runCatching { result.add(InetSocketAddress(InetAddress.getByAddress(lanIpBytes), lanPort)) }
+        runCatching {
+          result.add(ExternalEndpoint(InetSocketAddress(InetAddress.getByAddress(lanIpBytes), lanPort), EndpointKind.LAN_DIRECT))
+        }
       }
     }
     if (extPort in 1..65535 && extIpBytes.any { it != 0.toByte() }) {
       val extAddr = runCatching { InetSocketAddress(InetAddress.getByAddress(extIpBytes), extPort) }.getOrNull()
-      if (extAddr != null && result.none { addrKey(it) == addrKey(extAddr) }) {
-        result.add(extAddr)
+      if (extAddr != null) {
+        result.add(ExternalEndpoint(extAddr, EndpointKind.WAN_DIRECT))
       }
     }
     val natDelta = if (plain.size >= 21) buf.get().toInt() else 0
     return BeaconInfo(result, natDelta)
   }
-
-  private fun detectLocalLanIpv4(): Inet4Address? = runCatching {
-    val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
-    var fallback: Inet4Address? = null
-    while (interfaces.hasMoreElements()) {
-      val nif = interfaces.nextElement()
-      if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
-      val name = nif.name.lowercase(Locale.US)
-      if (name.startsWith("tun") || name.startsWith("tap") || name.startsWith("wg") || name.startsWith("docker") || name.startsWith("veth")) continue
-      val addrs = nif.inetAddresses
-      while (addrs.hasMoreElements()) {
-        val addr = addrs.nextElement()
-        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
-          if (addr.isSiteLocalAddress) return@runCatching addr
-          if (fallback == null) fallback = addr
-        }
-      }
-    }
-    fallback
-  }.getOrNull()
 
   private fun buildBep44SignBuffer(salt: ByteArray, seq: Long, v: ByteArray): ByteArray {
     val parts = listOf(
