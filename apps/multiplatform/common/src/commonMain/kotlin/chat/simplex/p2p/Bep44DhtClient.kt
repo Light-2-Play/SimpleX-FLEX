@@ -125,7 +125,8 @@ class Bep44DhtClient(
     val queried = ConcurrentHashMap.newKeySet<String>()
     val candidates = ConcurrentHashMap<String, DhtNode>()
     val withTokens = ConcurrentHashMap<String, DhtNode>()
-    @Volatile var bestItem: Bep44Item? = null
+    var bestItem: Bep44Item? = null
+
 
     candidates.putAll(knownNodes)
     if (candidates.isEmpty()) {
