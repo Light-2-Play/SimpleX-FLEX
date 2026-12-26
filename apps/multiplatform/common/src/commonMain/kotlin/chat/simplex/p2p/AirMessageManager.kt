@@ -174,11 +174,14 @@ object AirMessageManager {
             else AirCountryRegion.AUTO
           }.getOrDefault(AirCountryRegion.AUTO)
           identity = id
-          _state.update { cur ->
-            selectedRegion = savedRegion
+         _state.update { cur ->
             val existingIds = cur.chats.map { it.id }.toSet()
-            cur.copy(chats = cur.chats + savedChats.filterNot { it.id in existingIds })
+            cur.copy(
+              selectedRegion = savedRegion,
+              chats = cur.chats + savedChats.filterNot { it.id in existingIds }
+            )
           }
+
           if (savedChats.isNotEmpty()) {
             runCatching { startNodeInternal(id, savedChats) }
           }
