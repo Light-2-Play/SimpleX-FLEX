@@ -1,8 +1,10 @@
 package chat.simplex.common.platform
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
 import androidx.compose.runtime.*
@@ -27,12 +29,35 @@ import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
-import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+
+enum class DesktopSingboxCountry(
+  val code: String,
+  val displayName: String,
+  val flag: String,
+  val preferCdnFirst: Boolean,
+  val maxLatencyMs: Int
+) {
+  RU("RU", "Russia", "🇷🇺", preferCdnFirst = false, maxLatencyMs = 450),
+  IR("IR", "Iran", "🇮🇷", preferCdnFirst = true, maxLatencyMs = 650),
+  CN("CN", "China", "🇨🇳", preferCdnFirst = true, maxLatencyMs = 600),
+  TR("TR", "Turkey", "🇹🇷", preferCdnFirst = false, maxLatencyMs = 500),
+  BY("BY", "Belarus", "🇧🇾", preferCdnFirst = false, maxLatencyMs = 450),
+  TM("TM", "Turkmenistan", "🇹🇲", preferCdnFirst = true, maxLatencyMs = 750),
+  GLOBAL("ALL", "Global", "🌐", preferCdnFirst = false, maxLatencyMs = 500);
+
+  companion object {
+    fun fromCode(code: String?): DesktopSingboxCountry =
+      entries.firstOrNull { it.code.equals(code?.trim(), ignoreCase = true) } ?: RU
+  }
+}
 
 actual fun openPlatformVpnDialog() {
   DesktopSingBoxService.ensureLoaded()
@@ -45,11 +70,99 @@ object DesktopSingBoxService {
   private const val LOCAL_PORT = 20808
   const val DEFAULT_SERVER_LIMIT = 25
 
+  // Legacy JSON fallback subscriptions if all regional VLESS mirrors are unreachable
   private val SUBSCRIPTION_URLS = listOf(
     "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/singbox.json",
     "https://cdn.jsdelivr.net/gh/awesome-vpn/awesome-vpn@master/sing-box.json",
     "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/singbox.json"
   )
+
+  private data class RegionalSource(
+    val owner: String,
+    val repo: String,
+    val branch: String,
+    val path: String,
+    val priorityBonus: Int,
+    val tag: String
+  ) {
+    fun mirrorUrls(preferCdnFirst: Boolean): List<String> {
+      val raw = "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
+      val jsd = "https://cdn.jsdelivr.net/gh/$owner/$repo@$branch/$path"
+      val fastly = "https://fastly.jsdelivr.net/gh/$owner/$repo@$branch/$path"
+      val githack = "https://raw.githack.com/$owner/$repo/$branch/$path"
+      return if (preferCdnFirst) listOf(jsd, fastly, githack, raw) else listOf(raw, jsd, fastly, githack)
+    }
+  }
+
+  private data class ScoredVlessCandidate(
+    val dedupKey: String,
+    val host: String,
+    val port: Int,
+    val outbound: JsonObject,
+    val score: Int,
+    val latencyMs: Int = -1
+  )
+
+  private val RU_SOURCES = listOf(
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "Vless-Reality-White-Lists-Rus-Mobile.txt", 45, "RU-WL-Mob"),
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-CIDR-RU-all.txt", 40, "RU-CIDR"),
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", 38, "RU-SNI"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 35, "RU-WL"),
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 25, "RU-Mob"),
+    RegionalSource("AvenCores", "goida-vpn-configs", "main", "four_file_vpn.txt", 20, "RU-Pool")
+  )
+
+  private val IR_SOURCES = listOf(
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 35, "IR-VLESS"),
+    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 32, "IR-TVC"),
+    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 30, "IR-Port"),
+    RegionalSource("mahdibland", "V2RayAggregator", "master", "sub/sub_merge", 22, "IR-Agg")
+  )
+
+  private val CN_SOURCES = listOf(
+    RegionalSource("free-nodes", "v2rayfree", "main", "sub", 38, "CN-Free"),
+    RegionalSource("Pawdroid", "Free-servers", "main", "sub", 34, "CN-Paw"),
+    RegionalSource("peasoft", "NoMoreWalls", "master", "list.txt", 30, "CN-NMW"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 20, "CN-VLESS")
+  )
+
+  private val BY_SOURCES = RU_SOURCES.take(4) + IR_SOURCES.take(1)
+
+  private val TR_SOURCES = listOf(
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 30, "EU-VLESS"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "TR-VLESS"),
+    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 25, "TR-TVC")
+  )
+
+  private val TM_SOURCES = listOf(
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "WHITE-SNI-RU-all.txt", 38, "TM-SNI"),
+    RegionalSource("zieng2", "wl", "main", "vless_universal.txt", 35, "TM-WL"),
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "TM-VLESS"),
+    RegionalSource("hamedcode", "port-based-v2ray-configs", "main", "sub/vless.txt", 28, "TM-Port")
+  )
+
+  private val GLOBAL_SOURCES = listOf(
+    RegionalSource("barry-far", "V2ray-Configs", "main", "Splitted-By-Protocol/vless.txt", 30, "GL-VLESS"),
+    RegionalSource("igareck", "vpn-configs-for-russia", "main", "BLACK_VLESS_RUS_mobile.txt", 30, "GL-Reality"),
+    RegionalSource("free-nodes", "v2rayfree", "main", "sub", 25, "GL-Asia"),
+    RegionalSource("yebekhe", "TVC", "main", "subscriptions/xray/normal/mix", 25, "GL-TVC")
+  )
+
+  private val VALID_UTLS_FINGERPRINTS = setOf(
+    "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"
+  )
+  private val SUPPORTED_TRANSPORTS = setOf("tcp", "ws", "websocket", "grpc", "http", "h2")
+  private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+  private val REALITY_PBK_REGEX = Regex("^[A-Za-z0-9_+/=-]{42,44}$")
+  private val REALITY_SID_REGEX = Regex("^[0-9a-fA-F]{0,16}$")
+
+  private val RU_SNI_HINTS = listOf(
+    "yandex", "vk.com", "ozon", "wildberries", "sber", "tbank", "gosuslugi", "mail.ru",
+    "max.ru", "avito", "kinopoisk", "rutube", "yahoo", "microsoft", "apple", "samsung", "cloudflare"
+  )
+  private val EU_REMARK_HINTS = listOf("DE", "NL", "FI", "SE", "EE", "LV", "LT", "PL", "FR", "GB", "CH", "AT", "🇩🇪", "🇳🇱", "🇫🇮", "🇸🇪")
+  private val ASIA_REMARK_HINTS = listOf("JP", "SG", "HK", "TW", "KR", "US", "🇯🇵", "🇸🇬", "🇭🇰", "🇹🇼", "🇰🇷", "🇺🇸")
+  private val IR_TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
 
   private val json = Json {
     ignoreUnknownKeys = true
@@ -72,6 +185,7 @@ object DesktopSingBoxService {
   val customModeState = mutableStateOf(false)
   val customKeyState = mutableStateOf("")
   val autoRouteSimplexState = mutableStateOf(true)
+  val countryState = mutableStateOf(DesktopSingboxCountry.RU)
 
   private fun prefsDir(): File = File(getAppFilePath("flex_settings_dir")).apply { mkdirs() }
   private fun prefsFile(): File = File(prefsDir(), "singbox_desktop_prefs.json")
@@ -94,6 +208,7 @@ object DesktopSingBoxService {
       customModeState.value = obj["customMode"]?.jsonPrimitive?.booleanOrNull ?: false
       customKeyState.value = obj["customKey"]?.jsonPrimitive?.contentOrNull ?: ""
       autoRouteSimplexState.value = obj["autoRouteSimplex"]?.jsonPrimitive?.booleanOrNull ?: true
+      countryState.value = DesktopSingboxCountry.fromCode(obj["countryCode"]?.jsonPrimitive?.contentOrNull)
     }
   }
 
@@ -101,18 +216,21 @@ object DesktopSingBoxService {
     serverLimit: Int = serverLimitState.value,
     customMode: Boolean = customModeState.value,
     customKey: String = customKeyState.value,
-    autoRouteSimplex: Boolean = autoRouteSimplexState.value
+    autoRouteSimplex: Boolean = autoRouteSimplexState.value,
+    country: DesktopSingboxCountry = countryState.value
   ) {
     serverLimitState.value = serverLimit
     customModeState.value = customMode
     customKeyState.value = customKey.trim()
     autoRouteSimplexState.value = autoRouteSimplex
+    countryState.value = country
     runCatching {
       val obj = buildJsonObject {
         put("serverLimit", serverLimitState.value)
         put("customMode", customModeState.value)
         put("customKey", customKeyState.value)
         put("autoRouteSimplex", autoRouteSimplexState.value)
+        put("countryCode", countryState.value.code)
       }
       prefsFile().writeText(json.encodeToString(JsonObject.serializer(), obj))
     }
@@ -228,23 +346,28 @@ object DesktopSingBoxService {
                 readTimeout = 4000
                 instanceFollowRedirects = true
               }
-              val code = conn.responseCode
-              if (code in 200..299) {
-                verified = true
-                break
-              } else {
-                testError = "HTTP $code"
+              try {
+                val code = conn.responseCode
+                if (code in 200..299) {
+                  verified = true
+                  break
+                } else {
+                  testError = "HTTP $code"
+                }
+              } finally {
+                conn.disconnect()
               }
             } catch (e: Exception) {
               testError = e.message ?: "timeout"
             }
           }
 
+          val modeTag = if (customModeState.value) "Custom" else countryState.value.code
           if (verified) {
             updateUiState(
               running = true,
               connecting = false,
-              detail = "Verified • SOCKS5 127.0.0.1:$LOCAL_PORT"
+              detail = "Verified ($modeTag) • SOCKS5 127.0.0.1:$LOCAL_PORT"
             )
           } else {
             val logNote = if (lastLog.isNotBlank()) " | $lastLog" else ""
@@ -348,35 +471,46 @@ object DesktopSingBoxService {
     if (customModeState.value && customKeyState.value.isNotBlank()) {
       val parsed = resolveCustomOutbounds(customKeyState.value)
       if (parsed.isNotEmpty()) {
-        targetTag = registerOutbounds(cleanOutbounds, parsed)
+        targetTag = registerOutbounds(cleanOutbounds, parsed, preserveOrder = false)
       } else {
         throw IllegalArgumentException("Could not parse VLESS link, JSON, or subscription.")
       }
     } else {
-      var rawJson: String? = null
-      for (url in SUBSCRIPTION_URLS) {
-        try {
-          val downloaded = downloadUrl(url)
-          if (downloaded.isNotBlank()) {
-            rawJson = downloaded
-            break
-          }
-        } catch (_: Exception) {}
-      }
+      val country = countryState.value
+      val savedLimit = serverLimitState.value
+      val fetchLimit = if (savedLimit <= 0) 120 else savedLimit
+      val regionalOutbounds = fetchBestRegionalVlessOutbounds(country, fetchLimit)
 
-      if (rawJson.isNullOrBlank()) {
-        if (configFile.exists() && configFile.length() > 50) return configFile
-        throw IllegalStateException("Failed to download server list")
-      }
+      if (regionalOutbounds.isNotEmpty()) {
+        targetTag = registerOutbounds(cleanOutbounds, regionalOutbounds, preserveOrder = true)
+      } else {
+        // Fallback to legacy prebuilt sing-box JSON subscriptions
+        updateUiState(detail = "Fallback: downloading global server list...")
+        var rawJson: String? = null
+        for (url in SUBSCRIPTION_URLS) {
+          try {
+            val downloaded = downloadUrl(url)
+            if (downloaded.isNotBlank()) {
+              rawJson = downloaded
+              break
+            }
+          } catch (_: Exception) {}
+        }
 
-      val sourceRoot = json.parseToJsonElement(rawJson).jsonObject
-      val sourceOutbounds = sourceRoot["outbounds"]?.jsonArray ?: JsonArray(emptyList())
-      val candidates = sourceOutbounds.mapNotNull { el ->
-        val ob = el as? JsonObject ?: return@mapNotNull null
-        val type = ob["type"]?.jsonPrimitive?.contentOrNull ?: ""
-        if (type in setOf("direct", "block", "dns", "urltest", "selector")) null else ob
+        if (rawJson.isNullOrBlank()) {
+          if (configFile.exists() && configFile.length() > 50) return configFile
+          throw IllegalStateException("Failed to download server list for ${country.code}")
+        }
+
+        val sourceRoot = json.parseToJsonElement(rawJson).jsonObject
+        val sourceOutbounds = sourceRoot["outbounds"]?.jsonArray ?: JsonArray(emptyList())
+        val candidates = sourceOutbounds.mapNotNull { el ->
+          val ob = el as? JsonObject ?: return@mapNotNull null
+          val type = ob["type"]?.jsonPrimitive?.contentOrNull ?: ""
+          if (type in setOf("direct", "block", "dns", "urltest", "selector")) null else ob
+        }
+        targetTag = registerOutbounds(cleanOutbounds, candidates, preserveOrder = false)
       }
-      targetTag = registerOutbounds(cleanOutbounds, candidates)
     }
 
     cleanOutbounds.add(buildJsonObject {
@@ -438,13 +572,206 @@ object DesktopSingBoxService {
     return configFile
   }
 
+  private fun sourcesForCountry(country: DesktopSingboxCountry): List<RegionalSource> = when (country) {
+    DesktopSingboxCountry.RU -> RU_SOURCES
+    DesktopSingboxCountry.IR -> IR_SOURCES
+    DesktopSingboxCountry.CN -> CN_SOURCES
+    DesktopSingboxCountry.TR -> TR_SOURCES
+    DesktopSingboxCountry.BY -> BY_SOURCES
+    DesktopSingboxCountry.TM -> TM_SOURCES
+    DesktopSingboxCountry.GLOBAL -> GLOBAL_SOURCES
+  }
+
+  private fun fetchBestRegionalVlessOutbounds(
+    country: DesktopSingboxCountry,
+    limit: Int
+  ): List<JsonObject> {
+    val sources = sourcesForCountry(country)
+    updateUiState(detail = "${country.flag} ${country.code}: fetching ${sources.size} VLESS sources...")
+
+    val fetchPool = Executors.newFixedThreadPool(minOf(6, sources.size.coerceAtLeast(1)))
+    val rawCandidates = mutableListOf<ScoredVlessCandidate>()
+
+    try {
+      val tasks = sources.map { src ->
+        Callable {
+          val body = downloadSourceWithMirrors(src, country.preferCdnFirst)
+          if (body.isNullOrBlank()) emptyList() else extractAndScoreVless(body, country, src)
+        }
+      }
+      val futures = fetchPool.invokeAll(tasks, 15, TimeUnit.SECONDS)
+      for (f in futures) {
+        if (f.isDone && !f.isCancelled) {
+          runCatching { rawCandidates.addAll(f.get()) }
+        }
+      }
+    } catch (_: Exception) {
+    } finally {
+      fetchPool.shutdownNow()
+    }
+
+    if (rawCandidates.isEmpty()) return emptyList()
+
+    val dedupMap = LinkedHashMap<String, ScoredVlessCandidate>(rawCandidates.size)
+    for (c in rawCandidates) {
+      val prev = dedupMap[c.dedupKey]
+      if (prev == null || c.score > prev.score) {
+        dedupMap[c.dedupKey] = c
+      }
+    }
+
+    val probeCap = maxOf(limit * 4, 80).coerceAtMost(120)
+    val toProbe = dedupMap.values
+      .sortedByDescending { it.score }
+      .take(probeCap)
+
+    updateUiState(detail = "${country.flag} ${country.code}: probing ${toProbe.size} VLESS nodes...")
+
+    val probePool = Executors.newFixedThreadPool(24)
+    val alive = mutableListOf<ScoredVlessCandidate>()
+    val timeoutMs = country.maxLatencyMs.coerceAtLeast(350)
+
+    try {
+      val tasks = toProbe.map { cand ->
+        Callable {
+          val rtt = measureTcpLatency(cand.host, cand.port, timeoutMs)
+          if (rtt in 1..country.maxLatencyMs) cand.copy(latencyMs = rtt) else null
+        }
+      }
+      val futures = probePool.invokeAll(tasks, 14, TimeUnit.SECONDS)
+      for (f in futures) {
+        if (f.isDone && !f.isCancelled) {
+          runCatching { f.get()?.let { alive.add(it) } }
+        }
+      }
+    } catch (_: Exception) {
+    } finally {
+      probePool.shutdownNow()
+    }
+
+    val ranked = if (alive.isNotEmpty()) {
+      alive.sortedByDescending { it.score * 3 - it.latencyMs / 3 }
+    } else {
+      toProbe
+    }
+
+    return ranked.take(limit).map { it.outbound }
+  }
+
+  private fun downloadSourceWithMirrors(source: RegionalSource, preferCdnFirst: Boolean): String? {
+    for (url in source.mirrorUrls(preferCdnFirst)) {
+      val text = runCatching { downloadUrl(url, connectTimeoutMs = 5000, readTimeoutMs = 6500) }.getOrNull()
+      if (!text.isNullOrBlank()) return text
+    }
+    return null
+  }
+
+  private fun extractAndScoreVless(
+    rawBody: String,
+    country: DesktopSingboxCountry,
+    source: RegionalSource
+  ): List<ScoredVlessCandidate> {
+    val decoded = decodeBase64Safely(rawBody)
+    val out = ArrayList<ScoredVlessCandidate>()
+    for (line in decoded.lineSequence()) {
+      val trimmed = line.trim()
+      if (!trimmed.startsWith("vless://", ignoreCase = true)) continue
+      parseAndScoreRegionalVless(trimmed, country, source)?.let { out.add(it) }
+    }
+    return out
+  }
+
+  private fun parseAndScoreRegionalVless(
+    rawUri: String,
+    country: DesktopSingboxCountry,
+    source: RegionalSource
+  ): ScoredVlessCandidate? {
+    val parsed = parseVlessParts(rawUri, fallbackTag = source.tag) ?: return null
+    if (!UUID_REGEX.matches(parsed.uuid)) return null
+    if (parsed.security != "reality" && parsed.security != "tls") return null
+    if (parsed.transport !in SUPPORTED_TRANSPORTS) return null
+
+    if (parsed.security == "reality") {
+      if (!REALITY_PBK_REGEX.matches(parsed.pbk)) return null
+      if (parsed.rawSid.isNotEmpty() && (!REALITY_SID_REGEX.matches(parsed.rawSid) || parsed.rawSid.length % 2 != 0)) {
+        return null
+      }
+    }
+
+    var score = source.priorityBonus
+    score += if (parsed.security == "reality") 50 else 25
+    if (parsed.port == 443) score += 18
+    if (parsed.fp in setOf("chrome", "firefox", "safari", "ios", "android", "randomized", "random")) score += 10
+    if (parsed.allowInsecure) score -= 20
+
+    val sniLow = parsed.sni.lowercase()
+    val remarkUp = parsed.tag.uppercase()
+
+    when (country) {
+      DesktopSingboxCountry.RU, DesktopSingboxCountry.BY -> {
+        if (parsed.security == "reality") score += 35
+        if (parsed.safeFlow != null) score += 20
+        if (parsed.transport == "tcp" || parsed.transport == "grpc") score += 10
+        if (RU_SNI_HINTS.any { sniLow.contains(it) }) score += 18
+        if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 12
+        if (country == DesktopSingboxCountry.RU && (remarkUp.contains("🇷🇺") || remarkUp.contains("RUSSIA"))) {
+          score -= 15
+        }
+      }
+
+      DesktopSingboxCountry.IR -> {
+        if (parsed.security == "reality") score += 30
+        if ((parsed.transport == "ws" || parsed.transport == "websocket") && parsed.security == "tls") score += 26
+        if (parsed.transport == "grpc" && parsed.security == "tls") score += 22
+        if (parsed.port in IR_TLS_PORTS) score += 14
+        if (parsed.fp in setOf("chrome", "firefox", "randomized", "random")) score += 10
+      }
+
+      DesktopSingboxCountry.CN -> {
+        if (parsed.security == "reality" && parsed.safeFlow != null) score += 40
+        else if (parsed.security == "reality") score += 25
+        if (parsed.transport in setOf("ws", "websocket", "grpc") && parsed.security == "tls" && parsed.port == 443) score += 20
+        if (parsed.allowInsecure) score -= 35
+        if (ASIA_REMARK_HINTS.any { remarkUp.contains(it) }) score += 18
+      }
+
+      DesktopSingboxCountry.TM -> {
+        if (parsed.security == "reality" && parsed.port == 443) score += 40
+        if (parsed.transport in setOf("ws", "websocket", "grpc") && parsed.port in IR_TLS_PORTS) score += 20
+      }
+
+      DesktopSingboxCountry.TR, DesktopSingboxCountry.GLOBAL -> {
+        if (parsed.security == "reality") score += 25
+        if (parsed.safeFlow != null) score += 15
+        if (EU_REMARK_HINTS.any { remarkUp.contains(it) }) score += 8
+      }
+    }
+
+    val outbound = buildVlessJsonOutbound(parsed) ?: return null
+    val dedupKey = "${parsed.server.lowercase()}:${parsed.port}:${parsed.uuid.lowercase()}:${parsed.pbk}"
+    return ScoredVlessCandidate(dedupKey, parsed.server, parsed.port, outbound, score)
+  }
+
+  private fun measureTcpLatency(host: String, port: Int, timeoutMs: Int): Int {
+    val start = System.currentTimeMillis()
+    return try {
+      Socket().use { sock ->
+        sock.connect(InetSocketAddress(host, port), timeoutMs)
+        (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+      }
+    } catch (_: Exception) {
+      -1
+    }
+  }
+
   private fun registerOutbounds(
     cleanOutbounds: MutableList<JsonObject>,
-    rawOutbounds: List<JsonObject>
+    rawOutbounds: List<JsonObject>,
+    preserveOrder: Boolean
   ): String {
     val limit = serverLimitState.value
     val selected = if (limit in 1 until rawOutbounds.size) {
-      rawOutbounds.shuffled().take(limit)
+      if (preserveOrder) rawOutbounds.take(limit) else rawOutbounds.shuffled().take(limit)
     } else {
       rawOutbounds
     }
@@ -551,120 +878,213 @@ object DesktopSingBoxService {
     return if (decoded.contains("vless://", ignoreCase = true) || decoded.startsWith("{")) decoded else input
   }
 
-  private fun parseVlessUri(vlessUri: String): JsonObject? {
-    return runCatching {
-      val clean = vlessUri.trim()
-      val hashIdx = clean.indexOf('#')
-      val mainPart = if (hashIdx >= 0) clean.substring(0, hashIdx) else clean
-      val rawFragment = if (hashIdx >= 0) clean.substring(hashIdx + 1) else null
+  private data class VlessParts(
+    val uuid: String,
+    val server: String,
+    val port: Int,
+    val security: String,
+    val safeFlow: String?,
+    val sni: String,
+    val pbk: String,
+    val rawSid: String,
+    val safeSid: String,
+    val fp: String,
+    val transport: String,
+    val path: String,
+    val host: String,
+    val serviceName: String,
+    val allowInsecure: Boolean,
+    val tag: String
+  )
 
-      val uri = URI(mainPart)
-      if (!uri.scheme.equals("vless", ignoreCase = true)) return null
+  private fun parseVlessParts(vlessUri: String, fallbackTag: String = "custom-proxy"): VlessParts? {
+    val clean = vlessUri.trim()
+    if (!clean.startsWith("vless://", ignoreCase = true)) return null
+    val withoutScheme = clean.substring(8)
+    val hashIdx = withoutScheme.indexOf('#')
+    val beforeFragment = if (hashIdx >= 0) withoutScheme.substring(0, hashIdx) else withoutScheme
+    val rawFragment = if (hashIdx >= 0) withoutScheme.substring(hashIdx + 1) else null
 
-      val uuid = uri.userInfo?.takeIf { it.isNotBlank() } ?: return null
-      val server = uri.host?.takeIf { it.isNotBlank() } ?: return null
-      val port = if (uri.port != -1) uri.port else 443
+    val qIdx = beforeFragment.indexOf('?')
+    val authority = if (qIdx >= 0) beforeFragment.substring(0, qIdx) else beforeFragment
+    val rawQuery = if (qIdx >= 0) beforeFragment.substring(qIdx + 1) else ""
 
-      val params = mutableMapOf<String, String>()
-      uri.rawQuery?.split("&")?.forEach { pair ->
+    val atIdx = authority.lastIndexOf('@')
+    if (atIdx <= 0 || atIdx >= authority.lastIndex) return null
+
+    val uuid = safeQueryDecode(authority.substring(0, atIdx)).trim()
+    if (uuid.isBlank()) return null
+
+    val (server, port) = parseHostPort(authority.substring(atIdx + 1).trim()) ?: return null
+    if (server.isBlank() || server.contains(' ') || port !in 1..65535) return null
+
+    val params = mutableMapOf<String, String>()
+    if (rawQuery.isNotBlank()) {
+      for (pair in rawQuery.split('&')) {
         val eq = pair.indexOf('=')
         if (eq > 0) {
-          val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
-          val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+          val k = safeQueryDecode(pair.substring(0, eq))
+          val v = safeQueryDecode(pair.substring(eq + 1))
           params[k] = v
         }
       }
+    }
 
-      val security = (params["security"] ?: "none").lowercase()
-      val flow = params["flow"]?.takeIf { it.isNotBlank() }
-      val sni = params["sni"] ?: params["serverName"] ?: params["peer"] ?: server
-      val pbk = params["pbk"] ?: params["publicKey"].orEmpty()
-      val sid = params["sid"] ?: params["shortId"].orEmpty()
-      val fp = params["fp"] ?: "chrome"
-      val type = (params["type"] ?: params["net"] ?: "tcp").lowercase()
-      val path = params["path"] ?: "/"
-      val host = params["host"] ?: sni
-      val serviceName = params["serviceName"] ?: params["service_name"] ?: ""
+    val security = (params["security"] ?: "none").lowercase()
+    val transport = (params["type"] ?: params["net"] ?: "tcp").lowercase()
+    val rawFlow = params["flow"].orEmpty().trim()
+    val safeFlow = if (
+      rawFlow.equals("xtls-rprx-vision", ignoreCase = true) &&
+      transport == "tcp" &&
+      (security == "reality" || security == "tls")
+    ) "xtls-rprx-vision" else null
 
-      val tag = if (!rawFragment.isNullOrBlank()) {
-        runCatching { URLDecoder.decode(rawFragment, "UTF-8") }.getOrDefault(rawFragment)
-      } else "custom-proxy"
+    val sni = (params["sni"] ?: params["serverName"] ?: params["peer"] ?: server).trim()
+    val pbk = (params["pbk"] ?: params["publicKey"]).orEmpty().trim()
+    val rawSid = (params["sid"] ?: params["shortId"]).orEmpty().trim()
+    val safeSid = if (REALITY_SID_REGEX.matches(rawSid) && rawSid.length % 2 == 0) rawSid else ""
+    val rawFp = (params["fp"] ?: "chrome").lowercase().trim()
+    val fp = if (rawFp in VALID_UTLS_FINGERPRINTS) rawFp else "chrome"
+    val path = params["path"].orEmpty().ifBlank { "/" }
+    val host = params["host"].orEmpty().ifBlank { sni }
+    val serviceName = params["serviceName"] ?: params["service_name"] ?: ""
+    val allowInsecure = params["allowInsecure"] == "1" || params["insecure"] == "1"
 
-      buildJsonObject {
-        put("type", "vless")
-        put("tag", tag)
-        put("server", server)
-        put("server_port", port)
-        put("uuid", uuid)
-        if (!flow.isNullOrBlank()) put("flow", flow)
+    val tag = if (!rawFragment.isNullOrBlank()) {
+      runCatching { URLDecoder.decode(rawFragment, "UTF-8") }.getOrDefault(rawFragment)
+    } else fallbackTag
 
-        if (security == "reality") {
-          putJsonObject("tls") {
+    return VlessParts(
+      uuid = uuid,
+      server = server,
+      port = port,
+      security = security,
+      safeFlow = safeFlow,
+      sni = sni,
+      pbk = pbk,
+      rawSid = rawSid,
+      safeSid = safeSid,
+      fp = fp,
+      transport = transport,
+      path = path,
+      host = host,
+      serviceName = serviceName,
+      allowInsecure = allowInsecure,
+      tag = tag
+    )
+  }
+
+  private fun parseVlessUri(vlessUri: String, fallbackTag: String = "custom-proxy"): JsonObject? {
+    val parts = parseVlessParts(vlessUri, fallbackTag) ?: return null
+    return buildVlessJsonOutbound(parts)
+  }
+
+  private fun buildVlessJsonOutbound(p: VlessParts): JsonObject? {
+    if (p.security == "reality" && p.pbk.isBlank()) return null
+    return buildJsonObject {
+      put("type", "vless")
+      put("tag", p.tag)
+      put("server", p.server)
+      put("server_port", p.port)
+      put("uuid", p.uuid)
+      if (!p.safeFlow.isNullOrBlank()) put("flow", p.safeFlow)
+
+      if (p.security == "reality") {
+        putJsonObject("tls") {
+          put("enabled", true)
+          put("server_name", p.sni)
+          putJsonObject("utls") {
             put("enabled", true)
-            put("server_name", sni)
-            putJsonObject("utls") {
-              put("enabled", true)
-              put("fingerprint", fp)
-            }
-            putJsonObject("reality") {
-              put("enabled", true)
-              if (pbk.isNotBlank()) put("public_key", pbk)
-              if (sid.isNotBlank()) put("short_id", sid)
-            }
+            put("fingerprint", p.fp)
           }
-        } else if (security == "tls") {
-          putJsonObject("tls") {
+          putJsonObject("reality") {
             put("enabled", true)
-            put("server_name", sni)
-            putJsonObject("utls") {
-              put("enabled", true)
-              put("fingerprint", fp)
-            }
+            put("public_key", p.pbk)
+            if (p.safeSid.isNotBlank()) put("short_id", p.safeSid)
           }
         }
-
-        when (type) {
-          "ws", "websocket" -> putJsonObject("transport") {
-            put("type", "ws")
-            put("path", path)
-            if (host.isNotBlank()) {
-              putJsonObject("headers") { put("Host", host) }
-            }
-          }
-          "grpc" -> putJsonObject("transport") {
-            put("type", "grpc")
-            if (serviceName.isNotBlank()) put("service_name", serviceName)
-          }
-          "http", "h2" -> putJsonObject("transport") {
-            put("type", "http")
-            put("path", path)
-            if (host.isNotBlank()) {
-              putJsonArray("host") { add(host) }
-            }
+      } else if (p.security == "tls") {
+        putJsonObject("tls") {
+          put("enabled", true)
+          put("server_name", p.sni)
+          putJsonObject("utls") {
+            put("enabled", true)
+            put("fingerprint", p.fp)
           }
         }
       }
-    }.getOrNull()
+
+      when (p.transport) {
+        "ws", "websocket" -> putJsonObject("transport") {
+          put("type", "ws")
+          put("path", p.path)
+          if (p.host.isNotBlank()) {
+            putJsonObject("headers") { put("Host", p.host) }
+          }
+        }
+        "grpc" -> putJsonObject("transport") {
+          put("type", "grpc")
+          if (p.serviceName.isNotBlank()) put("service_name", p.serviceName)
+        }
+        "http", "h2" -> putJsonObject("transport") {
+          put("type", "http")
+          put("path", p.path)
+          if (p.host.isNotBlank()) {
+            putJsonArray("host") { add(p.host) }
+          }
+        }
+      }
+    }
   }
 
-  private fun downloadUrl(urlString: String): String {
+  private fun parseHostPort(hostPort: String): Pair<String, Int>? {
+    if (hostPort.startsWith("[")) {
+      val endBracket = hostPort.indexOf(']')
+      if (endBracket <= 1) return null
+      val host = hostPort.substring(1, endBracket)
+      val rest = hostPort.substring(endBracket + 1)
+      val port = if (rest.startsWith(":")) rest.substring(1).toIntOrNull() ?: return null else 443
+      return host to port
+    }
+    val colonIdx = hostPort.lastIndexOf(':')
+    return if (colonIdx > 0) {
+      val host = hostPort.substring(0, colonIdx)
+      val port = hostPort.substring(colonIdx + 1).toIntOrNull() ?: return null
+      host to port
+    } else {
+      hostPort to 443
+    }
+  }
+
+  private fun safeQueryDecode(s: String): String =
+    runCatching { URLDecoder.decode(s.replace("+", "%2B"), "UTF-8") }.getOrDefault(s)
+
+  private fun downloadUrl(
+    urlString: String,
+    connectTimeoutMs: Int = 8000,
+    readTimeoutMs: Int = 8000
+  ): String {
     var curUrl = urlString
     for (redirect in 0 until 5) {
       val conn = (URL(curUrl).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 8000
-        readTimeout = 8000
+        connectTimeout = connectTimeoutMs
+        readTimeout = readTimeoutMs
         instanceFollowRedirects = true
         setRequestProperty("User-Agent", "v2rayNG/1.8.5")
       }
-      val code = conn.responseCode
-      if (code in listOf(HttpURLConnection.HTTP_MOVED_PERM, HttpURLConnection.HTTP_MOVED_TEMP, 307, 308)) {
-        curUrl = conn.getHeaderField("Location") ?: break
-        continue
+      try {
+        val code = conn.responseCode
+        if (code in listOf(HttpURLConnection.HTTP_MOVED_PERM, HttpURLConnection.HTTP_MOVED_TEMP, 307, 308)) {
+          curUrl = conn.getHeaderField("Location") ?: break
+          continue
+        }
+        if (code in 200..299) {
+          return conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+        }
+        break
+      } finally {
+        conn.disconnect()
       }
-      if (code in 200..299) {
-        return conn.inputStream.bufferedReader().use { it.readText() }
-      }
-      break
     }
     throw IllegalStateException("Network response error: $urlString")
   }
@@ -680,6 +1100,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
   var customKey by remember { mutableStateOf(DesktopSingBoxService.customKeyState.value) }
   var serverLimit by remember { mutableStateOf(DesktopSingBoxService.serverLimitState.value) }
   var autoRoute by remember { mutableStateOf(DesktopSingBoxService.autoRouteSimplexState.value) }
+  var selectedCountry by remember { mutableStateOf(DesktopSingBoxService.countryState.value) }
   val clipboard = LocalClipboardManager.current
 
   Box(
@@ -748,7 +1169,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
           }
         }
 
-        // Режим: Авто-пул / Кастомный ключ
+        // Mode switcher: Free Auto Pool / Custom VLESS
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -780,6 +1201,65 @@ private fun DesktopVpnDialog(close: () -> Unit) {
           }
         }
 
+        // Regional VLESS parser country selector
+        AnimatedVisibility(visible = !customMode) {
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "VLESS Parser Country",
+                fontSize = 12.5.sp,
+                color = MaterialTheme.colors.secondary
+              )
+              Text(
+                text = "${selectedCountry.flag} ${selectedCountry.displayName}",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colors.primary
+              )
+            }
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              DesktopSingboxCountry.entries.forEach { country ->
+                val selected = selectedCountry == country
+                Box(
+                  modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                      if (selected) MaterialTheme.colors.primary.copy(alpha = 0.24f)
+                      else MaterialTheme.colors.onSurface.copy(alpha = 0.08f)
+                    )
+                    .border(
+                      width = if (selected) 1.dp else 0.5.dp,
+                      color = if (selected) MaterialTheme.colors.primary.copy(alpha = 0.55f)
+                      else MaterialTheme.colors.onSurface.copy(alpha = 0.14f),
+                      shape = CircleShape
+                    )
+                    .clickable(enabled = !isConnecting) {
+                      selectedCountry = country
+                      DesktopSingBoxService.savePrefs(country = country)
+                    }
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                  Text(
+                    text = "${country.flag} ${country.code}",
+                    fontSize = 12.5.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (selected) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface
+                  )
+                }
+              }
+            }
+          }
+        }
+
         if (customMode) {
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -807,7 +1287,7 @@ private fun DesktopVpnDialog(close: () -> Unit) {
           }
         }
 
-        // Лимит серверов для urltest
+        // Max servers for urltest pool
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Text(
             text = "Max servers in auto-test pool: $serverLimit",
@@ -873,7 +1353,8 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                   serverLimit = serverLimit,
                   customMode = customMode,
                   customKey = customKey,
-                  autoRouteSimplex = autoRoute
+                  autoRouteSimplex = autoRoute,
+                  country = selectedCountry
                 )
                 DesktopSingBoxService.restart()
               },
@@ -889,7 +1370,8 @@ private fun DesktopVpnDialog(close: () -> Unit) {
                 serverLimit = serverLimit,
                 customMode = customMode,
                 customKey = customKey,
-                autoRouteSimplex = autoRoute
+                autoRouteSimplex = autoRoute,
+                country = selectedCountry
               )
               DesktopSingBoxService.toggle()
             },
