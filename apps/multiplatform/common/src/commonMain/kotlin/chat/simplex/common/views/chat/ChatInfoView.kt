@@ -226,11 +226,11 @@ fun ChatInfoLayout(
   syncContactConnection: () -> Unit,
   syncContactConnectionForce: () -> Unit,
   verifyClicked: () -> Unit,
-  close: () -> Unit,
+   close: () -> Unit,
   onSearchClicked: () -> Unit,
   deletingItems: State<Boolean>
-  LaunchedEffect(Unit) { LocalNumberManager.ensureLoaded() }
 ) {
+  LaunchedEffect(Unit) { LocalNumberManager.ensureLoaded() }
   val cStats = connStats.value
   val scrollState = rememberScrollState()
 
