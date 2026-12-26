@@ -762,7 +762,7 @@ object SingBoxService {
     startAutoRefreshAndWatchdog(appCtx, myGen, customMode)
   }
 
-  private fun startAutoRefreshAndWatchdog(
+    private fun startAutoRefreshAndWatchdog(
     appCtx: Context,
     myGen: Int,
     customMode: Boolean
@@ -800,7 +800,7 @@ object SingBoxService {
           }
         }
 
-               // 2. Scheduled auto-update of VLESS links/subscriptions (3h / 6h / 12h from FLEX Settings)
+        // 2. Scheduled auto-update of VLESS links/subscriptions (3h / 6h / 12h from FLEX Settings)
         val rawCustomKey = if (customMode) getCustomKey(appCtx) else ""
         val isCustomSubUrl = customMode && (
           rawCustomKey.startsWith("http://", ignoreCase = true) ||
@@ -879,6 +879,10 @@ object SingBoxService {
             Log.w(TAG, "Auto-refresh cycle failed: ${e.message}")
           }
         }
+      }
+    }
+  }
+
 
 
   private fun launchAndVerifyConfig(
