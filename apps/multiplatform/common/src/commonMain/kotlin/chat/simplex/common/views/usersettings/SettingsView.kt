@@ -714,6 +714,8 @@ fun FlexSettingsView() {
     val supportsHeadTracking = WebRtcHeadTracking.isPlatformSupported
     val headTrackingEnabled = WebRtcHeadTracking.enabledState.value
     val headTrackerAvailable = WebRtcHeadTracking.headTrackerAvailableState.value
+      val seasonalThemesEnabled = FrozenHolidayConfig.enabledState.value
+
 
       LaunchedEffect(Unit) {
         FrozenHolidayConfig.refreshDateWindow()
@@ -757,6 +759,12 @@ fun FlexSettingsView() {
         LiquidCapsuleConfig.ultraMode = newVal
         backdropState?.pushMotionDelta(if (newVal) -160f else 160f)
     }
+
+        fun toggleSeasonalThemes(newVal: Boolean) {
+        FrozenHolidayConfig.enabled = newVal
+        FrozenHolidayConfig.refreshDateWindow()
+    }
+
 
     EnsureLiquidSettingsHost {
         ColumnWithScrollBar {
@@ -885,7 +893,29 @@ fun FlexSettingsView() {
                 )
             }
 
+            SectionDividerSpaced()
 
+            SectionView(title = "SEASONAL THEMES") {
+                SettingsActionItemWithContent(
+                    icon = painterResource(MR.images.ic_light_mode),
+                    text = "Seasonal Themes",
+                    click = {
+                        val next = !seasonalThemesEnabled
+                        toggleSeasonalThemes(next)
+                        runCatching { RichHaptics.perform(if (next) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF) }
+                    },
+                    iconColor = if (seasonalThemesEnabled) MaterialTheme.colors.primary else MaterialTheme.colors.secondary
+                ) {
+                    DefaultSwitch(
+                        checked = seasonalThemesEnabled,
+                        onCheckedChange = { newVal -> toggleSeasonalThemes(newVal) }
+                    )
+                }
+            }
+            SectionTextFooter(
+                "Automatically apply seasonal holiday themes during active dates."
+            )
+                       
                        SectionDividerSpaced()
             val webAiCfg = FlexWebAiStore.configState.value
             val aiServiceChosen = FlexAiServiceChoicePrefs.chosenState.value
