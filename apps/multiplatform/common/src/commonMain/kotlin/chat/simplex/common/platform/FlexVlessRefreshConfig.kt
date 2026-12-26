@@ -3,6 +3,9 @@ package chat.simplex.common.platform
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class VlessRefreshInterval(
   val hours: Int,
@@ -22,32 +25,48 @@ enum class VlessRefreshInterval(
 }
 
 object FlexVlessRefreshConfig {
-  private const val FILE_NAME = "vless_refresh_interval_hours.txt"
+  private const val INTERVAL_FILE_NAME = "vless_refresh_interval_hours.txt"
+  private const val LAST_UPDATE_FILE_NAME = "vless_refresh_last_update_ms.txt"
 
   @Volatile private var loaded = false
   @Volatile private var cachedInterval: VlessRefreshInterval = VlessRefreshInterval.HOURS_6
+  @Volatile private var cachedLastUpdatedMs: Long = 0L
 
   val intervalState: MutableState<VlessRefreshInterval> = mutableStateOf(VlessRefreshInterval.HOURS_6)
+  val lastUpdatedMsState: MutableState<Long> = mutableStateOf(0L)
 
-  private fun prefsFile(): File {
+  private fun prefsDir(): File {
     val dir = File(getAppFilePath("flex_settings_dir"))
     if (!dir.exists()) dir.mkdirs()
-    return File(dir, FILE_NAME)
+    return dir
   }
+
+  private fun intervalFile(): File = File(prefsDir(), INTERVAL_FILE_NAME)
+  private fun lastUpdateFile(): File = File(prefsDir(), LAST_UPDATE_FILE_NAME)
 
   fun ensureLoaded() {
     if (loaded) return
     synchronized(this) {
       if (loaded) return
-      val parsed = try {
-        val f = prefsFile()
+      val parsedInterval = try {
+        val f = intervalFile()
         if (f.exists()) VlessRefreshInterval.fromHours(f.readText().trim().toIntOrNull())
         else VlessRefreshInterval.HOURS_6
       } catch (_: Throwable) {
         VlessRefreshInterval.HOURS_6
       }
-      cachedInterval = parsed
-      runCatching { intervalState.value = parsed }
+      val parsedLastMs = try {
+        val f = lastUpdateFile()
+        if (f.exists()) f.readText().trim().toLongOrNull() ?: 0L else 0L
+      } catch (_: Throwable) {
+        0L
+      }
+      cachedInterval = parsedInterval
+      cachedLastUpdatedMs = parsedLastMs
+      runCatching {
+        intervalState.value = parsedInterval
+        lastUpdatedMsState.value = parsedLastMs
+      }
       loaded = true
     }
   }
@@ -64,7 +83,7 @@ object FlexVlessRefreshConfig {
         intervalState.value = value
       }
       try {
-        prefsFile().writeText(value.hours.toString())
+        intervalFile().writeText(value.hours.toString())
       } catch (_: Throwable) {}
     }
 
@@ -73,4 +92,28 @@ object FlexVlessRefreshConfig {
       ensureLoaded()
       return cachedInterval.intervalMs
     }
+
+  val lastUpdatedMs: Long
+    get() {
+      ensureLoaded()
+      return cachedLastUpdatedMs
+    }
+
+  fun markUpdated(nowMs: Long = System.currentTimeMillis()) {
+    ensureLoaded()
+    cachedLastUpdatedMs = nowMs
+    runCatching { lastUpdatedMsState.value = nowMs }
+    try {
+      lastUpdateFile().writeText(nowMs.toString())
+    } catch (_: Throwable) {}
+  }
+
+  fun formatLastUpdated(ms: Long = lastUpdatedMs): String {
+    if (ms <= 0L) return "Never"
+    return try {
+      SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
+    } catch (_: Throwable) {
+      "Updated"
+    }
+  }
 }
