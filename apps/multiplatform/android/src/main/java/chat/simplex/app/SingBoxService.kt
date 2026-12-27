@@ -423,6 +423,7 @@ object SingBoxService {
     ensureAutoUpdaterStarted(context)
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     sp.edit().putBoolean(KEY_CUSTOM_MODE, enabled).apply()
+    updateUiState(cachedCount = readCachedPoolCount(context.applicationContext))
   }
 
   fun getCustomKey(context: Context): String {
@@ -450,6 +451,7 @@ object SingBoxService {
     val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     sp.edit().putString(KEY_COUNTRY_CODE, country.code).apply()
     Handler(Looper.getMainLooper()).post { selectedCountryState.value = country }
+    updateUiState(cachedCount = readCachedPoolCount(context.applicationContext))
   }
 
   @Volatile
@@ -491,7 +493,7 @@ object SingBoxService {
     }
   }
 
-    /**
+  /**
    * Starts a background scheduler that auto-updates both BL and WL VLESS subscriptions
    * every 3h / 6h / 12h strictly while In-App VPN is OFF (disconnected).
    */
@@ -902,7 +904,7 @@ object SingBoxService {
         val cachedPool = loadFreshCachedPool(appCtx, country, detectedRegime, customMode, rawCustomKey)
         var pool = if (cachedPool.isNotEmpty()) {
           updateUiState(
-            cachedCount = cachedPool.size,
+            cachedCount = readCachedPoolCount(appCtx),
             detail = "${country.flag} $modeLabel: using ${cachedPool.size} cached keys..."
           )
           cachedPool
@@ -912,7 +914,7 @@ object SingBoxService {
             if (fresh.isNotEmpty()) {
               saveCachedPool(appCtx, country, detectedRegime, true, rawCustomKey, fresh)
               FlexVlessRefreshConfig.markUpdated()
-              updateUiState(cachedCount = fresh.size)
+              updateUiState(cachedCount = readCachedPoolCount(appCtx))
             }
           }
         } else {
@@ -926,7 +928,7 @@ object SingBoxService {
             if (fresh.isNotEmpty()) {
               saveCachedPool(appCtx, country, detectedRegime, false, "", fresh)
               FlexVlessRefreshConfig.markUpdated()
-              updateUiState(cachedCount = fresh.size)
+              updateUiState(cachedCount = readCachedPoolCount(appCtx))
             }
           }
         }
@@ -983,7 +985,8 @@ object SingBoxService {
               val remainingMs = deadlineMs - System.currentTimeMillis()
               if (remainingMs < 10_000L) break
 
-              val nextRegime = if (!triedAlternateRegime && country != SingboxCountry.GLOBAL) {
+              val justSwitchedRegime = !triedAlternateRegime && country != SingboxCountry.GLOBAL
+              val nextRegime = if (justSwitchedRegime) {
                 triedAlternateRegime = true
                 if (activeRegime == BlockingRegime.WHITELIST) BlockingRegime.BLACKLIST else BlockingRegime.WHITELIST
               } else {
@@ -992,15 +995,22 @@ object SingBoxService {
               activeRegime = nextRegime
               activeLabel = "${country.code} • ${activeRegime.shortCode}"
               val elapsedSec = ((System.currentTimeMillis() - searchStartMs) / 1000L).toInt()
-              updateUiState(
-                regime = activeRegime,
-                detail = "${country.flag} $activeLabel: refreshing keys (${elapsedSec}s/60s)..."
-              )
 
-                           val altCached = loadFreshCachedPool(appCtx, country, activeRegime, false, "")
-              val refreshed = if (altCached.isNotEmpty() && triedAlternateRegime) {
+              val altCached = if (justSwitchedRegime) {
+                loadFreshCachedPool(appCtx, country, activeRegime, false, "")
+              } else emptyList()
+
+              val refreshed = if (altCached.isNotEmpty()) {
+                updateUiState(
+                  regime = activeRegime,
+                  detail = "${country.flag} $activeLabel: using ${altCached.size} cached keys (${elapsedSec}s/60s)..."
+                )
                 altCached
               } else {
+                updateUiState(
+                  regime = activeRegime,
+                  detail = "${country.flag} $activeLabel: refreshing keys (${elapsedSec}s/60s)..."
+                )
                 fetchRegimeRegionalPool(
                   context = appCtx,
                   country = country,
@@ -1015,6 +1025,7 @@ object SingBoxService {
                   }
                 }
               }
+
               if (sessionGen.get() != myGen) return@thread
               if (refreshed.isNotEmpty()) {
                 pool = refreshed
@@ -1023,7 +1034,8 @@ object SingBoxService {
                 break
               }
             }
-            
+          }
+
           val batchEnd = minOf(offset + roundSize, pool.size)
           val batch = pool.subList(offset, batchEnd)
           offset = batchEnd
