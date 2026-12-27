@@ -23,6 +23,7 @@ import chat.simplex.common.views.chatlist.ShieldIcon
 import chat.simplex.common.views.helpers.ModalManager
 import chat.simplex.common.views.helpers.withApi
 import chat.simplex.common.views.helpers.withBGApi
+import chat.simplex.p2p.mail.AirMailManager
 import kotlinx.serialization.json.*
 import java.io.File
 import java.net.HttpURLConnection
@@ -183,7 +184,7 @@ object DesktopSingBoxService {
     }
   }
 
-   private fun igareckSource(path: String, priorityBonus: Int, tag: String): RegionalSource {
+  private fun igareckSource(path: String, priorityBonus: Int, tag: String): RegionalSource {
     val bb = "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/$path"
     val gl = "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/$path"
     val cb = "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/$path"
@@ -198,7 +199,6 @@ object DesktopSingBoxService {
       extraFallbackMirrors = listOf(gl, bb, cb)
     )
   }
-
 
   private fun avencoresSource(path: String, priorityBonus: Int, tag: String): RegionalSource {
     val gl = "https://gitlab.com/avencores/goida-vpn-configs/-/raw/main/$path"
@@ -406,8 +406,14 @@ object DesktopSingBoxService {
   private val sessionGen = AtomicInteger(0)
   private val updatingFlag = AtomicBoolean(false)
   private val autoUpdaterStarted = AtomicBoolean(false)
+  private val autoRestoreAttempted = AtomicBoolean(false)
+  private val startupMailSyncAttempted = AtomicBoolean(false)
   private var loaded = false
   private var shutdownHookRegistered = false
+
+  @Volatile
+  var wasEnabled: Boolean = false
+    private set
 
   @Volatile
   var isRunning: Boolean = false
@@ -442,6 +448,7 @@ object DesktopSingBoxService {
         shutdownHookRegistered = true
         runCatching {
           Runtime.getRuntime().addShutdownHook(Thread {
+            // Shutdown preserves wasEnabled so SingBox auto-restores on next launch
             sessionGen.incrementAndGet()
             stopInternal(disableProxy = true, updateUi = false)
           })
@@ -456,11 +463,60 @@ object DesktopSingBoxService {
           customKeyState.value = obj["customKey"]?.jsonPrimitive?.contentOrNull ?: ""
           autoRouteSimplexState.value = obj["autoRouteSimplex"]?.jsonPrimitive?.booleanOrNull ?: true
           countryState.value = DesktopSingboxCountry.fromCode(obj["countryCode"]?.jsonPrimitive?.contentOrNull)
+          wasEnabled = obj["wasEnabled"]?.jsonPrimitive?.booleanOrNull ?: false
         }
       }
       cachedCountState.value = readCachedPoolCount()
     }
     ensureAutoUpdaterStarted()
+    scheduleStartupRestoreAndMailSync()
+  }
+
+  private fun scheduleStartupRestoreAndMailSync() {
+    if (autoRestoreAttempted.compareAndSet(false, true)) {
+      thread(name = "DesktopSingBoxAutoRestore", isDaemon = true) {
+        runCatching {
+          Thread.sleep(1_500L)
+          if (wasEnabled && !isRunning && !isConnectingState.value) {
+            start()
+          } else if (!wasEnabled && !isRunning && !isConnectingState.value) {
+            clearStaleProxyIfNeeded()
+          }
+        }
+      }
+    }
+
+    if (startupMailSyncAttempted.compareAndSet(false, true)) {
+      thread(name = "DesktopAirMailStartupSync", isDaemon = true) {
+        runCatching {
+          Thread.sleep(2_000L)
+          AirMailManager.ensureLoaded()
+          val acc = AirMailManager.currentAccount() ?: return@thread
+          if (acc.useSocksProxy && wasEnabled && !isRunning) {
+            var waitedMs = 0L
+            while (waitedMs < 12_000L && !isRunning) {
+              Thread.sleep(500L)
+              waitedMs += 500L
+            }
+            // If SingBox connected, onVerifiedConnected already triggered the sync
+            if (isRunning) return@thread
+          }
+          AirMailManager.triggerBackgroundSyncAsync(forceOutbox = false)
+        }
+      }
+    }
+  }
+
+  private fun clearStaleProxyIfNeeded() {
+    if (!controller.hasChatCtrl() || controller.chatModel.chatRunning.value != true) return
+    withBGApi {
+      runCatching {
+        val currentProxy = controller.getNetCfg().socksProxy?.toString().orEmpty()
+        if (currentProxy.contains("127.0.0.1") && currentProxy.contains("$LOCAL_PORT")) {
+          applySimplexSocksProxy(enable = false)
+        }
+      }
+    }
   }
 
   /**
@@ -744,6 +800,7 @@ object DesktopSingBoxService {
         put("customKey", customKeyState.value)
         put("autoRouteSimplex", autoRouteSimplexState.value)
         put("countryCode", countryState.value.code)
+        put("wasEnabled", wasEnabled)
       }
       prefsFile().writeText(json.encodeToString(JsonObject.serializer(), obj))
     }
@@ -775,7 +832,7 @@ object DesktopSingBoxService {
 
   fun toggle() {
     if (isRunning || isConnectingState.value) {
-      stop()
+      stop(clearAutoStart = true)
     } else {
       start()
     }
@@ -1050,6 +1107,8 @@ object DesktopSingBoxService {
     regime: DesktopBlockingRegime
   ) {
     isRunning = true
+    wasEnabled = true
+    savePrefs()
     if (autoRouteSimplexState.value) {
       applySimplexSocksProxy(enable = true)
     }
@@ -1060,6 +1119,13 @@ object DesktopSingBoxService {
       detail = "Verified ($modeLabel) • SOCKS5 127.0.0.1:$LOCAL_PORT"
     )
     startTunnelWatchdog(myGen)
+
+    thread(name = "DesktopSingBoxPostConnect", isDaemon = true) {
+      runCatching { Thread.sleep(350L) }
+      if (isRunning && sessionGen.get() == myGen && AirMailManager.currentAccount() != null) {
+        AirMailManager.triggerBackgroundSyncAsync(forceOutbox = false)
+      }
+    }
   }
 
   /**
@@ -1263,7 +1329,11 @@ object DesktopSingBoxService {
     }
   }
 
-  fun stop() {
+  fun stop(clearAutoStart: Boolean = true) {
+    if (clearAutoStart) {
+      wasEnabled = false
+      savePrefs()
+    }
     sessionGen.incrementAndGet()
     stopInternal(disableProxy = true, updateUi = true)
   }
@@ -1280,6 +1350,7 @@ object DesktopSingBoxService {
   }
 
   private fun applySimplexSocksProxy(enable: Boolean) {
+    if (!controller.hasChatCtrl()) return
     withBGApi {
       runCatching {
         val def = NetCfg.defaults
@@ -1409,7 +1480,7 @@ object DesktopSingBoxService {
     return base
   }
 
-    private fun fetchRegimeRegionalPool(
+  private fun fetchRegimeRegionalPool(
     country: DesktopSingboxCountry,
     regime: DesktopBlockingRegime,
     desiredPoolSize: Int,
@@ -1587,7 +1658,6 @@ object DesktopSingBoxService {
     return result
   }
 
-
   private fun probeAndPrepareFallbacks(
     candidates: List<JsonObject>,
     maxCount: Int,
@@ -1727,11 +1797,10 @@ object DesktopSingBoxService {
     if (parsed.security != "reality" && parsed.security != "tls") return null
     if (parsed.transport !in SUPPORTED_TRANSPORTS) return null
 
-      if (parsed.security == "reality") {
+    if (parsed.security == "reality") {
       if (!REALITY_PBK_REGEX.matches(parsed.pbk)) return null
       if (parsed.sni.isBlank() || isIpLiteral(parsed.sni)) return null
     }
-
 
     var score = source.priorityBonus
     score += if (parsed.security == "reality") 50 else 25
