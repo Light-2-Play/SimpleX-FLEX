@@ -984,6 +984,17 @@ fun FlexSettingsView() {
             )
 
 
+            SectionDividerSpaced()
+            SectionView(title = "AIRMESSAGE MAIL") {
+                SettingsActionItem(
+                    icon = painterResource(MR.images.ic_mail),
+                    text = "AirMessage Mail (2-Tier PQE)",
+                    click = { openAirMailHub() }
+                )
+            }
+            SectionTextFooter(
+                "End-to-end encrypted messaging over standard IMAP/SMTP using Double Ratchet and two-tier Post-Quantum Encryption."
+            )
 
                        
                        SectionDividerSpaced()
