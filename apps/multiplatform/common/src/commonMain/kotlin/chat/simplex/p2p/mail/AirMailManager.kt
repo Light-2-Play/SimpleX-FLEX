@@ -4,6 +4,7 @@ import chat.simplex.common.platform.getAppFilePath
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -26,6 +27,8 @@ data class AirMailChatSummary(
   val sessionId: String,
   val peerEmail: String,
   val peerDisplayName: String,
+  val peerPq1Algo: String,
+  val peerPq2Algo: String,
   val lastMessage: String,
   val lastTimestampMs: Long,
   val unreadCount: Int
@@ -37,6 +40,7 @@ private data class AirMailDiskState(
   val identity: AirMailLocalIdentity? = null,
   val sessions: MutableMap<String, AirMailRatchetSession> = mutableMapOf(),
   val messagesBySession: MutableMap<String, MutableList<AirMailMessage>> = mutableMapOf(),
+  val unreadBySession: MutableMap<String, Int> = mutableMapOf(),
   val processedUids: MutableSet<Long> = mutableSetOf()
 )
 
@@ -53,18 +57,22 @@ object AirMailManager {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val mutex = Mutex()
   private var pollingJob: Job? = null
-  private var loaded = false
+  @Volatile private var loaded = false
+  @Volatile private var openSessionId: String? = null
 
   private var diskState = AirMailDiskState()
 
   private val _chatsFlow = MutableStateFlow<List<AirMailChatSummary>>(emptyList())
-  val chatsFlow: StateFlow<List<AirMailChatSummary>> = _chatsFlow
+  val chatsFlow: StateFlow<List<AirMailChatSummary>> = _chatsFlow.asStateFlow()
 
   private val _messagesFlow = MutableStateFlow>>(emptyMap())
-  val messagesFlow: StateFlow>> = _messagesFlow
+  val messagesFlow: StateFlow>> = _messagesFlow.asStateFlow()
 
   private val _configuredFlow = MutableStateFlow(false)
-  val configuredFlow: StateFlow<Boolean> = _configuredFlow
+  val configuredFlow: StateFlow<Boolean> = _configuredFlow.asStateFlow()
+
+  private val _syncStatusFlow = MutableStateFlow("Not configured")
+  val syncStatusFlow: StateFlow<String> = _syncStatusFlow.asStateFlow()
 
   private fun storageDir(): File = File(getAppFilePath("flex_settings_dir/airmail")).apply { mkdirs() }
   private fun stateFile(): File = File(storageDir(), "airmail_state.json")
@@ -74,33 +82,77 @@ object AirMailManager {
 
   fun ensureLoaded() {
     if (loaded) return
-    loaded = true
-    runCatching {
-      val f = stateFile()
-      if (f.exists()) {
-        diskState = json.decodeFromString(AirMailDiskState.serializer(), f.readText())
+    synchronized(this) {
+      if (loaded) return
+      loaded = true
+      runCatching {
+        val f = stateFile()
+        if (f.exists()) {
+          diskState = json.decodeFromString(AirMailDiskState.serializer(), f.readText())
+        }
+      }
+      publishFlows()
+      if (diskState.account != null && diskState.identity != null) {
+        _syncStatusFlow.value = "Ready (${diskState.identity?.pq1Algo} + ${diskState.identity?.pq2Algo})"
+        startPolling()
       }
     }
-    publishFlows()
   }
 
-  fun configureAccount(
+  fun currentAccount(): AirMailAccountConfig? {
+    ensureLoaded()
+    return diskState.account
+  }
+
+  fun currentIdentity(): AirMailLocalIdentity? {
+    ensureLoaded()
+    return diskState.identity
+  }
+
+  fun safetyFingerprintFor(sessionId: String): String? {
+    ensureLoaded()
+    val local = diskState.identity ?: return null
+    val session = diskState.sessions[sessionId] ?: return null
+    return AirMailCryptoEngine.computeSafetyFingerprint(local, session)
+  }
+
+  fun testAndConfigureAccount(
     account: AirMailAccountConfig,
     displayName: String,
-    regenerateKeys: Boolean = false
-  ): Result<AirMailLocalIdentity> = runCatching {
-    ensureLoaded()
-    val existingId = diskState.identity
-    val identity = if (existingId != null && !regenerateKeys && existingId.email.equals(account.email, ignoreCase = true)) {
-      existingId.copy(displayName = displayName.trim().ifEmpty { existingId.displayName })
-    } else {
-      AirMailCryptoEngine.generateLocalIdentity(account.email, displayName)
+    regenerateKeys: Boolean = false,
+    onComplete: (Result<AirMailLocalIdentity>) -> Unit
+  ) {
+    scope.launch {
+      _syncStatusFlow.value = "Verifying IMAP credentials..."
+      val verifyRes = AirMailTransport.verifyAccount(account)
+      val finalRes = if (verifyRes.isFailure) {
+        _syncStatusFlow.value = "Auth failed: ${verifyRes.exceptionOrNull()?.message}"
+        Result.failure(verifyRes.exceptionOrNull() ?: IllegalStateException("IMAP auth failed"))
+      } else {
+        mutex.withLock {
+          runCatching {
+            ensureLoaded()
+            val existingId = diskState.identity
+            val identity = if (
+              existingId != null &&
+              !regenerateKeys &&
+              existingId.email.equals(account.email, ignoreCase = true)
+            ) {
+              existingId.copy(displayName = displayName.trim().ifEmpty { existingId.displayName })
+            } else {
+              AirMailCryptoEngine.generateLocalIdentity(account.email, displayName)
+            }
+            diskState = diskState.copy(account = account, identity = identity)
+            persist()
+            publishFlows()
+            _syncStatusFlow.value = "Connected • ${identity.pq1Algo} + ${identity.pq2Algo}"
+            startPolling()
+            identity
+          }
+        }
+      }
+      withContext(Dispatchers.Main) { onComplete(finalRes) }
     }
-    diskState = diskState.copy(account = account, identity = identity)
-    persist()
-    publishFlows()
-    startPolling()
-    identity
   }
 
   fun exportInviteUri(): String? {
@@ -117,7 +169,6 @@ object AirMailManager {
     val decoded = String(AirMailPrimitives.b64Decode(payload), Charsets.UTF_8)
     val peerBundle = json.decodeFromString(AirMailPublicBundle.serializer(), decoded)
 
-    // Reuse existing session with the same peer email if already established
     val existing = diskState.sessions.values.firstOrNull {
       it.peerEmail.equals(peerBundle.email, ignoreCase = true)
     }
@@ -131,23 +182,50 @@ object AirMailManager {
     session
   }
 
+  fun setOpenSession(sessionId: String?) {
+    openSessionId = sessionId
+    if (sessionId != null && (diskState.unreadBySession[sessionId] ?: 0) > 0) {
+      diskState.unreadBySession[sessionId] = 0
+      scope.launch {
+        mutex.withLock {
+          persist()
+          publishFlows()
+        }
+      }
+    }
+  }
+
+  fun deleteSession(sessionId: String) {
+    scope.launch {
+      mutex.withLock {
+        diskState.sessions.remove(sessionId)
+        diskState.messagesBySession.remove(sessionId)
+        diskState.unreadBySession.remove(sessionId)
+        persist()
+        publishFlows()
+      }
+    }
+  }
+
   fun sendMessage(
     sessionId: String,
     text: String,
     onResult: (Result<AirMailMessage>) -> Unit = {}
   ) {
+    val clean = text.trim()
+    if (clean.isEmpty()) return
     scope.launch {
       val result = mutex.withLock {
         runCatching {
           ensureLoaded()
           val account = diskState.account ?: error("AirMessage Mail account is not configured")
           val local = diskState.identity ?: error("Local identity missing")
-          val session = diskState.sessions[sessionId] ?: error("Session $sessionId not found")
+          val session = diskState.sessions[sessionId] ?: error("Session not found")
 
           val envelope = AirMailCryptoEngine.encryptMessage(
             local = local,
             session = session,
-            plaintext = text.toByteArray(Charsets.UTF_8)
+            plaintext = clean.toByteArray(Charsets.UTF_8)
           )
           AirMailTransport.sendEnvelope(account, session.peerEmail, envelope)
 
@@ -155,7 +233,7 @@ object AirMailManager {
             id = "out_${System.currentTimeMillis()}_${session.sendCount}",
             sessionId = sessionId,
             outgoing = true,
-            text = text,
+            text = clean,
             sentAtMs = System.currentTimeMillis(),
             delivered = true
           )
@@ -194,6 +272,7 @@ object AirMailManager {
     val account = diskState.account ?: return@withLock
     val local = diskState.identity ?: return@withLock
 
+    _syncStatusFlow.value = "Syncing ${account.imapHost}..."
     runCatching {
       val fetched = AirMailTransport.fetchIncomingEnvelopes(
         cfg = account,
@@ -225,12 +304,15 @@ object AirMailManager {
           if (list.none { it.id == msg.id }) {
             list.add(msg)
             list.sortBy { it.sentAtMs }
+            if (openSessionId != session.sessionId) {
+              diskState.unreadBySession[session.sessionId] =
+                (diskState.unreadBySession[session.sessionId] ?: 0) + 1
+            }
+            changed = true
           }
-          changed = true
         }
       }
       if (changed || fetched.isNotEmpty()) {
-        // Keep processed UID set bounded
         if (diskState.processedUids.size > 2000) {
           val keep = diskState.processedUids.sorted().takeLast(1000).toSet()
           diskState.processedUids.clear()
@@ -239,6 +321,9 @@ object AirMailManager {
         persist()
         publishFlows()
       }
+      _syncStatusFlow.value = "Active • ${local.pq1Algo} + ${local.pq2Algo}"
+    }.onFailure { e ->
+      _syncStatusFlow.value = "Sync error: ${e.message ?: "network"}"
     }
   }
 
@@ -259,9 +344,11 @@ object AirMailManager {
         sessionId = s.sessionId,
         peerEmail = s.peerEmail,
         peerDisplayName = s.peerDisplayName,
+        peerPq1Algo = s.peerPq1Algo,
+        peerPq2Algo = s.peerPq2Algo,
         lastMessage = last?.text.orEmpty(),
         lastTimestampMs = last?.sentAtMs ?: 0L,
-        unreadCount = 0
+        unreadCount = diskState.unreadBySession[s.sessionId] ?: 0
       )
     }.sortedByDescending { it.lastTimestampMs }
   }
