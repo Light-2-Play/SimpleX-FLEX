@@ -36,13 +36,13 @@ import chat.simplex.common.views.call.*
 import chat.simplex.common.views.database.deleteOldChatArchive
 import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.onboarding.OnboardingStage
+import chat.simplex.p2p.mail.AirMailManager
 import com.jakewharton.processphoenix.ProcessPhoenix
 import kotlinx.coroutines.*
 import java.io.*
 import java.util.*
 import java.util.concurrent.TimeUnit
 import chat.simplex.common.platform.NfcBridge
-
 
 const val TAG = "SIMPLEX"
 
@@ -52,11 +52,13 @@ class SimplexApp: Application(), LifecycleEventObserver {
 
   val chatController: ChatController = ChatController
 
- override fun onCreate() {
+  @Volatile
+  private var wasInBackground = false
+
+  override fun onCreate() {
     super.onCreate()
 
     AppUpdater.initBackgroundChecks(this)
-
     NfcBridge.init(this)
 
     // Полный Shutdown по аналогии с AppShutdownItem (воркеры + все сервисы)
@@ -65,6 +67,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
         // Ждём до 250 мс, чтобы WorkManager реально удалил воркеры автоперезапуска из своей БД
         WorkManager.getInstance(ctx).cancelAllWork().result.get(250L, TimeUnit.MILLISECONDS)
       }
+      runCatching { AirMailManager.stopPolling() }
       runCatching { SingBoxService.stop() }
       runCatching { CallService.stopService() }
       runCatching { SimplexService.safeStopService() }
@@ -109,6 +112,10 @@ class SimplexApp: Application(), LifecycleEventObserver {
     tmpDir.mkdir()
     deleteOldChatArchive()
 
+    // Запуск фонового раннера AirMessage Mail + проверка залипшего SOCKS5-прокси после рестарта процесса
+    AirMailBackgroundRunner.startInService(this)
+    SingBoxService.onAppResumed(this)
+
     // Present screen for continue migration if it wasn't finished yet
     if (chatModel.migrationState.value != null) {
       // It's important, otherwise, user may be locked in undefined state
@@ -126,6 +133,16 @@ class SimplexApp: Application(), LifecycleEventObserver {
       when (event) {
         Lifecycle.Event.ON_START -> {
           isAppOnForeground = true
+          AirMailBackgroundRunner.onUiForeground(this@SimplexApp)
+
+          if (wasInBackground) {
+            wasInBackground = false
+            // 1. Проверяем/переподнимаем SingBox или снимаем мёртвый 127.0.0.1:20808
+            SingBoxService.onAppResumed(this@SimplexApp)
+            // 2. Будим Haskell SMP-ядро, чтобы сбросить «зависшие» после Doze/Freezer TCP-сокеты
+            runCatching { NetworkObserver.shared.restartNetworkObserver() }
+          }
+
           if (chatModel.chatRunning.value == true) {
             withContext(Dispatchers.Main) {
               kotlin.runCatching {
@@ -149,6 +166,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
         }
         Lifecycle.Event.ON_RESUME -> {
           isAppOnForeground = true
+          AirMailBackgroundRunner.onUiForeground(this@SimplexApp)
           if (chatModel.controller.appPrefs.onboardingStage.get() == OnboardingStage.OnboardingComplete && chatModel.currentUser.value != null) {
             SimplexService.showBackgroundServiceNoticeIfNeeded()
           }
@@ -167,7 +185,15 @@ class SimplexApp: Application(), LifecycleEventObserver {
             SimplexService.start()
           }
         }
-        else -> isAppOnForeground = false
+        Lifecycle.Event.ON_STOP -> {
+          isAppOnForeground = false
+          wasInBackground = true
+          AirMailBackgroundRunner.onUiBackground()
+        }
+        Lifecycle.Event.ON_PAUSE -> {
+          isAppOnForeground = false
+        }
+        else -> {}
       }
     }
   }
@@ -430,5 +456,6 @@ class SimplexApp: Application(), LifecycleEventObserver {
   private fun reconfigureBroadcastReceivers() {
     val mode = appPrefs.notificationsMode.get()
     SimplexService.StartReceiver.toggleReceiver(mode == NotificationsMode.SERVICE)
-    SimplexService.AppUpdateReceiver.toggleReceiver(mode == NotificationsMode.SERVICE)}
+    SimplexService.AppUpdateReceiver.toggleReceiver(mode == NotificationsMode.SERVICE)
+  }
 }
