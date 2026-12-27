@@ -4,11 +4,11 @@ import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
 import chat.simplex.common.views.chat.*
 import chat.simplex.common.views.helpers.*
+import chat.simplex.p2p.mail.AirMailBridge
 import kotlinx.coroutines.*
 import kotlinx.datetime.Instant
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-import chat.simplex.p2p.mail.AirMailBridge
 
 object AirMessageBridge {
   private const val AIR_CONTACT_ID_BASE = -100_000L
@@ -88,7 +88,10 @@ object AirMessageBridge {
   }
 
   fun onChatOpened(chatInfo: ChatInfo) {
-    if (chatInfo.isAirMail) { AirMailBridge.onChatOpened(chatInfo); return }
+    if (chatInfo.isAirMail) {
+      AirMailBridge.onChatOpened(chatInfo)
+      return
+    }
     val airChat = airChatFor(chatInfo) ?: return
     activeSearchQuery = ""
     activeContentTag = null
@@ -110,7 +113,10 @@ object AirMessageBridge {
   }
 
   fun updateSearchFilter(chatInfo: ChatInfo, contentTag: MsgContentTag?, query: String) {
-    if (chatInfo.isAirMail) { AirMailBridge.updateSearchFilter(chatInfo, contentTag, query); return }   
+    if (chatInfo.isAirMail) {
+      AirMailBridge.updateSearchFilter(chatInfo, contentTag, query)
+      return
+    }
     val airChat = airChatFor(chatInfo) ?: return
     activeContentTag = contentTag
     activeSearchQuery = query
@@ -120,7 +126,7 @@ object AirMessageBridge {
   }
 
   fun notifyTyping(chatInfo: ChatInfo) {
-   if (chatInfo.isAirMail) return
+    if (chatInfo.isAirMail) return
     val airId = airChatIdFrom(chatInfo) ?: return
     AirMessageManager.sendTyping(airId, true)
     typingJob?.cancel()
@@ -131,7 +137,10 @@ object AirMessageBridge {
   }
 
   fun deleteItems(chatInfo: ChatInfo, itemIds: List<Long>, forEveryone: Boolean) {
-    if (chatInfo.isAirMail) { AirMailBridge.deleteItems(chatInfo, itemIds, forEveryone); return }
+    if (chatInfo.isAirMail) {
+      AirMailBridge.deleteItems(chatInfo, itemIds, forEveryone)
+      return
+    }
     val airId = airChatIdFrom(chatInfo) ?: return
     val msgIds = itemIds.mapNotNull { msgIdFor(it) }.toSet()
     if (msgIds.isNotEmpty()) {
@@ -140,25 +149,33 @@ object AirMessageBridge {
   }
 
   fun setReaction(chatInfo: ChatInfo, chatItem: ChatItem, add: Boolean, reaction: MsgReaction) {
-   if (chatInfo.isAirMail) { AirMailBridge.setReaction(chatInfo, chatItem, add, reaction); return }
+    if (chatInfo.isAirMail) {
+      AirMailBridge.setReaction(chatInfo, chatItem, add, reaction)
+      return
+    }
     val airId = airChatIdFrom(chatInfo) ?: return
     val msgId = msgIdFor(chatItem.id) ?: return
     AirMessageManager.setReaction(airId, msgId, reaction.text, add)
   }
 
   fun setNotifications(chatInfo: ChatInfo, filter: MsgFilter) {
-    if (chatInfo.isAirMail) { AirMailBridge.setNotifications(chatInfo, filter); return }
+    if (chatInfo.isAirMail) {
+      AirMailBridge.setNotifications(chatInfo, filter)
+      return
+    }
     val airId = airChatIdFrom(chatInfo) ?: return
     AirMessageManager.setMuted(airId, filter == MsgFilter.None)
   }
 
-    suspend fun handleComposeSend(
+  suspend fun handleComposeSend(
     chatInfo: ChatInfo,
     cs: ComposeState,
     msgText: String,
     ttl: Int?
   ): ChatItem? {
-    if (chatInfo.isAirMail) return AirMailBridge.handleComposeSend(chatInfo, cs, msgText, ttl)
+    if (chatInfo.isAirMail) {
+      return AirMailBridge.handleComposeSend(chatInfo, cs, msgText, ttl)
+    }
     val airChat = airChatFor(chatInfo) ?: return null
     val airId = airChat.id
     val cleanText = msgText.trim()
@@ -299,15 +316,16 @@ object AirMessageBridge {
     return sentItem?.let { toNativeChatItem(airChat, it) }
   }
 
-   private fun syncChatsToModel(st: AirMessageState) {
+  private fun syncChatsToModel(st: AirMessageState) {
     val rhId = chatModel.remoteHostId()
     val mappedAir = st.chats
       .distinctBy { it.id }
       .sortedByDescending { it.updatedAtMs }
       .map { toNativeChat(it, rhId) }
 
-    val existingNonAir = chatModel.chatsContext.chats.value.filterNot { it.chatInfo.isAirP2p } 
-     chatModel.chatsContext.chats.replaceAll(mappedAir + existingNonAir)
+    val existingNonAir = chatModel.chatsContext.chats.value.filterNot { it.chatInfo.isAirP2p }
+    chatModel.chatsContext.chats.replaceAll(mappedAir + existingNonAir)
+
     val openChatId = chatModel.chatId.value
     if (openChatId != null) {
       val openAir = st.chats.firstOrNull { chatIdFor(it.id) == openChatId }
