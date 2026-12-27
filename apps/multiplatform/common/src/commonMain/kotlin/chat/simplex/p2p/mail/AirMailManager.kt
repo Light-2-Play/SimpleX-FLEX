@@ -90,6 +90,13 @@ data class AirMailChatSummary(
     get() = localAlias.trim().ifEmpty { peerDisplayName }
 }
 
+data class AirMailGeneratedInvite(
+  val inviteId: String,
+  val uri: String,
+  val inviteSafetyCode: String,
+  val createdAtMs: Long
+)
+
 data class AirMailIncomingNotification(
   val sessionId: String,
   val senderName: String,
@@ -143,7 +150,8 @@ private data class AirMailDiskState(
   val unreadBySession: MutableMap<String, Int> = mutableMapOf(),
   val metaBySession: MutableMap<String, AirMailChatMeta> = mutableMapOf(),
   val processedUids: MutableSet<Long> = mutableSetOf(),
-  val processedMailKeys: MutableSet<String> = mutableSetOf()
+  val processedMailKeys: MutableSet<String> = mutableSetOf(),
+  val pendingInvites: MutableMap<String, AirMailPendingInvite> = mutableMapOf()
 )
 
 private data class QueuedOutgoingItem(
@@ -161,6 +169,7 @@ private data class PreparedEnvelopeTx(
 
 object AirMailManager {
   const val INVITE_PREFIX = "airmail://v1#"
+  const val INVITE_PREFIX_V2 = "airmail://v2#"
   const val KIND_NONE: Byte = 0
   const val KIND_IMAGE: Byte = 2
   const val KIND_VOICE: Byte = 3
@@ -294,8 +303,11 @@ object AirMailManager {
     return AirMailProfilePayload(displayName = diskState.identity?.displayName ?: "SimpleX User")
   }
 
-  fun isAirMailInviteUri(raw: String?): Boolean =
-    raw != null && raw.trim().startsWith(INVITE_PREFIX, ignoreCase = true)
+  fun isAirMailInviteUri(raw: String?): Boolean {
+    val t = raw?.trim() ?: return false
+    return t.startsWith(INVITE_PREFIX_V2, ignoreCase = true) ||
+      t.startsWith(INVITE_PREFIX, ignoreCase = true)
+  }
 
   fun ensureLoaded() {
     if (loaded) return
@@ -380,25 +392,65 @@ object AirMailManager {
     }
   }
 
-  fun exportInviteUri(): String? {
+    /**
+   * Generates a fresh locally-stored one-time invite link (~430 chars, QR & NFC friendly)
+   * with a unique 256-bit secret key and unique Safety Code every time it is called.
+   */
+  fun generateNewInvite(): AirMailGeneratedInvite? {
     ensureLoaded()
-    val id = diskState.identity ?: return null
-    val bundleJson = json.encodeToString(id.toPublicBundle()).toByteArray(Charsets.UTF_8)
-    return INVITE_PREFIX + AirMailPrimitives.b64Encode(bundleJson)
+    val local = diskState.identity ?: return null
+    val pending = AirMailCryptoEngine.generatePendingInvite()
+    synchronized(this) {
+      diskState.pendingInvites[pending.inviteId] = pending
+      if (diskState.pendingInvites.size > 64) {
+        val oldest = diskState.pendingInvites.values.minByOrNull { it.createdAtMs }
+        if (oldest != null) diskState.pendingInvites.remove(oldest.inviteId)
+      }
+      persist()
+    }
+    val compact = AirMailCryptoEngine.buildCompactInvite(
+      local = local,
+      invite = pending,
+      displayNameOverride = currentLocalProfile().displayName
+    )
+    val compactBytes = wireJson.encodeToString(AirMailCompactInvite.serializer(), compact)
+      .toByteArray(Charsets.UTF_8)
+    val uri = INVITE_PREFIX_V2 + AirMailPrimitives.b64Encode(compactBytes)
+    val code = AirMailCryptoEngine.computeInviteSafetyCode(local, pending)
+    return AirMailGeneratedInvite(
+      inviteId = pending.inviteId,
+      uri = uri,
+      inviteSafetyCode = code,
+      createdAtMs = pending.createdAtMs
+    )
   }
+
+  fun exportInviteUri(): String? = generateNewInvite()?.uri
 
   fun connectFromInviteUri(rawUri: String): Result<AirMailRatchetSession> = runCatching {
     ensureLoaded()
     val local = diskState.identity ?: error("Configure AirMessage Mail account first")
-    val payload = rawUri.trim().removePrefix(INVITE_PREFIX)
-    val decoded = String(AirMailPrimitives.b64Decode(payload), Charsets.UTF_8)
-    val peerBundle = json.decodeFromString(AirMailPublicBundle.serializer(), decoded)
+    val trimmed = rawUri.trim()
 
-    val existing = diskState.sessions.values.firstOrNull {
-      it.peerEmail.equals(peerBundle.email, ignoreCase = true)
+    val (peerEmail, session) = when {
+      trimmed.startsWith(INVITE_PREFIX_V2, ignoreCase = true) -> {
+        val payload = trimmed.substring(INVITE_PREFIX_V2.length)
+        val decoded = String(AirMailPrimitives.b64Decode(payload), Charsets.UTF_8)
+        val compact = wireJson.decodeFromString(AirMailCompactInvite.serializer(), decoded)
+        compact.e to AirMailCryptoEngine.initSessionFromCompactInvite(local, compact)
+      }
+      trimmed.startsWith(INVITE_PREFIX, ignoreCase = true) -> {
+        val payload = trimmed.substring(INVITE_PREFIX.length)
+        val decoded = String(AirMailPrimitives.b64Decode(payload), Charsets.UTF_8)
+        val peerBundle = json.decodeFromString(AirMailPublicBundle.serializer(), decoded)
+        peerBundle.email to AirMailCryptoEngine.initSessionAsInitiator(local, peerBundle)
+      }
+      else -> error("Not a valid AirMessage Mail invite link")
     }
 
-    val session = AirMailCryptoEngine.initSessionAsInitiator(local, peerBundle)
+    val existing = diskState.sessions.values.firstOrNull {
+      it.peerEmail.equals(peerEmail, ignoreCase = true)
+    }
     if (existing != null) {
       migrateSessionDataLocked(oldSessionId = existing.sessionId, newSession = session)
     } else {
@@ -411,6 +463,7 @@ object AirMailManager {
     queueLocalProfileFrame(session.sessionId)
     session
   }
+
 
   fun setOpenSession(sessionId: String?) {
     openSessionId = sessionId
@@ -879,7 +932,7 @@ object AirMailManager {
     targetMsgs.sortBy { it.sentAtMs }
 
     diskState.unreadBySession[newSession.sessionId] = (diskState.unreadBySession[newSession.sessionId] ?: 0) + oldUnread
-    diskState.metaBySession[newSession.sessionId] = oldMeta
+    diskState.metaBySession[newSession.sessionId] = oldMeta.copy(isVerified = false)
   }
 
   private fun enqueueOutgoingFrame(sessionId: String, item: QueuedOutgoingItem) {
@@ -1267,14 +1320,15 @@ object AirMailManager {
   ): Result<Int> = mutex.withLock {
     runCatching {
       // 1. Strict sessionId lookup first so recreated chats with a fresh handshake initialize cleanly
+            val inviteLookup: (String) -> AirMailPendingInvite? = { invId -> diskState.pendingInvites[invId] }
       val (session, decoded) = runCatching {
         AirMailCryptoEngine.decryptEnvelope(
           local = local,
           envelope = item.envelope,
-          existingSessionLookup = { sid, _ -> diskState.sessions[sid] }
+          existingSessionLookup = { sid, _ -> diskState.sessions[sid] },
+          pendingInviteLookup = inviteLookup
         )
       }.recoverCatching {
-        // 2. Fallback to peerEmail lookup if sessionId wasn't found directly
         AirMailCryptoEngine.decryptEnvelope(
           local = local,
           envelope = item.envelope,
@@ -1282,9 +1336,11 @@ object AirMailManager {
             diskState.sessions[sid] ?: diskState.sessions.values.firstOrNull {
               it.peerEmail.equals(senderEmail, ignoreCase = true)
             }
-          }
+          },
+          pendingInviteLookup = inviteLookup
         )
       }.getOrThrow()
+
 
       val (inner, plaintextBytes) = decoded
       val isBrandNewSession = !diskState.sessions.containsKey(session.sessionId)
@@ -1357,7 +1413,7 @@ object AirMailManager {
         }
       }
 
-      if (isBrandNewSession && staleSamePeer == null) {
+       if (isBrandNewSession || session.sendOwnPqUpgrade) {
         queueLocalProfileFrame(session.sessionId)
       }
 
