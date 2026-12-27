@@ -1535,7 +1535,7 @@ object SingBoxService {
           if (text.isNullOrBlank()) emptyList() else extractAndScoreVless(text, country, regime, src)
         }
       }
-      val futures = fetchPool.invokeAll(tasks, 22, TimeUnit.SECONDS)
+      val futures = fetchPool.invokeAll(regionalTasks, 22, TimeUnit.SECONDS)
       for (f in futures) {
         if (f.isDone && !f.isCancelled) {
           try {
