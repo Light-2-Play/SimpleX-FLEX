@@ -71,7 +71,7 @@ import chat.simplex.p2p.*
 import chat.simplex.common.views.call.CallMediaType
 import chat.simplex.common.views.chat.startChatCall
 import chat.simplex.p2p.mail.AirMailManager
-
+import chat.simplex.p2p.mail.AirMailProfilePayload
 
 // Векторная иконка щита в щите с молнией (кэшируется в памяти)
 val ShieldIcon: ImageVector by lazy {
@@ -591,7 +591,7 @@ private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFiel
     if (!chatModel.desktopNoUserNoRemote) {
       ChatList(searchText = searchText, listState)
     }
-    if (chatModel.chats.value.isEmpty() && !chatModel.switchingUsersAndHosts.value && !chatModel.desktopNoUserNoRemote) {
+       if (chatModel.chats.value.isEmpty() && AirMailManager.chatsFlow.value.isEmpty() && !chatModel.switchingUsersAndHosts.value && !chatModel.desktopNoUserNoRemote) {
       Text(stringResource(MR.strings.you_have_no_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
     }
   }
@@ -1425,13 +1425,38 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         image = p?.image
       )
     }
-    AirMessageManager.ensureLoaded()
+        AirMailManager.setLocalProfileProvider {
+      val p = chatModel.currentUser.value?.profile
+      AirMailProfilePayload(
+        displayName = p?.displayName?.trim().orEmpty().ifEmpty { "SimpleX User" },
+        fullName = p?.fullName?.trim().orEmpty(),
+        avatar = p?.image
+      )
+    }
     AirMailManager.ensureLoaded()
+    AirMessageManager.ensureLoaded()
     AirMessageBridge.ensureBridgeStarted()
   }
 
 
   val airState by AirMessageManager.state.collectAsState()
+    val airMailChats by AirMailManager.chatsFlow.collectAsState()
+  val filteredAirMailChats = remember(airMailChats, searchText.value.text, activeFilter.value) {
+    val q = searchText.value.text.trim().lowercase()
+    airMailChats.filter { chat ->
+      val filterOk = when (val af = activeFilter.value) {
+        null -> true
+        is ActiveFilter.PresetTag -> af.tag == PresetTagKind.CONTACTS
+        is ActiveFilter.Unread -> chat.unreadCount > 0
+        is ActiveFilter.UserTag -> false
+      }
+      val searchOk = q.isEmpty() ||
+        chat.effectiveName.lowercase().contains(q) ||
+        chat.peerEmail.lowercase().contains(q) ||
+        chat.lastMessage.lowercase().contains(q)
+      filterOk && searchOk
+    }
+  }
   val webAiConfig = FlexWebAiStore.configState.value
   val showAiChatRow = remember(searchText.value.text, activeFilter.value, webAiConfig.activeProvider) {
     val q = searchText.value.text.trim().lowercase()
@@ -1549,6 +1574,34 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
+               items(filteredAirMailChats, key = { "airmail_${it.sessionId}" }) { mailChat ->
+        LiquidSettingsCard(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 3.dp),
+          cornerRadius = 24.dp,
+          rimWidth = 8.dp,
+          backgroundColor = chatCardColor
+        ) {
+          MaterialTheme(colors = chatCardColors) {
+            AirMailChatListRow(
+              chat = mailChat,
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                openAirMailHub(initialSessionId = mailChat.sessionId)
+              },
+              onLongClick = {
+                RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                AlertManager.shared.showAlertMsg(
+                  title = "Delete AirMessage Mail chat?",
+                  text = "Remove AirMessage Mail chat with ${mailChat.effectiveName}?",
+                  onConfirm = { AirMailManager.deleteSession(mailChat.sessionId) }
+                )
+              }
+            )
+          }
+        }
+      }
 
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
 
@@ -1598,7 +1651,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
       }
     }
-        if (chats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
+            if (chats.isEmpty() && !showAiChatRow && filteredAirMailChats.isEmpty() && chatModel.chats.value.isNotEmpty()) {
       Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
         NoChatsView(searchText = searchText)
       }
