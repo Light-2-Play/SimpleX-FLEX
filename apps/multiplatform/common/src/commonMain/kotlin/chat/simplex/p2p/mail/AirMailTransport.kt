@@ -48,7 +48,8 @@ data class AirMailAccountConfig(
   val deleteProcessedMail: Boolean = true,
   val useSocksProxy: Boolean = false,
   val socksHost: String = "127.0.0.1",
-  val socksPort: Int = 20808
+  val socksPort: Int = 20808,
+  val stealthMode: AirMailStealthMode = AirMailStealthMode.PDF_DOCUMENT
 )
 
 data class FetchedMailItem(
@@ -107,7 +108,20 @@ object AirMailTransport {
     subjectPrefix: String = "Sync notes",
     threadMessageId: String? = null
   ) {
-    val hasBlob = !blobName.isNullOrBlank() && encryptedBlobFile != null && encryptedBlobFile.exists()
+    val stealth = cfg.stealthMode
+    val tempWorkDir = File(System.getProperty("java.io.tmpdir", "."), "airmail_stealth_tx").apply { mkdirs() }
+    val stealthParts = if (stealth != AirMailStealthMode.OFF) {
+      AirMailStealth.packageForTransport(
+        mode = stealth,
+        envelope = envelope,
+        blobName = blobName,
+        encryptedBlobFile = encryptedBlobFile,
+        workDir = tempWorkDir
+      )
+    } else {
+      emptyList()
+    }
+
     val raw = openRawSocket(cfg, cfg.smtpHost, cfg.smtpPort)
     var activeSock: Socket = if (cfg.smtpImplicitTls) wrapTls(raw, cfg.smtpHost, cfg.smtpPort) else raw
 
@@ -166,70 +180,123 @@ object AirMailTransport {
         timeZone = TimeZone.getTimeZone("UTC")
       }
       val msgId = "<${UUID.randomUUID()}@$senderDomain>"
-      val armored = AirMailCryptoEngine.armorEnvelope(envelope)
-      val cleanPrefix = subjectPrefix.replace("\r", " ").replace("\n", " ").trim().ifBlank { "Sync notes" }
+      val refTag = "ref.am.${envelope.blindTag}@$senderDomain"
 
       writeLine("From: <${cfg.email}>")
       writeLine("To: <$toEmail>")
       writeLine("Date: ${dateFmt.format(Date())}")
       writeLine("Message-ID: $msgId")
       writeLine("User-Agent: Mozilla Thunderbird 128.4.0")
+
       if (!threadMessageId.isNullOrBlank()) {
         val cleanThread = threadMessageId.trim().trim('<', '>')
         writeLine("In-Reply-To: <$cleanThread>")
-        writeLine("References: <$cleanThread>")
-      }
-      writeLine("Subject: $cleanPrefix [AM:${envelope.blindTag}]")
-      writeLine("MIME-Version: 1.0")
-
-      if (!hasBlob) {
-        writeLine("Content-Type: text/plain; charset=UTF-8")
-        writeLine("Content-Transfer-Encoding: 7bit")
-        writeLine("")
-        writeLine("Encrypted synchronization update:")
-        writeLine("")
-        for (line in armored.split("\r\n")) {
-          writeLine(if (line.startsWith(".")) ".$line" else line)
-        }
+        writeLine("References: <$cleanThread> <$refTag>")
       } else {
-        val boundary = "AM_BND_${UUID.randomUUID().toString().replace("-", "")}"
+        writeLine("References: <$refTag>")
+      }
+
+      val isReply = subjectPrefix.startsWith("Re:", ignoreCase = true)
+      if (stealth != AirMailStealthMode.OFF) {
+        val decoySubject = AirMailStealth.buildDecoySubject(
+          mode = stealth,
+          seed = threadMessageId ?: toEmail,
+          isReply = isReply
+        )
+        val boundary = "------------${UUID.randomUUID().toString().replace("-", "").take(24)}"
+        writeLine("Subject: $decoySubject")
+        writeLine("MIME-Version: 1.0")
         writeLine("Content-Type: multipart/mixed; boundary=\"$boundary\"")
         writeLine("")
+        writeLine("This is a multi-part message in MIME format.")
         writeLine("--$boundary")
-        writeLine("Content-Type: text/plain; charset=UTF-8")
+        writeLine("Content-Type: text/plain; charset=UTF-8; format=flowed")
         writeLine("Content-Transfer-Encoding: 7bit")
         writeLine("")
-        writeLine("Encrypted synchronization update with attachment:")
-        writeLine("")
-        for (line in armored.split("\r\n")) {
-          writeLine(if (line.startsWith(".")) ".$line" else line)
+        for (bodyLine in AirMailStealth.buildDecoyBody(stealth).split("\r\n")) {
+          writeLine(if (bodyLine.startsWith(".")) ".$bodyLine" else bodyLine)
         }
         writeLine("")
-        writeLine("--$boundary")
-        writeLine("Content-Type: application/octet-stream; name=\"$blobName\"")
-        writeLine("Content-Disposition: attachment; filename=\"$blobName\"")
-        writeLine("Content-Transfer-Encoding: 7bit")
-        writeLine("")
-        writeLine("$BLOB_START_MARKER$blobName-----")
 
         val enc = Base64.getEncoder()
-        BufferedInputStream(encryptedBlobFile!!.inputStream(), 54 * 1024).use { fis ->
-          val chunk = ByteArray(54 * 1024)
-          while (true) {
-            val read = fis.read(chunk)
-            if (read <= 0) break
-            val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
-            val b64 = enc.encodeToString(slice)
-            var pos = 0
-            while (pos < b64.length) {
-              val end = minOf(pos + 72, b64.length)
-              writeLine(b64.substring(pos, end))
-              pos = end
+        for (part in stealthParts) {
+          writeLine("--$boundary")
+          writeLine("Content-Type: ${part.mimeType}; name=\"${part.fileName}\"")
+          writeLine("Content-Disposition: attachment; filename=\"${part.fileName}\"")
+          writeLine("Content-Transfer-Encoding: base64")
+          writeLine("")
+          // 57 KB is divisible by 3 -> clean Base64 chunks without mid-stream padding
+          BufferedInputStream(part.file.inputStream(), 57 * 1024).use { fis ->
+            val chunk = ByteArray(57 * 1024)
+            while (true) {
+              val read = fis.read(chunk)
+              if (read <= 0) break
+              val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
+              val b64 = enc.encodeToString(slice)
+              var pos = 0
+              while (pos < b64.length) {
+                val end = minOf(pos + 76, b64.length)
+                writeLine(b64.substring(pos, end))
+                pos = end
+              }
             }
           }
+          writeLine("")
         }
-        writeLine(BLOB_END_MARKER)
         writeLine("--$boundary--")
+      } else {
+        // Classic (non-stealth) armor format
+        val hasBlob = !blobName.isNullOrBlank() && encryptedBlobFile != null && encryptedBlobFile.exists()
+        val armored = AirMailCryptoEngine.armorEnvelope(envelope)
+        val cleanPrefix = subjectPrefix.replace("\r", " ").replace("\n", " ").trim().ifBlank { "Sync notes" }
+        writeLine("Subject: $cleanPrefix [AM:${envelope.blindTag}]")
+        writeLine("MIME-Version: 1.0")
+
+        if (!hasBlob) {
+          writeLine("Content-Type: text/plain; charset=UTF-8")
+          writeLine("Content-Transfer-Encoding: 7bit")
+          writeLine("")
+          for (line in armored.split("\r\n")) {
+            writeLine(if (line.startsWith(".")) ".$line" else line)
+          }
+        } else {
+          val boundary = "AM_BND_${UUID.randomUUID().toString().replace("-", "")}"
+          writeLine("Content-Type: multipart/mixed; boundary=\"$boundary\"")
+          writeLine("")
+          writeLine("--$boundary")
+          writeLine("Content-Type: text/plain; charset=UTF-8")
+          writeLine("Content-Transfer-Encoding: 7bit")
+          writeLine("")
+          for (line in armored.split("\r\n")) {
+            writeLine(if (line.startsWith(".")) ".$line" else line)
+          }
+          writeLine("")
+          writeLine("--$boundary")
+          writeLine("Content-Type: application/octet-stream; name=\"$blobName\"")
+          writeLine("Content-Disposition: attachment; filename=\"$blobName\"")
+          writeLine("Content-Transfer-Encoding: 7bit")
+          writeLine("")
+          writeLine("$BLOB_START_MARKER$blobName-----")
+
+          val enc = Base64.getEncoder()
+          BufferedInputStream(encryptedBlobFile!!.inputStream(), 54 * 1024).use { fis ->
+            val chunk = ByteArray(54 * 1024)
+            while (true) {
+              val read = fis.read(chunk)
+              if (read <= 0) break
+              val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
+              val b64 = enc.encodeToString(slice)
+              var pos = 0
+              while (pos < b64.length) {
+                val end = minOf(pos + 72, b64.length)
+                writeLine(b64.substring(pos, end))
+                pos = end
+              }
+            }
+          }
+          writeLine(BLOB_END_MARKER)
+          writeLine("--$boundary--")
+        }
       }
 
       writeLine(".")
@@ -240,6 +307,7 @@ object AirMailTransport {
         out.flush()
       }
     } finally {
+      stealthParts.forEach { runCatching { it.file.delete() } }
       runCatching { activeSock.close() }
       runCatching { raw.close() }
     }
@@ -291,33 +359,61 @@ object AirMailTransport {
       sendCmd("LOGIN ${imapQuote(cfg.username)} ${imapQuote(cfg.appPassword)}")
       sendCmd("SELECT \"INBOX\"")
 
-      val (_, searchLines) = sendCmd("UID SEARCH SUBJECT \"[AM:\"")
-      val candidateUids = mutableListOf<Long>()
-      for (line in searchLines) {
-        if (line.startsWith("* SEARCH", ignoreCase = true)) {
-          UID_REGEX.findAll(line.substring(8)).forEach { m ->
-            m.value.toLongOrNull()?.let { uid ->
-              if (uid !in knownProcessedUids) candidateUids.add(uid)
+      val candidateUids = linkedSetOf<Long>()
+
+      fun collectUidsFromSearch(cmd: String) {
+        runCatching {
+          val (_, searchLines) = sendCmd(cmd)
+          for (line in searchLines) {
+            if (line.startsWith("* SEARCH", ignoreCase = true)) {
+              UID_REGEX.findAll(line.substring(8)).forEach { m ->
+                m.value.toLongOrNull()?.let { uid ->
+                  if (uid !in knownProcessedUids) candidateUids.add(uid)
+                }
+              }
             }
           }
         }
       }
 
+      // 1. Stealth routing tag in RFC 5322 References header
+      collectUidsFromSearch("UID SEARCH HEADER References \"ref.am.\"")
+      // 2. Classic Subject routing tag (backward compatibility)
+      collectUidsFromSearch("UID SEARCH SUBJECT \"[AM:\"")
+
+      val effectiveBlobDir = blobDir ?: File(System.getProperty("java.io.tmpdir", "."), "airmail_stealth_rx").apply { mkdirs() }
       var deletedAny = false
+
       for (uid in candidateUids.sorted()) {
         val (_, fetchLines) = sendCmd("UID FETCH $uid BODY.PEEK[TEXT]")
         val combinedBody = fetchLines.joinToString("\n")
-        val envelope = AirMailCryptoEngine.unarmorEnvelope(combinedBody)
-        if (envelope != null) {
-          val extractedBlob = if (blobDir != null) extractBlobFromBody(combinedBody, blobDir) else null
-          results.add(
+
+        // Try stealth container extraction (PDF / PNG / ZIP) first, then classic armor fallback
+        val stealthMail = AirMailStealth.extractFromRawBody(combinedBody, effectiveBlobDir)
+        val itemToAdd: FetchedMailItem? = if (stealthMail != null) {
+          FetchedMailItem(
+            uid = uid,
+            envelope = stealthMail.envelope,
+            attachmentBlobFile = stealthMail.attachmentBlobFile,
+            attachmentBlobName = stealthMail.attachmentBlobName
+          )
+        } else {
+          val classicEnv = AirMailCryptoEngine.unarmorEnvelope(combinedBody)
+          if (classicEnv != null) {
+            val classicBlob = extractBlobFromBody(combinedBody, effectiveBlobDir)
             FetchedMailItem(
               uid = uid,
-              envelope = envelope,
-              attachmentBlobFile = extractedBlob?.second,
-              attachmentBlobName = extractedBlob?.first
+              envelope = classicEnv,
+              attachmentBlobFile = classicBlob?.second,
+              attachmentBlobName = classicBlob?.first
             )
-          )
+          } else {
+            null
+          }
+        }
+
+        if (itemToAdd != null) {
+          results.add(itemToAdd)
           onProcessedUidAck(uid)
           runCatching {
             val flags = if (cfg.deleteProcessedMail) "(\\Seen \\Deleted)" else "(\\Seen)"
