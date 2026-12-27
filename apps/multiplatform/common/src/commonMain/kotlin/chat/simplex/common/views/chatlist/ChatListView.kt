@@ -72,6 +72,12 @@ import chat.simplex.common.views.call.CallMediaType
 import chat.simplex.common.views.chat.startChatCall
 import chat.simplex.p2p.mail.AirMailManager
 import chat.simplex.p2p.mail.AirMailProfilePayload
+import chat.simplex.common.views.usersettings.AirMailChatListRow
+import chat.simplex.common.views.usersettings.openAirMailHub
+import chat.simplex.p2p.mail.AirMailBridge
+import chat.simplex.p2p.mail.AirMailManager
+import chat.simplex.p2p.mail.AirMailProfilePayload
+
 
 // Векторная иконка щита в щите с молнией (кэшируется в памяти)
 val ShieldIcon: ImageVector by lazy {
@@ -1068,17 +1074,18 @@ fun connectIfOpenedViaUri(rhId: Long?, uri: String, chatModel: ChatModel) {
   }
 
   if (AirMailManager.isAirMailInviteUri(uri)) {
-    AirMailManager.ensureLoaded()
+    AirMailBridge.ensureBridgeStarted()
     AirMailManager.connectFromInviteUri(uri.trim())
       .onSuccess { session ->
         ModalManager.closeAllModalsEverywhere()
-        openAirMailHub(initialSessionId = session.sessionId)
+        AirMailBridge.openNativeChat(session.sessionId)
       }
       .onFailure {
         openAirMailHub()
       }
     return
   }
+
   
     if (chatModel.currentUser.value == null) {
     chatModel.appOpenUrl.value = rhId to uri
@@ -1211,16 +1218,16 @@ private fun ChatListSearchBar(
               return@collectLatest
             }
 
-                        if (AirMailManager.isAirMailInviteUri(it)) {
+            if (AirMailManager.isAirMailInviteUri(it)) {
               hideKeyboard(view)
               val mailUri = it.trim()
               searchText.value = TextFieldValue()
+              AirMailBridge.ensureBridgeStarted()
               AirMailManager.connectFromInviteUri(mailUri)
-                .onSuccess { session -> openAirMailHub(initialSessionId = session.sessionId) }
+                .onSuccess { session -> AirMailBridge.openNativeChat(session.sessionId) }
                 .onFailure { openAirMailHub() }
               return@collectLatest
             }
-
 
             if (LocalNumberManager.findPeersByExactNumber(it).isNotEmpty()) {
               connectNameCandidate.value = null
@@ -1228,7 +1235,6 @@ private fun ChatListSearchBar(
               searchChatFilteredBySimplexLink.value = emptySet()
               return@collectLatest
             }
-
             
             val target = strConnectTarget(it.trim())
             if (target is ConnectTarget.Link) {
@@ -1425,7 +1431,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         image = p?.image
       )
     }
-        AirMailManager.setLocalProfileProvider {
+           AirMailManager.setLocalProfileProvider {
       val p = chatModel.currentUser.value?.profile
       AirMailProfilePayload(
         displayName = p?.displayName?.trim().orEmpty().ifEmpty { "SimpleX User" },
@@ -1433,6 +1439,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         avatar = p?.image
       )
     }
+    AirMailBridge.ensureBridgeStarted()
     AirMailManager.ensureLoaded()
     AirMessageManager.ensureLoaded()
     AirMessageBridge.ensureBridgeStarted()
@@ -1616,30 +1623,47 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           rimWidth = 8.dp,
           backgroundColor = chatCardColor
         ) {
-        MaterialTheme(colors = chatCardColors) {
-  val airChat = AirMessageBridge.airChatFor(chat.chatInfo)
-  if (airChat != null) {
-    AirMessageChatListRow(
-      chat = airChat,
-      onClick = {
-        RichHaptics.perform(HapticPattern.CLICK)
-        openAirMessageChat(airChat.id)
-      },
-      onLongClick = {
-        RichHaptics.perform(HapticPattern.HEAVY_CLICK)
-        AlertManager.shared.showAlertMsg(
-          title = "Delete AirMessage chat?",
-          text = "Remove local AirMessage chat with ${airChat.displayName}?",
-          onConfirm = { AirMessageManager.deleteChat(airChat.id) }
-        )
-      }
-    )
-  } else {
-    ChatListNavLinkView(chat, nextChatSelected)
-  }
-}
-
-
+               MaterialTheme(colors = chatCardColors) {
+          val airChat = AirMessageBridge.airChatFor(chat.chatInfo)
+          val airMailChat = AirMailBridge.airMailChatFor(chat.chatInfo)
+          when {
+            airChat != null -> {
+              AirMessageChatListRow(
+                chat = airChat,
+                onClick = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  openAirMessageChat(airChat.id)
+                },
+                onLongClick = {
+                  RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                  AlertManager.shared.showAlertMsg(
+                    title = "Delete AirMessage chat?",
+                    text = "Remove local AirMessage chat with ${airChat.displayName}?",
+                    onConfirm = { AirMessageManager.deleteChat(airChat.id) }
+                  )
+                }
+              )
+            }
+            airMailChat != null -> {
+              AirMailChatListRow(
+                chat = airMailChat,
+                onClick = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  AirMailBridge.openNativeChat(airMailChat.sessionId)
+                },
+                onLongClick = {
+                  RichHaptics.perform(HapticPattern.HEAVY_CLICK)
+                  AlertManager.shared.showAlertMsg(
+                    title = "Delete AirMessage Mail chat?",
+                    text = "Remove AirMessage Mail chat with ${airMailChat.effectiveName}?",
+                    onConfirm = { AirMailManager.deleteSession(airMailChat.sessionId) }
+                  )
+                }
+              )
+            }
+            else -> ChatListNavLinkView(chat, nextChatSelected)
+          }
+        }
         }
       }
       if (!addressCreationCardShown.value) {
