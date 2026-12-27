@@ -1908,6 +1908,12 @@ sealed class ChatInfo: SomeChat, NamedChat {
 
    val inMainChatList: Boolean
     get() = groupChatScope() == null || groupInfo_?.membership?.memberPending == true
+  
+    val isAirP2p: Boolean
+    get() = this is Direct && contact.isAirP2pContact
+
+  val isAirMail: Boolean
+    get() = this is Direct && contact.isAirMailContact
 
   val isAirMessage: Boolean
     get() = this is Direct && contact.isAirMessageContact
@@ -1940,8 +1946,15 @@ data class Contact(
   val uiThemes: ThemeModeOverrides? = null,
   val chatLayout: ChatLayoutMode? = null,
 ): SomeChat, NamedChat {
-  val isAirMessageContact: Boolean
+    val isAirP2pContact: Boolean
     get() = activeConn?.agentConnId?.startsWith("airmsg:") == true
+
+  val isAirMailContact: Boolean
+    get() = activeConn?.agentConnId?.startsWith("airmail:") == true
+
+  val isAirMessageContact: Boolean
+    get() = isAirP2pContact || isAirMailContact
+
   
   override val chatType get() = ChatType.Direct
   override val id get() = "@$contactId"
