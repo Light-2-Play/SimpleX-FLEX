@@ -44,11 +44,11 @@ class SimplexService: Service() {
   private var notificationManager: NotificationManager? = null
   private var serviceNotification: Notification? = null
 
-  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (UsbPanicAndroidCore.shouldBlockStartup(this)) {
-  stopSelf()
-  return START_NOT_STICKY
-}
+      stopSelf()
+      return START_NOT_STICKY
+    }
     Log.d(TAG, "onStartCommand startId: $startId")
     isServiceStarting = false
     if (intent != null) {
@@ -62,6 +62,7 @@ class SimplexService: Service() {
       Log.d(TAG, "null intent. Probably restarted by the system.")
     }
     ServiceCompat.startForeground(this, SIMPLEX_SERVICE_ID, createNotificationIfNeeded(), foregroundServiceType())
+    AirMailBackgroundRunner.startInService(applicationContext)
     return START_STICKY // to restart if killed
   }
 
@@ -70,6 +71,7 @@ class SimplexService: Service() {
     Log.d(TAG, "Simplex service created")
     createNotificationIfNeeded()
     ServiceCompat.startForeground(this, SIMPLEX_SERVICE_ID, createNotificationIfNeeded(), foregroundServiceType())
+
     /**
      * The reason [stopAfterStart] exists is because when the service is not called [startForeground] yet, and
      * we call [stopSelf] on the same service, [ForegroundServiceDidNotStartInTimeException] will be thrown.
@@ -81,6 +83,7 @@ class SimplexService: Service() {
     } else {
       isServiceStarting = false
       isServiceStarted = true
+      AirMailBackgroundRunner.startInService(applicationContext)
       // In case of self-destruct is enabled the initialization process will not start in SimplexApp, Let's start it here
       if (DatabaseUtils.ksSelfDestructPassword.get() != null && chatModel.chatDbStatus.value == null) {
         initChatControllerOnStart()
@@ -90,6 +93,7 @@ class SimplexService: Service() {
 
   override fun onDestroy() {
     Log.d(TAG, "Simplex service destroyed")
+    AirMailBackgroundRunner.onServiceDestroyed(applicationContext)
     try {
       wakeLock?.let {
         while (it.isHeld) it.release() // release all, in case acquired more than once
@@ -108,6 +112,7 @@ class SimplexService: Service() {
       sendBroadcast(Intent(this, AutoRestartReceiver::class.java))
     super.onDestroy()
   }
+
 
   private fun createNotificationIfNeeded(): Notification {
     val ntf = serviceNotification
