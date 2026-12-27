@@ -28,11 +28,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import chat.simplex.common.model.chatModel
+import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
-import chat.simplex.common.views.helpers.BackHandler
-import chat.simplex.common.views.helpers.ModalManager
-import chat.simplex.common.views.helpers.showToast
+import chat.simplex.common.views.helpers.*
 import chat.simplex.p2p.mail.*
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
