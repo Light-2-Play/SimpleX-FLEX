@@ -413,7 +413,7 @@ class MainActivity: FragmentActivity() {
 
   override fun onDestroy() {
     super.onDestroy()
-    SingBoxService.stop()
+   SingBoxService.stop(clearAutoStart = false)
   }
 
   override fun onBackPressed() {
