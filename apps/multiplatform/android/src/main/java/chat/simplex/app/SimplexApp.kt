@@ -127,7 +127,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
     Log.d(TAG, "onStateChanged: $event")
     withLongRunningApi {
       when (event) {
-               Lifecycle.Event.ON_START -> {
+            Lifecycle.Event.ON_START -> {
           isAppOnForeground = true
           runCatching { AirMailBackgroundRunner.onUiForeground(this@SimplexApp) }
 
@@ -138,6 +138,8 @@ class SimplexApp: Application(), LifecycleEventObserver {
               runCatching { NetworkObserver.shared.restartNetworkObserver() }
             }
             withContext(Dispatchers.Main) {
+              // ... дальше без изменений
+
               kotlin.runCatching {
                 val currentUserId = chatModel.currentUser.value?.userId
                 val chats = ArrayList(chatController.apiGetChats(chatModel.remoteHostId()))
@@ -310,9 +312,9 @@ class SimplexApp: Application(), LifecycleEventObserver {
         MessagesFetcherWorker.cancelAll()
       }
 
-       override fun androidChatInitializedAndStarted() {
+            override fun androidChatInitializedAndStarted() {
         runCatching { SingBoxService.onAppResumed(this@SimplexApp) }
-        runCatching { AirMailBackgroundRunner.startInService(this@SimplexApp) }
+        runCatching { AirMailBackgroundRunner.triggerStartupSync(this@SimplexApp) }
         // Prevents from showing "Enable notifications" alert when onboarding wasn't complete yet
         if (chatModel.controller.appPrefs.onboardingStage.get() == OnboardingStage.OnboardingComplete) {
           SimplexService.showBackgroundServiceNoticeIfNeeded()
@@ -322,6 +324,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
             }
         }
       }
+
 
 
       override fun androidIsBackgroundCallAllowed(): Boolean = !SimplexService.isBackgroundRestricted()
