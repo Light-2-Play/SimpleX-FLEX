@@ -49,6 +49,9 @@ data class AirMailMessage(
   val attachmentPath: String? = null,
   val attachmentName: String? = null,
   val attachmentMime: String? = null,
+  val attachmentKind: Byte = 0, // 0=none, 2=IMAGE, 3=VOICE, 4=FILE, 5=VIDEO
+  val attachmentDurationMs: Int = 0,
+  val attachmentPreview: String? = null,
   val ttlSeconds: Int = 0
 )
 
@@ -85,6 +88,13 @@ data class AirMailChatSummary(
 
 typealias AirMailMessagesBySession = Map<String, List<AirMailMessage>>
 
+data class AirMailSnapshot(
+  val configured: Boolean = false,
+  val syncStatus: String = "Not configured",
+  val chats: List<AirMailChatSummary> = emptyList(),
+  val messagesBySession: AirMailMessagesBySession = emptyMap()
+)
+
 @Serializable
 private data class AirMailWireFrame(
   val type: String, // MSG | EDIT | DELETE | REACT | RECEIPT | PROFILE | TTL
@@ -102,9 +112,7 @@ private data class AirMailWireFrame(
   val displayName: String? = null,
   val fullName: String? = null,
   val avatar: String? = null,
-  val imageDataUri: String? = null,
-  val attachmentName: String? = null,
-  val attachmentMime: String? = null
+  val fileDescriptor: AirMailFileDescriptor? = null
 )
 
 @Serializable
@@ -126,6 +134,12 @@ private data class AirMailDiskState(
 
 object AirMailManager {
   const val INVITE_PREFIX = "airmail://v1#"
+  const val KIND_NONE: Byte = 0
+  const val KIND_IMAGE: Byte = 2
+  const val KIND_VOICE: Byte = 3
+  const val KIND_FILE: Byte = 4
+  const val KIND_VIDEO: Byte = 5
+
   private const val FRAME_BATCH_PREFIX = "AMF2|"
   private const val POLL_INTERVAL_MS = 15_000L
   private const val CONTROL_COALESCE_MS = 3_000L
@@ -141,7 +155,7 @@ object AirMailManager {
     encodeDefaults = false
   }
 
-  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
   private val mutex = Mutex()
   private var pollingJob: Job? = null
   @Volatile private var loaded = false
@@ -152,6 +166,9 @@ object AirMailManager {
   private val controlFlushJobs = ConcurrentHashMap<String, Job>()
 
   private var diskState = AirMailDiskState()
+
+  private val _snapshotFlow = MutableStateFlow(AirMailSnapshot())
+  val snapshotFlow: StateFlow<AirMailSnapshot> = _snapshotFlow.asStateFlow()
 
   private val _chatsFlow = MutableStateFlow<List<AirMailChatSummary>>(emptyList())
   val chatsFlow: StateFlow<List<AirMailChatSummary>> = _chatsFlow.asStateFlow()
@@ -166,7 +183,7 @@ object AirMailManager {
   val syncStatusFlow: StateFlow<String> = _syncStatusFlow.asStateFlow()
 
   private fun storageDir(): File = File(getAppFilePath("flex_settings_dir/airmail")).apply { mkdirs() }
-  private fun mediaDir(): File = File(storageDir(), "media").apply { mkdirs() }
+  private fun tempBlobDir(): File = File(storageDir(), "tmp_blobs").apply { mkdirs() }
   private fun stateFile(): File = File(storageDir(), "airmail_state.json")
 
   fun setLocalProfileProvider(provider: () -> AirMailProfilePayload) {
@@ -176,9 +193,7 @@ object AirMailManager {
   fun currentLocalProfile(): AirMailProfilePayload {
     val provided = runCatching { localProfileProvider?.invoke() }.getOrNull()
     if (provided != null) return provided
-    return AirMailProfilePayload(
-      displayName = diskState.identity?.displayName ?: "SimpleX User"
-    )
+    return AirMailProfilePayload(displayName = diskState.identity?.displayName ?: "SimpleX User")
   }
 
   fun isAirMailInviteUri(raw: String?): Boolean =
@@ -196,9 +211,11 @@ object AirMailManager {
         }
       }
       pruneExpiredMessagesLocked()
+      if (diskState.account != null && diskState.identity != null) {
+        _syncStatusFlow.value = "Active • ${diskState.identity?.pq1Algo} + ${diskState.identity?.pq2Algo}"
+      }
       publishFlows()
       if (diskState.account != null && diskState.identity != null) {
-        _syncStatusFlow.value = "Ready (${diskState.identity?.pq1Algo} + ${diskState.identity?.pq2Algo})"
         startPolling()
       }
     }
@@ -228,10 +245,10 @@ object AirMailManager {
     onComplete: (Result<AirMailLocalIdentity>) -> Unit
   ) {
     scope.launch {
-      _syncStatusFlow.value = "Verifying IMAP credentials..."
+      setSyncStatus("Verifying IMAP credentials...")
       val verifyRes = AirMailTransport.verifyAccount(account)
       val finalRes = if (verifyRes.isFailure) {
-        _syncStatusFlow.value = "Auth failed: ${verifyRes.exceptionOrNull()?.message}"
+        setSyncStatus("Auth failed: ${verifyRes.exceptionOrNull()?.message}")
         Result.failure(verifyRes.exceptionOrNull() ?: IllegalStateException("IMAP auth failed"))
       } else {
         mutex.withLock {
@@ -249,8 +266,8 @@ object AirMailManager {
             }
             diskState = diskState.copy(account = account, identity = identity)
             persist()
+            _syncStatusFlow.value = "Active • ${identity.pq1Algo} + ${identity.pq2Algo}"
             publishFlows()
-            _syncStatusFlow.value = "Connected • ${identity.pq1Algo} + ${identity.pq2Algo}"
             startPolling()
             identity
           }
@@ -316,57 +333,50 @@ object AirMailManager {
     }
   }
 
-  fun sendMessage(
+  suspend fun sendTextMessage(
     sessionId: String,
     text: String,
     replyToId: String? = null,
-    ttlSeconds: Int? = null,
-    onResult: (Result<AirMailMessage>) -> Unit = {}
-  ) {
+    ttlSeconds: Int? = null
+  ): AirMailMessage? {
     val clean = text.trim()
-    if (clean.isEmpty()) return
+    if (clean.isEmpty()) return null
+
+    val prepared = mutex.withLock {
+      ensureLoaded()
+      val session = diskState.sessions[sessionId] ?: return@withLock null
+      val meta = diskState.metaBySession[sessionId] ?: AirMailChatMeta()
+      val msgs = diskState.messagesBySession.getOrPut(sessionId) { mutableListOf() }
+      val replyTarget = replyToId?.let { rid -> msgs.firstOrNull { it.id == rid } }
+      val replySender = when {
+        replyTarget == null -> null
+        replyTarget.outgoing -> currentLocalProfile().displayName
+        else -> meta.localAlias.ifBlank { session.peerDisplayName }
+      }
+      val replySnippet = replyTarget?.let {
+        it.text.ifBlank { it.attachmentName ?: "Attachment" }.take(120)
+      }
+      val effectiveTtl = (ttlSeconds?.takeIf { it > 0 } ?: meta.disappearingSeconds).coerceAtLeast(0)
+      val msg = AirMailMessage(
+        id = UUID.randomUUID().toString(),
+        sessionId = sessionId,
+        outgoing = true,
+        text = clean,
+        sentAtMs = System.currentTimeMillis(),
+        delivered = false,
+        status = AirMailDeliveryStatus.SENDING,
+        replyToId = replyTarget?.id,
+        replyToText = replySnippet,
+        replyToSender = replySender,
+        ttlSeconds = effectiveTtl
+      )
+      msgs.add(msg)
+      persist()
+      publishFlows()
+      msg
+    } ?: return null
 
     scope.launch {
-      val prepared = mutex.withLock {
-        ensureLoaded()
-        val session = diskState.sessions[sessionId] ?: return@withLock null
-        val meta = diskState.metaBySession[sessionId] ?: AirMailChatMeta()
-        val msgs = diskState.messagesBySession.getOrPut(sessionId) { mutableListOf() }
-        val replyTarget = replyToId?.let { rid -> msgs.firstOrNull { it.id == rid } }
-        val replySender = when {
-          replyTarget == null -> null
-          replyTarget.outgoing -> currentLocalProfile().displayName
-          else -> meta.localAlias.ifBlank { session.peerDisplayName }
-        }
-        val replySnippet = replyTarget?.let {
-          it.text.ifBlank { it.attachmentName ?: "Photo" }.take(120)
-        }
-        val effectiveTtl = (ttlSeconds ?: meta.disappearingSeconds).coerceAtLeast(0)
-        val now = System.currentTimeMillis()
-        val msg = AirMailMessage(
-          id = UUID.randomUUID().toString(),
-          sessionId = sessionId,
-          outgoing = true,
-          text = clean,
-          sentAtMs = now,
-          delivered = false,
-          status = AirMailDeliveryStatus.SENDING,
-          replyToId = replyTarget?.id,
-          replyToText = replySnippet,
-          replyToSender = replySender,
-          ttlSeconds = effectiveTtl
-        )
-        msgs.add(msg)
-        persist()
-        publishFlows()
-        msg
-      }
-
-      if (prepared == null) {
-        withContext(Dispatchers.Main) { onResult(Result.failure(IllegalStateException("Session not found"))) }
-        return@launch
-      }
-
       val wireFrame = AirMailWireFrame(
         type = "MSG",
         msgId = prepared.id,
@@ -378,168 +388,107 @@ object AirMailManager {
         ttlSeconds = prepared.ttlSeconds
       )
       val sendRes = sendFramesNow(sessionId, listOf(wireFrame))
-
-      mutex.withLock {
-        val list = diskState.messagesBySession[sessionId]
-        if (list != null) {
-          val idx = list.indexOfFirst { it.id == prepared.id }
-          if (idx >= 0) {
-            val cur = list[idx]
-            val nextStatus = if (sendRes.isSuccess) {
-              if (cur.status == AirMailDeliveryStatus.DELIVERED || cur.status == AirMailDeliveryStatus.READ) cur.status
-              else AirMailDeliveryStatus.SENT
-            } else {
-              AirMailDeliveryStatus.FAILED
-            }
-            list[idx] = cur.copy(delivered = sendRes.isSuccess, status = nextStatus)
-          }
-          persist()
-          publishFlows()
-        }
-      }
-
-      withContext(Dispatchers.Main) {
-        onResult(sendRes.map { prepared.copy(delivered = true, status = AirMailDeliveryStatus.SENT) })
-      }
+      updateOutgoingMessageStatus(sessionId, prepared.id, sendRes.isSuccess)
     }
+
+    return prepared
   }
 
-  fun sendImageMessage(
+  suspend fun sendBinaryAttachment(
     sessionId: String,
-    imageDataUri: String,
+    kind: Byte,
+    fileName: String,
+    mimeType: String,
+    bytes: ByteArray,
     caption: String = "",
-    fileName: String = "photo.jpg",
+    durationMs: Int = 0,
+    previewBase64: String? = null,
     replyToId: String? = null,
-    ttlSeconds: Int? = null,
-    onResult: (Result<AirMailMessage>) -> Unit = {}
-  ) {
-    if (imageDataUri.isBlank()) return
+    ttlSeconds: Int? = null
+  ): AirMailMessage? {
+    if (bytes.isEmpty() || bytes.size > AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES) return null
+
+    val msgId = UUID.randomUUID().toString()
+    val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "attachment.bin" }
+    val appFile = File(getAppFilePath("airmail_${msgId}_$safeName"))
+    runCatching { appFile.writeBytes(bytes) }.getOrNull() ?: return null
+
+    val prepared = mutex.withLock {
+      ensureLoaded()
+      val session = diskState.sessions[sessionId] ?: return@withLock null
+      val meta = diskState.metaBySession[sessionId] ?: AirMailChatMeta()
+      val msgs = diskState.messagesBySession.getOrPut(sessionId) { mutableListOf() }
+      val replyTarget = replyToId?.let { rid -> msgs.firstOrNull { it.id == rid } }
+      val replySender = when {
+        replyTarget == null -> null
+        replyTarget.outgoing -> currentLocalProfile().displayName
+        else -> meta.localAlias.ifBlank { session.peerDisplayName }
+      }
+      val replySnippet = replyTarget?.let {
+        it.text.ifBlank { it.attachmentName ?: "Attachment" }.take(120)
+      }
+      val effectiveTtl = (ttlSeconds?.takeIf { it > 0 } ?: meta.disappearingSeconds).coerceAtLeast(0)
+      val msg = AirMailMessage(
+        id = msgId,
+        sessionId = sessionId,
+        outgoing = true,
+        text = caption.trim(),
+        sentAtMs = System.currentTimeMillis(),
+        delivered = false,
+        status = AirMailDeliveryStatus.SENDING,
+        replyToId = replyTarget?.id,
+        replyToText = replySnippet,
+        replyToSender = replySender,
+        attachmentPath = appFile.absolutePath,
+        attachmentName = fileName,
+        attachmentMime = mimeType,
+        attachmentKind = kind,
+        attachmentDurationMs = durationMs.coerceAtLeast(0),
+        attachmentPreview = previewBase64,
+        ttlSeconds = effectiveTtl
+      )
+      msgs.add(msg)
+      persist()
+      publishFlows()
+      msg
+    } ?: return null
+
     scope.launch {
-      val prepared = mutex.withLock {
-        ensureLoaded()
-        val session = diskState.sessions[sessionId] ?: return@withLock null
-        val meta = diskState.metaBySession[sessionId] ?: AirMailChatMeta()
-        val msgs = diskState.messagesBySession.getOrPut(sessionId) { mutableListOf() }
-        val replyTarget = replyToId?.let { rid -> msgs.firstOrNull { it.id == rid } }
-        val replySender = when {
-          replyTarget == null -> null
-          replyTarget.outgoing -> currentLocalProfile().displayName
-          else -> meta.localAlias.ifBlank { session.peerDisplayName }
-        }
-        val replySnippet = replyTarget?.let {
-          it.text.ifBlank { it.attachmentName ?: "Photo" }.take(120)
-        }
-        val effectiveTtl = (ttlSeconds ?: meta.disappearingSeconds).coerceAtLeast(0)
-        val now = System.currentTimeMillis()
-        val msgId = UUID.randomUUID().toString()
-        val savedPath = saveMediaDataUri(msgId, imageDataUri)
-        val msg = AirMailMessage(
-          id = msgId,
-          sessionId = sessionId,
-          outgoing = true,
-          text = caption.trim(),
-          sentAtMs = now,
-          delivered = false,
-          status = AirMailDeliveryStatus.SENDING,
-          replyToId = replyTarget?.id,
-          replyToText = replySnippet,
-          replyToSender = replySender,
-          attachmentPath = savedPath,
-          attachmentName = fileName,
-          attachmentMime = "image/jpeg",
-          ttlSeconds = effectiveTtl
+      val encryptedTmp = File(tempBlobDir(), "enc_${prepared.id}.bin")
+      val sendRes = try {
+        val desc = AirMailFileCrypto.encryptFile(
+          sourceFile = appFile,
+          encryptedDestFile = encryptedTmp,
+          originalFileName = fileName,
+          mimeType = mimeType,
+          kind = kindToWireLabel(kind),
+          durationSec = (durationMs / 1000).coerceAtLeast(0),
+          previewBase64 = previewBase64
         )
-        msgs.add(msg)
-        persist()
-        publishFlows()
-        msg
+        val wireFrame = AirMailWireFrame(
+          type = "MSG",
+          msgId = prepared.id,
+          text = prepared.text,
+          replyToId = prepared.replyToId,
+          replyToText = prepared.replyToText,
+          replyToSender = prepared.replyToSender,
+          ts = prepared.sentAtMs,
+          ttlSeconds = prepared.ttlSeconds,
+          fileDescriptor = desc
+        )
+        sendFramesNow(sessionId, listOf(wireFrame), blobName = desc.blobName, encryptedBlobFile = encryptedTmp)
+      } catch (t: Throwable) {
+        Result.failure(t)
+      } finally {
+        runCatching { encryptedTmp.delete() }
       }
-
-      if (prepared == null) {
-        withContext(Dispatchers.Main) { onResult(Result.failure(IllegalStateException("Session not found"))) }
-        return@launch
-      }
-
-      val wireFrame = AirMailWireFrame(
-        type = "MSG",
-        msgId = prepared.id,
-        text = prepared.text,
-        replyToId = prepared.replyToId,
-        replyToText = prepared.replyToText,
-        replyToSender = prepared.replyToSender,
-        ts = prepared.sentAtMs,
-        ttlSeconds = prepared.ttlSeconds,
-        imageDataUri = imageDataUri,
-        attachmentName = prepared.attachmentName,
-        attachmentMime = prepared.attachmentMime
-      )
-      val sendRes = sendFramesNow(sessionId, listOf(wireFrame))
-
-      mutex.withLock {
-        val list = diskState.messagesBySession[sessionId]
-        if (list != null) {
-          val idx = list.indexOfFirst { it.id == prepared.id }
-          if (idx >= 0) {
-            val cur = list[idx]
-            val nextStatus = if (sendRes.isSuccess) AirMailDeliveryStatus.SENT else AirMailDeliveryStatus.FAILED
-            list[idx] = cur.copy(delivered = sendRes.isSuccess, status = nextStatus)
-          }
-          persist()
-          publishFlows()
-        }
-      }
-
-      withContext(Dispatchers.Main) {
-        onResult(sendRes.map { prepared.copy(delivered = true, status = AirMailDeliveryStatus.SENT) })
-      }
+      updateOutgoingMessageStatus(sessionId, prepared.id, sendRes.isSuccess)
     }
+
+    return prepared
   }
 
-  fun retryMessage(sessionId: String, msgId: String, onResult: (Result<Unit>) -> Unit = {}) {
-    scope.launch {
-      val msg = mutex.withLock {
-        val list = diskState.messagesBySession[sessionId] ?: return@withLock null
-        val idx = list.indexOfFirst { it.id == msgId && it.outgoing }
-        if (idx < 0) return@withLock null
-        val updated = list[idx].copy(status = AirMailDeliveryStatus.SENDING)
-        list[idx] = updated
-        persist()
-        publishFlows()
-        updated
-      } ?: return@launch
-
-      val imgData = msg.attachmentPath?.let { loadMediaDataUri(it) }
-      val frame = AirMailWireFrame(
-        type = "MSG",
-        msgId = msg.id,
-        text = msg.text,
-        replyToId = msg.replyToId,
-        replyToText = msg.replyToText,
-        replyToSender = msg.replyToSender,
-        ts = msg.sentAtMs,
-        ttlSeconds = msg.ttlSeconds,
-        imageDataUri = imgData,
-        attachmentName = msg.attachmentName,
-        attachmentMime = msg.attachmentMime
-      )
-      val res = sendFramesNow(sessionId, listOf(frame))
-      mutex.withLock {
-        val list = diskState.messagesBySession[sessionId]
-        val idx = list?.indexOfFirst { it.id == msgId } ?: -1
-        if (list != null && idx >= 0) {
-          list[idx] = list[idx].copy(
-            delivered = res.isSuccess,
-            status = if (res.isSuccess) AirMailDeliveryStatus.SENT else AirMailDeliveryStatus.FAILED
-          )
-          persist()
-          publishFlows()
-        }
-      }
-      withContext(Dispatchers.Main) { onResult(res) }
-    }
-  }
-
-  fun editMessage(sessionId: String, msgId: String, newText: String, onResult: (Result<Unit>) -> Unit = {}) {
+  fun editMessage(sessionId: String, msgId: String, newText: String) {
     val clean = newText.trim()
     if (clean.isEmpty()) return
     scope.launch {
@@ -553,60 +502,60 @@ object AirMailManager {
         publishFlows()
         true
       }
-      if (!updated) return@launch
-      val res = sendFramesNow(
-        sessionId,
-        listOf(AirMailWireFrame(type = "EDIT", msgId = msgId, text = clean, ts = now))
-      )
-      withContext(Dispatchers.Main) { onResult(res) }
+      if (updated) {
+        sendFramesNow(sessionId, listOf(AirMailWireFrame(type = "EDIT", msgId = msgId, text = clean, ts = now)))
+      }
     }
   }
 
-  fun deleteMessage(sessionId: String, msgId: String, forEveryone: Boolean) {
+  fun deleteMessages(sessionId: String, msgIds: Set<String>, forEveryone: Boolean) {
+    if (msgIds.isEmpty()) return
     scope.launch {
       mutex.withLock {
         val list = diskState.messagesBySession[sessionId] ?: return@withLock
-        val idx = list.indexOfFirst { it.id == msgId }
-        if (idx < 0) return@withLock
-        val old = list[idx]
-        old.attachmentPath?.let { runCatching { File(it).delete() } }
         if (forEveryone) {
-          list[idx] = old.copy(
-            text = "",
-            isDeleted = true,
-            myReactions = emptySet(),
-            peerReactions = emptySet(),
-            attachmentPath = null,
-            attachmentName = null,
-            attachmentMime = null
-          )
+          for (i in list.indices) {
+            val m = list[i]
+            if (m.id in msgIds) {
+              m.attachmentPath?.let { runCatching { File(it).delete() } }
+              list[i] = m.copy(
+                text = "",
+                isDeleted = true,
+                myReactions = emptySet(),
+                peerReactions = emptySet(),
+                attachmentPath = null,
+                attachmentName = null,
+                attachmentMime = null,
+                attachmentKind = KIND_NONE,
+                attachmentPreview = null
+              )
+            }
+          }
         } else {
-          list.removeAt(idx)
+          list.filter { it.id in msgIds }.forEach { m ->
+            m.attachmentPath?.let { runCatching { File(it).delete() } }
+          }
+          list.removeAll { it.id in msgIds }
         }
         persist()
         publishFlows()
       }
       if (forEveryone) {
-        sendFramesNow(sessionId, listOf(AirMailWireFrame(type = "DELETE", msgId = msgId)))
+        val frames = msgIds.map { AirMailWireFrame(type = "DELETE", msgId = it) }
+        sendFramesNow(sessionId, frames)
       }
     }
   }
 
-  fun toggleReaction(sessionId: String, msgId: String, emoji: String) {
+  fun setReaction(sessionId: String, msgId: String, emoji: String, add: Boolean) {
     scope.launch {
-      var added = true
       val changed = mutex.withLock {
         val list = diskState.messagesBySession[sessionId] ?: return@withLock false
         val idx = list.indexOfFirst { it.id == msgId && !it.isDeleted }
         if (idx < 0) return@withLock false
         val cur = list[idx]
-        val next = if (emoji in cur.myReactions) {
-          added = false
-          cur.myReactions - emoji
-        } else {
-          added = true
-          cur.myReactions + emoji
-        }
+        val next = if (add) cur.myReactions + emoji else cur.myReactions - emoji
+        if (next == cur.myReactions) return@withLock false
         list[idx] = cur.copy(myReactions = next)
         persist()
         publishFlows()
@@ -615,7 +564,7 @@ object AirMailManager {
       if (changed) {
         queueControlFrame(
           sessionId,
-          AirMailWireFrame(type = "REACT", msgId = msgId, emoji = emoji, added = added)
+          AirMailWireFrame(type = "REACT", msgId = msgId, emoji = emoji, added = add)
         )
       }
     }
@@ -656,11 +605,11 @@ object AirMailManager {
     }
   }
 
-  fun toggleMute(sessionId: String) {
+  fun setMuted(sessionId: String, muted: Boolean) {
     scope.launch {
       mutex.withLock {
         val meta = diskState.metaBySession[sessionId] ?: AirMailChatMeta()
-        diskState.metaBySession[sessionId] = meta.copy(isMuted = !meta.isMuted)
+        diskState.metaBySession[sessionId] = meta.copy(isMuted = muted)
         persist()
         publishFlows()
       }
@@ -737,6 +686,25 @@ object AirMailManager {
     scope.launch { pollOnceInternal() }
   }
 
+  private suspend fun updateOutgoingMessageStatus(sessionId: String, msgId: String, ok: Boolean) {
+    mutex.withLock {
+      val list = diskState.messagesBySession[sessionId] ?: return@withLock
+      val idx = list.indexOfFirst { it.id == msgId }
+      if (idx >= 0) {
+        val cur = list[idx]
+        val nextStatus = if (ok) {
+          if (cur.status == AirMailDeliveryStatus.DELIVERED || cur.status == AirMailDeliveryStatus.READ) cur.status
+          else AirMailDeliveryStatus.SENT
+        } else {
+          AirMailDeliveryStatus.FAILED
+        }
+        list[idx] = cur.copy(delivered = ok, status = nextStatus)
+        persist()
+        publishFlows()
+      }
+    }
+  }
+
   private fun queueLocalProfileFrame(sessionId: String) {
     val profile = currentLocalProfile()
     queueControlFrame(
@@ -750,10 +718,6 @@ object AirMailManager {
     )
   }
 
-  /**
-   * Coalesces low-priority control frames (receipts, reactions, profile sync) so rapid actions
-   * combine into a single encrypted email instead of triggering SMTP rate limits.
-   */
   private fun queueControlFrame(sessionId: String, frame: AirMailWireFrame) {
     val queue = pendingControlFrames.computeIfAbsent(sessionId) { mutableListOf() }
     synchronized(queue) { queue.add(frame) }
@@ -769,50 +733,57 @@ object AirMailManager {
 
   private fun drainPendingControlFrames(sessionId: String): List<AirMailWireFrame> {
     val queue = pendingControlFrames.remove(sessionId) ?: return emptyList()
-    synchronized(queue) {
-      return queue.toList()
-    }
+    synchronized(queue) { return queue.toList() }
   }
 
-  private suspend fun sendFramesNow(sessionId: String, primaryFrames: List<AirMailWireFrame>): Result<Unit> =
-    mutex.withLock {
-      runCatching {
-        ensureLoaded()
-        val account = diskState.account ?: error("AirMessage Mail account is not configured")
-        val local = diskState.identity ?: error("Local identity missing")
-        val session = diskState.sessions[sessionId] ?: error("Session not found")
+  private suspend fun sendFramesNow(
+    sessionId: String,
+    primaryFrames: List<AirMailWireFrame>,
+    blobName: String? = null,
+    encryptedBlobFile: File? = null
+  ): Result<Unit> = mutex.withLock {
+    runCatching {
+      ensureLoaded()
+      val account = diskState.account ?: error("AirMessage Mail account is not configured")
+      val local = diskState.identity ?: error("Local identity missing")
+      val session = diskState.sessions[sessionId] ?: error("Session not found")
 
-        controlFlushJobs.remove(sessionId)?.cancel()
-        val piggyback = drainPendingControlFrames(sessionId)
-        val allFrames = buildList {
-          // Include local profile automatically on initial handshake email
-          if (session.pendingInitialHandshake && piggyback.none { it.type == "PROFILE" } && primaryFrames.none { it.type == "PROFILE" }) {
-            val p = currentLocalProfile()
-            add(
-              AirMailWireFrame(
-                type = "PROFILE",
-                displayName = p.displayName,
-                fullName = p.fullName,
-                avatar = p.avatar?.takeIf { it.length <= 24_000 }
-              )
+      controlFlushJobs.remove(sessionId)?.cancel()
+      val piggyback = drainPendingControlFrames(sessionId)
+      val allFrames = buildList {
+        if (session.pendingInitialHandshake && piggyback.none { it.type == "PROFILE" } && primaryFrames.none { it.type == "PROFILE" }) {
+          val p = currentLocalProfile()
+          add(
+            AirMailWireFrame(
+              type = "PROFILE",
+              displayName = p.displayName,
+              fullName = p.fullName,
+              avatar = p.avatar?.takeIf { it.length <= 24_000 }
             )
-          }
-          addAll(primaryFrames)
-          addAll(piggyback)
+          )
         }
-
-        val batchPayload = (FRAME_BATCH_PREFIX + wireJson.encodeToString(AirMailFrameBatch.serializer(), AirMailFrameBatch(frames = allFrames)))
-          .toByteArray(Charsets.UTF_8)
-
-        val envelope = AirMailCryptoEngine.encryptMessage(
-          local = local,
-          session = session,
-          plaintext = batchPayload
-        )
-        AirMailTransport.sendEnvelope(account, session.peerEmail, envelope)
-        persist()
+        addAll(primaryFrames)
+        addAll(piggyback)
       }
+
+      val batchPayload = (FRAME_BATCH_PREFIX + wireJson.encodeToString(AirMailFrameBatch.serializer(), AirMailFrameBatch(frames = allFrames)))
+        .toByteArray(Charsets.UTF_8)
+
+      val envelope = AirMailCryptoEngine.encryptMessage(
+        local = local,
+        session = session,
+        plaintext = batchPayload
+      )
+      AirMailTransport.sendEnvelopeWithBlob(
+        cfg = account,
+        toEmail = session.peerEmail,
+        envelope = envelope,
+        blobName = blobName,
+        encryptedBlobFile = encryptedBlobFile
+      )
+      persist()
     }
+  }
 
   private suspend fun pollOnceInternal() {
     val receiptsToQueue = mutableListOf<Pair<String, Pair<String, List<String>>>>()
@@ -822,57 +793,62 @@ object AirMailManager {
       val local = diskState.identity ?: return@withLock
 
       var changed = pruneExpiredMessagesLocked()
-      _syncStatusFlow.value = "Syncing ${account.imapHost}..."
+      setSyncStatus("Syncing ${account.imapHost}...")
 
       runCatching {
         val fetched = AirMailTransport.fetchIncomingEnvelopes(
           cfg = account,
           knownProcessedUids = diskState.processedUids,
+          blobDir = tempBlobDir(),
           onProcessedUidAck = { uid -> diskState.processedUids.add(uid) }
         )
         for (item in fetched) {
-          runCatching {
-            val (session, decoded) = AirMailCryptoEngine.decryptEnvelope(
-              local = local,
-              envelope = item.envelope,
-              existingSessionLookup = { sid, senderEmail ->
-                diskState.sessions[sid] ?: diskState.sessions.values.firstOrNull {
-                  it.peerEmail.equals(senderEmail, ignoreCase = true)
+          try {
+            runCatching {
+              val (session, decoded) = AirMailCryptoEngine.decryptEnvelope(
+                local = local,
+                envelope = item.envelope,
+                existingSessionLookup = { sid, senderEmail ->
+                  diskState.sessions[sid] ?: diskState.sessions.values.firstOrNull {
+                    it.peerEmail.equals(senderEmail, ignoreCase = true)
+                  }
                 }
-              }
-            )
-            val (inner, plaintextBytes) = decoded
-            val isBrandNewSession = !diskState.sessions.containsKey(session.sessionId)
-            diskState.sessions[session.sessionId] = session
-            diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
+              )
+              val (inner, plaintextBytes) = decoded
+              val isBrandNewSession = !diskState.sessions.containsKey(session.sessionId)
+              diskState.sessions[session.sessionId] = session
+              diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
 
-            val plainStr = String(plaintextBytes, Charsets.UTF_8)
-            val frames = if (plainStr.startsWith(FRAME_BATCH_PREFIX)) {
-              runCatching {
-                wireJson.decodeFromString(
-                  AirMailFrameBatch.serializer(),
-                  plainStr.removePrefix(FRAME_BATCH_PREFIX)
-                ).frames
-              }.getOrElse {
+              val plainStr = String(plaintextBytes, Charsets.UTF_8)
+              val frames = if (plainStr.startsWith(FRAME_BATCH_PREFIX)) {
+                runCatching {
+                  wireJson.decodeFromString(
+                    AirMailFrameBatch.serializer(),
+                    plainStr.removePrefix(FRAME_BATCH_PREFIX)
+                  ).frames
+                }.getOrElse {
+                  listOf(AirMailWireFrame(type = "MSG", msgId = "in_${item.uid}_${inner.n}", text = plainStr, ts = inner.sentAtMs))
+                }
+              } else {
                 listOf(AirMailWireFrame(type = "MSG", msgId = "in_${item.uid}_${inner.n}", text = plainStr, ts = inner.sentAtMs))
               }
-            } else {
-              listOf(AirMailWireFrame(type = "MSG", msgId = "in_${item.uid}_${inner.n}", text = plainStr, ts = inner.sentAtMs))
-            }
 
-            val newIncomingMsgIds = mutableListOf<String>()
-            for (frame in frames) {
-              val appliedId = applyIncomingFrameLocked(session, inner, item.uid, frame)
-              if (appliedId != null) newIncomingMsgIds.add(appliedId)
+              val newIncomingMsgIds = mutableListOf<String>()
+              for (frame in frames) {
+                val appliedId = applyIncomingFrameLocked(session, inner, item, frame)
+                if (appliedId != null) newIncomingMsgIds.add(appliedId)
+              }
+              if (newIncomingMsgIds.isNotEmpty()) {
+                val rType = if (openSessionId == session.sessionId) "READ" else "DELIVERED"
+                receiptsToQueue.add(session.sessionId to (rType to newIncomingMsgIds))
+              }
+              if (isBrandNewSession) {
+                queueLocalProfileFrame(session.sessionId)
+              }
+              changed = true
             }
-            if (newIncomingMsgIds.isNotEmpty()) {
-              val rType = if (openSessionId == session.sessionId) "READ" else "DELIVERED"
-              receiptsToQueue.add(session.sessionId to (rType to newIncomingMsgIds))
-            }
-            if (isBrandNewSession) {
-              queueLocalProfileFrame(session.sessionId)
-            }
-            changed = true
+          } finally {
+            item.attachmentBlobFile?.let { runCatching { it.delete() } }
           }
         }
 
@@ -885,9 +861,9 @@ object AirMailManager {
           persist()
           publishFlows()
         }
-        _syncStatusFlow.value = "Active • ${local.pq1Algo} + ${local.pq2Algo}"
+        setSyncStatus("Active • ${local.pq1Algo} + ${local.pq2Algo}")
       }.onFailure { e ->
-        _syncStatusFlow.value = "Sync error: ${e.message ?: "network"}"
+        setSyncStatus("Sync error: ${e.message ?: "network"}")
       }
     }
 
@@ -902,7 +878,7 @@ object AirMailManager {
   private fun applyIncomingFrameLocked(
     session: AirMailRatchetSession,
     inner: AirMailInnerPacket,
-    uid: Long,
+    fetched: FetchedMailItem,
     frame: AirMailWireFrame
   ): String? {
     val sid = session.sessionId
@@ -910,11 +886,31 @@ object AirMailManager {
 
     return when (frame.type) {
       "MSG" -> {
-        val msgId = frame.msgId?.takeIf { it.isNotBlank() } ?: "in_${uid}_${inner.n}"
+        val msgId = frame.msgId?.takeIf { it.isNotBlank() } ?: "in_${fetched.uid}_${inner.n}"
         if (list.any { it.id == msgId }) return null
-        val savedMediaPath = frame.imageDataUri?.takeIf { it.isNotBlank() }?.let {
-          saveMediaDataUri(msgId, it)
+
+        var attPath: String? = null
+        var attName: String? = null
+        var attMime: String? = null
+        var attKind: Byte = KIND_NONE
+        var attDurationMs = 0
+        var attPreview: String? = null
+
+        val desc = frame.fileDescriptor
+        val blobFile = fetched.attachmentBlobFile
+        if (desc != null && blobFile != null && blobFile.exists()) {
+          val safeName = desc.originalFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file.bin" }
+          val destFile = File(getAppFilePath("airmail_${msgId}_$safeName"))
+          if (AirMailFileCrypto.decryptFile(blobFile, desc, destFile)) {
+            attPath = destFile.absolutePath
+            attName = desc.originalFileName
+            attMime = desc.mimeType
+            attKind = wireLabelToKind(desc.kind)
+            attDurationMs = desc.durationSec * 1000
+            attPreview = desc.previewBase64
+          }
         }
+
         val ts = frame.ts.takeIf { it > 0L } ?: inner.sentAtMs
         val msg = AirMailMessage(
           id = msgId,
@@ -927,9 +923,12 @@ object AirMailManager {
           replyToId = frame.replyToId?.ifBlank { null },
           replyToText = frame.replyToText?.ifBlank { null },
           replyToSender = frame.replyToSender?.ifBlank { null },
-          attachmentPath = savedMediaPath,
-          attachmentName = frame.attachmentName,
-          attachmentMime = frame.attachmentMime,
+          attachmentPath = attPath,
+          attachmentName = attName,
+          attachmentMime = attMime,
+          attachmentKind = attKind,
+          attachmentDurationMs = attDurationMs,
+          attachmentPreview = attPreview,
           ttlSeconds = frame.ttlSeconds.coerceAtLeast(0)
         )
         list.add(msg)
@@ -965,7 +964,9 @@ object AirMailManager {
             peerReactions = emptySet(),
             attachmentPath = null,
             attachmentName = null,
-            attachmentMime = null
+            attachmentMime = null,
+            attachmentKind = KIND_NONE,
+            attachmentPreview = null
           )
         }
         null
@@ -1020,6 +1021,20 @@ object AirMailManager {
     }
   }
 
+  private fun kindToWireLabel(kind: Byte): String = when (kind) {
+    KIND_IMAGE -> "IMAGE"
+    KIND_VIDEO -> "VIDEO"
+    KIND_VOICE -> "VOICE"
+    else -> "FILE"
+  }
+
+  private fun wireLabelToKind(label: String): Byte = when (label.uppercase()) {
+    "IMAGE" -> KIND_IMAGE
+    "VIDEO" -> KIND_VIDEO
+    "VOICE" -> KIND_VOICE
+    else -> KIND_FILE
+  }
+
   private fun pruneExpiredMessagesLocked(): Boolean {
     val now = System.currentTimeMillis()
     var removedAny = false
@@ -1043,17 +1058,10 @@ object AirMailManager {
     return removedAny
   }
 
-  private fun saveMediaDataUri(msgId: String, dataUri: String): String? = runCatching {
-    val safe = msgId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-    val f = File(mediaDir(), "$safe.b64")
-    f.writeText(dataUri)
-    f.absolutePath
-  }.getOrNull()
-
-  fun loadMediaDataUri(path: String): String? = runCatching {
-    val f = File(path)
-    if (f.exists() && f.length() > 0L) f.readText() else null
-  }.getOrNull()
+  private fun setSyncStatus(status: String) {
+    _syncStatusFlow.value = status
+    _snapshotFlow.value = _snapshotFlow.value.copy(syncStatus = status)
+  }
 
   private fun persist() {
     runCatching {
@@ -1062,18 +1070,21 @@ object AirMailManager {
   }
 
   private fun publishFlows() {
-    _configuredFlow.value = diskState.account != null && diskState.identity != null
+    val isConfigured = diskState.account != null && diskState.identity != null
+    _configuredFlow.value = isConfigured
     val msgMap = diskState.messagesBySession.mapValues { it.value.toList() }
     _messagesFlow.value = msgMap
-    _chatsFlow.value = diskState.sessions.values.map { s ->
+    val chats = diskState.sessions.values.map { s ->
       val meta = diskState.metaBySession[s.sessionId] ?: AirMailChatMeta()
       val msgs = msgMap[s.sessionId].orEmpty()
       val last = msgs.lastOrNull()
       val preview = when {
         last == null -> ""
         last.isDeleted -> "Message deleted"
-        last.attachmentPath != null && last.text.isBlank() -> "Photo"
-        last.attachmentPath != null -> "Photo • ${last.text}"
+        last.attachmentKind == KIND_IMAGE -> if (last.text.isBlank()) "Photo" else "Photo • ${last.text}"
+        last.attachmentKind == KIND_VIDEO -> if (last.text.isBlank()) "Video" else "Video • ${last.text}"
+        last.attachmentKind == KIND_VOICE -> "Voice message"
+        last.attachmentKind == KIND_FILE -> last.attachmentName ?: "File"
         else -> last.text
       }
       AirMailChatSummary(
@@ -1093,5 +1104,12 @@ object AirMailManager {
         isMuted = meta.isMuted
       )
     }.sortedByDescending { it.lastTimestampMs }
+    _chatsFlow.value = chats
+    _snapshotFlow.value = AirMailSnapshot(
+      configured = isConfigured,
+      syncStatus = _syncStatusFlow.value,
+      chats = chats,
+      messagesBySession = msgMap
+    )
   }
 }
