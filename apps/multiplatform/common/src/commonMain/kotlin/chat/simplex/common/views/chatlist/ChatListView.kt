@@ -70,7 +70,7 @@ import chat.simplex.common.views.ai.*
 import chat.simplex.p2p.*
 import chat.simplex.common.views.call.CallMediaType
 import chat.simplex.common.views.chat.startChatCall
-
+import chat.simplex.p2p.mail.AirMailManager
 
 
 // Векторная иконка щита в щите с молнией (кэшируется в памяти)
@@ -1066,6 +1066,20 @@ fun connectIfOpenedViaUri(rhId: Long?, uri: String, chatModel: ChatModel) {
     }
     return
   }
+
+  if (AirMailManager.isAirMailInviteUri(uri)) {
+    AirMailManager.ensureLoaded()
+    AirMailManager.connectFromInviteUri(uri.trim())
+      .onSuccess { session ->
+        ModalManager.closeAllModalsEverywhere()
+        openAirMailHub(initialSessionId = session.sessionId)
+      }
+      .onFailure {
+        openAirMailHub()
+      }
+    return
+  }
+  
     if (chatModel.currentUser.value == null) {
     chatModel.appOpenUrl.value = rhId to uri
     // ... остальной код без изменений ...
@@ -1196,6 +1210,17 @@ private fun ChatListSearchBar(
               }
               return@collectLatest
             }
+
+                        if (AirMailManager.isAirMailInviteUri(it)) {
+              hideKeyboard(view)
+              val mailUri = it.trim()
+              searchText.value = TextFieldValue()
+              AirMailManager.connectFromInviteUri(mailUri)
+                .onSuccess { session -> openAirMailHub(initialSessionId = session.sessionId) }
+                .onFailure { openAirMailHub() }
+              return@collectLatest
+            }
+
 
             if (LocalNumberManager.findPeersByExactNumber(it).isNotEmpty()) {
               connectNameCandidate.value = null
@@ -1401,6 +1426,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
       )
     }
     AirMessageManager.ensureLoaded()
+    AirMailManager.ensureLoaded()
     AirMessageBridge.ensureBridgeStarted()
   }
 
