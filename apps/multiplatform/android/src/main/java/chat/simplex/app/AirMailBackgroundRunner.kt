@@ -43,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.delay
 
 /**
  * WorkManager safety-net worker:
@@ -90,6 +91,7 @@ object AirMailBackgroundRunner {
 
   private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
   private val initialized = AtomicBoolean(false)
+    private val coldStartSynced = AtomicBoolean(false)
   private val networkCallbackRegistered = AtomicBoolean(false)
   private val alarmReceiverRegistered = AtomicBoolean(false)
 
@@ -100,7 +102,7 @@ object AirMailBackgroundRunner {
 
   private fun alarmAction(appCtx: Context): String = "${appCtx.packageName}.AIRMAIL_BG_HEARTBEAT"
 
-   fun startInService(context: Context) {
+    fun startInService(context: Context) {
     val appCtx = context.applicationContext
     savedAppCtx = appCtx
     runCatching {
@@ -141,24 +143,65 @@ object AirMailBackgroundRunner {
         }
       }
 
-      if (ChatModel.chatRunning.value == true) {
-        runCatching { AirMailBridge.ensureBridgeStarted() }
-      }
-      AirMailManager.ensurePollingStarted()
       registerNetworkCallback(appCtx)
       registerAlarmReceiver(appCtx)
 
-      if (AirMailManager.currentAccount() != null) {
-        schedulePeriodicWorkManagerFallback(appCtx)
-        if (!uiForeground) {
-          scheduleNextBackgroundAlarm(appCtx)
-        }
-        if (AirMailManager.hasPendingOutbox()) {
-          enqueueOutboxFlushWhenConnected(appCtx)
+      // Загрузка JSON с диска и запуск поллинга строго в фоновом потоке, чтобы не тормозить и не ронять старт UI
+      bgScope.launch {
+        runCatching {
+          AirMailManager.ensureLoaded()
+          if (ChatModel.chatRunning.value == true) {
+            runCatching { AirMailBridge.ensureBridgeStarted() }
+          }
+          AirMailManager.ensurePollingStarted()
+
+          if (AirMailManager.currentAccount() != null) {
+            schedulePeriodicWorkManagerFallback(appCtx)
+            if (!uiForeground) {
+              scheduleNextBackgroundAlarm(appCtx)
+            }
+            if (AirMailManager.hasPendingOutbox()) {
+              enqueueOutboxFlushWhenConnected(appCtx)
+            }
+          }
+        }.onFailure { e ->
+          Log.w(TAG, "AirMail async init error: ${e.message}")
         }
       }
     }.onFailure { e ->
       Log.w(TAG, "AirMailBackgroundRunner start error: ${e.message}")
+    }
+  }
+
+  /**
+   * Однократный страховочный синк AirMessage Mail после перезапуска приложения.
+   * Если SingBox автовосстанавливается, а почта настроена через SOCKS5 — ждёт до 12 сек поднятия туннеля.
+   */
+  fun triggerStartupSync(context: Context) {
+    val appCtx = context.applicationContext
+    startInService(appCtx)
+    if (!coldStartSynced.compareAndSet(false, true)) return
+
+    bgScope.launch {
+      runCatching {
+        delay(2_000L)
+        AirMailManager.ensureLoaded()
+        val acc = AirMailManager.currentAccount() ?: return@launch
+
+        if (acc.useSocksProxy && SingBoxService.wasEnabled(appCtx) && !SingBoxService.isRunning) {
+          var waitedMs = 0L
+          while (waitedMs < 12_000L && !SingBoxService.isRunning) {
+            delay(500L)
+            waitedMs += 500L
+          }
+          // Если SingBox успел подняться — onVerifiedConnected уже запустил синк, не дублируем
+          if (SingBoxService.isRunning) return@launch
+        }
+
+        AirMailManager.syncAndFlushBackground(forceOutbox = false)
+      }.onFailure { e ->
+        Log.w(TAG, "Startup AirMail sync error: ${e.message}")
+      }
     }
   }
 
@@ -318,7 +361,7 @@ object AirMailBackgroundRunner {
     }
   }
 
-   private fun schedulePeriodicWorkManagerFallback(appCtx: Context) {
+     private fun schedulePeriodicWorkManagerFallback(appCtx: Context) {
     runCatching {
       val constraints = Constraints.Builder()
         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -349,6 +392,7 @@ object AirMailBackgroundRunner {
       )
     }
   }
+
 
 
   private fun registerNetworkCallback(appCtx: Context) {
