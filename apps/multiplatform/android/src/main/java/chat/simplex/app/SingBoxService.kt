@@ -454,6 +454,29 @@ object SingBoxService {
     updateUiState(cachedCount = readCachedPoolCount(context.applicationContext))
   }
 
+  fun onAppResumed(context: Context) {
+    val appCtx = context.applicationContext
+    thread(name = "SingBoxResumeCheck", isDaemon = true) {
+      if (isRunning) {
+        val alive = process?.isAlive == true && probeSocks5Once(timeoutMs = 3_500)
+        if (!alive) {
+          Log.w(TAG, "SingBox tunnel stalled in background — restarting immediately")
+          restart(appCtx)
+        }
+      } else if (!isConnectingState.value) {
+        withBGApi {
+          runCatching {
+            val currentProxy = controller.getNetCfg().socksProxy?.toString().orEmpty()
+            if (currentProxy.contains("127.0.0.1") && currentProxy.contains("$LOCAL_PORT")) {
+              Log.w(TAG, "Clearing stale local SOCKS5 proxy while SingBox is stopped")
+              applySimplexSocksProxy(enable = false)
+            }
+          }
+        }
+      }
+    }
+  }
+
   @Volatile
   var isRunning = false
     private set
