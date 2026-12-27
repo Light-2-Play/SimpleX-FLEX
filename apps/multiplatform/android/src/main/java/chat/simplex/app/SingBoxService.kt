@@ -46,6 +46,9 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
+import chat.simplex.common.platform.platform
+import chat.simplex.p2p.mail.AirMailManager
+
 
 enum class BlockingRegime(
   val shortCode: String,
@@ -398,6 +401,26 @@ object SingBoxService {
   private const val KEY_CUSTOM_MODE = "custom_mode"
   private const val KEY_CUSTOM_KEY = "custom_key"
   private const val KEY_COUNTRY_CODE = "parser_country_code"
+    private const val KEY_WAS_ENABLED = "was_enabled"
+  @Volatile private var lastAppCtx: Context? = null
+  private val autoRestoreAttempted = AtomicBoolean(false)
+
+  fun wasEnabled(context: Context): Boolean {
+    lastAppCtx = context.applicationContext
+    return context.applicationContext
+      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getBoolean(KEY_WAS_ENABLED, false)
+  }
+
+  private fun setWasEnabled(context: Context, enabled: Boolean) {
+    val appCtx = context.applicationContext
+    lastAppCtx = appCtx
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_WAS_ENABLED, enabled)
+      .apply()
+  }
+
   const val DEFAULT_SERVER_LIMIT = 25
 
   fun getServerLimit(context: Context): Int {
@@ -847,13 +870,15 @@ object SingBoxService {
     }
   }
 
-  fun toggle(context: Context) {
+    fun toggle(context: Context) {
+    val appCtx = context.applicationContext
+    lastAppCtx = appCtx
     if (isRunning || isConnectingState.value) {
-      stop()
+      stop(clearAutoStart = true)
       RichHaptics.perform(HapticPattern.TOGGLE_OFF)
-      showToast(context, "Proxy disconnected")
+      showToast(appCtx, "Proxy disconnected")
     } else {
-      start(context)
+      start(appCtx)
     }
   }
 
@@ -1144,14 +1169,16 @@ object SingBoxService {
     return if (diag.type.isWhitelist) BlockingRegime.WHITELIST else BlockingRegime.BLACKLIST
   }
 
-  private fun onVerifiedConnected(
+   private fun onVerifiedConnected(
     appCtx: Context,
     myGen: Int,
     modeLabel: String,
     customMode: Boolean,
     regime: BlockingRegime
   ) {
+    lastAppCtx = appCtx
     isRunning = true
+    setWasEnabled(appCtx, true)
     applySimplexSocksProxy(enable = true)
     updateUiState(
       running = true,
@@ -1162,7 +1189,19 @@ object SingBoxService {
     )
     showToast(appCtx, "Proxy connected & verified ($modeLabel :$LOCAL_PORT)")
     startTunnelWatchdog(appCtx, myGen)
+
+    // Сразу сбрасываем зависшие сокеты SimpleX и запускаем синк AirMessage Mail через поднятый туннель
+    thread(name = "SingBoxPostConnectNotify", isDaemon = true) {
+      runCatching { Thread.sleep(350L) }
+      if (isRunning && sessionGen.get() == myGen) {
+        runCatching { platform.androidRestartNetworkObserver() }
+        if (AirMailManager.currentAccount() != null) {
+          AirMailManager.triggerBackgroundSyncAsync(forceOutbox = false)
+        }
+      }
+    }
   }
+
 
   /**
    * Monitors tunnel liveness every 2 minutes while VPN is ON.
@@ -1368,23 +1407,15 @@ object SingBoxService {
     }
   }
 
-  fun stop() {
+    fun stop(clearAutoStart: Boolean = true) {
+    if (clearAutoStart) {
+      lastAppCtx?.let { setWasEnabled(it, false) }
+    }
     sessionGen.incrementAndGet()
     stopInternal(disableProxy = true, updateUi = true)
   }
 
-  private fun stopInternal(disableProxy: Boolean, updateUi: Boolean) {
-    destroyActiveProcess()
-    isRunning = false
-    if (disableProxy) {
-      applySimplexSocksProxy(enable = false)
-    }
-    if (updateUi) {
-      updateUiState(running = false, connecting = false, detail = "", clearRegime = true)
-    }
-  }
-
-    private fun applySimplexSocksProxy(enable: Boolean) {
+  private fun applySimplexSocksProxy(enable: Boolean) {
     if (!controller.hasChatCtrl()) return
     withBGApi {
       runCatching {
@@ -1417,6 +1448,44 @@ object SingBoxService {
         }
       }.onFailure { e ->
         Log.w(TAG, "Failed to update SimpleX SOCKS proxy (enable=$enable): ${e.message}")
+      }
+    }
+  }
+
+  /**
+   * Безопасное восстановление при старте приложения и возврате из фона:
+   * 1) Если VPN был включён до перезапуска — автоматически поднимает его один раз на старте.
+   * 2) Если VPN уже работает, но залип в Doze — мгновенно перезапускает туннель.
+   * 3) Если VPN был выключен — снимает залипший 127.0.0.1:20808 из NetCfg SimpleX.
+   */
+  fun onAppResumed(context: Context) {
+    val appCtx = context.applicationContext
+    lastAppCtx = appCtx
+    thread(name = "SingBoxResumeCheck", isDaemon = true) {
+      if (isRunning) {
+        val alive = process?.isAlive == true && probeSocks5Once(timeoutMs = 3_500)
+        if (!alive) {
+          Log.w(TAG, "SingBox tunnel stalled in background — restarting immediately")
+          restart(appCtx)
+        }
+      } else if (!isConnectingState.value) {
+        if (wasEnabled(appCtx)) {
+          if (autoRestoreAttempted.compareAndSet(false, true)) {
+            Log.i(TAG, "SingBox was active before restart — auto-restoring tunnel")
+            start(appCtx)
+          }
+        } else {
+          if (!controller.hasChatCtrl() || controller.chatModel.chatRunning.value != true) return@thread
+          withBGApi {
+            runCatching {
+              val currentProxy = controller.getNetCfg().socksProxy?.toString().orEmpty()
+              if (currentProxy.contains("127.0.0.1") && currentProxy.contains("$LOCAL_PORT")) {
+                Log.w(TAG, "Clearing stale local SOCKS5 proxy while SingBox is stopped")
+                applySimplexSocksProxy(enable = false)
+              }
+            }
+          }
+        }
       }
     }
   }
