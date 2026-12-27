@@ -31,6 +31,8 @@ import dev.icerock.moko.resources.compose.painterResource
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import chat.simplex.common.views.chat.AirMailNativeChatInfoView
+
 
 private val TTL_OPTIONS = listOf(
   0 to "Off",
@@ -608,190 +610,17 @@ fun AirMailChatInfoScreen(
   close: () -> Unit,
   onDeleted: () -> Unit
 ) {
-  val chats by AirMailManager.chatsFlow.collectAsState()
-  val summary = chats.firstOrNull { it.sessionId == sessionId }
-  val fingerprint = remember(sessionId) { AirMailManager.safetyFingerprintFor(sessionId) }
-  var aliasDraft by remember(summary?.localAlias) { mutableStateOf(summary?.localAlias.orEmpty()) }
-  val clipboard = LocalClipboardManager.current
-
-  Column(
-    modifier = Modifier
-      .fillMaxSize()
-      .statusBarsPadding()
-      .navigationBarsPadding()
-      .verticalScroll(rememberScrollState())
-      .padding(16.dp),
-    verticalArrangement = Arrangement.spacedBy(14.dp)
-  ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      IconButton(onClick = close) {
-        Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colors.primary)
-      }
-      Text("AirMessage Mail Info", fontSize = 19.sp, fontWeight = FontWeight.Bold)
-    }
-
-    Column(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-      ProfileImage(
-        size = 92.dp,
-        image = summary?.peerAvatar,
-        color = MaterialTheme.colors.primary.copy(alpha = 0.16f)
-      )
-      Text(summary?.effectiveName ?: "Peer", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-      if (!summary?.peerFullName.isNullOrBlank()) {
-        Text(summary!!.peerFullName, fontSize = 14.sp, color = MaterialTheme.colors.secondary)
-      }
-      Text(summary?.peerEmail.orEmpty(), fontSize = 13.sp, color = MaterialTheme.colors.primary)
-    }
-
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-      OutlinedTextField(
-        value = aliasDraft,
-        onValueChange = { aliasDraft = it },
-        label = { Text("Local Contact Alias") },
-        singleLine = true,
-        modifier = Modifier.weight(1f)
-      )
-      Button(
-        onClick = {
-          AirMailManager.setLocalAlias(sessionId, aliasDraft)
-          RichHaptics.perform(HapticPattern.SUCCESS)
-          showToast("Alias saved")
-        },
-        shape = RoundedCornerShape(12.dp)
-      ) { Text("Save") }
-    }
-
-    LiquidSettingsCard(
-      modifier = Modifier.fillMaxWidth(),
-      cornerRadius = 18.dp,
-      rimWidth = 6.dp,
-      backgroundColor = MaterialTheme.colors.surface
-    ) {
-      Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("2-Tier Post-Quantum E2EE", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-        Text(
-          text = "Tier 1: Double Ratchet + ${summary?.peerPq1Algo ?: "ML-KEM-1024"} + AES-256-GCM\n" +
-            "Tier 2: ${summary?.peerPq2Algo ?: "HQC-256"} + X25519 + ChaCha20-Poly1305\n" +
-            "Files: Streaming 2-Tier Chunked AEAD (AES-GCM + ChaCha20)",
-          fontSize = 12.sp,
-          color = MaterialTheme.colors.secondary
-        )
-        if (fingerprint != null) {
-          Text(
-            text = fingerprint,
-            fontSize = 13.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.clickable {
-              clipboard.setText(AnnotatedString(fingerprint))
-              showToast("Fingerprint copied")
-            }
-          )
-        }
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-          Text(if (summary?.isVerified == true) "Contact Verified" else "Mark Contact Verified", fontSize = 14.sp)
-          LiquidSwitch(
-            checked = summary?.isVerified == true,
-            onCheckedChange = { AirMailManager.setVerified(sessionId, it) }
-          )
-        }
-      }
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-      Text("Disappearing Messages", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-      Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-      ) {
-        TTL_OPTIONS.forEach { (secs, label) ->
-          val active = (summary?.disappearingSeconds ?: 0) == secs
-          Box(
-            modifier = Modifier
-              .clip(CircleShape)
-              .background(if (active) MaterialTheme.colors.primary.copy(alpha = 0.22f) else MaterialTheme.colors.onSurface.copy(alpha = 0.08f))
-              .border(if (active) 1.dp else 0.5.dp, if (active) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha = 0.16f), CircleShape)
-              .clickable {
-                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
-                AirMailManager.setDisappearingTimer(sessionId, secs)
-              }
-              .padding(horizontal = 12.dp, vertical = 7.dp)
-          ) {
-            Text(
-              text = label,
-              fontSize = 12.5.sp,
-              fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-              color = if (active) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface
-            )
-          }
-        }
-      }
-    }
-
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-      Text("Mute Notifications", fontSize = 14.5.sp)
-      LiquidSwitch(
-        checked = summary?.isMuted == true,
-        onCheckedChange = { AirMailManager.setMuted(sessionId, it) }
-      )
-    }
-
-    OutlinedButton(
-      onClick = {
-        AirMailManager.syncLocalProfile(sessionId)
-        showToast("Profile sent over AirMessage Mail")
-      },
-      modifier = Modifier.fillMaxWidth(),
-      shape = RoundedCornerShape(14.dp)
-    ) { Text("Send My Profile Update") }
-
-    OutlinedButton(
-      onClick = {
-        AlertManager.shared.showAlertMsg(
-          title = "Clear Chat History?",
-          text = "Delete all local messages in this AirMessage Mail chat?",
-          onConfirm = {
-            AirMailManager.clearHistory(sessionId)
-            showToast("History cleared")
-          }
-        )
-      },
-      modifier = Modifier.fillMaxWidth(),
-      shape = RoundedCornerShape(14.dp)
-    ) { Text("Clear Chat History", color = MaterialTheme.colors.error) }
-
-    Button(
-      onClick = {
-        AlertManager.shared.showAlertMsg(
-          title = "Delete Chat?",
-          text = "Remove this AirMessage Mail session and all messages?",
-          onConfirm = {
-            AirMailManager.deleteSession(sessionId)
-            onDeleted()
-          }
-        )
-      },
-      modifier = Modifier.fillMaxWidth(),
-      shape = RoundedCornerShape(14.dp),
-      colors = ButtonDefaults.buttonColors(backgroundColor = MaterialTheme.colors.error, contentColor = Color.White)
-    ) { Text("Delete Chat") }
+  val chatId = remember(sessionId) {
+    chatModel.chats.value.firstOrNull {
+      AirMailBridge.airMailChatFor(it.chatInfo)?.sessionId == sessionId
+    }?.id ?: "airmail_$sessionId"
   }
+  AirMailNativeChatInfoView(
+    chatId = chatId,
+    sessionId = sessionId,
+    close = close,
+    onDeleted = onDeleted
+  )
 }
 
 private fun formatAirMailShortTime(ms: Long): String {
