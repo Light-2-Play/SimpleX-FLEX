@@ -142,7 +142,8 @@ private data class AirMailDiskState(
   val messagesBySession: MutableMap<String, MutableList<AirMailMessage>> = mutableMapOf(),
   val unreadBySession: MutableMap<String, Int> = mutableMapOf(),
   val metaBySession: MutableMap<String, AirMailChatMeta> = mutableMapOf(),
-  val processedUids: MutableSet<Long> = mutableSetOf()
+  val processedUids: MutableSet<Long> = mutableSetOf(),
+  val processedMailKeys: MutableSet<String> = mutableSetOf()
 )
 
 private data class QueuedOutgoingItem(
@@ -168,21 +169,21 @@ object AirMailManager {
 
   private const val FRAME_BATCH_PREFIX = "AMF2|"
 
-  // Adaptive IMAP polling intervals (with jitter to avoid bot-like timing)
-  private const val ACTIVE_CHAT_POLL_MS = 20_000L
-  private const val FOREGROUND_POLL_MS = 45_000L
+  // Adaptive IMAP polling intervals
+  private const val ACTIVE_CHAT_POLL_MS = 18_000L
+  private const val FOREGROUND_POLL_MS = 40_000L
   private const val BACKGROUND_POLL_MS = 75_000L
   private const val IDLE_BACKGROUND_POLL_MS = 150_000L
   private const val IDLE_THRESHOLD_MS = 10L * 60L * 1000L
   private const val POLL_SLICE_MS = 3_000L
 
   // Anti-spam outgoing burst coalescing & SMTP pacing
-  private const val BURST_DEBOUNCE_MS = 4_000L
-  private const val MAX_BURST_HOLD_MS = 10_000L
+  private const val BURST_DEBOUNCE_MS = 2_000L
+  private const val MAX_BURST_HOLD_MS = 8_000L
   private const val CONTROL_COALESCE_MS = 15_000L
   private const val RECEIPT_COALESCE_MS = 35_000L
-  private const val MIN_SMTP_GAP_MS = 12_000L
-  private const val SMTP_JITTER_MS = 3_500L
+  private const val MIN_SMTP_GAP_MS = 10_000L
+  private const val SMTP_JITTER_MS = 3_000L
   private const val MAX_EMAILS_PER_HOUR = 45
   private const val HIGH_VOLUME_GAP_MS = 60_000L
   private const val MAX_SMTP_RETRIES = 3
@@ -222,7 +223,6 @@ object AirMailManager {
   @Volatile private var incomingNotificationListener: ((AirMailIncomingNotification) -> Unit)? = null
   @Volatile private var sessionOpenedListener: ((String) -> Unit)? = null
 
-  // Outgoing burst batching & control coalescing per session
   private val pendingOutgoing = ConcurrentHashMap<String, MutableList<QueuedOutgoingItem>>()
   private val outgoingFirstQueuedAt = ConcurrentHashMap<String, Long>()
   private val outgoingFlushJobs = ConcurrentHashMap<String, Job>()
@@ -230,13 +230,13 @@ object AirMailManager {
   private val pendingControlFrames = ConcurrentHashMap<String, MutableList<AirMailWireFrame>>()
   private val controlFlushJobs = ConcurrentHashMap<String, Job>()
 
-  // Global SMTP anti-spam pacing & backoff state
+  private val decryptFailureCounts = ConcurrentHashMap<String, Int>()
+
   private val smtpSendTimestamps = ArrayDeque<Long>()
   private val lastSmtpSentAtMs = AtomicLong(0L)
   private val smtpBackoffUntilMs = AtomicLong(0L)
   private val smtpConsecutiveErrors = AtomicInteger(0)
 
-  // IMAP adaptive backoff & activity tracking
   private val lastMailActivityAtMs = AtomicLong(System.currentTimeMillis())
   private val imapBackoffUntilMs = AtomicLong(0L)
   private val imapConsecutiveErrors = AtomicInteger(0)
@@ -343,11 +343,11 @@ object AirMailManager {
     onComplete: (Result<AirMailLocalIdentity>) -> Unit
   ) {
     scope.launch {
-      setSyncStatus("Verifying IMAP credentials...")
+      setSyncStatus("Verifying IMAP & SMTP credentials...")
       val verifyRes = AirMailTransport.verifyAccount(account)
       val finalRes = if (verifyRes.isFailure) {
         setSyncStatus("Auth failed: ${verifyRes.exceptionOrNull()?.message}")
-        Result.failure(verifyRes.exceptionOrNull() ?: IllegalStateException("IMAP auth failed"))
+        Result.failure(verifyRes.exceptionOrNull() ?: IllegalStateException("Auth failed"))
       } else {
         mutex.withLock {
           runCatching {
@@ -368,6 +368,7 @@ object AirMailManager {
             smtpConsecutiveErrors.set(0)
             imapBackoffUntilMs.set(0L)
             imapConsecutiveErrors.set(0)
+            decryptFailureCounts.clear()
             _syncStatusFlow.value = "Active • ${identity.pq1Algo} + ${identity.pq2Algo}"
             publishFlows()
             startPolling()
@@ -396,12 +397,15 @@ object AirMailManager {
     val existing = diskState.sessions.values.firstOrNull {
       it.peerEmail.equals(peerBundle.email, ignoreCase = true)
     }
-    if (existing != null) return@runCatching existing
 
     val session = AirMailCryptoEngine.initSessionAsInitiator(local, peerBundle)
-    diskState.sessions[session.sessionId] = session
-    diskState.messagesBySession.getOrPut(session.sessionId) { mutableListOf() }
-    diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
+    if (existing != null) {
+      migrateSessionDataLocked(oldSessionId = existing.sessionId, newSession = session)
+    } else {
+      diskState.sessions[session.sessionId] = session
+      diskState.messagesBySession.getOrPut(session.sessionId) { mutableListOf() }
+      diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
+    }
     persist()
     publishFlows()
     queueLocalProfileFrame(session.sessionId)
@@ -492,7 +496,6 @@ object AirMailManager {
       ts = prepared.sentAtMs,
       ttlSeconds = prepared.ttlSeconds
     )
-    // Enqueue into anti-spam burst batcher: rapid messages combine into ONE encrypted email
     enqueueOutgoingFrame(sessionId, QueuedOutgoingItem(wireFrame, trackedMsgId = prepared.id))
 
     return prepared
@@ -581,7 +584,6 @@ object AirMailManager {
           ttlSeconds = prepared.ttlSeconds,
           fileDescriptor = desc
         )
-        // Piggyback any queued text messages onto this attachment email to save SMTP sends
         outgoingFlushJobs.remove(sessionId)?.cancel()
         outgoingFirstQueuedAt.remove(sessionId)
         val queuedText = drainPendingOutgoing(sessionId)
@@ -592,7 +594,8 @@ object AirMailManager {
           blobName = desc.blobName,
           encryptedBlobFile = encryptedTmp
         )
-      } catch (_: Throwable) {
+      } catch (t: Throwable) {
+        setSyncStatus("File send err: ${t.message ?: "io"}")
         updateOutgoingMessageStatuses(sessionId, listOf(prepared.id), ok = false)
         runCatching { encryptedTmp.delete() }
       }
@@ -627,7 +630,6 @@ object AirMailManager {
   fun deleteMessages(sessionId: String, msgIds: Set<String>, forEveryone: Boolean) {
     if (msgIds.isEmpty()) return
     scope.launch {
-      // Remove any unsent messages still sitting in the burst queue to avoid wasting SMTP sends
       val q = pendingOutgoing[sessionId]
       val removedFromQueue = mutableSetOf<String>()
       if (q != null) {
@@ -818,7 +820,7 @@ object AirMailManager {
           pollOnceInternal()
         }
         var elapsed = 0L
-        val jitter = Random.nextLong(0L, 4_500L)
+        val jitter = Random.nextLong(0L, 4_000L)
         while (isActive) {
           val baseInterval = computePollIntervalMs()
           val targetInterval = baseInterval + jitter
@@ -850,16 +852,34 @@ object AirMailManager {
 
   fun pollNow() {
     imapBackoffUntilMs.set(0L)
+    decryptFailureCounts.clear()
     scope.launch { pollOnceInternal() }
   }
 
-  /**
-   * Executes a single IMAP sync cycle and returns the count of newly received messages.
-   * Safe to call from Android SimpleX Chat Service / WorkManager wake-up workers.
-   */
   suspend fun pollOnceNow(): Int = withContext(Dispatchers.IO) {
     ensureLoaded()
     pollOnceInternal()
+  }
+
+  private fun migrateSessionDataLocked(oldSessionId: String, newSession: AirMailRatchetSession) {
+    if (oldSessionId == newSession.sessionId) {
+      diskState.sessions[newSession.sessionId] = newSession
+      return
+    }
+    val oldMsgs = diskState.messagesBySession.remove(oldSessionId).orEmpty()
+      .map { it.copy(sessionId = newSession.sessionId) }
+    val oldUnread = diskState.unreadBySession.remove(oldSessionId) ?: 0
+    val oldMeta = diskState.metaBySession.remove(oldSessionId) ?: AirMailChatMeta()
+    diskState.sessions.remove(oldSessionId)
+
+    diskState.sessions[newSession.sessionId] = newSession
+    val targetMsgs = diskState.messagesBySession.getOrPut(newSession.sessionId) { mutableListOf() }
+    val existingIds = targetMsgs.mapTo(HashSet()) { it.id }
+    oldMsgs.forEach { if (it.id !in existingIds) targetMsgs.add(it) }
+    targetMsgs.sortBy { it.sentAtMs }
+
+    diskState.unreadBySession[newSession.sessionId] = (diskState.unreadBySession[newSession.sessionId] ?: 0) + oldUnread
+    diskState.metaBySession[newSession.sessionId] = oldMeta
   }
 
   private fun enqueueOutgoingFrame(sessionId: String, item: QueuedOutgoingItem) {
@@ -868,7 +888,7 @@ object AirMailManager {
     val now = System.currentTimeMillis()
     val firstAt = outgoingFirstQueuedAt.putIfAbsent(sessionId, now) ?: now
     val alreadyWaited = (now - firstAt).coerceAtLeast(0L)
-    val delayMs = minOf(BURST_DEBOUNCE_MS, (MAX_BURST_HOLD_MS - alreadyWaited).coerceAtLeast(300L))
+    val delayMs = minOf(BURST_DEBOUNCE_MS, (MAX_BURST_HOLD_MS - alreadyWaited).coerceAtLeast(250L))
 
     outgoingFlushJobs.remove(sessionId)?.cancel()
     outgoingFlushJobs[sessionId] = scope.launch {
@@ -929,7 +949,6 @@ object AirMailManager {
   private fun queueControlFrame(sessionId: String, frame: AirMailWireFrame, delayMs: Long = CONTROL_COALESCE_MS) {
     val queue = pendingControlFrames.computeIfAbsent(sessionId) { mutableListOf() }
     synchronized(queue) {
-      // Deduplicate receipts and profile frames so rapid activity never multiplies frames
       when (frame.type) {
         "RECEIPT" -> {
           val existingIdx = queue.indexOfFirst { it.type == "RECEIPT" && it.receiptType == frame.receiptType }
@@ -978,10 +997,6 @@ object AirMailManager {
       m.contains("throttl")
   }
 
-  /**
-   * Anti-spam SMTP pacing + automatic retry of the already-encrypted envelope on transient 4xx/5xx blocks.
-   * Never holds diskState [mutex] during network I/O or cooldown sleeps.
-   */
   private suspend fun sendItemsWithAntiSpamPacing(
     sessionId: String,
     items: List<QueuedOutgoingItem>,
@@ -993,10 +1008,8 @@ object AirMailManager {
 
     try {
       smtpSendMutex.withLock {
-        // 1. Respect active SMTP pacing gap & hourly budget BEFORE encrypting so late-arriving messages join the batch
         waitForSmtpSlot(queuedCount = items.size)
 
-        // 2. Drain any extra messages that arrived while waiting for the SMTP slot
         outgoingFlushJobs.remove(sessionId)?.cancel()
         outgoingFirstQueuedAt.remove(sessionId)
         val extraOutgoing = if (encryptedBlobFile == null) drainPendingOutgoing(sessionId) else emptyList()
@@ -1006,7 +1019,6 @@ object AirMailManager {
         val piggyback = drainPendingControlFrames(sessionId)
         val primaryFrames = (items + extraOutgoing).map { it.frame }
 
-        // 3. Encrypt once under diskState mutex & persist ratchet step
         preparedTx = mutex.withLock {
           ensureLoaded()
           val account = diskState.account ?: return@withLock null
@@ -1054,12 +1066,13 @@ object AirMailManager {
 
         val tx = preparedTx
         if (tx == null) {
+          setSyncStatus("Send failed: account or session missing")
           updateOutgoingMessageStatuses(sessionId, trackedIds, ok = false)
           return@withLock
         }
 
-        // 4. Deliver encrypted envelope with exponential backoff retry on spam / rate-limit errors
         var delivered = false
+        var lastErr: String? = null
         for (attempt in 1..MAX_SMTP_RETRIES) {
           val res = runCatching {
             AirMailTransport.sendEnvelopeWithBlob(
@@ -1069,7 +1082,8 @@ object AirMailManager {
               blobName = blobName,
               encryptedBlobFile = encryptedBlobFile,
               subjectPrefix = tx.subjectPrefix,
-              threadMessageId = tx.threadId
+              threadMessageId = tx.threadId,
+              workDir = tempBlobDir()
             )
           }
           if (res.isSuccess) {
@@ -1077,24 +1091,27 @@ object AirMailManager {
             delivered = true
             break
           } else {
-            val errMsg = res.exceptionOrNull()?.message
+            lastErr = res.exceptionOrNull()?.message ?: "SMTP failed"
             val errCount = smtpConsecutiveErrors.incrementAndGet()
             val backoffSec = when {
-              isLikelySpamOrRateLimitError(errMsg) -> when (errCount) {
+              isLikelySpamOrRateLimitError(lastErr) -> when (errCount) {
                 1 -> 60L
                 2 -> 180L
                 else -> 600L
               }
-              else -> (15L * errCount).coerceAtMost(90L)
+              else -> (10L * errCount).coerceAtMost(60L)
             }
             smtpBackoffUntilMs.set(System.currentTimeMillis() + backoffSec * 1000L)
-            setSyncStatus("SMTP cooldown (${backoffSec}s) • retrying...")
+            setSyncStatus("SMTP err ($attempt/$MAX_SMTP_RETRIES): ${lastErr.take(60)}")
             if (attempt < MAX_SMTP_RETRIES) {
               delay(backoffSec * 1000L)
             }
           }
         }
 
+        if (!delivered && lastErr != null) {
+          setSyncStatus("Send failed: ${lastErr.take(70)}")
+        }
         updateOutgoingMessageStatuses(sessionId, trackedIds, ok = delivered)
       }
     } finally {
@@ -1124,7 +1141,7 @@ object AirMailManager {
 
       if (waitMs <= 0L) break
       val waitSec = ((waitMs + 999L) / 1000L).coerceAtLeast(1L)
-      if (waitSec >= 5L) {
+      if (waitSec >= 4L) {
         setSyncStatus("Anti-spam pacing (${waitSec}s) • $queuedCount queued")
       }
       delay(minOf(waitMs, 5_000L))
@@ -1149,127 +1166,76 @@ object AirMailManager {
     val receiptsToQueue = mutableListOf<Pair<String, Pair<String, List<String>>>>()
     val notificationsToDispatch = mutableListOf<AirMailIncomingNotification>()
     var newMessageCount = 0
+    var lastDecryptErr: String? = null
+    var lastScanDiag = ""
 
     try {
-      mutex.withLock {
-        val account = diskState.account ?: return@withLock
-        val local = diskState.identity ?: return@withLock
-
-        var changed = pruneExpiredMessagesLocked()
-        setSyncStatus("Syncing ${account.imapHost}...")
-
-        runCatching {
-          val fetched = AirMailTransport.fetchIncomingEnvelopes(
-            cfg = account,
-            knownProcessedUids = diskState.processedUids,
-            blobDir = tempBlobDir(),
-            onProcessedUidAck = { uid -> diskState.processedUids.add(uid) }
-          )
-          imapConsecutiveErrors.set(0)
-          imapBackoffUntilMs.set(0L)
-
-          for (item in fetched) {
-            try {
-              runCatching {
-                val (session, decoded) = AirMailCryptoEngine.decryptEnvelope(
-                  local = local,
-                  envelope = item.envelope,
-                  existingSessionLookup = { sid, senderEmail ->
-                    diskState.sessions[sid] ?: diskState.sessions.values.firstOrNull {
-                      it.peerEmail.equals(senderEmail, ignoreCase = true)
-                    }
-                  }
-                )
-                val (inner, plaintextBytes) = decoded
-                val isBrandNewSession = !diskState.sessions.containsKey(session.sessionId)
-                diskState.sessions[session.sessionId] = session
-                diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
-
-                val plainStr = String(plaintextBytes, Charsets.UTF_8)
-                val frames = if (plainStr.startsWith(FRAME_BATCH_PREFIX)) {
-                  runCatching {
-                    wireJson.decodeFromString(
-                      AirMailFrameBatch.serializer(),
-                      plainStr.removePrefix(FRAME_BATCH_PREFIX)
-                    ).frames
-                  }.getOrElse {
-                    listOf(AirMailWireFrame(type = "MSG", msgId = "in_${item.uid}_${inner.n}", text = plainStr, ts = inner.sentAtMs))
-                  }
-                } else {
-                  listOf(AirMailWireFrame(type = "MSG", msgId = "in_${item.uid}_${inner.n}", text = plainStr, ts = inner.sentAtMs))
-                }
-
-                val newIncomingMsgIds = mutableListOf<String>()
-                var lastNewMsg: AirMailMessage? = null
-                for (frame in frames) {
-                  val appliedMsg = applyIncomingFrameLocked(session, inner, item, frame)
-                  if (appliedMsg != null) {
-                    newIncomingMsgIds.add(appliedMsg.id)
-                    lastNewMsg = appliedMsg
-                    newMessageCount++
-                  }
-                }
-
-                val isActivelyViewing = appInForeground && openSessionId == session.sessionId
-                if (newIncomingMsgIds.isNotEmpty()) {
-                  lastMailActivityAtMs.set(System.currentTimeMillis())
-                  val rType = if (isActivelyViewing) "READ" else "DELIVERED"
-                  receiptsToQueue.add(session.sessionId to (rType to newIncomingMsgIds))
-
-                  val latestSession = diskState.sessions[session.sessionId] ?: session
-                  val meta = diskState.metaBySession[session.sessionId] ?: AirMailChatMeta()
-                  if (!isActivelyViewing && !meta.isMuted && lastNewMsg != null) {
-                    val senderName = meta.localAlias.trim().ifEmpty { latestSession.peerDisplayName }
-                    val preview = when (lastNewMsg.attachmentKind) {
-                      KIND_IMAGE -> if (lastNewMsg.text.isBlank()) "Photo" else "Photo: ${lastNewMsg.text}"
-                      KIND_VIDEO -> if (lastNewMsg.text.isBlank()) "Video" else "Video: ${lastNewMsg.text}"
-                      KIND_VOICE -> "Voice message"
-                      KIND_FILE -> lastNewMsg.attachmentName ?: "File"
-                      else -> lastNewMsg.text
-                    }
-                    notificationsToDispatch.add(
-                      AirMailIncomingNotification(
-                        sessionId = session.sessionId,
-                        senderName = senderName,
-                        peerEmail = latestSession.peerEmail,
-                        previewText = preview,
-                        unreadCount = diskState.unreadBySession[session.sessionId] ?: 1,
-                        sentAtMs = lastNewMsg.sentAtMs
-                      )
-                    )
-                  }
-                }
-
-                if (isBrandNewSession) {
-                  queueLocalProfileFrame(session.sessionId)
-                }
-                changed = true
-              }
-            } finally {
-              item.attachmentBlobFile?.let { runCatching { it.delete() } }
-            }
-          }
-
-          if (changed || fetched.isNotEmpty()) {
-            if (diskState.processedUids.size > 2000) {
-              val keep = diskState.processedUids.sorted().takeLast(1000).toSet()
-              diskState.processedUids.clear()
-              diskState.processedUids.addAll(keep)
-            }
-            persist()
-            publishFlows()
-          }
-          setSyncStatus("Active • ${local.pq1Algo} + ${local.pq2Algo}")
-        }.onFailure { e ->
-          val errs = imapConsecutiveErrors.incrementAndGet()
-          val backoffSec = when (errs) {
-            1 -> 45L
-            2 -> 120L
-            else -> 300L
-          }
-          imapBackoffUntilMs.set(System.currentTimeMillis() + backoffSec * 1000L)
-          setSyncStatus("Sync pause (${backoffSec}s): ${e.message ?: "network"}")
+      val (account, local, knownUids, knownKeys) = mutex.withLock {
+        val acc = diskState.account ?: return 0
+        val id = diskState.identity ?: return 0
+        val pruned = pruneExpiredMessagesLocked()
+        if (pruned) {
+          persist()
+          publishFlows()
         }
+        Quad(
+          acc,
+          id,
+          diskState.processedUids.toSet(),
+          diskState.processedMailKeys.toSet()
+        )
+      }
+
+      setSyncStatus("Syncing ${account.imapHost}...")
+
+      val pollRes = runCatching {
+        AirMailTransport.fetchIncomingEnvelopes(
+          cfg = account,
+          knownProcessedUids = knownUids,
+          knownProcessedKeys = knownKeys,
+          blobDir = tempBlobDir(),
+          onDiagnostic = { diag -> lastScanDiag = diag },
+          onItemReady = { item ->
+            val priorFails = decryptFailureCounts[item.mailKey] ?: 0
+            if (priorFails >= 2) {
+              false
+            } else {
+              handleFetchedItem(item, local, receiptsToQueue, notificationsToDispatch).fold(
+                onSuccess = { addedCount ->
+                  newMessageCount += addedCount
+                  decryptFailureCounts.remove(item.mailKey)
+                  true
+                },
+                onFailure = { err ->
+                  decryptFailureCounts[item.mailKey] = priorFails + 1
+                  lastDecryptErr = err.message ?: err.javaClass.simpleName
+                  false
+                }
+              )
+            }
+          }
+        )
+      }
+
+      pollRes.onSuccess {
+        imapConsecutiveErrors.set(0)
+        imapBackoffUntilMs.set(0L)
+        if (lastDecryptErr != null) {
+          setSyncStatus("Decrypt err: ${lastDecryptErr!!.take(55)}")
+        } else if (lastScanDiag.isNotBlank()) {
+          setSyncStatus("Active • $lastScanDiag")
+        } else {
+          setSyncStatus("Active • ${local.pq1Algo} + ${local.pq2Algo}")
+        }
+      }.onFailure { e ->
+        val errs = imapConsecutiveErrors.incrementAndGet()
+        val backoffSec = when (errs) {
+          1 -> 30L
+          2 -> 90L
+          else -> 240L
+        }
+        imapBackoffUntilMs.set(System.currentTimeMillis() + backoffSec * 1000L)
+        setSyncStatus("IMAP err (${backoffSec}s): ${(e.message ?: "network").take(55)}")
       }
 
       for ((sid, pair) in receiptsToQueue) {
@@ -1291,6 +1257,129 @@ object AirMailManager {
     }
 
     return newMessageCount
+  }
+
+  private suspend fun handleFetchedItem(
+    item: FetchedMailItem,
+    local: AirMailLocalIdentity,
+    receiptsToQueue: MutableList<Pair<String, Pair<String, List<String>>>>,
+    notificationsToDispatch: MutableList<AirMailIncomingNotification>
+  ): Result<Int> = mutex.withLock {
+    runCatching {
+      // 1. Strict sessionId lookup first so recreated chats with a fresh handshake initialize cleanly
+      val (session, decoded) = runCatching {
+        AirMailCryptoEngine.decryptEnvelope(
+          local = local,
+          envelope = item.envelope,
+          existingSessionLookup = { sid, _ -> diskState.sessions[sid] }
+        )
+      }.recoverCatching {
+        // 2. Fallback to peerEmail lookup if sessionId wasn't found directly
+        AirMailCryptoEngine.decryptEnvelope(
+          local = local,
+          envelope = item.envelope,
+          existingSessionLookup = { sid, senderEmail ->
+            diskState.sessions[sid] ?: diskState.sessions.values.firstOrNull {
+              it.peerEmail.equals(senderEmail, ignoreCase = true)
+            }
+          }
+        )
+      }.getOrThrow()
+
+      val (inner, plaintextBytes) = decoded
+      val isBrandNewSession = !diskState.sessions.containsKey(session.sessionId)
+
+      // If peer recreated the chat with a new sessionId, migrate old history seamlessly instead of duplicating
+      val staleSamePeer = if (isBrandNewSession) {
+        diskState.sessions.values.firstOrNull {
+          it.peerEmail.equals(session.peerEmail, ignoreCase = true) && it.sessionId != session.sessionId
+        }
+      } else null
+
+      if (staleSamePeer != null) {
+        migrateSessionDataLocked(staleSamePeer.sessionId, session)
+      } else {
+        diskState.sessions[session.sessionId] = session
+        diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
+      }
+
+      val plainStr = String(plaintextBytes, Charsets.UTF_8)
+      val frames = if (plainStr.startsWith(FRAME_BATCH_PREFIX)) {
+        runCatching {
+          wireJson.decodeFromString(
+            AirMailFrameBatch.serializer(),
+            plainStr.removePrefix(FRAME_BATCH_PREFIX)
+          ).frames
+        }.getOrElse {
+          listOf(AirMailWireFrame(type = "MSG", msgId = "in_${item.uid}_${inner.n}", text = plainStr, ts = inner.sentAtMs))
+        }
+      } else {
+        listOf(AirMailWireFrame(type = "MSG", msgId = "in_${item.uid}_${inner.n}", text = plainStr, ts = inner.sentAtMs))
+      }
+
+      val newIncomingMsgIds = mutableListOf<String>()
+      var lastNewMsg: AirMailMessage? = null
+      for (frame in frames) {
+        val appliedMsg = applyIncomingFrameLocked(session, inner, item, frame)
+        if (appliedMsg != null) {
+          newIncomingMsgIds.add(appliedMsg.id)
+          lastNewMsg = appliedMsg
+        }
+      }
+
+      val isActivelyViewing = appInForeground && openSessionId == session.sessionId
+      if (newIncomingMsgIds.isNotEmpty()) {
+        lastMailActivityAtMs.set(System.currentTimeMillis())
+        val rType = if (isActivelyViewing) "READ" else "DELIVERED"
+        receiptsToQueue.add(session.sessionId to (rType to newIncomingMsgIds))
+
+        val latestSession = diskState.sessions[session.sessionId] ?: session
+        val meta = diskState.metaBySession[session.sessionId] ?: AirMailChatMeta()
+        if (!isActivelyViewing && !meta.isMuted && lastNewMsg != null) {
+          val senderName = meta.localAlias.trim().ifEmpty { latestSession.peerDisplayName }
+          val preview = when (lastNewMsg.attachmentKind) {
+            KIND_IMAGE -> if (lastNewMsg.text.isBlank()) "Photo" else "Photo: ${lastNewMsg.text}"
+            KIND_VIDEO -> if (lastNewMsg.text.isBlank()) "Video" else "Video: ${lastNewMsg.text}"
+            KIND_VOICE -> "Voice message"
+            KIND_FILE -> lastNewMsg.attachmentName ?: "File"
+            else -> lastNewMsg.text
+          }
+          notificationsToDispatch.add(
+            AirMailIncomingNotification(
+              sessionId = session.sessionId,
+              senderName = senderName,
+              peerEmail = latestSession.peerEmail,
+              previewText = preview,
+              unreadCount = diskState.unreadBySession[session.sessionId] ?: 1,
+              sentAtMs = lastNewMsg.sentAtMs
+            )
+          )
+        }
+      }
+
+      if (isBrandNewSession && staleSamePeer == null) {
+        queueLocalProfileFrame(session.sessionId)
+      }
+
+      diskState.processedMailKeys.add(item.mailKey)
+      if (item.folder.equals("INBOX", ignoreCase = true)) {
+        diskState.processedUids.add(item.uid)
+      }
+      if (diskState.processedMailKeys.size > 3000) {
+        val keep = diskState.processedMailKeys.toList().takeLast(1500)
+        diskState.processedMailKeys.clear()
+        diskState.processedMailKeys.addAll(keep)
+      }
+      if (diskState.processedUids.size > 2000) {
+        val keep = diskState.processedUids.sorted().takeLast(1000)
+        diskState.processedUids.clear()
+        diskState.processedUids.addAll(keep)
+      }
+
+      persist()
+      publishFlows()
+      newIncomingMsgIds.size
+    }
   }
 
   private fun applyIncomingFrameLocked(
@@ -1530,4 +1619,6 @@ object AirMailManager {
       messagesBySession = msgMap
     )
   }
+
+  private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }
