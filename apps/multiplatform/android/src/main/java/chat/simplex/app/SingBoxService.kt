@@ -186,7 +186,6 @@ object SingBoxService {
     val bb = "https://bitbucket.org/igareck/vpn-configs-for-russia/raw/main/$path"
     val gl = "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/$path"
     val cb = "https://codeberg.org/igareck/vpn-configs-for-russia/raw/branch/main/$path"
-    val yaProxy = "https://translate.yandex.ru/translate?url=$bb&lang=de-de"
     return RegionalSource(
       owner = "igareck",
       repo = "vpn-configs-for-russia",
@@ -194,7 +193,7 @@ object SingBoxService {
       path = path,
       priorityBonus = priorityBonus,
       tag = tag,
-      whitelistMirrorsFirst = listOf(yaProxy, bb, gl, cb),
+      whitelistMirrorsFirst = listOf(gl, bb, cb),
       extraFallbackMirrors = listOf(gl, bb, cb)
     )
   }
@@ -1536,7 +1535,7 @@ object SingBoxService {
           if (text.isNullOrBlank()) emptyList() else extractAndScoreVless(text, country, regime, src)
         }
       }
-      val futures = fetchPool.invokeAll(regionalTasks, 12, TimeUnit.SECONDS)
+      val futures = fetchPool.invokeAll(tasks, 22, TimeUnit.SECONDS)
       for (f in futures) {
         if (f.isDone && !f.isCancelled) {
           try {
@@ -1566,25 +1565,47 @@ object SingBoxService {
         }
       }
 
-      val probeCap = maxOf(desiredPoolSize, 96).coerceAtMost(120)
-      val maxPerSourceProbe = maxOf(16, (probeCap / sources.size.coerceAtLeast(1)) + 8)
+            val probeCap = if (regime == BlockingRegime.WHITELIST) {
+        maxOf(desiredPoolSize * 2, 180).coerceAtMost(220)
+      } else {
+        maxOf(desiredPoolSize, 96).coerceAtMost(140)
+      }
+      val sortedCandidates = dedupMap.values.sortedByDescending { it.score }
+      val maxPerSourceProbe = maxOf(24, (probeCap / sources.size.coerceAtLeast(1)) + 12)
       val perSourceCount = HashMap<String, Int>()
       val toProbe = ArrayList<ScoredVlessCandidate>(probeCap)
-      for (cand in dedupMap.values.sortedByDescending { it.score }) {
+      val addedKeys = HashSet<String>(probeCap)
+
+      for (cand in sortedCandidates) {
         val cur = perSourceCount[cand.sourceTag] ?: 0
         if (cur >= maxPerSourceProbe) continue
         perSourceCount[cand.sourceTag] = cur + 1
         toProbe.add(cand)
+        addedKeys.add(cand.dedupKey)
         if (toProbe.size >= probeCap) break
       }
+      // Если часть источников не ответила — добиваем лимит из оставшихся живых источников
+      if (toProbe.size < probeCap) {
+        for (cand in sortedCandidates) {
+          if (toProbe.size >= probeCap) break
+          if (cand.dedupKey in addedKeys) continue
+          toProbe.add(cand)
+          addedKeys.add(cand.dedupKey)
+        }
+      }
+
 
       if (!silent) {
         updateUiState(detail = "${country.flag} ${country.code} [${regime.shortCode}]: TLS probe (${toProbe.size})...")
       }
 
-      val probePool = Executors.newFixedThreadPool(20)
+      val probePool = Executors.newFixedThreadPool(32)
       val alive = mutableListOf<ScoredVlessCandidate>()
-      val timeoutMs = country.maxLatencyMs.coerceAtLeast(500)
+      val timeoutMs = if (regime == BlockingRegime.WHITELIST) {
+        maxOf(country.maxLatencyMs, 1_200)
+      } else {
+        country.maxLatencyMs.coerceAtLeast(650)
+      }
 
       try {
         val tasks = toProbe.map { cand ->
@@ -1592,13 +1613,17 @@ object SingBoxService {
             if (sessionGen.get() != myGen) return@Callable null
             val ip = resolveIpv4(cand.parts.server) ?: return@Callable null
             if (isBogonOrLocalHost(ip)) return@Callable null
-            val rtt = probeTlsLatency(ip, cand.parts.port, cand.parts.sni, timeoutMs)
+            val rtt = if (regime == BlockingRegime.WHITELIST || cand.parts.security == "reality") {
+              measureTcpLatency(ip, cand.parts.port, timeoutMs)
+            } else {
+              probeTlsLatency(ip, cand.parts.port, cand.parts.sni, timeoutMs)
+            }
             if (rtt in 1..(timeoutMs + 250)) {
               cand.copy(resolvedIp = ip, latencyMs = rtt)
             } else null
           }
         }
-        val futures = probePool.invokeAll(tasks, 10, TimeUnit.SECONDS)
+        val futures = probePool.invokeAll(tasks, 16, TimeUnit.SECONDS)
         for (f in futures) {
           if (f.isDone && !f.isCancelled) {
             try {
@@ -1607,7 +1632,7 @@ object SingBoxService {
           }
         }
       } catch (e: Exception) {
-        Log.w(TAG, "TLS probe error (${country.code}/${regime.shortCode}): ${e.message}")
+        Log.w(TAG, "Probe error (${country.code}/${regime.shortCode}): ${e.message}")
       } finally {
         probePool.shutdownNow()
       }
@@ -1807,7 +1832,7 @@ object SingBoxService {
     if (parsed.security != "reality" && parsed.security != "tls") return null
     if (parsed.transport !in SUPPORTED_TRANSPORTS) return null
 
-    if (parsed.security == "reality") {
+       if (parsed.security == "reality") {
       if (!REALITY_PBK_REGEX.matches(parsed.pbk)) return null
       if (parsed.sni.isBlank() || isIpLiteral(parsed.sni)) return null
       if (parsed.rawSid.isNotEmpty() && (!REALITY_SID_REGEX.matches(parsed.rawSid) || parsed.rawSid.length % 2 != 0)) {
