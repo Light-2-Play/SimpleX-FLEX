@@ -198,6 +198,8 @@ class MainActivity: FragmentActivity() {
       showSingBoxDialogState.value = true
     }
     chat.simplex.common.views.chatlist.ByeDpiBridge.isRunning.value = SingBoxService.isRunning
+       SingBoxService.ensureAutoUpdaterStarted(applicationContext)
+
 
     MediaQualityManager.init(applicationContext)
 
@@ -549,7 +551,12 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
 
   val isRunning = chat.simplex.common.views.chatlist.ByeDpiBridge.isRunning.value
   val isConnecting = SingBoxService.isConnectingState.value
+  val isUpdating = SingBoxService.isUpdatingState.value
+  val cachedCount = SingBoxService.cachedCountState.value
   val statusDetail = SingBoxService.statusDetailState.value
+  val detectedRegime = SingBoxService.detectedRegimeState.value
+  val lastDiagnosis = SingBoxService.lastDiagnosisState.value
+  val lastUpdatedMs = FlexVlessRefreshConfig.lastUpdatedMsState.value
 
   val cardShape = RoundedCornerShape(30.dp)
   val scrimColor = Color.Black.copy(alpha = (if (isLight) 0.28f else 0.46f) * animProgress)
@@ -662,18 +669,23 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
               }
               val statusTitle = when {
                 isConnecting -> statusDetail.ifBlank { "Connecting..." }
+                isUpdating -> statusDetail.ifBlank { "Updating VLESS keys..." }
                 isRunning -> statusDetail.ifBlank { "VLESS active ($modeLabel)" }
-                statusDetail.startsWith("Error") || statusDetail.startsWith("Failure") -> statusDetail
+                statusDetail.isNotBlank() -> statusDetail
+                cachedCount > 0 -> "VLESS disabled • $cachedCount cached (${FlexVlessRefreshConfig.formatLastUpdated(lastUpdatedMs)})"
                 else -> "VLESS disabled"
               }
 
-              val isErrorStatus = !isRunning && !isConnecting &&
-                (statusDetail.startsWith("Error") || statusDetail.startsWith("Failure"))
+              val isErrorStatus = !isRunning && !isConnecting && !isUpdating &&
+                (statusDetail.startsWith("Error") ||
+                  statusDetail.startsWith("Failure") ||
+                  statusDetail.startsWith("Failed") ||
+                  statusDetail.startsWith("Update failed"))
 
               val statusPillBg by animateColorAsState(
                 targetValue = when {
                   isErrorStatus -> Color(0xFFB3261E).copy(alpha = 0.24f)
-                  isRunning || isConnecting -> monet.primaryContainer.copy(alpha = if (isLight) 0.72f else 0.58f)
+                  isRunning || isConnecting || isUpdating -> monet.primaryContainer.copy(alpha = if (isLight) 0.72f else 0.58f)
                   else -> monet.background.copy(alpha = if (isLight) 0.55f else 0.45f)
                 },
                 animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f)
@@ -681,7 +693,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
               val statusContentColor by animateColorAsState(
                 targetValue = when {
                   isErrorStatus -> if (isLight) Color(0xFFB3261E) else Color(0xFFF2B8B5)
-                  isRunning || isConnecting -> monet.primary
+                  isRunning || isConnecting || isUpdating -> monet.primary
                   else -> monet.onSurfaceVariant
                 },
                 animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f)
@@ -720,7 +732,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                   modifier = Modifier
                     .size(8.dp)
                     .graphicsLayer {
-                      val s = if (isRunning || isConnecting) pulseScale else 1f
+                      val s = if (isRunning || isConnecting || isUpdating) pulseScale else 1f
                       scaleX = s
                       scaleY = s
                     }
@@ -735,7 +747,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                 )
               }
 
-              // Regional VLESS parser country selector
+              // Regional VLESS parser country selector + manual Update button
               AnimatedVisibility(visible = selectedIndex != 4) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                   Spacer(modifier = Modifier.height(14.dp))
@@ -750,8 +762,10 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                       fontSize = 12.5.sp,
                       fontWeight = FontWeight.SemiBold
                     )
+                    val regimeSuffix = lastDiagnosis?.let { " • ${it.type.displayName}" }
+                      ?: detectedRegime?.let { " • ${it.displayName}" }.orEmpty()
                     Text(
-                      text = "${selectedCountry.flag} ${selectedCountry.displayName}",
+                      text = "${selectedCountry.flag} ${selectedCountry.displayName}$regimeSuffix",
                       color = monet.primary,
                       fontSize = 12.5.sp,
                       fontWeight = FontWeight.SemiBold
@@ -788,7 +802,8 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                           )
                           .clickable(
                             interactionSource = chipInteraction,
-                            indication = LocalIndication.current
+                            indication = LocalIndication.current,
+                            enabled = !isConnecting && !isUpdating
                           ) {
                             if (selectedCountry != country) {
                               RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
@@ -805,6 +820,85 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                           fontSize = 12.5.sp,
                           fontWeight = if (isChipSelected) FontWeight.SemiBold else FontWeight.Medium
                         )
+                      }
+                    }
+                  }
+
+                  Spacer(modifier = Modifier.height(10.dp))
+
+                  // Manual subscription update bar for the selected country
+                  val updateInteraction = remember { MutableInteractionSource() }
+                  val updateBarShape = RoundedCornerShape(16.dp)
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .clip(updateBarShape)
+                      .background(if (isLight) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.05f))
+                      .border(0.6.dp, monet.outline.copy(alpha = 0.22f), updateBarShape)
+                      .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                  ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                      Text(
+                        text = "VLESS Keys (${selectedCountry.code})",
+                        color = monet.onSurface,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                      )
+                      Text(
+                        text = when {
+                          isUpdating -> "Updating subscriptions..."
+                          cachedCount > 0 -> "$cachedCount cached • ${FlexVlessRefreshConfig.formatLastUpdated(lastUpdatedMs)}"
+                          else -> "Tap Update to fetch keys"
+                        },
+                        color = monet.onSurfaceVariant,
+                        fontSize = 11.5.sp
+                      )
+                    }
+                    Box(
+                      modifier = Modifier
+                        .expressivePress(updateInteraction, targetScale = 0.93f)
+                        .clip(CircleShape)
+                        .background(monet.primaryContainer.copy(alpha = if (isLight) 0.78f else 0.62f))
+                        .border(0.85.dp, innerPillBorder, CircleShape)
+                        .clickable(
+                          interactionSource = updateInteraction,
+                          indication = LocalIndication.current,
+                          enabled = !isConnecting && !isUpdating
+                        ) {
+                          SingBoxService.setCountry(activity, selectedCountry)
+                          SingBoxService.setCustomMode(activity, false)
+                          SingBoxService.setServerLimit(activity, limits[selectedIndex])
+                          SingBoxService.updateKeysManually(activity)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                      contentAlignment = Alignment.Center
+                    ) {
+                      Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        if (isUpdating) {
+                          CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 2.dp,
+                            color = monet.onPrimaryContainer
+                          )
+                          Text(
+                            text = "Updating",
+                            color = monet.onPrimaryContainer,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                          )
+                        } else {
+                          Text(
+                            text = "Update",
+                            color = monet.onPrimaryContainer,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                          )
+                        }
                       }
                     }
                   }
@@ -849,7 +943,8 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                     )
                     .clickable(
                       interactionSource = rowInteraction,
-                      indication = LocalIndication.current
+                      indication = LocalIndication.current,
+                      enabled = !isConnecting && !isUpdating
                     ) {
                       if (selectedIndex != index) {
                         RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
@@ -953,6 +1048,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                       showSingBoxDialogState.value = false
                     }
                   },
+                  enabled = !isUpdating,
                   interactionSource = applyInteraction,
                   modifier = Modifier
                     .expressivePress(applyInteraction, targetScale = 0.93f)
@@ -994,6 +1090,9 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
               Spacer(modifier = Modifier.height(12.dp))
 
               var customKey by remember { mutableStateOf(SingBoxService.getCustomKey(activity)) }
+              val trimmedKey = customKey.trim()
+              val isCustomSubUrl = trimmedKey.startsWith("http://", ignoreCase = true) ||
+                trimmedKey.startsWith("https://", ignoreCase = true)
 
               Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1026,6 +1125,34 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                   )
+                }
+
+                if (isCustomSubUrl) {
+                  val subUpdateInteraction = remember { MutableInteractionSource() }
+                  Box(
+                    modifier = Modifier
+                      .expressivePress(subUpdateInteraction, targetScale = 0.93f)
+                      .clip(CircleShape)
+                      .background(monet.primaryContainer.copy(alpha = if (isLight) 0.72f else 0.56f))
+                      .border(0.85.dp, innerPillBorder, CircleShape)
+                      .clickable(
+                        interactionSource = subUpdateInteraction,
+                        indication = LocalIndication.current,
+                        enabled = !isConnecting && !isUpdating
+                      ) {
+                        SingBoxService.setCustomMode(activity, true)
+                        SingBoxService.setCustomKey(activity, trimmedKey)
+                        SingBoxService.updateKeysManually(activity)
+                      }
+                  ) {
+                    Text(
+                      text = if (isUpdating) "Updating..." else "Update",
+                      color = monet.onPrimaryContainer,
+                      fontSize = 13.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                  }
                 }
 
                 if (customKey.isNotEmpty()) {
@@ -1103,11 +1230,10 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                 Spacer(modifier = Modifier.width(8.dp))
                 Button(
                   onClick = {
-                    val key = customKey.trim()
-                    if (key.isNotEmpty()) {
+                    if (trimmedKey.isNotEmpty()) {
                       RichHaptics.perform(HapticPattern.TOGGLE_ON)
                       SingBoxService.setCustomMode(activity, true)
-                      SingBoxService.setCustomKey(activity, key)
+                      SingBoxService.setCustomKey(activity, trimmedKey)
                       if (SingBoxService.isRunning) SingBoxService.restart(activity)
                       else SingBoxService.start(activity)
                       activity.getSharedPreferences("flex_proxy_prefs", android.content.Context.MODE_PRIVATE)
@@ -1118,6 +1244,7 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
                       RichHaptics.perform(HapticPattern.WARNING)
                     }
                   },
+                  enabled = !isUpdating,
                   interactionSource = connectInteraction,
                   modifier = Modifier
                     .expressivePress(connectInteraction, targetScale = 0.93f)
