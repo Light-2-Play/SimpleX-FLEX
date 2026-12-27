@@ -70,8 +70,6 @@ import chat.simplex.common.views.ai.*
 import chat.simplex.p2p.*
 import chat.simplex.common.views.call.CallMediaType
 import chat.simplex.common.views.chat.startChatCall
-import chat.simplex.p2p.mail.AirMailManager
-import chat.simplex.p2p.mail.AirMailProfilePayload
 import chat.simplex.common.views.usersettings.AirMailChatListRow
 import chat.simplex.common.views.usersettings.openAirMailHub
 import chat.simplex.p2p.mail.AirMailBridge
@@ -1218,7 +1216,7 @@ private fun ChatListSearchBar(
               return@collectLatest
             }
 
-            if (AirMailManager.isAirMailInviteUri(it)) {
+              if (AirMailManager.isAirMailInviteUri(it)) {
               hideKeyboard(view)
               val mailUri = it.trim()
               searchText.value = TextFieldValue()
@@ -1595,8 +1593,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
               chat = mailChat,
               onClick = {
                 RichHaptics.perform(HapticPattern.CLICK)
-                openAirMailHub(initialSessionId = mailChat.sessionId)
-              },
+               AirMailBridge.openNativeChat(session.sessionId)
               onLongClick = {
                 RichHaptics.perform(HapticPattern.HEAVY_CLICK)
                 AlertManager.shared.showAlertMsg(
