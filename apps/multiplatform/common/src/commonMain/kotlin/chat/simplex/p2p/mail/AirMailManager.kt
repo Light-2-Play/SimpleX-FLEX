@@ -69,8 +69,8 @@ object AirMailManager {
   private val _chatsFlow = MutableStateFlow<List<AirMailChatSummary>>(emptyList())
   val chatsFlow: StateFlow<List<AirMailChatSummary>> = _chatsFlow.asStateFlow()
 
-  private val _messagesFlow = MutableStateFlow>>(emptyMap())
-  val messagesFlow: StateFlow>> = _messagesFlow.asStateFlow()
+  private val _messagesFlow = MutableStateFlow<AirMailMessagesBySession>(emptyMap())
+  val messagesFlow: StateFlow<AirMailMessagesBySession> = _messagesFlow.asStateFlow()
 
   private val _configuredFlow = MutableStateFlow(false)
   val configuredFlow: StateFlow<Boolean> = _configuredFlow.asStateFlow()
