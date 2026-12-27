@@ -48,6 +48,10 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.text.style.TextOverflow
 import chat.simplex.p2p.*
+import chat.simplex.common.views.usersettings.AirMailNewChatActionRow
+import chat.simplex.common.views.usersettings.openAirMailHub
+import chat.simplex.p2p.mail.AirMailBridge
+import chat.simplex.p2p.mail.AirMailManager
 
 
 private const val FLEX_FORK_CONTACT_URI =
@@ -347,6 +351,9 @@ private fun ModalData.NewChatSheetLayout(
         scanPaste,
       )
     )
+
+    
+    
     if (scanNfc != null) {
       add(
         Triple(
@@ -377,7 +384,7 @@ private fun ModalData.NewChatSheetLayout(
   fun DeletedChatsItem(actionButtons: List<Triple<Painter, String, () -> Unit>>) {
     if (searchText.value.text.isEmpty()) {
       Spacer(Modifier.padding(bottom = 6.dp))
-      Column(
+           Column(
         modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
       ) {
@@ -388,7 +395,16 @@ private fun ModalData.NewChatSheetLayout(
             click = it.third,
           )
         }
+        LiquidSettingsCard(
+          modifier = Modifier.fillMaxWidth(),
+          cornerRadius = 20.dp,
+          rimWidth = 8.dp,
+          backgroundColor = cardColor
+        ) {
+          AirMailNewChatActionRow(onCloseSheet = close)
+        }
       }
+
 
       if (deletedChats.isNotEmpty()) {
         Spacer(Modifier.height(6.dp))
@@ -932,17 +948,23 @@ private fun ContactsSearchBar(
     snapshotFlow { searchText.value.text }
       .distinctUntilChanged()
       .collect {
-        if (FlexPqeCrypto.isAirMessageUri(it)) {
+       if (AirMailManager.isAirMailInviteUri(it)) {
           hideKeyboard(view)
-          val airUri = it.trim()
+          val mailUri = it.trim()
           searchText.value = TextFieldValue()
-          AirMessageManager.ensureLoaded()
-          AirMessageManager.connectFromInviteUri(airUri) { chatId ->
-            close()
-            openAirMessageChat(chatId)
-          }
+          AirMailBridge.ensureBridgeStarted()
+          AirMailManager.connectFromInviteUri(mailUri)
+            .onSuccess { session ->
+              close()
+              AirMailBridge.openNativeChat(session.sessionId)
+            }
+            .onFailure {
+              close()
+              openAirMailHub()
+            }
           return@collect
         }
+
         val target = strConnectTarget(it.trim())
 
         if (target is ConnectTarget.Link) {
@@ -1438,12 +1460,23 @@ private fun NfcScanContactView(
       handledUri = nfcState.uri
       RichHaptics.perform(HapticPattern.TOGGLE_ON)
       val received = nfcState.uri.trim()
-           if (FlexPqeCrypto.isAirMessageUri(received)) {
+                 if (FlexPqeCrypto.isAirMessageUri(received)) {
         AirMessageManager.ensureLoaded()
         AirMessageManager.connectFromInviteUri(received) { chatId ->
           closeAll()
           openAirMessageChat(chatId)
         }
+      } else if (AirMailManager.isAirMailInviteUri(received)) {
+        AirMailBridge.ensureBridgeStarted()
+        AirMailManager.connectFromInviteUri(received)
+          .onSuccess { session ->
+            closeAll()
+            AirMailBridge.openNativeChat(session.sessionId)
+          }
+          .onFailure {
+            closeAll()
+            openAirMailHub()
+          }
       } else {
         withBGApi {
           planAndConnect(
