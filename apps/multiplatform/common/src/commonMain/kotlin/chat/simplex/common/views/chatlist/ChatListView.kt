@@ -1445,23 +1445,6 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
 
 
   val airState by AirMessageManager.state.collectAsState()
-    val airMailChats by AirMailManager.chatsFlow.collectAsState()
-  val filteredAirMailChats = remember(airMailChats, searchText.value.text, activeFilter.value) {
-    val q = searchText.value.text.trim().lowercase()
-    airMailChats.filter { chat ->
-      val filterOk = when (val af = activeFilter.value) {
-        null -> true
-        is ActiveFilter.PresetTag -> af.tag == PresetTagKind.CONTACTS
-        is ActiveFilter.Unread -> chat.unreadCount > 0
-        is ActiveFilter.UserTag -> false
-      }
-      val searchOk = q.isEmpty() ||
-        chat.effectiveName.lowercase().contains(q) ||
-        chat.peerEmail.lowercase().contains(q) ||
-        chat.lastMessage.lowercase().contains(q)
-      filterOk && searchOk
-    }
-  }
   val webAiConfig = FlexWebAiStore.configState.value
   val showAiChatRow = remember(searchText.value.text, activeFilter.value, webAiConfig.activeProvider) {
     val q = searchText.value.text.trim().lowercase()
@@ -1579,33 +1562,6 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-               items(filteredAirMailChats, key = { "airmail_${it.sessionId}" }) { mailChat ->
-        LiquidSettingsCard(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 3.dp),
-          cornerRadius = 24.dp,
-          rimWidth = 8.dp,
-          backgroundColor = chatCardColor
-        ) {
-          MaterialTheme(colors = chatCardColors) {
-            AirMailChatListRow(
-              chat = mailChat,
-              onClick = {
-                RichHaptics.perform(HapticPattern.CLICK)
-               AirMailBridge.openNativeChat(session.sessionId)
-              onLongClick = {
-                RichHaptics.perform(HapticPattern.HEAVY_CLICK)
-                AlertManager.shared.showAlertMsg(
-                  title = "Delete AirMessage Mail chat?",
-                  text = "Remove AirMessage Mail chat with ${mailChat.effectiveName}?",
-                  onConfirm = { AirMailManager.deleteSession(mailChat.sessionId) }
-                )
-              }
-            )
-          }
-        }
-      }
 
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
 
@@ -1672,7 +1628,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         item { Spacer(if (oneHandUI.value) Modifier.windowInsetsTopHeight(WindowInsets.statusBars) else Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars)) }
       }
     }
-            if (chats.isEmpty() && !showAiChatRow && filteredAirMailChats.isEmpty() && chatModel.chats.value.isNotEmpty()) {
+    if (chats.isEmpty() && !showAiChatRow && chatModel.chats.value.isNotEmpty()) {
       Box(Modifier.fillMaxSize().imePadding().padding(horizontal = DEFAULT_PADDING), contentAlignment = Alignment.Center) {
         NoChatsView(searchText = searchText)
       }
