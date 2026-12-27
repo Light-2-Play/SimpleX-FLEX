@@ -112,10 +112,6 @@ class SimplexApp: Application(), LifecycleEventObserver {
     tmpDir.mkdir()
     deleteOldChatArchive()
 
-    // Запуск фонового раннера AirMessage Mail + проверка залипшего SOCKS5-прокси после рестарта процесса
-    AirMailBackgroundRunner.startInService(this)
-    SingBoxService.onAppResumed(this)
-
     // Present screen for continue migration if it wasn't finished yet
     if (chatModel.migrationState.value != null) {
       // It's important, otherwise, user may be locked in undefined state
@@ -131,19 +127,16 @@ class SimplexApp: Application(), LifecycleEventObserver {
     Log.d(TAG, "onStateChanged: $event")
     withLongRunningApi {
       when (event) {
-        Lifecycle.Event.ON_START -> {
+               Lifecycle.Event.ON_START -> {
           isAppOnForeground = true
-          AirMailBackgroundRunner.onUiForeground(this@SimplexApp)
-
-          if (wasInBackground) {
-            wasInBackground = false
-            // 1. Проверяем/переподнимаем SingBox или снимаем мёртвый 127.0.0.1:20808
-            SingBoxService.onAppResumed(this@SimplexApp)
-            // 2. Будим Haskell SMP-ядро, чтобы сбросить «зависшие» после Doze/Freezer TCP-сокеты
-            runCatching { NetworkObserver.shared.restartNetworkObserver() }
-          }
+          runCatching { AirMailBackgroundRunner.onUiForeground(this@SimplexApp) }
 
           if (chatModel.chatRunning.value == true) {
+            runCatching { SingBoxService.onAppResumed(this@SimplexApp) }
+            if (wasInBackground) {
+              wasInBackground = false
+              runCatching { NetworkObserver.shared.restartNetworkObserver() }
+            }
             withContext(Dispatchers.Main) {
               kotlin.runCatching {
                 val currentUserId = chatModel.currentUser.value?.userId
@@ -164,6 +157,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
             BadgeStore.presentUnfinished()
           }
         }
+
         Lifecycle.Event.ON_RESUME -> {
           isAppOnForeground = true
           AirMailBackgroundRunner.onUiForeground(this@SimplexApp)
@@ -316,7 +310,9 @@ class SimplexApp: Application(), LifecycleEventObserver {
         MessagesFetcherWorker.cancelAll()
       }
 
-      override fun androidChatInitializedAndStarted() {
+       override fun androidChatInitializedAndStarted() {
+        runCatching { SingBoxService.onAppResumed(this@SimplexApp) }
+        runCatching { AirMailBackgroundRunner.startInService(this@SimplexApp) }
         // Prevents from showing "Enable notifications" alert when onboarding wasn't complete yet
         if (chatModel.controller.appPrefs.onboardingStage.get() == OnboardingStage.OnboardingComplete) {
           SimplexService.showBackgroundServiceNoticeIfNeeded()
@@ -326,6 +322,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
             }
         }
       }
+
 
       override fun androidIsBackgroundCallAllowed(): Boolean = !SimplexService.isBackgroundRestricted()
 
