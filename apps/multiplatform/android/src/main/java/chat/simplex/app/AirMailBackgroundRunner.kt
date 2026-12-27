@@ -30,6 +30,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import chat.simplex.common.model.ChatModel
 import chat.simplex.common.model.NotificationPreviewMode
+import chat.simplex.common.platform.UsbPanicAndroidCore
 import chat.simplex.p2p.mail.AirMailBridge
 import chat.simplex.p2p.mail.AirMailIncomingNotification
 import chat.simplex.p2p.mail.AirMailManager
