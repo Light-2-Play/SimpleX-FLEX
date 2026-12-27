@@ -375,7 +375,8 @@ fun AirMailNativeChatInfoView(
   val refreshPainter = rememberVectorPainter(Icons.Default.Refresh)
   val account = remember { AirMailManager.currentAccount() }
   val fingerprint = remember(sessionId) { AirMailManager.safetyFingerprintFor(sessionId) }
-  val myInviteUri = remember(sessionId) { AirMailManager.exportInviteUri().orEmpty() }
+  val myInvite = remember(sessionId) { AirMailManager.generateNewInvite() }
+  val myInviteUri = myInvite?.uri.orEmpty()
   val msgCount = messagesBySession[sessionId]?.size ?: 0
 
   val ttlState = remember(summary.disappearingSeconds) { mutableStateOf(summary.disappearingSeconds) }
@@ -558,6 +559,15 @@ fun AirMailNativeChatInfoView(
         ShareAddressButton {
           clipboard.shareText(myInviteUri)
         }
+        
+        if (appPlatform.isAndroid && NfcBridge.isSupported && myInvite != null) {
+          SettingsActionItem(
+            painterResource(MR.images.ic_share_filled),
+            "Share via NFC",
+            click = { openAirMailNfcShareModal(myInvite.uri, myInvite.inviteSafetyCode) }
+          )
+        }
+
       }
     }
 
