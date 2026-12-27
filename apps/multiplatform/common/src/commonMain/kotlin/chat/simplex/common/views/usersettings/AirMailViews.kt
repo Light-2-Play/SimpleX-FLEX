@@ -31,7 +31,9 @@ import dev.icerock.moko.resources.compose.painterResource
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import androidx.compose.ui.text.style.TextAlign
 import chat.simplex.common.views.chat.AirMailNativeChatInfoView
+import chat.simplex.common.views.newchat.rememberNfcPainter
 
 
 private val TTL_OPTIONS = listOf(
@@ -493,33 +495,105 @@ private fun AirMailInviteAndListScreen(
       }
     }
 
+        var activeInvite by remember { mutableStateOf(AirMailManager.generateNewInvite()) }
+    var showQr by remember { mutableStateOf(false) }
+
     LiquidSettingsCard(
       modifier = Modifier.fillMaxWidth(),
       cornerRadius = 20.dp,
       rimWidth = 6.dp,
       backgroundColor = MaterialTheme.colors.surface
     ) {
-      Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween
         ) {
           Column(modifier = Modifier.weight(1f)) {
-            Text("My AirMessage Mail Invite", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text("One-Time AirMessage Mail Invite", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
             Text(AirMailManager.currentIdentity()?.email.orEmpty(), fontSize = 12.sp, color = MaterialTheme.colors.secondary)
           }
-          Button(
-            onClick = {
-              val uri = AirMailManager.exportInviteUri()
-              if (uri != null) {
-                clipboard.setText(AnnotatedString(uri))
-                RichHaptics.perform(HapticPattern.SUCCESS)
-                showToast("AirMail invite link copied")
+          TextButton(onClick = {
+            RichHaptics.perform(HapticPattern.CLICK)
+            showQr = !showQr
+          }) { Text(if (showQr) "Hide QR" else "Show QR") }
+        }
+
+        val inv = activeInvite
+        if (inv != null) {
+          if (showQr) {
+            Box(
+              modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+              contentAlignment = Alignment.Center
+            ) {
+              SmartLinkQRCode(uri = inv.uri)
+            }
+          }
+
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(MaterialTheme.colors.primary.copy(alpha = 0.08f))
+              .clickable {
+                clipboard.setText(AnnotatedString(inv.inviteSafetyCode))
+                showToast("Safety code copied")
               }
-            },
-            shape = RoundedCornerShape(12.dp)
-          ) { Text("Copy Link") }
+              .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+          ) {
+            Text("Safety Code", fontSize = 11.5.sp, color = MaterialTheme.colors.secondary)
+            Text(
+              text = inv.inviteSafetyCode,
+              fontSize = 11.5.sp,
+              fontFamily = FontFamily.Monospace,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colors.primary
+            )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Button(
+              onClick = {
+                clipboard.setText(AnnotatedString(inv.uri))
+                RichHaptics.perform(HapticPattern.SUCCESS)
+                showToast("Unique AirMail link copied")
+              },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(12.dp)
+            ) { Text("Copy Link") }
+
+            OutlinedButton(
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                activeInvite = AirMailManager.generateNewInvite()
+                showToast("New unique key & link generated")
+              },
+              shape = RoundedCornerShape(12.dp)
+            ) { Text("New Link") }
+
+            if (appPlatform.isAndroid && NfcBridge.isSupported) {
+              OutlinedButton(
+                onClick = {
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  openAirMailNfcShareModal(inv.uri, inv.inviteSafetyCode)
+                },
+                shape = RoundedCornerShape(12.dp)
+              ) {
+                Icon(
+                  painter = rememberNfcPainter(),
+                  contentDescription = "Share via NFC",
+                  tint = MaterialTheme.colors.primary,
+                  modifier = Modifier.size(18.dp)
+                )
+              }
+            }
+          }
         }
 
         Row(
@@ -533,7 +607,7 @@ private fun AirMailInviteAndListScreen(
               inviteInput = it
               connectError = null
             },
-            placeholder = { Text("Paste airmail://v1#... invite") },
+            placeholder = { Text("Paste airmail:// invite") },
             singleLine = true,
             modifier = Modifier.weight(1f)
           )
@@ -541,7 +615,7 @@ private fun AirMailInviteAndListScreen(
             onClick = {
               val trimmed = inviteInput.trim().ifEmpty { clipboard.getText()?.text?.trim().orEmpty() }
               if (!AirMailManager.isAirMailInviteUri(trimmed)) {
-                connectError = "Not a valid airmail://v1#... link"
+                connectError = "Not a valid airmail:// link"
                 return@Button
               }
               AirMailManager.connectFromInviteUri(trimmed)
@@ -561,6 +635,7 @@ private fun AirMailInviteAndListScreen(
         }
       }
     }
+
 
     if (chats.isEmpty()) {
       Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -695,7 +770,9 @@ private fun AirMailNewChatInviteModal(close: () -> Unit) {
   val configured by AirMailManager.configuredFlow.collectAsState()
   val clipboard = LocalClipboardManager.current
   var showSetup by remember { mutableStateOf(!configured) }
-  var inviteUri by remember(configured) { mutableStateOf(AirMailManager.exportInviteUri().orEmpty()) }
+  var generatedInvite by remember(configured) {
+    mutableStateOf(if (configured) AirMailManager.generateNewInvite() else null)
+  }
   var peerLink by remember { mutableStateOf("") }
   var errorText by remember { mutableStateOf<String?>(null) }
 
@@ -708,7 +785,7 @@ private fun AirMailNewChatInviteModal(close: () -> Unit) {
       AirMailAccountSetupScreen(
         canCancel = configured,
         onSaved = {
-          inviteUri = AirMailManager.exportInviteUri().orEmpty()
+          generatedInvite = AirMailManager.generateNewInvite()
           showSetup = false
         },
         onBack = { if (configured) showSetup = false else close() }
@@ -745,7 +822,7 @@ private fun AirMailNewChatInviteModal(close: () -> Unit) {
           TextButton(onClick = { showSetup = true }) { Text("Account") }
         }
 
-        // Card 1: Generate / Copy own link
+        // Card 1: Unique One-Time Invite QR + Safety Code + Copy + New Link + NFC
         LiquidSettingsCard(
           modifier = Modifier.fillMaxWidth(),
           cornerRadius = 20.dp,
@@ -754,40 +831,99 @@ private fun AirMailNewChatInviteModal(close: () -> Unit) {
         ) {
           Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
           ) {
-            Text("Your AirMessage Mail Invite Link", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-              text = inviteUri.take(120) + if (inviteUri.length > 120) "..." else "",
-              fontSize = 12.sp,
-              fontFamily = FontFamily.Monospace,
-              color = MaterialTheme.colors.secondary
-            )
             Row(
               modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
             ) {
-              Button(
+              Text("Unique Invite Link & QR", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+              TextButton(
                 onClick = {
-                  val fresh = AirMailManager.exportInviteUri().orEmpty()
-                  inviteUri = fresh
-                  if (fresh.isNotBlank()) {
-                    clipboard.setText(AnnotatedString(fresh))
+                  RichHaptics.perform(HapticPattern.CLICK)
+                  generatedInvite = AirMailManager.generateNewInvite()
+                  showToast("New unique key & Safety Code generated")
+                }
+              ) { Text("New Link") }
+            }
+
+            val inv = generatedInvite
+            if (inv != null) {
+              Box(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                SmartLinkQRCode(uri = inv.uri)
+              }
+
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clip(RoundedCornerShape(12.dp))
+                  .background(MaterialTheme.colors.primary.copy(alpha = 0.09f))
+                  .clickable {
+                    clipboard.setText(AnnotatedString(inv.inviteSafetyCode))
+                    showToast("Safety Code copied")
+                  }
+                  .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                Text("Unique Invite Safety Code", fontSize = 11.5.sp, color = MaterialTheme.colors.secondary)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                  text = inv.inviteSafetyCode,
+                  fontSize = 13.5.sp,
+                  fontFamily = FontFamily.Monospace,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colors.primary,
+                  textAlign = TextAlign.Center
+                )
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Button(
+                  onClick = {
+                    clipboard.setText(AnnotatedString(inv.uri))
                     RichHaptics.perform(HapticPattern.SUCCESS)
                     showToast("AirMessage Mail link copied")
-                  }
-                },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp)
-              ) { Text("Copy Link") }
+                  },
+                  modifier = Modifier.weight(1f),
+                  shape = RoundedCornerShape(14.dp)
+                ) { Text("Copy Link") }
 
-              OutlinedButton(
-                onClick = {
-                  close()
-                  openAirMailHub()
-                },
-                shape = RoundedCornerShape(14.dp)
-              ) { Text("All Mail Chats") }
+                OutlinedButton(
+                  onClick = {
+                    close()
+                    openAirMailHub()
+                  },
+                  shape = RoundedCornerShape(14.dp)
+                ) { Text("All Mail Chats") }
+              }
+
+              if (appPlatform.isAndroid && NfcBridge.isSupported) {
+                OutlinedButton(
+                  onClick = {
+                    RichHaptics.perform(HapticPattern.CLICK)
+                    openAirMailNfcShareModal(inv.uri, inv.inviteSafetyCode)
+                  },
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(14.dp)
+                ) {
+                  Icon(
+                    painter = rememberNfcPainter(),
+                    contentDescription = "Share via NFC",
+                    tint = MaterialTheme.colors.primary,
+                    modifier = Modifier.size(18.dp)
+                  )
+                  Spacer(Modifier.width(8.dp))
+                  Text("Share Invite via NFC")
+                }
+              }
             }
           }
         }
@@ -810,7 +946,7 @@ private fun AirMailNewChatInviteModal(close: () -> Unit) {
                 peerLink = it
                 errorText = null
               },
-              placeholder = { Text("Paste airmail://v1#... invite") },
+              placeholder = { Text("Paste airmail:// invite") },
               singleLine = true,
               modifier = Modifier.fillMaxWidth()
             )
@@ -836,7 +972,7 @@ private fun AirMailNewChatInviteModal(close: () -> Unit) {
                 onClick = {
                   val trimmed = peerLink.trim().ifEmpty { clipboard.getText()?.text?.trim().orEmpty() }
                   if (!AirMailManager.isAirMailInviteUri(trimmed)) {
-                    errorText = "Not a valid airmail://v1#... link"
+                    errorText = "Not a valid airmail:// link"
                     return@Button
                   }
                   AirMailManager.connectFromInviteUri(trimmed)
@@ -860,3 +996,142 @@ private fun AirMailNewChatInviteModal(close: () -> Unit) {
     }
   }
 }
+
+fun openAirMailNfcShareModal(uri: String, safetyCode: String) {
+  ModalManager.start.showCustomModal { close ->
+    AirMailNfcShareModal(uri = uri, safetyCode = safetyCode, close = close)
+  }
+}
+
+@Composable
+private fun AirMailNfcShareModal(
+  uri: String,
+  safetyCode: String,
+  close: () -> Unit
+) {
+  val nfcState = NfcBridge.state.value
+  val primary = MaterialTheme.colors.primary
+
+  BackHandler(onBack = close)
+
+  DisposableEffect(uri) {
+    NfcBridge.startShareEmitting(uri)
+    onDispose { NfcBridge.stop() }
+  }
+
+  LaunchedEffect(nfcState) {
+    if (nfcState is NfcState.ContactShared) {
+      RichHaptics.perform(HapticPattern.SUCCESS)
+    }
+  }
+
+  Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colors.background) {
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .statusBarsPadding()
+        .navigationBarsPadding()
+        .padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = close) {
+          Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = primary)
+        }
+        Text("Share AirMessage Mail via NFC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+      }
+
+      LiquidSettingsCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 26.dp,
+        rimWidth = 8.dp,
+        backgroundColor = MaterialTheme.colors.surface
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+          Box(
+            modifier = Modifier
+              .size(84.dp)
+              .clip(CircleShape)
+              .background(
+                when (nfcState) {
+                  is NfcState.ContactShared -> Color(0xFF4CAF50).copy(alpha = 0.16f)
+                  is NfcState.Error, is NfcState.Disabled -> MaterialTheme.colors.error.copy(alpha = 0.14f)
+                  else -> primary.copy(alpha = 0.14f)
+                }
+              ),
+            contentAlignment = Alignment.Center
+          ) {
+            Icon(
+              painter = when (nfcState) {
+                is NfcState.ContactShared -> painterResource(MR.images.ic_check_filled)
+                is NfcState.Error, is NfcState.Disabled -> painterResource(MR.images.ic_close)
+                else -> rememberNfcPainter()
+              },
+              contentDescription = null,
+              tint = when (nfcState) {
+                is NfcState.ContactShared -> Color(0xFF4CAF50)
+                is NfcState.Error, is NfcState.Disabled -> MaterialTheme.colors.error
+                else -> primary
+              },
+              modifier = Modifier.size(40.dp)
+            )
+          }
+
+          Text(
+            text = when (nfcState) {
+              is NfcState.ContactShared -> "AirMessage Mail invite shared!"
+              is NfcState.Disabled -> "NFC is turned off"
+              is NfcState.Error -> nfcState.message
+              else -> "Touch backs of both phones"
+            },
+            fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center
+          )
+
+          Text(
+            text = when (nfcState) {
+              is NfcState.ContactShared -> "The peer can now start chatting with this unique key."
+              is NfcState.Disabled -> "Enable NFC in Android settings and tap Retry."
+              else -> "Ask your contact to open New Chat → Add contact via NFC, then hold both devices together."
+            },
+            fontSize = 13.sp,
+            color = MaterialTheme.colors.secondary,
+            textAlign = TextAlign.Center
+          )
+
+          Text(
+            text = "Safety Code: $safetyCode",
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = primary
+          )
+
+          if (nfcState is NfcState.SharingContact) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp, color = primary)
+          } else if (nfcState is NfcState.ContactShared) {
+            Button(onClick = close, shape = RoundedCornerShape(14.dp)) {
+              Text("Done")
+            }
+          } else {
+            Button(
+              onClick = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                NfcBridge.startShareEmitting(uri)
+              },
+              shape = RoundedCornerShape(14.dp)
+            ) {
+              Text("Retry NFC Share")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
