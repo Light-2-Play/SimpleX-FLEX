@@ -3,25 +3,23 @@ package chat.simplex.p2p.mail
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.math.BigInteger
-import java.security.KeyFactory
-import java.security.KeyPairGenerator
+import org.bouncycastle.crypto.agreement.X25519Agreement
+import org.bouncycastle.crypto.generators.Ed25519KeyPairGenerator
+import org.bouncycastle.crypto.generators.X25519KeyPairGenerator
+import org.bouncycastle.crypto.modes.ChaCha20Poly1305
+import org.bouncycastle.crypto.params.*
+import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.bouncycastle.pqc.crypto.mlkem.*
 import java.security.MessageDigest
-import java.security.PrivateKey
-import java.security.PublicKey
 import java.security.SecureRandom
-import java.security.spec.PKCS8EncodedKeySpec
-import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 // =====================================================================
-// PLUGGABLE POST-QUANTUM KEM INTERFACE (TIER 1 & TIER 2)
+// TWO-TIER POST-QUANTUM KEM REGISTRY (BOUNCYCASTLE LIGHTWEIGHT API)
 // =====================================================================
 
 data class PqKeyPairBytes(
@@ -42,294 +40,181 @@ interface AirMailPqKem {
 }
 
 /**
- * Reflection-safe JCA/BouncyCastle KEM wrapper (supports Java 24+ ML-KEM and BouncyCastle PQC:
- * ML-KEM-1024, ML-KEM-768, HQC-256, FrodoKEM-1344-SHAKE, NTRU, etc.).
- * You can also bind your existing FlexPqeCrypto directly via AirMailPqRegistry.register(...).
+ * Direct FIPS 203 ML-KEM implementation using the BouncyCastle module already in the project.
  */
-class JcaReflectivePqKem(
+class BcMlKem(
   override val algorithmId: String,
-  private val jcaKeyAlgo: String,
-  private val paramSpecClassName: String? = null,
-  private val paramSpecFieldName: String? = null,
-  private val providerName: String? = null
+  private val params: MLKEMParameters
 ) : AirMailPqKem {
-
-  private fun getKpg(): KeyPairGenerator {
-    val kpg = if (providerName != null) {
-      KeyPairGenerator.getInstance(jcaKeyAlgo, providerName)
-    } else {
-      KeyPairGenerator.getInstance(jcaKeyAlgo)
-    }
-    if (paramSpecClassName != null && paramSpecFieldName != null) {
-      val cls = Class.forName(paramSpecClassName)
-      val spec = cls.getField(paramSpecFieldName).get(null) as java.security.spec.AlgorithmParameterSpec
-      kpg.initialize(spec, SecureRandom())
-    }
-    return kpg
-  }
-
-  private fun getKeyFactory(): KeyFactory =
-    if (providerName != null) KeyFactory.getInstance(jcaKeyAlgo, providerName)
-    else KeyFactory.getInstance(jcaKeyAlgo)
+  private val rng = SecureRandom()
 
   override fun generateKeyPair(): PqKeyPairBytes {
-    val kp = getKpg().generateKeyPair()
-    return PqKeyPairBytes(kp.public.encoded, kp.private.encoded)
+    val gen = MLKEMKeyPairGenerator().apply {
+      init(MLKEMKeyGenerationParameters(rng, params))
+    }
+    val kp = gen.generateKeyPair()
+    return PqKeyPairBytes(
+      publicKey = (kp.public as MLKEMPublicKeyParameters).encoded,
+      privateKey = (kp.private as MLKEMPrivateKeyParameters).encoded
+    )
   }
 
   override fun encapsulate(peerPublicKey: ByteArray): PqEncapsulation {
-    val pubKey = getKeyFactory().generatePublic(X509EncodedKeySpec(peerPublicKey))
-
-    // 1. Try JDK 21+ javax.crypto.KEM API
-    runCatching {
-      val kemClass = Class.forName("javax.crypto.KEM")
-      val kem = if (providerName != null) {
-        kemClass.getMethod("getInstance", String::class.java, String::class.java).invoke(null, jcaKeyAlgo, providerName)
-      } else {
-        kemClass.getMethod("getInstance", String::class.java).invoke(null, jcaKeyAlgo)
-      }
-      val encapsulator = kemClass.getMethod("newEncapsulator", PublicKey::class.java).invoke(kem, pubKey)
-      val encapsulated = encapsulator.javaClass.getMethod("encapsulate").invoke(encapsulator)
-      val ct = encapsulated.javaClass.getMethod("encapsulation").invoke(encapsulated) as ByteArray
-      val key = encapsulated.javaClass.getMethod("key").invoke(encapsulated) as javax.crypto.SecretKey
-      return PqEncapsulation(ct, key.encoded)
-    }
-
-    // 2. Fallback to BouncyCastle KEMGenerateSpec via KeyGenerator
-    val specCls = Class.forName("org.bouncycastle.jcajce.spec.KEMGenerateSpec")
-    val spec = specCls.getConstructor(PublicKey::class.java, String::class.java, Int::class.javaPrimitiveType)
-      .newInstance(pubKey, "AES", 256) as java.security.spec.AlgorithmParameterSpec
-    val kg = if (providerName != null) {
-      KeyGenerator.getInstance(jcaKeyAlgo, providerName)
-    } else {
-      KeyGenerator.getInstance(jcaKeyAlgo)
-    }
-    kg.init(spec, SecureRandom())
-    val secKey = kg.generateKey()
-    val ct = secKey.javaClass.getMethod("getEncapsulation").invoke(secKey) as ByteArray
-    return PqEncapsulation(ct, secKey.encoded)
+    val pub = MLKEMPublicKeyParameters(params, peerPublicKey)
+    val res = MLKEMGenerator(rng).generateEncapsulated(pub)
+    return PqEncapsulation(ciphertext = res.encapsulation, sharedSecret = res.secret)
   }
 
   override fun decapsulate(privateKey: ByteArray, ciphertext: ByteArray): ByteArray {
-    val privKey = getKeyFactory().generatePrivate(PKCS8EncodedKeySpec(privateKey))
+    val priv = MLKEMPrivateKeyParameters(params, privateKey)
+    return MLKEMExtractor(priv).extractSecret(ciphertext)
+  }
+}
 
-    // 1. Try JDK 21+ javax.crypto.KEM API
-    runCatching {
-      val kemClass = Class.forName("javax.crypto.KEM")
-      val kem = if (providerName != null) {
-        kemClass.getMethod("getInstance", String::class.java, String::class.java).invoke(null, jcaKeyAlgo, providerName)
-      } else {
-        kemClass.getMethod("getInstance", String::class.java).invoke(null, jcaKeyAlgo)
-      }
-      val decapsulator = kemClass.getMethod("newDecapsulator", PrivateKey::class.java).invoke(kem, privKey)
-      val key = decapsulator.javaClass.getMethod("decapsulate", ByteArray::class.java)
-        .invoke(decapsulator, ciphertext) as javax.crypto.SecretKey
-      return key.encoded
-    }
+/**
+ * Probes additional non-lattice BouncyCastle PQC families (HQC-256 / FrodoKEM-1344-SHAKE)
+ * for Tier-2 mathematical diversity without requiring hard compile-time imports.
+ */
+private class ReflectiveBcLightweightKem(
+  override val algorithmId: String,
+  private val pkg: String,
+  private val prefix: String,
+  private val paramField: String
+) : AirMailPqKem {
+  private val rng = SecureRandom()
+  private val paramsClass = Class.forName("$pkg.${prefix}Parameters")
+  private val paramObj = paramsClass.getField(paramField).get(null)
+  private val kpgClass = Class.forName("$pkg.${prefix}KeyPairGenerator")
+  private val kpgParamClass = Class.forName("$pkg.${prefix}KeyGenerationParameters")
+  private val pubClass = Class.forName("$pkg.${prefix}PublicKeyParameters")
+  private val privClass = Class.forName("$pkg.${prefix}PrivateKeyParameters")
+  private val kemGenClass = Class.forName("$pkg.${prefix}KEMGenerator")
+  private val kemExtClass = Class.forName("$pkg.${prefix}KEMExtractor")
 
-    // 2. Fallback to BouncyCastle KEMExtractSpec via KeyGenerator
-    val specCls = Class.forName("org.bouncycastle.jcajce.spec.KEMExtractSpec")
-    val spec = specCls.getConstructor(PrivateKey::class.java, ByteArray::class.java, String::class.java, Int::class.javaPrimitiveType)
-      .newInstance(privKey, ciphertext, "AES", 256) as java.security.spec.AlgorithmParameterSpec
-    val kg = if (providerName != null) {
-      KeyGenerator.getInstance(jcaKeyAlgo, providerName)
-    } else {
-      KeyGenerator.getInstance(jcaKeyAlgo)
-    }
-    kg.init(spec, SecureRandom())
-    return kg.generateKey().encoded
+  override fun generateKeyPair(): PqKeyPairBytes {
+    val gen = kpgClass.getDeclaredConstructor().newInstance()
+    val genParams = kpgParamClass.getConstructor(SecureRandom::class.java, paramsClass).newInstance(rng, paramObj)
+    kpgClass.methods.first { it.name == "init" && it.parameterCount == 1 }.invoke(gen, genParams)
+    val kp = kpgClass.getMethod("generateKeyPair").invoke(gen)
+    val pub = kp.javaClass.getMethod("getPublic").invoke(kp)
+    val priv = kp.javaClass.getMethod("getPrivate").invoke(kp)
+    val pubBytes = pub.javaClass.getMethod("getEncoded").invoke(pub) as ByteArray
+    val privBytes = priv.javaClass.getMethod("getEncoded").invoke(priv) as ByteArray
+    return PqKeyPairBytes(pubBytes, privBytes)
+  }
+
+  override fun encapsulate(peerPublicKey: ByteArray): PqEncapsulation {
+    val pub = pubClass.getConstructor(paramsClass, ByteArray::class.java).newInstance(paramObj, peerPublicKey)
+    val kemGen = kemGenClass.getConstructor(SecureRandom::class.java).newInstance(rng)
+    val res = kemGenClass.methods.first { it.name == "generateEncapsulated" && it.parameterCount == 1 }
+      .invoke(kemGen, pub)
+    val ct = res.javaClass.getMethod("getEncapsulation").invoke(res) as ByteArray
+    val ss = res.javaClass.getMethod("getSecret").invoke(res) as ByteArray
+    return PqEncapsulation(ct, ss)
+  }
+
+  override fun decapsulate(privateKey: ByteArray, ciphertext: ByteArray): ByteArray {
+    val priv = privClass.getConstructor(paramsClass, ByteArray::class.java).newInstance(paramObj, privateKey)
+    val ext = kemExtClass.getConstructor(privClass).newInstance(priv)
+    return kemExtClass.getMethod("extractSecret", ByteArray::class.java).invoke(ext, ciphertext) as ByteArray
   }
 
   companion object {
-    fun tryProbe(
-      algorithmId: String,
-      jcaKeyAlgo: String,
-      paramSpecClassName: String? = null,
-      paramSpecFieldName: String? = null,
-      providerName: String? = null
-    ): AirMailPqKem? = runCatching {
-      val candidate = JcaReflectivePqKem(algorithmId, jcaKeyAlgo, paramSpecClassName, paramSpecFieldName, providerName)
-      val kp = candidate.generateKeyPair()
-      val enc = candidate.encapsulate(kp.publicKey)
-      val dec = candidate.decapsulate(kp.privateKey, enc.ciphertext)
-      if (enc.sharedSecret.contentEquals(dec)) candidate else null
+    fun tryProbe(id: String, pkg: String, prefix: String, paramField: String): AirMailPqKem? = runCatching {
+      val kem = ReflectiveBcLightweightKem(id, pkg, prefix, paramField)
+      val kp = kem.generateKeyPair()
+      val enc = kem.encapsulate(kp.publicKey)
+      val dec = kem.decapsulate(kp.privateKey, enc.ciphertext)
+      if (enc.sharedSecret.contentEquals(dec)) kem else null
     }.getOrNull()
   }
 }
 
 object AirMailPqRegistry {
-  @Volatile private var customTier1: AirMailPqKem? = null
-  @Volatile private var customTier2: AirMailPqKem? = null
-
-  /**
-   * Wire your existing FlexPqeCrypto implementations here for Tier 1 (Inner Ratchet PQ)
-   * and Tier 2 (Outer Envelope PQ).
-   */
-  fun register(tier1Kem: AirMailPqKem, tier2Kem: AirMailPqKem) {
-    customTier1 = tier1Kem
-    customTier2 = tier2Kem
+  private val mlKem1024: AirMailPqKem by lazy { BcMlKem("ML-KEM-1024", MLKEMParameters.ml_kem_1024) }
+  private val mlKem768: AirMailPqKem by lazy { BcMlKem("ML-KEM-768", MLKEMParameters.ml_kem_768) }
+  private val hqc256: AirMailPqKem? by lazy {
+    ReflectiveBcLightweightKem.tryProbe("HQC-256", "org.bouncycastle.pqc.crypto.hqc", "HQC", "hqc256")
+  }
+  private val frodo1344: AirMailPqKem? by lazy {
+    ReflectiveBcLightweightKem.tryProbe("FRODO-1344-SHAKE", "org.bouncycastle.pqc.crypto.frodo", "Frodo", "frodokem1344shake")
   }
 
-  val tier1: AirMailPqKem by lazy {
-    customTier1
-      ?: JcaReflectivePqKem.tryProbe("ML-KEM-1024", "ML-KEM-1024")
-      ?: JcaReflectivePqKem.tryProbe(
-        "ML-KEM-1024", "ML-KEM",
-        "org.bouncycastle.jcajce.spec.MLKEMParameterSpec", "ml_kem_1024", "BC"
-      )
-      ?: JcaReflectivePqKem.tryProbe(
-        "KYBER-1024", "KYBER",
-        "org.bouncycastle.pqc.jcajce.spec.KyberParameterSpec", "kyber1024", "BCPQC"
-      )
-      ?: error("No Tier-1 Post-Quantum KEM registered. Call AirMailPqRegistry.register(...) or add BouncyCastle 1.79+.")
-  }
+  // Tier 1 (Inner Session & PQ Double Ratchet): NIST Level 5 ML-KEM-1024
+  val tier1Default: AirMailPqKem get() = mlKem1024
 
-  val tier2: AirMailPqKem by lazy {
-    customTier2
-      ?: JcaReflectivePqKem.tryProbe(
-        "HQC-256", "HQC",
-        "org.bouncycastle.pqc.jcajce.spec.HQCParameterSpec", "hqc256", "BCPQC"
-      )
-      ?: JcaReflectivePqKem.tryProbe(
-        "FRODO-1344-SHAKE", "Frodo",
-        "org.bouncycastle.pqc.jcajce.spec.FrodoParameterSpec", "frodokem1344shake", "BCPQC"
-      )
-      ?: JcaReflectivePqKem.tryProbe("ML-KEM-768", "ML-KEM-768")
-      ?: JcaReflectivePqKem.tryProbe(
-        "ML-KEM-768", "ML-KEM",
-        "org.bouncycastle.jcajce.spec.MLKEMParameterSpec", "ml_kem_768", "BC"
-      )
-      ?: tier1
+  // Tier 2 (Outer Envelope Seal): Code-based HQC-256 -> FrodoKEM-1344 -> Independent ML-KEM-768
+  val tier2Default: AirMailPqKem get() = hqc256 ?: frodo1344 ?: mlKem768
+
+  fun resolveById(algoId: String): AirMailPqKem = when (algoId.uppercase().trim()) {
+    "ML-KEM-1024" -> mlKem1024
+    "ML-KEM-768" -> mlKem768
+    "HQC-256" -> hqc256 ?: error("HQC-256 is not available in this build")
+    "FRODO-1344-SHAKE" -> frodo1344 ?: error("FRODO-1344-SHAKE is not available in this build")
+    else -> error("Unsupported AirMessage Mail PQ algorithm: $algoId")
   }
 }
 
 // =====================================================================
-// RFC 7748 X25519 (CROSS-PLATFORM ANDROID + DESKTOP JVM)
-// =====================================================================
-
-object AirMailX25519 {
-  private val P = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
-  private val A24 = BigInteger.valueOf(121665)
-  private val BASE_U = ByteArray(32).apply { this[0] = 9 }
-  private val random = SecureRandom()
-
-  data class KeyPair(val privateKey: ByteArray, val publicKey: ByteArray)
-
-  fun generateKeyPair(): KeyPair {
-    val priv = ByteArray(32)
-    random.nextBytes(priv)
-    clamp(priv)
-    val pub = scalarMult(priv, BASE_U)
-    return KeyPair(priv, pub)
-  }
-
-  fun sharedSecret(privateKey: ByteArray, peerPublicKey: ByteArray): ByteArray {
-    require(privateKey.size == 32 && peerPublicKey.size == 32) { "X25519 keys must be 32 bytes" }
-    val out = scalarMult(privateKey, peerPublicKey)
-    var acc = 0
-    for (b in out) acc = acc or (b.toInt() and 0xFF)
-    check(acc != 0) { "Invalid X25519 low-order peer public key" }
-    return out
-  }
-
-  private fun clamp(k: ByteArray) {
-    k[0] = (k[0].toInt() and 248).toByte()
-    k[31] = ((k[31].toInt() and 127) or 64).toByte()
-  }
-
-  private fun decodeScalar(k: ByteArray): BigInteger {
-    val copy = k.copyOf()
-    clamp(copy)
-    return decodeLittleEndian(copy)
-  }
-
-  private fun decodeUCoord(u: ByteArray): BigInteger {
-    val copy = u.copyOf()
-    copy[31] = (copy[31].toInt() and 127).toByte()
-    return decodeLittleEndian(copy).mod(P)
-  }
-
-  private fun decodeLittleEndian(le: ByteArray): BigInteger {
-    val be = ByteArray(le.size)
-    for (i in le.indices) be[le.size - 1 - i] = le[i]
-    return BigInteger(1, be)
-  }
-
-  private fun encodeLittleEndian32(v: BigInteger): ByteArray {
-    val be = v.mod(P).toByteArray()
-    val out = ByteArray(32)
-    var outIdx = 0
-    for (i in be.size - 1 downTo 0) {
-      if (outIdx >= 32) break
-      out[outIdx++] = be[i]
-    }
-    return out
-  }
-
-  private fun scalarMult(kBytes: ByteArray, uBytes: ByteArray): ByteArray {
-    val k = decodeScalar(kBytes)
-    val x1 = decodeUCoord(uBytes)
-    var x2 = BigInteger.ONE
-    var z2 = BigInteger.ZERO
-    var x3 = x1
-    var z3 = BigInteger.ONE
-    var swap = 0
-
-    for (t in 254 downTo 0) {
-      val kt = if (k.testBit(t)) 1 else 0
-      swap = swap xor kt
-      if (swap == 1) {
-        val tx = x2; x2 = x3; x3 = tx
-        val tz = z2; z2 = z3; z3 = tz
-      }
-      swap = kt
-
-      val a = x2.add(z2).mod(P)
-      val aa = a.multiply(a).mod(P)
-      val b = x2.subtract(z2).mod(P)
-      val bb = b.multiply(b).mod(P)
-      val e = aa.subtract(bb).mod(P)
-      val c = x3.add(z3).mod(P)
-      val d = x3.subtract(z3).mod(P)
-      val da = d.multiply(a).mod(P)
-      val cb = c.multiply(b).mod(P)
-
-      val daPlusCb = da.add(cb).mod(P)
-      val daMinusCb = da.subtract(cb).mod(P)
-      x3 = daPlusCb.multiply(daPlusCb).mod(P)
-      z3 = x1.multiply(daMinusCb.multiply(daMinusCb).mod(P)).mod(P)
-      x2 = aa.multiply(bb).mod(P)
-      z2 = e.multiply(aa.add(A24.multiply(e).mod(P)).mod(P)).mod(P)
-    }
-
-    if (swap == 1) {
-      val tx = x2; x2 = x3; x3 = tx
-      val tz = z2; z2 = z3; z3 = tz
-    }
-
-    val res = x2.multiply(z2.modPow(P.subtract(BigInteger.TWO), P)).mod(P)
-    return encodeLittleEndian32(res)
-  }
-}
-
-// =====================================================================
-// HKDF-SHA-512 & DUAL AEAD PRIMITIVES
+// CRYPTO PRIMITIVES (BC X25519 + Ed25519 + ChaCha20-Poly1305 + AES-GCM)
 // =====================================================================
 
 object AirMailPrimitives {
-  private val random = SecureRandom()
+  private val rng = SecureRandom()
 
-  fun randomBytes(len: Int): ByteArray = ByteArray(len).also { random.nextBytes(it) }
+  data class KeyPair32(val privateKey: ByteArray, val publicKey: ByteArray)
+
+  fun randomBytes(len: Int): ByteArray = ByteArray(len).also { rng.nextBytes(it) }
+
+  fun generateX25519(): KeyPair32 {
+    val gen = X25519KeyPairGenerator().apply { init(X25519KeyGenerationParameters(rng)) }
+    val kp = gen.generateKeyPair()
+    return KeyPair32(
+      privateKey = (kp.private as X25519PrivateKeyParameters).encoded,
+      publicKey = (kp.public as X25519PublicKeyParameters).encoded
+    )
+  }
+
+  fun x25519Agree(priv: ByteArray, pub: ByteArray): ByteArray {
+    require(priv.size == 32 && pub.size == 32) { "X25519 keys must be 32 bytes" }
+    val out = ByteArray(32)
+    X25519Agreement().apply {
+      init(X25519PrivateKeyParameters(priv, 0))
+      calculateAgreement(X25519PublicKeyParameters(pub, 0), out, 0)
+    }
+    var acc = 0
+    for (b in out) acc = acc or (b.toInt() and 0xFF)
+    check(acc != 0) { "Invalid X25519 low-order key" }
+    return out
+  }
+
+  fun generateEd25519(): KeyPair32 {
+    val gen = Ed25519KeyPairGenerator().apply { init(Ed25519KeyGenerationParameters(rng)) }
+    val kp = gen.generateKeyPair()
+    return KeyPair32(
+      privateKey = (kp.private as Ed25519PrivateKeyParameters).encoded,
+      publicKey = (kp.public as Ed25519PublicKeyParameters).encoded
+    )
+  }
+
+  fun ed25519Sign(priv: ByteArray, message: ByteArray): ByteArray {
+    val signer = Ed25519Signer()
+    signer.init(true, Ed25519PrivateKeyParameters(priv, 0))
+    signer.update(message, 0, message.size)
+    return signer.generateSignature()
+  }
+
+  fun ed25519Verify(pub: ByteArray, message: ByteArray, sig: ByteArray): Boolean {
+    if (pub.size != 32 || sig.size != 64) return false
+    val verifier = Ed25519Signer()
+    verifier.init(false, Ed25519PublicKeyParameters(pub, 0))
+    verifier.update(message, 0, message.size)
+    return verifier.verifySignature(sig)
+  }
 
   fun hmacSha512(key: ByteArray, data: ByteArray): ByteArray {
     val mac = Mac.getInstance("HmacSHA512")
     mac.init(SecretKeySpec(key, "HmacSHA512"))
-    return mac.doFinal(data)
-  }
-
-  fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
-    val mac = Mac.getInstance("HmacSHA256")
-    mac.init(SecretKeySpec(key, "HmacSHA256"))
     return mac.doFinal(data)
   }
 
@@ -356,6 +241,7 @@ object AirMailPrimitives {
     return out
   }
 
+  // Tier-1 Inner AEAD: AES-256-GCM
   fun aesGcmEncrypt(key32: ByteArray, nonce12: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key32, "AES"), GCMParameterSpec(128, nonce12))
@@ -370,30 +256,23 @@ object AirMailPrimitives {
     return cipher.doFinal(ciphertext)
   }
 
-  /**
-   * Tier-2 Outer AEAD: prefers ChaCha20-Poly1305 (independent cipher family from Tier-1 AES-256-GCM)
-   * with automatic AES-256-GCM fallback on Android < 9.
-   */
-  fun outerAeadEncrypt(key32: ByteArray, nonce12: ByteArray, plaintext: ByteArray, aad: ByteArray): Pair<String, ByteArray> {
-    val chacha = runCatching {
-      val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-      cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key32, "ChaCha20"), IvParameterSpec(nonce12))
-      if (aad.isNotEmpty()) cipher.updateAAD(aad)
-      "CHACHA20" to cipher.doFinal(plaintext)
-    }.getOrNull()
-    if (chacha != null) return chacha
-    return "AESGCM" to aesGcmEncrypt(key32, nonce12, plaintext, aad)
+  // Tier-2 Outer AEAD: BouncyCastle ChaCha20-Poly1305 (independent cipher family from Tier-1 AES-GCM)
+  fun chachaEncrypt(key32: ByteArray, nonce12: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
+    val cipher = ChaCha20Poly1305()
+    cipher.init(true, AEADParameters(KeyParameter(key32), 128, nonce12, aad))
+    val out = ByteArray(cipher.getOutputSize(plaintext.size))
+    val len = cipher.processBytes(plaintext, 0, plaintext.size, out, 0)
+    val finalLen = cipher.doFinal(out, len)
+    return out.copyOf(len + finalLen)
   }
 
-  fun outerAeadDecrypt(cipherId: String, key32: ByteArray, nonce12: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray {
-    return if (cipherId == "CHACHA20") {
-      val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key32, "ChaCha20"), IvParameterSpec(nonce12))
-      if (aad.isNotEmpty()) cipher.updateAAD(aad)
-      cipher.doFinal(ciphertext)
-    } else {
-      aesGcmDecrypt(key32, nonce12, ciphertext, aad)
-    }
+  fun chachaDecrypt(key32: ByteArray, nonce12: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray {
+    val cipher = ChaCha20Poly1305()
+    cipher.init(false, AEADParameters(KeyParameter(key32), 128, nonce12, aad))
+    val out = ByteArray(cipher.getOutputSize(ciphertext.size))
+    val len = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
+    val finalLen = cipher.doFinal(out, len)
+    return out.copyOf(len + finalLen)
   }
 
   fun b64Encode(data: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(data)
@@ -401,13 +280,15 @@ object AirMailPrimitives {
 }
 
 // =====================================================================
-// WIRE FORMATS & IDENTITY / SESSION MODELS
+// IDENTITY, WIRE PACKETS & DOUBLE RATCHET SESSION STATE
 // =====================================================================
 
 @Serializable
 data class AirMailLocalIdentity(
   val email: String,
   val displayName: String,
+  val ed25519PrivB64: String,
+  val ed25519PubB64: String,
   val idX25519PrivB64: String,
   val idX25519PubB64: String,
   val outerX25519PrivB64: String,
@@ -422,6 +303,7 @@ data class AirMailLocalIdentity(
   fun toPublicBundle(): AirMailPublicBundle = AirMailPublicBundle(
     email = email,
     displayName = displayName,
+    ed25519PubB64 = ed25519PubB64,
     idX25519PubB64 = idX25519PubB64,
     outerX25519PubB64 = outerX25519PubB64,
     pq1Algo = pq1Algo,
@@ -436,6 +318,7 @@ data class AirMailPublicBundle(
   val v: Int = 1,
   val email: String,
   val displayName: String,
+  val ed25519PubB64: String,
   val idX25519PubB64: String,
   val outerX25519PubB64: String,
   val pq1Algo: String,
@@ -445,8 +328,7 @@ data class AirMailPublicBundle(
 )
 
 /**
- * Tier-1 Inner Packet: Double Ratchet header + AES-256-GCM ciphertext.
- * Completely encrypted inside Tier-2 Outer Envelope before touching SMTP/IMAP.
+ * Tier-1 Inner Packet: Double Ratchet header + PQ1 KEM ciphertext + AES-256-GCM payload.
  */
 @Serializable
 data class AirMailInnerPacket(
@@ -454,12 +336,17 @@ data class AirMailInnerPacket(
   val senderEmail: String,
   val senderDisplayName: String,
   val isInitial: Boolean = false,
+  val initEd25519PubB64: String? = null,
   val initIdX25519PubB64: String? = null,
   val initOuterX25519PubB64: String? = null,
+  val initPq1Algo: String? = null,
   val initPq1PubB64: String? = null,
+  val initPq2Algo: String? = null,
   val initPq2PubB64: String? = null,
   val initEphX25519PubB64: String? = null,
+  val initSigB64: String? = null,
   val dhPubB64: String,
+  val pq1Algo: String,
   val pq1CtB64: String? = null,
   val pn: Int,
   val n: Int,
@@ -469,8 +356,8 @@ data class AirMailInnerPacket(
 )
 
 /**
- * Tier-2 Outer Envelope: Independent Post-Quantum encapsulation + ephemeral X25519 + ChaCha20-Poly1305.
- * This is the ONLY structure placed inside the email body (Base64 armored).
+ * Tier-2 Outer Envelope: Independent Post-Quantum KEM + Ephemeral X25519 + ChaCha20-Poly1305.
+ * Placed Base64-armored in the email body; mail servers cannot inspect ratchet metadata.
  */
 @Serializable
 data class AirMailOuterEnvelope(
@@ -479,7 +366,6 @@ data class AirMailOuterEnvelope(
   val pq2Algo: String,
   val pq2CtB64: String,
   val outerEphPubB64: String,
-  val outerCipher: String,
   val outerNonceB64: String,
   val sealedInnerB64: String
 )
@@ -489,9 +375,12 @@ data class AirMailRatchetSession(
   val sessionId: String,
   val peerEmail: String,
   val peerDisplayName: String,
+  val peerEd25519PubB64: String,
   val peerIdX25519PubB64: String,
   val peerOuterX25519PubB64: String,
+  val peerPq1Algo: String,
   val peerPq1PubB64: String,
+  val peerPq2Algo: String,
   val peerPq2PubB64: String,
   val blindTag: String,
   var rootKeyB64: String,
@@ -510,7 +399,7 @@ data class AirMailRatchetSession(
 )
 
 // =====================================================================
-// TWO-TIER PQE + DOUBLE RATCHET ENGINE
+// DOUBLE RATCHET + TWO-TIER PQE ENGINE
 // =====================================================================
 
 object AirMailCryptoEngine {
@@ -523,15 +412,19 @@ object AirMailCryptoEngine {
   }
 
   fun generateLocalIdentity(email: String, displayName: String): AirMailLocalIdentity {
-    val idDh = AirMailX25519.generateKeyPair()
-    val outerDh = AirMailX25519.generateKeyPair()
-    val pq1 = AirMailPqRegistry.tier1
-    val pq2 = AirMailPqRegistry.tier2
+    val ed = AirMailPrimitives.generateEd25519()
+    val idDh = AirMailPrimitives.generateX25519()
+    val outerDh = AirMailPrimitives.generateX25519()
+    val pq1 = AirMailPqRegistry.tier1Default
+    val pq2 = AirMailPqRegistry.tier2Default
     val pq1Kp = pq1.generateKeyPair()
     val pq2Kp = pq2.generateKeyPair()
+
     return AirMailLocalIdentity(
       email = email.trim().lowercase(),
       displayName = displayName.trim().ifEmpty { email.substringBefore("@") },
+      ed25519PrivB64 = AirMailPrimitives.b64Encode(ed.privateKey),
+      ed25519PubB64 = AirMailPrimitives.b64Encode(ed.publicKey),
       idX25519PrivB64 = AirMailPrimitives.b64Encode(idDh.privateKey),
       idX25519PubB64 = AirMailPrimitives.b64Encode(idDh.publicKey),
       outerX25519PrivB64 = AirMailPrimitives.b64Encode(outerDh.privateKey),
@@ -545,10 +438,6 @@ object AirMailCryptoEngine {
     )
   }
 
-  /**
-   * Computes a symmetric blind routing tag (10 hex chars) shared by both peers
-   * without leaking email identities to the mail server.
-   */
   fun computeBlindTag(myIdPub: ByteArray, peerIdPub: ByteArray): String {
     val a = AirMailPrimitives.b64Encode(myIdPub)
     val b = AirMailPrimitives.b64Encode(peerIdPub)
@@ -558,8 +447,16 @@ object AirMailCryptoEngine {
   }
 
   /**
-   * Initiator (Alice) creates a new PQXDH + Double Ratchet session from Bob's PublicBundle.
+   * Computes a human-verifiable 6-group Safety Fingerprint from both peers' Ed25519 + X25519 identities.
    */
+  fun computeSafetyFingerprint(local: AirMailLocalIdentity, session: AirMailRatchetSession): String {
+    val mine = "${local.ed25519PubB64}:${local.idX25519PubB64}"
+    val theirs = "${session.peerEd25519PubB64}:${session.peerIdX25519PubB64}"
+    val ordered = if (mine <= theirs) "$mine|$theirs" else "$theirs|$mine"
+    val hash = AirMailPrimitives.sha256("airmail-safety-v1|$ordered".toByteArray(Charsets.UTF_8))
+    return hash.take(12).joinToString("") { "%02X".format(it) }.chunked(4).joinToString(" ")
+  }
+
   fun initSessionAsInitiator(
     local: AirMailLocalIdentity,
     peer: AirMailPublicBundle
@@ -568,23 +465,23 @@ object AirMailCryptoEngine {
     val myIdPub = AirMailPrimitives.b64Decode(local.idX25519PubB64)
     val peerIdPub = AirMailPrimitives.b64Decode(peer.idX25519PubB64)
     val peerPq1Pub = AirMailPrimitives.b64Decode(peer.pq1PubB64)
+    val pq1Kem = AirMailPqRegistry.resolveById(peer.pq1Algo)
 
-    val eph = AirMailX25519.generateKeyPair()
-    val dh1 = AirMailX25519.sharedSecret(myIdPriv, peerIdPub)
-    val dh2 = AirMailX25519.sharedSecret(eph.privateKey, peerIdPub)
-    val pq1Enc = AirMailPqRegistry.tier1.encapsulate(peerPq1Pub)
+    val eph = AirMailPrimitives.generateX25519()
+    val dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
+    val dh2 = AirMailPrimitives.x25519Agree(eph.privateKey, peerIdPub)
+    val pq1Enc = pq1Kem.encapsulate(peerPq1Pub)
 
     val ikm = concat(dh1, dh2, pq1Enc.sharedSecret)
     val masterRk = AirMailPrimitives.hkdfSha512(
       ikm = ikm,
       salt = ByteArray(64),
-      info = "AirMail-PQXDH-RootKey-v1".toByteArray(Charsets.UTF_8),
+      info = "AirMail-PQXDH-RootKey-v1|${peer.pq1Algo}".toByteArray(Charsets.UTF_8),
       length = 32
     )
 
-    // Initial sending ratchet step
-    val dhSelf = AirMailX25519.generateKeyPair()
-    val dhStep = AirMailX25519.sharedSecret(dhSelf.privateKey, peerIdPub)
+    val dhSelf = AirMailPrimitives.generateX25519()
+    val dhStep = AirMailPrimitives.x25519Agree(dhSelf.privateKey, peerIdPub)
     val (rk1, sendCk) = kdfRootKey(masterRk, dhStep, null)
 
     val blindTag = computeBlindTag(myIdPub, peerIdPub)
@@ -594,9 +491,12 @@ object AirMailCryptoEngine {
       sessionId = sessionId,
       peerEmail = peer.email.trim().lowercase(),
       peerDisplayName = peer.displayName,
+      peerEd25519PubB64 = peer.ed25519PubB64,
       peerIdX25519PubB64 = peer.idX25519PubB64,
       peerOuterX25519PubB64 = peer.outerX25519PubB64,
+      peerPq1Algo = peer.pq1Algo,
       peerPq1PubB64 = peer.pq1PubB64,
+      peerPq2Algo = peer.pq2Algo,
       peerPq2PubB64 = peer.pq2PubB64,
       blindTag = blindTag,
       rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
@@ -611,24 +511,20 @@ object AirMailCryptoEngine {
     )
   }
 
-  /**
-   * Encrypts plaintext through Tier-1 (Double Ratchet + PQ1) and seals the entire
-   * packet inside Tier-2 (Independent PQ2 KEM + Ephemeral X25519 + ChaCha20-Poly1305).
-   */
   fun encryptMessage(
     local: AirMailLocalIdentity,
     session: AirMailRatchetSession,
     plaintext: ByteArray
   ): AirMailOuterEnvelope {
-    // If we don't have an active sending chain yet (e.g., replying after receiving), perform DH + PQ1 Ratchet
+    // Perform DH + Tier-1 PQ Ratchet whenever replying after receiving a new peer epoch
     if (session.sendChainKeyB64 == null) {
       val remoteDhPub = AirMailPrimitives.b64Decode(
         session.dhRemotePubB64 ?: error("Missing remote DH key")
       )
-      val newDhSelf = AirMailX25519.generateKeyPair()
-      val dhOut = AirMailX25519.sharedSecret(newDhSelf.privateKey, remoteDhPub)
-      val peerPq1Pub = AirMailPrimitives.b64Decode(session.peerPq1PubB64)
-      val pq1Enc = AirMailPqRegistry.tier1.encapsulate(peerPq1Pub)
+      val newDhSelf = AirMailPrimitives.generateX25519()
+      val dhOut = AirMailPrimitives.x25519Agree(newDhSelf.privateKey, remoteDhPub)
+      val pq1Kem = AirMailPqRegistry.resolveById(session.peerPq1Algo)
+      val pq1Enc = pq1Kem.encapsulate(AirMailPrimitives.b64Decode(session.peerPq1PubB64))
 
       val curRk = AirMailPrimitives.b64Decode(session.rootKeyB64)
       val (nextRk, nextSendCk) = kdfRootKey(curRk, dhOut, pq1Enc.sharedSecret)
@@ -655,17 +551,38 @@ object AirMailCryptoEngine {
     val ct = AirMailPrimitives.aesGcmEncrypt(msgKey, nonce, plaintext, aad)
 
     val isInitial = session.pendingInitialHandshake
+    val initSigB64 = if (isInitial) {
+      val transcript = buildInitTranscript(
+        sessionId = session.sessionId,
+        idX25519Pub = local.idX25519PubB64,
+        outerX25519Pub = local.outerX25519PubB64,
+        pq1Pub = local.pq1PubB64,
+        pq2Pub = local.pq2PubB64,
+        ephPub = session.initEphPubB64.orEmpty(),
+        dhPub = session.dhSelfPubB64,
+        pq1Ct = session.currentEpochPq1CtB64.orEmpty()
+      )
+      AirMailPrimitives.b64Encode(
+        AirMailPrimitives.ed25519Sign(AirMailPrimitives.b64Decode(local.ed25519PrivB64), transcript)
+      )
+    } else null
+
     val inner = AirMailInnerPacket(
       sessionId = session.sessionId,
       senderEmail = local.email,
       senderDisplayName = local.displayName,
       isInitial = isInitial,
+      initEd25519PubB64 = if (isInitial) local.ed25519PubB64 else null,
       initIdX25519PubB64 = if (isInitial) local.idX25519PubB64 else null,
       initOuterX25519PubB64 = if (isInitial) local.outerX25519PubB64 else null,
+      initPq1Algo = if (isInitial) local.pq1Algo else null,
       initPq1PubB64 = if (isInitial) local.pq1PubB64 else null,
+      initPq2Algo = if (isInitial) local.pq2Algo else null,
       initPq2PubB64 = if (isInitial) local.pq2PubB64 else null,
       initEphX25519PubB64 = if (isInitial) session.initEphPubB64 else null,
+      initSigB64 = initSigB64,
       dhPubB64 = session.dhSelfPubB64,
+      pq1Algo = session.peerPq1Algo,
       pq1CtB64 = session.currentEpochPq1CtB64,
       pn = session.prevSendCount,
       n = msgNum,
@@ -677,15 +594,12 @@ object AirMailCryptoEngine {
     return sealOuterTier2(
       blindTag = session.blindTag,
       peerOuterX25519Pub = AirMailPrimitives.b64Decode(session.peerOuterX25519PubB64),
+      peerPq2Algo = session.peerPq2Algo,
       peerPq2Pub = AirMailPrimitives.b64Decode(session.peerPq2PubB64),
       inner = inner
     )
   }
 
-  /**
-   * Unwraps Tier-2 Outer PQ Envelope first (revealing the inner ratchet packet),
-   * then decrypts via Tier-1 Double Ratchet (creating the responder session automatically on first email).
-   */
   fun decryptEnvelope(
     local: AirMailLocalIdentity,
     envelope: AirMailOuterEnvelope,
@@ -695,10 +609,9 @@ object AirMailCryptoEngine {
     var session = existingSessionLookup(inner.sessionId, inner.senderEmail)
 
     if (session == null) {
-      require(inner.isInitial) { "Received non-initial AirMail packet for unknown session ${inner.sessionId}" }
+      require(inner.isInitial) { "Received non-initial AirMessage Mail packet for unknown session" }
       session = initSessionAsResponder(local, inner)
     } else if (session.pendingInitialHandshake && !inner.isInitial) {
-      // Peer replied -> handshake is acknowledged, stop attaching init fields
       session.pendingInitialHandshake = false
       session.initEphPubB64 = null
     }
@@ -711,36 +624,56 @@ object AirMailCryptoEngine {
     local: AirMailLocalIdentity,
     inner: AirMailInnerPacket
   ): AirMailRatchetSession {
+    val peerEdPubB64 = inner.initEd25519PubB64 ?: error("Missing initiator Ed25519 key")
+    val peerIdPubB64 = inner.initIdX25519PubB64 ?: error("Missing initiator X25519 key")
+    val peerOuterPubB64 = inner.initOuterX25519PubB64 ?: error("Missing initiator outer key")
+    val peerPq1Algo = inner.initPq1Algo ?: local.pq1Algo
+    val peerPq1PubB64 = inner.initPq1PubB64 ?: error("Missing initiator PQ1 key")
+    val peerPq2Algo = inner.initPq2Algo ?: local.pq2Algo
+    val peerPq2PubB64 = inner.initPq2PubB64 ?: error("Missing initiator PQ2 key")
+    val initEphPubB64 = inner.initEphX25519PubB64 ?: error("Missing initiator ephemeral key")
+    val initSigB64 = inner.initSigB64 ?: error("Missing initiator Ed25519 signature")
+    val pq1CtB64 = inner.pq1CtB64 ?: error("Missing initiator PQ1 ciphertext")
+
+    val transcript = buildInitTranscript(
+      sessionId = inner.sessionId,
+      idX25519Pub = peerIdPubB64,
+      outerX25519Pub = peerOuterPubB64,
+      pq1Pub = peerPq1PubB64,
+      pq2Pub = peerPq2PubB64,
+      ephPub = initEphPubB64,
+      dhPub = inner.dhPubB64,
+      pq1Ct = pq1CtB64
+    )
+    check(
+      AirMailPrimitives.ed25519Verify(
+        AirMailPrimitives.b64Decode(peerEdPubB64),
+        transcript,
+        AirMailPrimitives.b64Decode(initSigB64)
+      )
+    ) { "Invalid initiator Ed25519 signature" }
+
     val myIdPriv = AirMailPrimitives.b64Decode(local.idX25519PrivB64)
     val myIdPub = AirMailPrimitives.b64Decode(local.idX25519PubB64)
     val myPq1Priv = AirMailPrimitives.b64Decode(local.pq1PrivB64)
-
-    val peerIdPubB64 = inner.initIdX25519PubB64 ?: error("Missing initiator identity key")
-    val peerOuterPubB64 = inner.initOuterX25519PubB64 ?: error("Missing initiator outer key")
-    val peerPq1PubB64 = inner.initPq1PubB64 ?: error("Missing initiator PQ1 key")
-    val peerPq2PubB64 = inner.initPq2PubB64 ?: error("Missing initiator PQ2 key")
-    val initEphPubB64 = inner.initEphX25519PubB64 ?: error("Missing initiator ephemeral key")
-    val pq1CtB64 = inner.pq1CtB64 ?: error("Missing initiator PQ1 ciphertext")
-
     val peerIdPub = AirMailPrimitives.b64Decode(peerIdPubB64)
     val initEphPub = AirMailPrimitives.b64Decode(initEphPubB64)
     val pq1Ct = AirMailPrimitives.b64Decode(pq1CtB64)
 
-    val dh1 = AirMailX25519.sharedSecret(myIdPriv, peerIdPub)
-    val dh2 = AirMailX25519.sharedSecret(myIdPriv, initEphPub)
-    val pq1Ss = AirMailPqRegistry.tier1.decapsulate(myPq1Priv, pq1Ct)
+    val dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
+    val dh2 = AirMailPrimitives.x25519Agree(myIdPriv, initEphPub)
+    val pq1Ss = AirMailPqRegistry.resolveById(inner.pq1Algo).decapsulate(myPq1Priv, pq1Ct)
 
     val ikm = concat(dh1, dh2, pq1Ss)
     val masterRk = AirMailPrimitives.hkdfSha512(
       ikm = ikm,
       salt = ByteArray(64),
-      info = "AirMail-PQXDH-RootKey-v1".toByteArray(Charsets.UTF_8),
+      info = "AirMail-PQXDH-RootKey-v1|${inner.pq1Algo}".toByteArray(Charsets.UTF_8),
       length = 32
     )
 
-    // First receiving chain derives from DH(myIdPriv, inner.dhPub)
     val senderDhPub = AirMailPrimitives.b64Decode(inner.dhPubB64)
-    val dhStep = AirMailX25519.sharedSecret(myIdPriv, senderDhPub)
+    val dhStep = AirMailPrimitives.x25519Agree(myIdPriv, senderDhPub)
     val (rk1, recvCk) = kdfRootKey(masterRk, dhStep, null)
 
     val blindTag = computeBlindTag(myIdPub, peerIdPub)
@@ -749,9 +682,12 @@ object AirMailCryptoEngine {
       sessionId = inner.sessionId,
       peerEmail = inner.senderEmail.trim().lowercase(),
       peerDisplayName = inner.senderDisplayName,
+      peerEd25519PubB64 = peerEdPubB64,
       peerIdX25519PubB64 = peerIdPubB64,
       peerOuterX25519PubB64 = peerOuterPubB64,
+      peerPq1Algo = peerPq1Algo,
       peerPq1PubB64 = peerPq1PubB64,
+      peerPq2Algo = peerPq2Algo,
       peerPq2PubB64 = peerPq2PubB64,
       blindTag = blindTag,
       rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
@@ -774,7 +710,6 @@ object AirMailCryptoEngine {
     val nonce = AirMailPrimitives.b64Decode(inner.nonceB64)
     val ct = AirMailPrimitives.b64Decode(inner.ciphertextB64)
 
-    // 1. Check skipped message keys first (handles out-of-order emails seamlessly)
     val skippedId = "${inner.dhPubB64}:${inner.n}"
     val cachedMsgKeyB64 = session.skippedKeys.remove(skippedId)
     if (cachedMsgKeyB64 != null) {
@@ -782,17 +717,16 @@ object AirMailCryptoEngine {
       return AirMailPrimitives.aesGcmDecrypt(mk, nonce, ct, aad)
     }
 
-    // 2. If sender rotated DH key (new ratchet epoch), skip remaining keys from old chain and run DH+PQ1 ratchet
     if (inner.dhPubB64 != session.dhRemotePubB64) {
       skipMessageKeys(session, inner.pn)
 
       val myDhPriv = AirMailPrimitives.b64Decode(session.dhSelfPrivB64)
       val newRemoteDhPub = AirMailPrimitives.b64Decode(inner.dhPubB64)
-      val dhOut = AirMailX25519.sharedSecret(myDhPriv, newRemoteDhPub)
+      val dhOut = AirMailPrimitives.x25519Agree(myDhPriv, newRemoteDhPub)
 
       val pq1Ss = inner.pq1CtB64?.let { ctB64 ->
         val myPq1Priv = AirMailPrimitives.b64Decode(local.pq1PrivB64)
-        AirMailPqRegistry.tier1.decapsulate(myPq1Priv, AirMailPrimitives.b64Decode(ctB64))
+        AirMailPqRegistry.resolveById(inner.pq1Algo).decapsulate(myPq1Priv, AirMailPrimitives.b64Decode(ctB64))
       }
 
       val curRk = AirMailPrimitives.b64Decode(session.rootKeyB64)
@@ -802,11 +736,9 @@ object AirMailCryptoEngine {
       session.recvChainKeyB64 = AirMailPrimitives.b64Encode(nextRecvCk)
       session.dhRemotePubB64 = inner.dhPubB64
       session.recvCount = 0
-      // Force our next outgoing message to perform a fresh DH+PQ1 ratchet step
       session.sendChainKeyB64 = null
     }
 
-    // 3. Advance receiving symmetric chain to inner.n
     skipMessageKeys(session, inner.n)
     val curRecvCk = AirMailPrimitives.b64Decode(
       session.recvChainKeyB64 ?: error("Missing receiving chain key")
@@ -842,13 +774,14 @@ object AirMailCryptoEngine {
   private fun sealOuterTier2(
     blindTag: String,
     peerOuterX25519Pub: ByteArray,
+    peerPq2Algo: String,
     peerPq2Pub: ByteArray,
     inner: AirMailInnerPacket
   ): AirMailOuterEnvelope {
-    val pq2 = AirMailPqRegistry.tier2
+    val pq2 = AirMailPqRegistry.resolveById(peerPq2Algo)
     val pq2Enc = pq2.encapsulate(peerPq2Pub)
-    val eph = AirMailX25519.generateKeyPair()
-    val dhSs = AirMailX25519.sharedSecret(eph.privateKey, peerOuterX25519Pub)
+    val eph = AirMailPrimitives.generateX25519()
+    val dhSs = AirMailPrimitives.x25519Agree(eph.privateKey, peerOuterX25519Pub)
 
     val outerKey = AirMailPrimitives.hkdfSha512(
       ikm = concat(dhSs, pq2Enc.sharedSecret),
@@ -858,17 +791,16 @@ object AirMailCryptoEngine {
     )
     val outerNonce = AirMailPrimitives.randomBytes(12)
     val innerBytes = wireJson.encodeToString(inner).toByteArray(Charsets.UTF_8)
-    val outerAad = "AM-OUTER|v1|$blindTag|${pq2.algorithmId}|${AirMailPrimitives.b64Encode(eph.publicKey)}"
-      .toByteArray(Charsets.UTF_8)
-    val (cipherId, sealed) = AirMailPrimitives.outerAeadEncrypt(outerKey, outerNonce, innerBytes, outerAad)
+    val ephPubB64 = AirMailPrimitives.b64Encode(eph.publicKey)
+    val outerAad = "AM-OUTER|v1|$blindTag|${pq2.algorithmId}|$ephPubB64".toByteArray(Charsets.UTF_8)
+    val sealed = AirMailPrimitives.chachaEncrypt(outerKey, outerNonce, innerBytes, outerAad)
 
     return AirMailOuterEnvelope(
       v = 1,
       blindTag = blindTag,
       pq2Algo = pq2.algorithmId,
       pq2CtB64 = AirMailPrimitives.b64Encode(pq2Enc.ciphertext),
-      outerEphPubB64 = AirMailPrimitives.b64Encode(eph.publicKey),
-      outerCipher = cipherId,
+      outerEphPubB64 = ephPubB64,
       outerNonceB64 = AirMailPrimitives.b64Encode(outerNonce),
       sealedInnerB64 = AirMailPrimitives.b64Encode(sealed)
     )
@@ -883,8 +815,8 @@ object AirMailCryptoEngine {
     val ephPub = AirMailPrimitives.b64Decode(envelope.outerEphPubB64)
     val pq2Ct = AirMailPrimitives.b64Decode(envelope.pq2CtB64)
 
-    val dhSs = AirMailX25519.sharedSecret(myOuterPriv, ephPub)
-    val pq2Ss = AirMailPqRegistry.tier2.decapsulate(myPq2Priv, pq2Ct)
+    val dhSs = AirMailPrimitives.x25519Agree(myOuterPriv, ephPub)
+    val pq2Ss = AirMailPqRegistry.resolveById(envelope.pq2Algo).decapsulate(myPq2Priv, pq2Ct)
 
     val outerKey = AirMailPrimitives.hkdfSha512(
       ikm = concat(dhSs, pq2Ss),
@@ -895,8 +827,7 @@ object AirMailCryptoEngine {
     val outerNonce = AirMailPrimitives.b64Decode(envelope.outerNonceB64)
     val outerAad = "AM-OUTER|v1|${envelope.blindTag}|${envelope.pq2Algo}|${envelope.outerEphPubB64}"
       .toByteArray(Charsets.UTF_8)
-    val innerBytes = AirMailPrimitives.outerAeadDecrypt(
-      cipherId = envelope.outerCipher,
+    val innerBytes = AirMailPrimitives.chachaDecrypt(
       key32 = outerKey,
       nonce12 = outerNonce,
       ciphertext = AirMailPrimitives.b64Decode(envelope.sealedInnerB64),
@@ -904,6 +835,19 @@ object AirMailCryptoEngine {
     )
     return wireJson.decodeFromString(AirMailInnerPacket.serializer(), String(innerBytes, Charsets.UTF_8))
   }
+
+  private fun buildInitTranscript(
+    sessionId: String,
+    idX25519Pub: String,
+    outerX25519Pub: String,
+    pq1Pub: String,
+    pq2Pub: String,
+    ephPub: String,
+    dhPub: String,
+    pq1Ct: String
+  ): ByteArray =
+    "AM-INIT-V1|$sessionId|$idX25519Pub|$outerX25519Pub|$pq1Pub|$pq2Pub|$ephPub|$dhPub|$pq1Ct"
+      .toByteArray(Charsets.UTF_8)
 
   private fun kdfRootKey(rootKey: ByteArray, dhOut: ByteArray, pq1Ss: ByteArray?): Pair<ByteArray, ByteArray> {
     val ikm = if (pq1Ss != null) concat(dhOut, pq1Ss) else dhOut
