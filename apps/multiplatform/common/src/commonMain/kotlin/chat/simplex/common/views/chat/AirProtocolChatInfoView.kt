@@ -276,7 +276,10 @@ fun AirMessageNativeChatInfoView(
     SectionView(title = stringResource(MR.strings.conn_stats_section_title_servers)) {
       InfoRow("E2E encryption", "Quantum resistant (PQE)")
       InfoRow("Transport", if (airChat.isHost) "Tor Onion v3 (Host)" else "Tor Onion v3 (Client)")
-      InfoRowEllipsis("Status", airChat.statusLabel)
+       InfoRowEllipsis("Status", airChat.statusLabel) {
+        clipboard.setText(AnnotatedString(airChat.statusLabel))
+        showToast(generalGetString(MR.strings.copied))
+      }
       if (!airChat.peerAddr.isNullOrBlank()) {
         InfoRowEllipsis("Peer address", airChat.peerAddr) {
           clipboard.setText(AnnotatedString(airChat.peerAddr))
@@ -537,7 +540,10 @@ fun AirMailNativeChatInfoView(
       if (account != null) {
         InfoRow("Stealth disguise", account.stealthMode.displayName)
       }
-      InfoRowEllipsis("Sync status", syncStatus)
+        InfoRowEllipsis("Sync status", syncStatus) {
+        clipboard.setText(AnnotatedString(syncStatus))
+        showToast(generalGetString(MR.strings.copied))
+      }
     }
 
     if (myInviteUri.isNotBlank()) {
