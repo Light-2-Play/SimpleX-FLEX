@@ -55,6 +55,10 @@ import java.net.URI
 import kotlin.math.*
 import chat.simplex.common.views.ai.*
 import chat.simplex.p2p.*
+import chat.simplex.common.views.usersettings.AirMailCapsuleBadge
+import chat.simplex.common.views.usersettings.AirMailChatInfoScreen
+import chat.simplex.p2p.mail.AirMailBridge
+import chat.simplex.p2p.mail.AirMailManager
 
 @Stable
 data class ItemSeparation(val timestamp: Boolean, val largeGap: Boolean, val date: Instant?)
@@ -420,6 +424,25 @@ fun ChatView(
                 }
                 hideKeyboard(view)
                 if (chatInfo.isAirMessage) {
+                  if (chatInfo.isAirMail) {
+                    val sid = AirMailBridge.sessionIdFrom(chatInfo)
+                    if (sid != null) {
+                      ModalManager.end.showCustomModal { close ->
+                        ModalView(close, cardScreen = true) {
+                          AirMailChatInfoScreen(
+                            sessionId = sid,
+                            close = close,
+                            onDeleted = {
+                              close()
+                              AirMailBridge.onChatClosed()
+                              chatModel.chatId.value = null
+                            }
+                          )
+                        }
+                      }
+                    }
+                    return@ChatLayout
+                  }
                   val airId = AirMessageBridge.airChatIdFrom(chatInfo)
                   if (airId != null) {
                     ModalManager.end.showCustomModal { close ->
@@ -723,6 +746,10 @@ fun ChatView(
                 }
               },
               syncContactConnection = { contact ->
+                if (chatInfo.isAirMail) {
+                  AirMailManager.pollNow()
+                  return@ChatLayout
+                }
                 if (chatInfo.isAirMessage) {
                   AirMessageBridge.airChatIdFrom(chatInfo)?.let { AirMessageManager.reconnectChat(it) }
                   return@ChatLayout
@@ -830,6 +857,10 @@ fun ChatView(
               addMembers = { groupInfo -> addGroupMembers(view = view, groupInfo = groupInfo, rhId = chatRh, close = { ModalManager.end.closeModals() }) },
               openGroupLink = { groupInfo -> openGroupLink(view = view, groupInfo = groupInfo, rhId = chatRh, close = { ModalManager.end.closeModals() }) },
               markItemsRead = { itemsIds ->
+                if (chatInfo.isAirMail) {
+                  AirMailBridge.sessionIdFrom(chatInfo)?.let { AirMailManager.setOpenSession(it) }
+                  return@ChatLayout
+                }
                 if (chatInfo.isAirMessage) {
                   AirMessageBridge.airChatIdFrom(chatInfo)?.let { AirMessageManager.setOpenChat(it) }
                   return@ChatLayout
@@ -855,6 +886,10 @@ fun ChatView(
                 }
               },
               markChatRead = {
+                if (chatInfo.isAirMail) {
+                  AirMailBridge.sessionIdFrom(chatInfo)?.let { AirMailManager.setOpenSession(it) }
+                  return@ChatLayout
+                }
                 if (chatInfo.isAirMessage) {
                   AirMessageBridge.airChatIdFrom(chatInfo)?.let { AirMessageManager.setOpenChat(it) }
                   return@ChatLayout
@@ -957,7 +992,9 @@ fun updateAvailableContent(chatRh: Long?, activeChat: State<Chat?>, availableCon
 private fun connectingText(chatInfo: ChatInfo): String? {
   return when (chatInfo) {
     is ChatInfo.Direct ->
-      if (chatInfo.isAirMessage) {
+      if (chatInfo.isAirMail) {
+        null
+      } else if (chatInfo.isAirMessage) {
         AirMessageBridge.airChatFor(chatInfo)?.takeIf { !it.isConnected }?.statusLabel
       } else if (
         !chatInfo.contact.sndReady
@@ -1504,7 +1541,18 @@ fun BoxScope.ChatInfoToolbar(
           showSearch.value = true
         })
       }
-      if (chatInfo.isAirMessage) {
+      if (chatInfo.isAirMail) {
+        menuItems.add {
+          ItemAction(
+            text = "Sync AirMessage Mail",
+            icon = painterResource(MR.images.ic_mail),
+            onClick = {
+              showMenu.value = false
+              AirMailManager.pollNow()
+            }
+          )
+        }
+      } else if (chatInfo.isAirMessage) {
         val airChat = AirMessageBridge.airChatFor(chatInfo)
         menuItems.add {
           ItemAction(
@@ -2024,7 +2072,10 @@ fun ChatInfoToolbarTitle(
           cInfo.displayName, cInfo.nameBadge, fontWeight = FontWeight.SemiBold,
           maxLines = 1, overflow = TextOverflow.Ellipsis
         )
-        if (cInfo.isAirMessage) {
+        if (cInfo.isAirMail) {
+          Spacer(Modifier.width(6.dp))
+          AirMailCapsuleBadge(compact = true)
+        } else if (cInfo.isAirMessage) {
           Spacer(Modifier.width(6.dp))
           AirMessageCapsuleBadge(compact = true)
         }
@@ -2038,7 +2089,7 @@ fun ChatInfoToolbarTitle(
             text = airSubtitle,
             fontSize = 11.5.sp,
             fontStyle = if (isTyping) androidx.compose.ui.text.font.FontStyle.Italic else androidx.compose.ui.text.font.FontStyle.Normal,
-            color = if (isTyping) MaterialTheme.colors.primary else if (cInfo.ready) Color(0xFF4CAF50) else MaterialTheme.colors.secondary,
+            color = if (cInfo.isAirMail) MaterialTheme.colors.primary else if (isTyping) MaterialTheme.colors.primary else if (cInfo.ready) Color(0xFF4CAF50) else MaterialTheme.colors.secondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
           )
@@ -2737,7 +2788,9 @@ fun BoxScope.ChatItemsList(
     fun chatContext(): String? {
       return when (chatInfo) {
         is ChatInfo.Direct -> {
-          if (chatInfo.isAirMessage) {
+          if (chatInfo.isAirMail) {
+            "AirMessage Mail • Double Ratchet + 2-Tier PQE"
+          } else if (chatInfo.isAirMessage) {
             AirMessageBridge.airChatFor(chatInfo)?.let {
               if (it.isConnected) "AirMessage PQE channel active" else it.statusLabel
             } ?: "AirMessage P2P"
@@ -2836,7 +2889,9 @@ fun BoxScope.ChatItemsList(
             modifier = Modifier
               .widthIn(max = if (chatInfo.isAirMessage) 200.dp else 240.dp)
           )
-          if (chatInfo.isAirMessage) {
+          if (chatInfo.isAirMail) {
+            AirMailCapsuleBadge(compact = true)
+          } else if (chatInfo.isAirMessage) {
             AirMessageCapsuleBadge(compact = true)
           }
         }
