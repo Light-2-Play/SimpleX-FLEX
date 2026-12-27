@@ -476,30 +476,6 @@ object SingBoxService {
     updateUiState(cachedCount = readCachedPoolCount(context.applicationContext))
   }
 
-   fun onAppResumed(context: Context) {
-    val appCtx = context.applicationContext
-    thread(name = "SingBoxResumeCheck", isDaemon = true) {
-      if (isRunning) {
-        val alive = process?.isAlive == true && probeSocks5Once(timeoutMs = 3_500)
-        if (!alive) {
-          Log.w(TAG, "SingBox tunnel stalled in background — restarting immediately")
-          restart(appCtx)
-        }
-      } else if (!isConnectingState.value) {
-        if (!controller.hasChatCtrl() || controller.chatModel.chatRunning.value != true) return@thread
-        withBGApi {
-          runCatching {
-            val currentProxy = controller.getNetCfg().socksProxy?.toString().orEmpty()
-            if (currentProxy.contains("127.0.0.1") && currentProxy.contains("$LOCAL_PORT")) {
-              Log.w(TAG, "Clearing stale local SOCKS5 proxy while SingBox is stopped")
-              applySimplexSocksProxy(enable = false)
-            }
-          }
-        }
-      }
-    }
-  }
-
 
   @Volatile
   var isRunning = false
@@ -895,6 +871,7 @@ object SingBoxService {
   fun start(context: Context) {
     if (isRunning) return
     val appCtx = context.applicationContext
+    lastAppCtx = appCtx
     ensureAutoUpdaterStarted(appCtx)
     val myGen = sessionGen.incrementAndGet()
 
@@ -1415,6 +1392,18 @@ object SingBoxService {
     stopInternal(disableProxy = true, updateUi = true)
   }
 
+      private fun stopInternal(disableProxy: Boolean, updateUi: Boolean) {
+    destroyActiveProcess()
+    isRunning = false
+    if (disableProxy) {
+      applySimplexSocksProxy(enable = false)
+    }
+    if (updateUi) {
+      updateUiState(running = false, connecting = false, detail = "", clearRegime = true)
+    }
+  }
+
+
   private fun applySimplexSocksProxy(enable: Boolean) {
     if (!controller.hasChatCtrl()) return
     withBGApi {
@@ -1907,9 +1896,6 @@ object SingBoxService {
        if (parsed.security == "reality") {
       if (!REALITY_PBK_REGEX.matches(parsed.pbk)) return null
       if (parsed.sni.isBlank() || isIpLiteral(parsed.sni)) return null
-      if (parsed.rawSid.isNotEmpty() && (!REALITY_SID_REGEX.matches(parsed.rawSid) || parsed.rawSid.length % 2 != 0)) {
-        return null
-      }
     }
 
     var score = source.priorityBonus
