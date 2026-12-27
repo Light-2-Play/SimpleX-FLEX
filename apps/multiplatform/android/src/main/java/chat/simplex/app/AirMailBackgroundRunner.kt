@@ -100,62 +100,68 @@ object AirMailBackgroundRunner {
 
   private fun alarmAction(appCtx: Context): String = "${appCtx.packageName}.AIRMAIL_BG_HEARTBEAT"
 
-  fun startInService(context: Context) {
+   fun startInService(context: Context) {
     val appCtx = context.applicationContext
     savedAppCtx = appCtx
-    ensureChannel(appCtx)
+    runCatching {
+      ensureChannel(appCtx)
 
-    if (initialized.compareAndSet(false, true)) {
-      AirMailManager.setAppInForeground(uiForeground)
-      AirMailManager.setWakeLockAcquirer { tag, timeoutMs ->
-        acquirePartialWakeLock(appCtx, tag, timeoutMs)
-      }
-      AirMailManager.setOutboxChangedListener { hasPending ->
-        if (hasPending) {
-          enqueueOutboxFlushWhenConnected(appCtx)
-          if (!uiForeground) {
-            scheduleNextBackgroundAlarm(appCtx)
-          }
+      if (initialized.compareAndSet(false, true)) {
+        AirMailManager.setAppInForeground(uiForeground)
+        AirMailManager.setWakeLockAcquirer { tag, timeoutMs ->
+          acquirePartialWakeLock(appCtx, tag, timeoutMs)
         }
-      }
-      AirMailManager.setIncomingNotificationListener { ntf ->
-        showIncomingNotification(appCtx, ntf)
-      }
-      AirMailManager.setSessionOpenedListener { sid ->
-        cancelNotification(appCtx, sid)
-      }
-
-      // Automatically arm/disarm periodic WorkManager & Doze heartbeat when account is configured
-      bgScope.launch {
-        AirMailManager.configuredFlow.collectLatest { configured ->
-          if (configured) {
-            schedulePeriodicWorkManagerFallback(appCtx)
+        AirMailManager.setOutboxChangedListener { hasPending ->
+          if (hasPending) {
+            enqueueOutboxFlushWhenConnected(appCtx)
             if (!uiForeground) {
               scheduleNextBackgroundAlarm(appCtx)
             }
-          } else {
-            cancelBackgroundAlarm(appCtx)
-            runCatching { WorkManager.getInstance(appCtx).cancelUniqueWork(PERIODIC_WORK_NAME) }
+          }
+        }
+        AirMailManager.setIncomingNotificationListener { ntf ->
+          showIncomingNotification(appCtx, ntf)
+        }
+        AirMailManager.setSessionOpenedListener { sid ->
+          cancelNotification(appCtx, sid)
+        }
+
+        bgScope.launch {
+          AirMailManager.configuredFlow.collectLatest { configured ->
+            if (configured) {
+              schedulePeriodicWorkManagerFallback(appCtx)
+              if (!uiForeground) {
+                scheduleNextBackgroundAlarm(appCtx)
+              }
+            } else {
+              cancelBackgroundAlarm(appCtx)
+              runCatching { appCtx.getWorkManagerInstance().cancelUniqueWork(PERIODIC_WORK_NAME) }
+            }
           }
         }
       }
-    }
 
-    AirMailBridge.ensureBridgeStarted()
-    AirMailManager.ensurePollingStarted()
-    registerNetworkCallback(appCtx)
-    registerAlarmReceiver(appCtx)
+      if (ChatModel.chatRunning.value == true) {
+        runCatching { AirMailBridge.ensureBridgeStarted() }
+      }
+      AirMailManager.ensurePollingStarted()
+      registerNetworkCallback(appCtx)
+      registerAlarmReceiver(appCtx)
 
-    if (AirMailManager.currentAccount() != null) {
-      schedulePeriodicWorkManagerFallback(appCtx)
-      if (!uiForeground) {
-        scheduleNextBackgroundAlarm(appCtx)
+      if (AirMailManager.currentAccount() != null) {
+        schedulePeriodicWorkManagerFallback(appCtx)
+        if (!uiForeground) {
+          scheduleNextBackgroundAlarm(appCtx)
+        }
+        if (AirMailManager.hasPendingOutbox()) {
+          enqueueOutboxFlushWhenConnected(appCtx)
+        }
       }
-      if (AirMailManager.hasPendingOutbox()) {
-        enqueueOutboxFlushWhenConnected(appCtx)
-      }
+    }.onFailure { e ->
+      Log.w(TAG, "AirMailBackgroundRunner start error: ${e.message}")
     }
   }
+
 
   /**
    * Executes one full background outbox flush + IMAP poll cycle under a WakeLock.
@@ -312,7 +318,7 @@ object AirMailBackgroundRunner {
     }
   }
 
-  private fun schedulePeriodicWorkManagerFallback(appCtx: Context) {
+   private fun schedulePeriodicWorkManagerFallback(appCtx: Context) {
     runCatching {
       val constraints = Constraints.Builder()
         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -320,7 +326,7 @@ object AirMailBackgroundRunner {
       val req = PeriodicWorkRequestBuilder<AirMailSyncWorker>(15, TimeUnit.MINUTES)
         .setConstraints(constraints)
         .build()
-      WorkManager.getInstance(appCtx).enqueueUniquePeriodicWork(
+      appCtx.getWorkManagerInstance().enqueueUniquePeriodicWork(
         PERIODIC_WORK_NAME,
         ExistingPeriodicWorkPolicy.KEEP,
         req
@@ -336,13 +342,14 @@ object AirMailBackgroundRunner {
       val req = OneTimeWorkRequestBuilder<AirMailSyncWorker>()
         .setConstraints(constraints)
         .build()
-      WorkManager.getInstance(appCtx).enqueueUniqueWork(
+      appCtx.getWorkManagerInstance().enqueueUniqueWork(
         OUTBOX_WORK_NAME,
         ExistingWorkPolicy.REPLACE,
         req
       )
     }
   }
+
 
   private fun registerNetworkCallback(appCtx: Context) {
     if (!networkCallbackRegistered.compareAndSet(false, true)) return
