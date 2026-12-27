@@ -378,16 +378,17 @@ class MainActivity: FragmentActivity() {
     }
   }
 
-  override fun onNewIntent(intent: Intent) {
+   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     if (UsbPanicAndroidCore.enforceInActivity(this)) {
       return
     }
+    processNotificationIntent(intent)
     processIntent(intent)
     processExternalIntent(intent)
   }
 
-override fun onResume() {
+  override fun onResume() {
     super.onResume()
     if (UsbPanicAndroidCore.enforceInActivity(this)) {
       return
@@ -395,6 +396,7 @@ override fun onResume() {
     FrozenHolidayConfig.refreshDateWindow()
     AppLock.recheckAuthState()
     chat.simplex.common.views.chatlist.ByeDpiBridge.isRunning.value = SingBoxService.isRunning
+    AirMailBackgroundRunner.onUiForeground(this)
   }
 
   override fun onPause() {
@@ -402,10 +404,11 @@ override fun onResume() {
     AppLock.appWasHidden()
   }
 
-  override fun onStop() {
+    override fun onStop() {
     super.onStop()
     VideoPlayerHolder.stopAll()
     AppLock.appWasHidden()
+    AirMailBackgroundRunner.onUiBackground()
   }
 
   override fun onDestroy() {
@@ -1274,6 +1277,12 @@ fun SingBoxComposeDialogs(activity: MainActivity) {
 fun processNotificationIntent(intent: Intent?) {
   val userId = getUserIdFromIntent(intent)
   when (intent?.action) {
+        AirMailBackgroundRunner.ACTION_OPEN_AIRMAIL_CHAT -> {
+      val sid = intent.getStringExtra(AirMailBackgroundRunner.EXTRA_AIRMAIL_SESSION_ID)
+      if (!sid.isNullOrBlank()) {
+        chat.simplex.p2p.mail.AirMailBridge.openNativeChat(sid)
+      }
+    }
     NtfManager.OpenChatAction -> {
       val chatId = intent.getStringExtra("chatId")
       Log.d("MainActivity", "processNotificationIntent: OpenChatAction $chatId")
