@@ -800,3 +800,234 @@ private fun formatAirMailShortTime(ms: Long): String {
   val pattern = if (now - ms < 86_400_000L) "HH:mm" else "dd MMM"
   return runCatching { SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ms)) }.getOrDefault("")
 }
+
+/**
+ * Entry item to place inside NewChatSheet so users can create or paste AirMessage Mail links directly.
+ */
+@Composable
+fun AirMailNewChatActionRow(
+  onCloseSheet: () -> Unit,
+  modifier: Modifier = Modifier
+) {
+  LaunchedEffect(Unit) { AirMailBridge.ensureBridgeStarted() }
+  val configured by AirMailManager.configuredFlow.collectAsState()
+
+  Row(
+    modifier = modifier
+      .fillMaxWidth()
+      .clickable {
+        RichHaptics.perform(HapticPattern.CLICK)
+        onCloseSheet()
+        openAirMailInviteFromNewChat()
+      }
+      .padding(horizontal = 16.dp, vertical = 12.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(14.dp)
+  ) {
+    Icon(
+      painter = painterResource(MR.images.ic_mail),
+      contentDescription = "AirMessage Mail",
+      tint = MaterialTheme.colors.primary,
+      modifier = Modifier.size(24.dp)
+    )
+    Column(modifier = Modifier.weight(1f)) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        Text(
+          text = "AirMessage Mail Link",
+          fontSize = 15.5.sp,
+          fontWeight = FontWeight.Medium,
+          color = MaterialTheme.colors.onSurface
+        )
+        AirMailCapsuleBadge(compact = true)
+      }
+      Text(
+        text = if (configured) "Create invite link or add peer via email" else "Set up email transport to create a link",
+        fontSize = 12.5.sp,
+        color = MaterialTheme.colors.secondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
+  }
+}
+
+fun openAirMailInviteFromNewChat() {
+  AirMailBridge.ensureBridgeStarted()
+  ModalManager.start.showCustomModal { close ->
+    AirMailNewChatInviteModal(close = close)
+  }
+}
+
+@Composable
+private fun AirMailNewChatInviteModal(close: () -> Unit) {
+  val configured by AirMailManager.configuredFlow.collectAsState()
+  val clipboard = LocalClipboardManager.current
+  var showSetup by remember { mutableStateOf(!configured) }
+  var inviteUri by remember(configured) { mutableStateOf(AirMailManager.exportInviteUri().orEmpty()) }
+  var peerLink by remember { mutableStateOf("") }
+  var errorText by remember { mutableStateOf<String?>(null) }
+
+  BackHandler {
+    if (showSetup && configured) showSetup = false else close()
+  }
+
+  Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colors.background) {
+    if (showSetup || !configured) {
+      AirMailAccountSetupScreen(
+        canCancel = configured,
+        onSaved = {
+          inviteUri = AirMailManager.exportInviteUri().orEmpty()
+          showSetup = false
+        },
+        onBack = { if (configured) showSetup = false else close() }
+      )
+    } else {
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .statusBarsPadding()
+          .navigationBarsPadding()
+          .imePadding()
+          .verticalScroll(rememberScrollState())
+          .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = close) {
+              Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colors.primary)
+            }
+            Column {
+              Text("New AirMessage Mail Chat", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+              Text(
+                text = AirMailManager.currentIdentity()?.email.orEmpty(),
+                fontSize = 12.5.sp,
+                color = MaterialTheme.colors.primary
+              )
+            }
+          }
+          TextButton(onClick = { showSetup = true }) { Text("Account") }
+        }
+
+        // Card 1: Generate / Copy own link
+        LiquidSettingsCard(
+          modifier = Modifier.fillMaxWidth(),
+          cornerRadius = 20.dp,
+          rimWidth = 6.dp,
+          backgroundColor = MaterialTheme.colors.surface
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            Text("Your AirMessage Mail Invite Link", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+              text = inviteUri.take(120) + if (inviteUri.length > 120) "..." else "",
+              fontSize = 12.sp,
+              fontFamily = FontFamily.Monospace,
+              color = MaterialTheme.colors.secondary
+            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Button(
+                onClick = {
+                  val fresh = AirMailManager.exportInviteUri().orEmpty()
+                  inviteUri = fresh
+                  if (fresh.isNotBlank()) {
+                    clipboard.setText(AnnotatedString(fresh))
+                    RichHaptics.perform(HapticPattern.SUCCESS)
+                    showToast("AirMessage Mail link copied")
+                  }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(14.dp)
+              ) { Text("Copy Link") }
+
+              OutlinedButton(
+                onClick = {
+                  close()
+                  openAirMailHub()
+                },
+                shape = RoundedCornerShape(14.dp)
+              ) { Text("All Mail Chats") }
+            }
+          }
+        }
+
+        // Card 2: Connect via peer's airmail:// link
+        LiquidSettingsCard(
+          modifier = Modifier.fillMaxWidth(),
+          cornerRadius = 20.dp,
+          rimWidth = 6.dp,
+          backgroundColor = MaterialTheme.colors.surface
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            Text("Connect by AirMessage Mail Link", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            OutlinedTextField(
+              value = peerLink,
+              onValueChange = {
+                peerLink = it
+                errorText = null
+              },
+              placeholder = { Text("Paste airmail://v1#... invite") },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth()
+            )
+            if (errorText != null) {
+              Text(errorText!!, color = MaterialTheme.colors.error, fontSize = 12.sp)
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              OutlinedButton(
+                onClick = {
+                  val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                  if (pasted.isNotEmpty()) {
+                    peerLink = pasted
+                    errorText = null
+                  }
+                },
+                shape = RoundedCornerShape(14.dp)
+              ) { Text("Paste") }
+
+              Button(
+                onClick = {
+                  val trimmed = peerLink.trim().ifEmpty { clipboard.getText()?.text?.trim().orEmpty() }
+                  if (!AirMailManager.isAirMailInviteUri(trimmed)) {
+                    errorText = "Not a valid airmail://v1#... link"
+                    return@Button
+                  }
+                  AirMailManager.connectFromInviteUri(trimmed)
+                    .onSuccess { session ->
+                      RichHaptics.perform(HapticPattern.SUCCESS)
+                      close()
+                      AirMailBridge.openNativeChat(session.sessionId)
+                    }
+                    .onFailure { err ->
+                      RichHaptics.perform(HapticPattern.ERROR)
+                      errorText = err.message ?: "Connection failed"
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(14.dp)
+              ) { Text("Start Chat") }
+            }
+          }
+        }
+      }
+    }
+  }
+}
