@@ -44,6 +44,7 @@ private data class AirMailDiskState(
   val processedUids: MutableSet<Long> = mutableSetOf()
 )
 
+typealias AirMailMessagesBySession = Map<String, List<AirMailMessage>>
 object AirMailManager {
   const val INVITE_PREFIX = "airmail://v1#"
   private const val POLL_INTERVAL_MS = 15_000L
@@ -53,6 +54,9 @@ object AirMailManager {
     encodeDefaults = true
     prettyPrint = true
   }
+
+ private val _messagesFlow = MutableStateFlow<AirMailMessagesBySession>(emptyMap())
+  val messagesFlow: StateFlow<AirMailMessagesBySession> = _messagesFlow.asStateFlow()
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val mutex = Mutex()
