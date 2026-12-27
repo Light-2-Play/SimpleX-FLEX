@@ -102,8 +102,10 @@ object AirMailTransport {
     cfg: AirMailAccountConfig,
     toEmail: String,
     envelope: AirMailOuterEnvelope,
-    blobName: String?,
-    encryptedBlobFile: File?
+    blobName: String? = null,
+    encryptedBlobFile: File? = null,
+    subjectPrefix: String = "Sync notes",
+    threadMessageId: String? = null
   ) {
     val hasBlob = !blobName.isNullOrBlank() && encryptedBlobFile != null && encryptedBlobFile.exists()
     val raw = openRawSocket(cfg, cfg.smtpHost, cfg.smtpPort)
@@ -130,7 +132,8 @@ object AirMailTransport {
       }
 
       expectCode("220")
-      writeLine("EHLO airmail.local")
+      val senderDomain = cfg.email.substringAfter("@", "localhost").ifBlank { "localhost" }
+      writeLine("EHLO $senderDomain")
       expectCode("250")
 
       if (!cfg.smtpImplicitTls) {
@@ -139,7 +142,7 @@ object AirMailTransport {
         activeSock = wrapTls(activeSock, cfg.smtpHost, cfg.smtpPort)
         reader = LineByteReader(BufferedInputStream(activeSock.getInputStream()))
         out = BufferedOutputStream(activeSock.getOutputStream())
-        writeLine("EHLO airmail.local")
+        writeLine("EHLO $senderDomain")
         expectCode("250")
       }
 
@@ -162,19 +165,28 @@ object AirMailTransport {
       val dateFmt = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss Z", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
       }
-      val msgId = "<${UUID.randomUUID()}@${cfg.email.substringAfter("@", "airmail.local")}>"
+      val msgId = "<${UUID.randomUUID()}@$senderDomain>"
       val armored = AirMailCryptoEngine.armorEnvelope(envelope)
+      val cleanPrefix = subjectPrefix.replace("\r", " ").replace("\n", " ").trim().ifBlank { "Sync notes" }
 
       writeLine("From: <${cfg.email}>")
       writeLine("To: <$toEmail>")
       writeLine("Date: ${dateFmt.format(Date())}")
       writeLine("Message-ID: $msgId")
-      writeLine("Subject: Ref [AM:${envelope.blindTag}]")
+      writeLine("User-Agent: Mozilla Thunderbird 128.4.0")
+      if (!threadMessageId.isNullOrBlank()) {
+        val cleanThread = threadMessageId.trim().trim('<', '>')
+        writeLine("In-Reply-To: <$cleanThread>")
+        writeLine("References: <$cleanThread>")
+      }
+      writeLine("Subject: $cleanPrefix [AM:${envelope.blindTag}]")
       writeLine("MIME-Version: 1.0")
 
       if (!hasBlob) {
         writeLine("Content-Type: text/plain; charset=UTF-8")
         writeLine("Content-Transfer-Encoding: 7bit")
+        writeLine("")
+        writeLine("Encrypted synchronization update:")
         writeLine("")
         for (line in armored.split("\r\n")) {
           writeLine(if (line.startsWith(".")) ".$line" else line)
@@ -186,6 +198,8 @@ object AirMailTransport {
         writeLine("--$boundary")
         writeLine("Content-Type: text/plain; charset=UTF-8")
         writeLine("Content-Transfer-Encoding: 7bit")
+        writeLine("")
+        writeLine("Encrypted synchronization update with attachment:")
         writeLine("")
         for (line in armored.split("\r\n")) {
           writeLine(if (line.startsWith(".")) ".$line" else line)
