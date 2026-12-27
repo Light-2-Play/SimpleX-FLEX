@@ -63,6 +63,9 @@ import java.io.File
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import chat.simplex.common.views.helpers.SmartLinkQRCode
+import chat.simplex.p2p.*
+import chat.simplex.p2p.mail.*
+
 
 @Composable
 fun ChatInfoView(
@@ -82,6 +85,28 @@ fun ChatInfoView(
   val currentUser = remember { chatModel.currentUser }.value
   val connStats = remember(contact.id, connectionStats) { mutableStateOf(connectionStats) }
   val developerTools = chatModel.controller.appPrefs.developerTools.get()
+    val airChat = remember(chat?.chatInfo) { chat?.let { AirMessageBridge.airChatFor(it.chatInfo) } }
+  if (chat != null && airChat != null) {
+    AirMessageNativeChatInfoView(
+      chatId = chat.id,
+      airChatId = airChat.id,
+      close = close,
+      onSearchClicked = onSearchClicked
+    )
+    return
+  }
+
+  val airMailSummary = remember(chat?.chatInfo) { chat?.let { AirMailBridge.airMailChatFor(it.chatInfo) } }
+  if (chat != null && airMailSummary != null) {
+    AirMailNativeChatInfoView(
+      chatId = chat.id,
+      sessionId = airMailSummary.sessionId,
+      close = close,
+      onSearchClicked = onSearchClicked
+    )
+    return
+  }
+
   if (chat != null && currentUser != null) {
     val chatRh = chat.remoteHostId
     val sendReceipts = remember(contact.id, contact.chatSettings.sendRcpts, currentUser.sendRcptsContacts) { mutableStateOf(SendReceipts.fromBool(contact.chatSettings.sendRcpts, currentUser.sendRcptsContacts)) }
