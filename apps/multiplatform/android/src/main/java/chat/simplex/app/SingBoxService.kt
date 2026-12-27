@@ -453,7 +453,7 @@ object SingBoxService {
     updateUiState(cachedCount = readCachedPoolCount(context.applicationContext))
   }
 
-  fun onAppResumed(context: Context) {
+   fun onAppResumed(context: Context) {
     val appCtx = context.applicationContext
     thread(name = "SingBoxResumeCheck", isDaemon = true) {
       if (isRunning) {
@@ -463,6 +463,7 @@ object SingBoxService {
           restart(appCtx)
         }
       } else if (!isConnectingState.value) {
+        if (!controller.hasChatCtrl() || controller.chatModel.chatRunning.value != true) return@thread
         withBGApi {
           runCatching {
             val currentProxy = controller.getNetCfg().socksProxy?.toString().orEmpty()
@@ -475,6 +476,7 @@ object SingBoxService {
       }
     }
   }
+
 
   @Volatile
   var isRunning = false
@@ -1382,7 +1384,8 @@ object SingBoxService {
     }
   }
 
-  private fun applySimplexSocksProxy(enable: Boolean) {
+    private fun applySimplexSocksProxy(enable: Boolean) {
+    if (!controller.hasChatCtrl()) return
     withBGApi {
       runCatching {
         val def = NetCfg.defaults
