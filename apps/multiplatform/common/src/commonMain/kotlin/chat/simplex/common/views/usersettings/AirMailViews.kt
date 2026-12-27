@@ -237,6 +237,7 @@ private fun AirMailAccountSetupScreen(
   var smtpPort by remember { mutableStateOf((existing?.smtpPort ?: preset.smtpPort).toString()) }
   var smtpImplicitTls by remember { mutableStateOf(existing?.smtpImplicitTls ?: preset.smtpImplicitTls) }
   var deleteProcessed by remember { mutableStateOf(existing?.deleteProcessedMail ?: true) }
+   var stealthMode by remember { mutableStateOf(existing?.stealthMode ?: AirMailStealthMode.PDF_DOCUMENT) }
   var useSocksProxy by remember { mutableStateOf(existing?.useSocksProxy ?: false) }
   var saving by remember { mutableStateOf(false) }
   var errorText by remember { mutableStateOf<String?>(null) }
@@ -340,6 +341,49 @@ private fun AirMailAccountSetupScreen(
       LiquidSwitch(checked = deleteProcessed, onCheckedChange = { deleteProcessed = it })
     }
 
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      Text(
+        text = "Traffic & File Disguise (Stealth)",
+        fontSize = 13.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colors.onSurface
+      )
+      Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        AirMailStealthMode.entries.forEach { mode ->
+          val selected = stealthMode == mode
+          Box(
+            modifier = Modifier
+              .clip(CircleShape)
+              .background(
+                if (selected) MaterialTheme.colors.primary.copy(alpha = 0.22f)
+                else MaterialTheme.colors.onSurface.copy(alpha = 0.08f)
+              )
+              .border(
+                width = if (selected) 1.dp else 0.5.dp,
+                color = if (selected) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface.copy(alpha = 0.16f),
+                shape = CircleShape
+              )
+              .clickable(enabled = !saving) {
+                RichHaptics.perform(HapticPattern.SELECTION_CHANGE)
+                stealthMode = mode
+              }
+              .padding(horizontal = 12.dp, vertical = 7.dp)
+          ) {
+            Text(
+              text = mode.displayName,
+              fontSize = 12.5.sp,
+              fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+              color = if (selected) MaterialTheme.colors.primary else MaterialTheme.colors.onSurface
+            )
+          }
+        }
+      }
+    }
+
+    
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
       Text("Route via In-App VPN SOCKS5 (:20808)", fontSize = 13.5.sp, modifier = Modifier.weight(1f))
       LiquidSwitch(checked = useSocksProxy, onCheckedChange = { useSocksProxy = it })
@@ -374,7 +418,8 @@ private fun AirMailAccountSetupScreen(
             smtpPort = smtpPort.toIntOrNull() ?: 465,
             smtpImplicitTls = smtpImplicitTls,
             deleteProcessedMail = deleteProcessed,
-            useSocksProxy = useSocksProxy
+            useSocksProxy = useSocksProxy,
+            stealthMode = stealthMode
           )
           AirMailManager.testAndConfigureAccount(cfg, defaultName) { res ->
             saving = false
