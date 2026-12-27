@@ -51,7 +51,8 @@ object AirMailStealth {
   private const val ZIP_ENVELOPE_ENTRY = "meta/index.dat"
   private const val ZIP_BLOB_PREFIX = "data/"
 
-  private val MAGIC = byteArrayOf(0x53, 0x54, 0x4C, 0x32) // "STL2" (always stored XORed with random mask)
+  private val MAGIC = byteArrayOf(0x53, 0x54, 0x4C, 0x32) // "STL2" (XORed with random mask)
+  private val BOUNDARY_REGEX = Regex("""boundary\s*=\s*"?([^"\s;]+)"?""", RegexOption.IGNORE_CASE)
   private val rng = SecureRandom()
 
   private val PDF_SUBJECTS = listOf(
@@ -120,10 +121,6 @@ object AirMailStealth {
     return list[rng.nextInt(list.size)]
   }
 
-  /**
-   * Packages an encrypted AirMail envelope (and optional 2-Tier encrypted file blob)
-   * into 1 or 2 natural-looking decoy files (valid PDF, valid PNG, or standard ZIP).
-   */
   fun packageForTransport(
     mode: AirMailStealthMode,
     envelope: AirMailOuterEnvelope,
@@ -213,13 +210,9 @@ object AirMailStealth {
     }
   }
 
-  /**
-   * Scans all Base64 MIME attachment parts in a fetched IMAP body and unwraps
-   * PDF / PNG / ZIP stealth containers back into an AirMailOuterEnvelope + optional file blob.
-   */
-  fun extractFromRawBody(rawBody: String, targetDir: File): ExtractedStealthMail? {
+  fun extractFromRawBody(rawMessage: String, targetDir: File): ExtractedStealthMail? {
     targetDir.mkdirs()
-    val decodedParts = extractBase64MimePartsToFiles(rawBody, targetDir)
+    val decodedParts = extractBase64MimePartsToFiles(rawMessage, targetDir)
     if (decodedParts.isEmpty()) return null
 
     var envelope: AirMailOuterEnvelope? = null
@@ -265,8 +258,6 @@ object AirMailStealth {
       attachmentBlobName = blobName
     )
   }
-
-  // --- Streaming Binary Stealth Container (PDF / PNG trailing payload, zero plaintext signatures) ---
 
   private fun wrapBytesIntoDecoyFile(
     decoyBytes: ByteArray,
@@ -443,8 +434,6 @@ object AirMailStealth {
     }.getOrNull()
   }
 
-  // --- Standard ZIP Container (both envelope + optional encrypted file inside 1 clean .zip) ---
-
   private fun packZipContainer(
     destZip: File,
     envelopeBytes: ByteArray,
@@ -453,13 +442,11 @@ object AirMailStealth {
     dateStamp: String
   ) {
     ZipOutputStream(BufferedOutputStream(FileOutputStream(destZip), STREAM_BUF_SIZE)).use { zos ->
-      // 1. Benign README.txt so inspecting the ZIP looks completely ordinary
       val readme = "Archive generated: $dateStamp\nContents: synchronized snapshot data.\n".toByteArray(StandardCharsets.UTF_8)
       zos.putNextEntry(ZipEntry("README.txt"))
       zos.write(readme)
       zos.closeEntry()
 
-      // 2. Whitened AirMail envelope
       val envMask = ByteArray(8).also { rng.nextBytes(it) }
       val maskedEnv = envelopeBytes.copyOf()
       XorKeystream(envMask, "ZENV").xorInPlace(maskedEnv)
@@ -468,7 +455,6 @@ object AirMailStealth {
       zos.write(maskedEnv)
       zos.closeEntry()
 
-      // 3. Optional whitened 2-Tier encrypted file blob (streamed)
       if (!blobName.isNullOrBlank() && blobFile != null && blobFile.exists()) {
         val safeName = blobName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "blob.bin" }
         val blobMask = ByteArray(8).also { rng.nextBytes(it) }
@@ -549,13 +535,32 @@ object AirMailStealth {
     }.getOrDefault(false)
   }
 
-  // --- Resilient MIME Base64 Part Extractor (streams directly to temp files) ---
-
-  private fun extractBase64MimePartsToFiles(rawBody: String, targetDir: File): List<File> {
+  /**
+   * Extracts all Base64-encoded MIME attachment parts from a clean RFC822 message (BODY.PEEK[]).
+   * Handles explicit MIME boundaries (including hyphen-prefixed ones) and single-part Base64 bodies.
+   */
+  private fun extractBase64MimePartsToFiles(rawMessage: String, targetDir: File): List<File> {
     val result = mutableListOf<File>()
-    val lines = rawBody.split('\n')
+    val knownBoundaries = LinkedHashSet<String>()
+    for (m in BOUNDARY_REGEX.findAll(rawMessage)) {
+      val b = m.groupValues[1].trim()
+      if (b.isNotEmpty()) knownBoundaries.add(b)
+    }
 
-    var state = 0 // 0=SCANNING, 1=HEADERS, 2=B64_BODY
+    fun isBoundaryLine(trimmed: String): Boolean {
+      if (!trimmed.startsWith("--") || trimmed.length < 4) return false
+      if (trimmed.startsWith("-----BEGIN ") || trimmed.startsWith("-----END ")) return false
+      if (knownBoundaries.isNotEmpty()) {
+        for (b in knownBoundaries) {
+          if (trimmed == "--$b" || trimmed == "--$b--") return true
+        }
+      }
+      // Fallback when a relay strips top headers: any --boundary token with no spaces
+      return knownBoundaries.isEmpty() && !trimmed.contains(' ') && trimmed.length in 8..100
+    }
+
+    val lines = rawMessage.split('\n')
+    var state = 1 // Start in top-level RFC822 headers (handles both multipart and single-part messages)
     var partIsBase64 = false
     var currentFile: File? = null
     var currentOut: BufferedOutputStream? = null
@@ -602,9 +607,8 @@ object AirMailStealth {
       for (rawLine in lines) {
         val line = rawLine.trimEnd('\r')
         val trimmed = line.trim()
-        val isBoundary = trimmed.startsWith("--") && trimmed.length >= 6 && !trimmed.startsWith("-----")
 
-        if (isBoundary) {
+        if (isBoundaryLine(trimmed)) {
           closeCurrentPart()
           state = if (trimmed.endsWith("--")) 0 else 1
           continue
@@ -612,17 +616,7 @@ object AirMailStealth {
 
         when (state) {
           0 -> {
-            if (trimmed.startsWith("Content-Type:", ignoreCase = true) ||
-              trimmed.startsWith("Content-Transfer-Encoding:", ignoreCase = true) ||
-              trimmed.startsWith("Content-Disposition:", ignoreCase = true)
-            ) {
-              state = 1
-              if (trimmed.startsWith("Content-Transfer-Encoding:", ignoreCase = true) &&
-                trimmed.contains("base64", ignoreCase = true)
-              ) {
-                partIsBase64 = true
-              }
-            }
+            // Scanning between boundaries (e.g., prologue/epilogue)
           }
           1 -> {
             if (trimmed.isEmpty()) {
@@ -634,17 +628,19 @@ object AirMailStealth {
               } else {
                 state = 0
               }
-            } else if (trimmed.startsWith("Content-Transfer-Encoding:", ignoreCase = true) &&
-              trimmed.contains("base64", ignoreCase = true)
-            ) {
-              partIsBase64 = true
+            } else {
+              if (trimmed.startsWith("Content-Transfer-Encoding:", ignoreCase = true) &&
+                trimmed.contains("base64", ignoreCase = true)
+              ) {
+                partIsBase64 = true
+              }
+              BOUNDARY_REGEX.find(trimmed)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                knownBoundaries.add(it)
+              }
             }
           }
           2 -> {
-            if (trimmed == ")" || trimmed.startsWith("A0")) {
-              closeCurrentPart()
-              state = 0
-            } else if (trimmed.isNotEmpty()) {
+            if (trimmed.isNotEmpty()) {
               for (ch in trimmed) {
                 if ((ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') || ch == '+' || ch == '/' || ch == '=') {
                   b64Buf.append(ch)
@@ -664,8 +660,6 @@ object AirMailStealth {
 
     return result
   }
-
-  // --- Valid Spec-Compliant Decoy Generators (PDF 1.4 & PNG 64x64) ---
 
   private fun buildDecoyPdf(docId: String, dateStr: String): ByteArray {
     val out = ByteArrayOutputStream(1024)
@@ -717,7 +711,7 @@ object AirMailStealth {
 
     var p = 0
     for (y in 0 until h) {
-      rawScanlines[p++] = 0 // Filter type 0 (None)
+      rawScanlines[p++] = 0
       for (x in 0 until w) {
         rawScanlines[p++] = ((baseR + x) and 0xFF).toByte()
         rawScanlines[p++] = ((baseG + y) and 0xFF).toByte()
@@ -754,11 +748,11 @@ object AirMailStealth {
     val ihdr = ByteBuffer.allocate(13)
       .putInt(w)
       .putInt(h)
-      .put(8.toByte()) // bit depth
-      .put(2.toByte()) // color type: Truecolor RGB
-      .put(0.toByte()) // compression
-      .put(0.toByte()) // filter
-      .put(0.toByte()) // interlace
+      .put(8.toByte())
+      .put(2.toByte())
+      .put(0.toByte())
+      .put(0.toByte())
+      .put(0.toByte())
       .array()
 
     writeChunk("IHDR", ihdr)
