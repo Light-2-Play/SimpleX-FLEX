@@ -187,12 +187,15 @@ fun DatabaseManagementView() {
   val prefs = m.controller.appPrefs
   val useKeychain = remember { mutableStateOf(prefs.storeDBPassphrase.get()) }
   val chatLastStart = remember { mutableStateOf(prefs.chatLastStart.get()) }
-    val chatArchiveFile = rememberSaveable { mutableStateOf<String?>(null) }
+     val chatArchiveFile = rememberSaveable { mutableStateOf<String?>(null) }
+  val restartChatAfterExport = rememberSaveable { mutableStateOf(false) }
   val stopped = m.chatRunning.value == false
   val saveArchiveLauncher = rememberFileChooserLauncher(false) { to: URI? ->
     val archive = chatArchiveFile.value
+    val shouldRestart = restartChatAfterExport.value
+    chatArchiveFile.value = null
+    restartChatAfterExport.value = false
     if (archive != null) {
-      chatArchiveFile.value = null
       if (to != null) {
         progressIndicator.value = true
         withLongRunningApi {
@@ -220,14 +223,24 @@ fun DatabaseManagementView() {
             )
           } finally {
             runCatching { File(archive).delete() }
-            progressIndicator.value = false
+            if (shouldRestart) {
+              startChat(m, chatLastStart, m.chatDbChanged, progressIndicator)
+            } else {
+              progressIndicator.value = false
+            }
           }
         }
       } else {
         runCatching { File(archive).delete() }
+        if (shouldRestart) {
+          startChat(m, chatLastStart, m.chatDbChanged, progressIndicator)
+        }
       }
+    } else if (shouldRestart) {
+      startChat(m, chatLastStart, m.chatDbChanged, progressIndicator)
     }
   }
+
 
   val appFilesCountAndSize = remember { mutableStateOf(directoryFileCountAndSize(appFilesDir.absolutePath)) }
   val importArchiveLauncher = rememberFileChooserLauncher(true) { to: URI? ->
@@ -275,7 +288,7 @@ fun DatabaseManagementView() {
             disabled = operationsDisabled
           )
         }
-        SettingsActionItem(
+               SettingsActionItem(
           painterResource(MR.images.ic_ios_share),
           stringResource(MR.strings.export_database),
           click = {
@@ -285,8 +298,15 @@ fun DatabaseManagementView() {
                 DatabaseEncryptionView(chatModel, false)
               }
             } else {
+              restartChatAfterExport.value = !stopped
               stopChatRunBlockStartChat(stopped, chatLastStart, progressIndicator) {
-                exportArchive(m, progressIndicator, chatArchiveFile, saveArchiveLauncher)
+                val launched = exportArchive(m, progressIndicator, chatArchiveFile, saveArchiveLauncher)
+                if (!launched) {
+                  restartChatAfterExport.value = false
+                  true
+                } else {
+                  false
+                }
               }
             }
           },
@@ -294,6 +314,7 @@ fun DatabaseManagementView() {
           iconColor = MaterialTheme.colors.primary,
           disabled = operationsDisabled
         )
+
         SettingsActionItem(
           painterResource(MR.images.ic_download),
           stringResource(MR.strings.import_database),
@@ -521,10 +542,9 @@ private fun stopChat(m: ChatModel, progressIndicator: MutableState<Boolean>? = n
     var stoppedOk = false
     try {
       progressIndicator?.value = true
+      chatModel.chatId.value = null
       stopChatAsync(m)
       platform.androidChatStopped()
-      // close chat view for desktop
-      chatModel.chatId.value = null
       if (appPlatform.isDesktop) {
         ModalManager.end.closeModals()
       }
@@ -654,7 +674,7 @@ private suspend fun exportArchive(
   saveArchiveLauncher: FileChooserLauncher
 ): Boolean {
   progressIndicator.value = true
-  try {
+  return try {
     val (archiveFile, archiveErrors) = exportChatArchive(m, null, chatArchiveFile)
     chatArchiveFile.value = archiveFile
     if (archiveErrors.isEmpty()) {
@@ -667,11 +687,12 @@ private suspend fun exportArchive(
       }
     }
     progressIndicator.value = false
+    true
   } catch (e: Throwable) {
     AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error_exporting_chat_database), e.toString())
     progressIndicator.value = false
+    false
   }
-  return false
 }
 
 suspend fun exportChatArchive(
