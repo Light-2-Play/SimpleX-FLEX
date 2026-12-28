@@ -2,16 +2,24 @@ package chat.simplex.common.platform
 
 import android.app.Application
 import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import chat.simplex.common.helpers.toURI
 import chat.simplex.common.helpers.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.*
 import java.net.URI
+import java.util.UUID
 
 actual val dataDir: File = androidAppContext.dataDir
 actual val tmpDir: File = androidAppContext.getDir("temp", Application.MODE_PRIVATE)
@@ -36,47 +44,135 @@ actual fun desktopOpenDatabaseDir() {}
 actual fun desktopOpenDir(dir: File) {}
 
 @Composable
-actual fun rememberFileChooserLauncher(getContent: Boolean, rememberedValue: Any?, onResult: (URI?) -> Unit): FileChooserLauncher {
+actual fun rememberFileChooserLauncher(
+  getContent: Boolean,
+  rememberedValue: Any?,
+  onResult: (URI?) -> Unit
+): FileChooserLauncher {
+  val currentOnResult = rememberUpdatedState(onResult)
+  val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
+  val contract: ActivityResultContract<String, Uri?> = remember(getContent) {
+    if (getContent) {
+      ActivityResultContracts.GetContent()
+    } else {
+      ActivityResultContracts.CreateDocument("*/*")
+    }
+  }
   val launcher = rememberLauncherForActivityResult(
-    contract = if (getContent) ActivityResultContracts.GetContent() else ActivityResultContracts.CreateDocument("*/*"),
-    onResult = { onResult(it?.toURI()) }
+    contract = contract,
+    onResult = { currentOnResult.value(it?.toURI()) }
   )
-  return FileChooserLauncher(launcher)
+  return remember(launcher, registry, contract) {
+    FileChooserLauncher(launcher, registry, contract, currentOnResult)
+  }
 }
 
 @Composable
-actual fun rememberFileChooserMultipleLauncher(onResult: (List<URI>) -> Unit): FileChooserMultipleLauncher {
+actual fun rememberFileChooserMultipleLauncher(
+  onResult: (List<URI>) -> Unit
+): FileChooserMultipleLauncher {
+  val currentOnResult = rememberUpdatedState(onResult)
+  val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
+  val contract: ActivityResultContract<String, List<Uri>> = remember {
+    ActivityResultContracts.GetMultipleContents()
+  }
   val launcher = rememberLauncherForActivityResult(
-    contract = ActivityResultContracts.GetMultipleContents(),
-    onResult = { onResult(it.map { it.toURI() }) }
+    contract = contract,
+    onResult = { uris -> currentOnResult.value(uris.map { it.toURI() }) }
   )
-  return FileChooserMultipleLauncher(launcher)
+  return remember(launcher, registry, contract) {
+    FileChooserMultipleLauncher(launcher, registry, contract, currentOnResult)
+  }
 }
 
 actual class FileChooserLauncher actual constructor() {
-  private lateinit var launcher: ManagedActivityResultLauncher<String, Uri?>
+  private var launcher: ManagedActivityResultLauncher<String, Uri?>? = null
+  private var registry: ActivityResultRegistry? = null
+  private var contract: ActivityResultContract<String, Uri?>? = null
+  private var onResultState: State<(URI?) -> Unit>? = null
 
-  constructor(launcher: ManagedActivityResultLauncher<String, Uri?>): this() {
+  constructor(
+    launcher: ManagedActivityResultLauncher<String, Uri?>,
+    registry: ActivityResultRegistry? = null,
+    contract: ActivityResultContract<String, Uri?>? = null,
+    onResultState: State<(URI?) -> Unit>? = null
+  ) : this() {
     this.launcher = launcher
+    this.registry = registry
+    this.contract = contract
+    this.onResultState = onResultState
   }
 
   actual suspend fun launch(input: String) {
     withContext(Dispatchers.Main) {
-      launcher.launch(input)
+      val currentLauncher = launcher
+      if (currentLauncher != null) {
+        try {
+          currentLauncher.launch(input)
+          return@withContext
+        } catch (_: IllegalStateException) {
+          // Fallback if the composable left composition before async export finished
+        }
+      }
+      val reg = registry ?: error("ActivityResultRegistry is unavailable")
+      val ct = contract ?: error("ActivityResultContract is unavailable")
+      val cb = onResultState ?: error("Result callback is unavailable")
+      var oneShot: ActivityResultLauncher<String>? = null
+      val registered = reg.register(
+        "simplex_file_chooser_${UUID.randomUUID()}",
+        ct
+      ) { uri ->
+        runCatching { oneShot?.unregister() }
+        cb.value(uri?.toURI())
+      }
+      oneShot = registered
+      registered.launch(input)
     }
   }
 }
 
 actual class FileChooserMultipleLauncher actual constructor() {
-  private lateinit var launcher: ManagedActivityResultLauncher<String, List<Uri>>
+  private var launcher: ManagedActivityResultLauncher<String, List<Uri>>? = null
+  private var registry: ActivityResultRegistry? = null
+  private var contract: ActivityResultContract<String, List<Uri>>? = null
+  private var onResultState: State<(List<URI>) -> Unit>? = null
 
-  constructor(launcher: ManagedActivityResultLauncher<String, List<Uri>>): this() {
+  constructor(
+    launcher: ManagedActivityResultLauncher<String, List<Uri>>,
+    registry: ActivityResultRegistry? = null,
+    contract: ActivityResultContract<String, List<Uri>>? = null,
+    onResultState: State<(List<URI>) -> Unit>? = null
+  ) : this() {
     this.launcher = launcher
+    this.registry = registry
+    this.contract = contract
+    this.onResultState = onResultState
   }
 
   actual suspend fun launch(input: String) {
     withContext(Dispatchers.Main) {
-      launcher.launch(input)
+      val currentLauncher = launcher
+      if (currentLauncher != null) {
+        try {
+          currentLauncher.launch(input)
+          return@withContext
+        } catch (_: IllegalStateException) {
+          // Fallback if the composable left composition before launch
+        }
+      }
+      val reg = registry ?: error("ActivityResultRegistry is unavailable")
+      val ct = contract ?: error("ActivityResultContract is unavailable")
+      val cb = onResultState ?: error("Result callback is unavailable")
+      var oneShot: ActivityResultLauncher<String>? = null
+      val registered = reg.register(
+        "simplex_file_chooser_multi_${UUID.randomUUID()}",
+        ct
+      ) { uris ->
+        runCatching { oneShot?.unregister() }
+        cb.value(uris.map { it.toURI() })
+      }
+      oneShot = registered
+      registered.launch(input)
     }
   }
 }
