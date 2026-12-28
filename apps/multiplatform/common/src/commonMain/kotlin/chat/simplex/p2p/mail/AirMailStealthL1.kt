@@ -125,12 +125,13 @@ object AirMailStealthL1 {
     val plainBody = "$greeting\n\n$body\n\n$signoff\n$cleanName"
     val escapedName = escapeHtml(cleanName)
     val htmlBody = buildString {
-      append("<!DOCTYPE html><html><body style=\"font-family:sans-serif;font-size:14px;color:#222;\">")
+      append("<!DOCTYPE html><html><body style='font-family:sans-serif;font-size:14px;color:#222;'>")
       append("<p>").append(greeting).append("</p>")
       append("<p>").append(body).append("</p>")
       append("<p>").append(signoff).append("<br/>").append(escapedName).append("</p>")
       append("</body></html>")
     }
+
 
     val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
     val prefix = FILE_PREFIXES[rng.nextInt(FILE_PREFIXES.size)]
@@ -358,9 +359,10 @@ object AirMailStealthL1 {
     }
   }
 
-  private fun escapeHtml(s: String): String =
+    private fun escapeHtml(s: String): String =
     s.replace("&", "&")
       .replace("<", "<")
       .replace(">", ">")
-      .replace("\"", """)
+      .replace('"' .toString(), """)
 }
+
