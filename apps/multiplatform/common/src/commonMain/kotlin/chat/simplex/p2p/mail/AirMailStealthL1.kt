@@ -46,7 +46,7 @@ object AirMailStealthL1 {
     "Notes from earlier today",
     "Small layout preview",
     "Following up on our plan",
-    "Checklist & quick snapshot",
+    "Checklist and quick snapshot",
     "Summary for this week",
     "Reference image attached"
   )
@@ -59,11 +59,11 @@ object AirMailStealthL1 {
   )
 
   private val BODY_LINES = listOf(
-    "Attaching the updated preview we talked about earlier. Let me know if anything needs adjusting.",
-    "Here is the quick snapshot from the latest notes. Everything looks on track on my side.",
-    "Sending over the small reference image from today's draft so we stay aligned.",
-    "Sharing the current summary and preview image. Take a look whenever you have a spare minute.",
-    "Put together a quick update with the latest preview attached. No rush to reply."
+    "Attaching the updated preview we talked about earlier.",
+    "Here is the quick snapshot from the latest notes.",
+    "Sending over the small reference image from today's draft.",
+    "Sharing the current summary and preview image.",
+    "Put together a quick update with the latest preview attached."
   )
 
   private val SIGNOFFS = listOf(
@@ -82,21 +82,28 @@ object AirMailStealthL1 {
   )
 
   fun buildNeutralThreadId(sessionId: String, senderEmail: String): String {
-    val domain = senderEmail.substringAfter("@", "mail.local").ifBlank { "mail.local" }
-    val digest = AirMailPrimitives.sha256("stealth-l1-tid|$sessionId".toByteArray(Charsets.UTF_8))
+    val domain = senderEmail.substringAfter("@", "mail.local")
+      .ifBlank { "mail.local" }
+    val seed = ("stealth-l1-tid|" + sessionId).toByteArray(Charsets.UTF_8)
+    val digest = AirMailPrimitives.sha256(seed)
     val hex = digest.take(16).joinToString("") { "%02x".format(it) }
-    return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}@$domain"
+    return hex.substring(0, 8) + "-" +
+      hex.substring(8, 12) + "-" +
+      hex.substring(12, 16) + "-" +
+      hex.substring(16, 20) + "-" +
+      hex.substring(20, 32) + "@" + domain
   }
 
   fun buildMessageId(senderEmail: String): String {
-    val domain = senderEmail.substringAfter("@", "mail.local").ifBlank { "mail.local" }
-    return "${UUID.randomUUID()}@$domain"
+    val domain = senderEmail.substringAfter("@", "mail.local")
+      .ifBlank { "mail.local" }
+    return UUID.randomUUID().toString() + "@" + domain
   }
 
   fun pickNeutralSubject(sessionId: String, isReply: Boolean): String {
     val idx = (sessionId.hashCode() and 0x7FFFFFFF) % SUBJECT_TEMPLATES.size
     val base = SUBJECT_TEMPLATES[idx]
-    return if (isReply) "Re: $base" else base
+    return if (isReply) "Re: " + base else base
   }
 
   fun buildCoverMail(
@@ -110,21 +117,25 @@ object AirMailStealthL1 {
     val greeting = GREETINGS[rng.nextInt(GREETINGS.size)]
     val body = BODY_LINES[rng.nextInt(BODY_LINES.size)]
     val signoff = SIGNOFFS[rng.nextInt(SIGNOFFS.size)]
-    val cleanName = senderName.trim().ifEmpty { senderEmail.substringBefore("@") }
+    val cleanName = senderName.trim()
+      .ifEmpty { senderEmail.substringBefore("@") }
 
-    val plainBody = "$greeting\n\n$body\n\n$signoff\n$cleanName"
+    val plainBody = greeting + "\n\n" + body + "\n\n" + signoff + "\n" + cleanName
     val escapedName = escapeHtml(cleanName)
     val htmlBody = buildString {
-      append("<!DOCTYPE html><html><body style='font-family:sans-serif;font-size:14px;color:#222;'>")
+      append("<!DOCTYPE html><html>")
+      append("<body style='font-family:sans-serif;font-size:14px;color:#222;'>")
       append("<p>").append(greeting).append("</p>")
       append("<p>").append(body).append("</p>")
-      append("<p>").append(signoff).append("<br/>").append(escapedName).append("</p>")
+      append("<p>").append(signoff).append("<br/>")
+      append(escapedName).append("</p>")
       append("</body></html>")
     }
 
     val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
     val prefix = FILE_PREFIXES[rng.nextInt(FILE_PREFIXES.size)]
-    val carrierFileName = "${prefix}_${ts}_${100 + rng.nextInt(900)}.png"
+    val suffix = (100 + rng.nextInt(900)).toString()
+    val carrierFileName = prefix + "_" + ts + "_" + suffix + ".png"
     val pngBytes = encodePayloadIntoPng(envelopeBytes)
 
     return StealthL1CoverMail(
@@ -239,8 +250,9 @@ object AirMailStealthL1 {
 
   fun wrapBlobAsStealthZip(rawBlobFile: File, workDir: File): Pair<String, File> {
     val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-    val zipName = "archive_${ts}_${100 + rng.nextInt(900)}.zip"
-    val destZip = File(workDir, "stl1_${UUID.randomUUID()}.zip")
+    val suffix = (100 + rng.nextInt(900)).toString()
+    val zipName = "archive_" + ts + "_" + suffix + ".zip"
+    val destZip = File(workDir, "stl1_" + UUID.randomUUID().toString() + ".zip")
     val rawBytes = rawBlobFile.readBytes()
     val crc = CRC32().apply { update(rawBytes) }.value
 
@@ -336,5 +348,5 @@ object AirMailStealthL1 {
     s.replace("&", "&")
       .replace("<", "<")
       .replace(">", ">")
-      .replace('"'.toString(), """)
+      .replace(34.toChar().toString(), """)
 }
