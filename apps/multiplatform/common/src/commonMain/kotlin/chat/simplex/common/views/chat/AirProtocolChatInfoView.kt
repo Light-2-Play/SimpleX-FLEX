@@ -533,7 +533,7 @@ fun AirMailNativeChatInfoView(
 
     // Encryption & Email transport info
     SectionView(title = stringResource(MR.strings.conn_stats_section_title_servers)) {
-      InfoRow("E2E encryption", "2-Tier PQE (${summary.peerPq1Algo} + ${summary.peerPq2Algo})")
+      InfoRow("E2E encryption", "FLEX Q1")
       InfoRowEllipsis("Peer email", summary.peerEmail) {
         clipboard.setText(AnnotatedString(summary.peerEmail))
         showToast(generalGetString(MR.strings.copied))
