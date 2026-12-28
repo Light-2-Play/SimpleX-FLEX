@@ -157,14 +157,15 @@ fun AirMailChatListRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
       ) {
-        Text(
-          text = chat.lastMessage.ifBlank { "${chat.peerEmail} • ${chat.peerPq1Algo} + ${chat.peerPq2Algo}" },
-          fontSize = 13.5.sp,
-          color = MaterialTheme.colors.secondary,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f).padding(end = 8.dp)
-        )
+       Text(
+  text = chat.lastMessage.ifBlank { "${chat.peerEmail} • FLEX Q1" },
+  fontSize = 13.5.sp,
+  color = MaterialTheme.colors.secondary,
+  maxLines = 1,
+  overflow = TextOverflow.Ellipsis,
+  modifier = Modifier.weight(1f).padding(end = 8.dp)
+)
+
         if (chat.unreadCount > 0) {
           Box(
             modifier = Modifier
@@ -264,14 +265,15 @@ private fun AirMailAccountSetupScreen(
       IconButton(onClick = onBack) {
         Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colors.primary)
       }
-      Column(modifier = Modifier.weight(1f)) {
-        Text("AirMessage Mail Setup", fontSize = 19.sp, fontWeight = FontWeight.Bold)
-        Text(
-          text = "Double Ratchet + 2-Tier PQE (${AirMailPqRegistry.tier1Default.algorithmId} / ${AirMailPqRegistry.tier2Default.algorithmId})",
-          fontSize = 12.sp,
-          color = MaterialTheme.colors.primary
-        )
-      }
+     Column(modifier = Modifier.weight(1f)) {
+  Text("AirMessage Mail Setup", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+  Text(
+    text = "FLEX Q1",
+    fontSize = 12.sp,
+    color = MaterialTheme.colors.primary
+  )
+}
+
     }
 
     Row(
