@@ -531,21 +531,39 @@ fun AirMailNativeChatInfoView(
 
     SectionDividerSpaced()
 
-    // Encryption & Email transport info
+        // Encryption & Email transport info
+    val stealthState = remember(summary.stealthPreset) { mutableStateOf(summary.stealthPreset) }
+    val stealthOptions = remember {
+      listOf(
+        AirMailStealthPreset.OFF to AirMailStealthPreset.OFF.displayName,
+        AirMailStealthPreset.STEALTH_L1 to AirMailStealthPreset.STEALTH_L1.displayName
+      )
+    }
     SectionView(title = stringResource(MR.strings.conn_stats_section_title_servers)) {
       InfoRow("E2E encryption", "FLEX Q1")
+      ExposedDropDownSettingRow(
+        "Stealth preset",
+        stealthOptions,
+        stealthState,
+        icon = painterResource(MR.images.ic_shield),
+        enabled = remember { mutableStateOf(true) },
+        onSelected = { preset ->
+          stealthState.value = preset
+          RichHaptics.perform(HapticPattern.CLICK)
+          AirMailManager.setStealthPreset(sessionId, preset)
+          showToast("Stealth preset: ${preset.displayName}")
+        }
+      )
       InfoRowEllipsis("Peer email", summary.peerEmail) {
         clipboard.setText(AnnotatedString(summary.peerEmail))
         showToast(generalGetString(MR.strings.copied))
       }
-      if (account != null) {
-        InfoRow("Stealth disguise", account.stealthMode.displayName)
-      }
-        InfoRowEllipsis("Sync status", syncStatus) {
+      InfoRowEllipsis("Sync status", syncStatus) {
         clipboard.setText(AnnotatedString(syncStatus))
         showToast(generalGetString(MR.strings.copied))
       }
     }
+
 
     if (myInviteUri.isNotBlank()) {
       SectionDividerSpaced()
