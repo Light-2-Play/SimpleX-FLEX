@@ -130,28 +130,31 @@ data class ComposeState(
   // the max file size the user may attach, raised by their active badge unless the chat is incognito; kept in sync on chat switch
   val maxFileSize: Long = getMaxFileSize(FileProtocol.XFTP),
   val sendIncognito: Boolean = false
-) {
-  constructor(editingItem: ChatItem, liveMessage: LiveMessage? = null, useLinkPreviews: Boolean): this(
-    ComposeMessage(
-      when (val mc = editingItem.content.msgContent) {
-        is MsgContent.MCChat -> stripTextLink(mc.text, mc.chatLink.connLinkStr)
-        else -> {
-          val raw = editingItem.content.text
-          if (raw.startsWith(FlexSq1Manager.MESSAGE_PREFIX)) {
-            FlexSq1Manager.lookupCachedPlaintext(raw) ?: raw
-          } else raw
-        }
-      }
-    ),
-    run {
+) 
+private fun resolveEditingRawText(editingItem: ChatItem): String =
+  when (val mc = editingItem.content.msgContent) {
+    is MsgContent.MCChat -> stripTextLink(mc.text, mc.chatLink.connLinkStr)
+    else -> {
       val raw = editingItem.content.text
       if (raw.startsWith(FlexSq1Manager.MESSAGE_PREFIX)) {
-        val plain = FlexSq1Manager.lookupCachedPlaintext(raw) ?: raw
-        parseToMarkdown(plain) ?: FormattedText.plain(plain)
-      } else {
-        editingItem.formattedText ?: FormattedText.plain(raw)
-      }
-    },
+        FlexSq1Manager.lookupCachedPlaintext(raw) ?: raw
+      } else raw
+    }
+  }
+
+private fun resolveEditingFormattedText(editingItem: ChatItem): List<FormattedText> {
+  val raw = editingItem.content.text
+  return if (raw.startsWith(FlexSq1Manager.MESSAGE_PREFIX)) {
+    val plain = FlexSq1Manager.lookupCachedPlaintext(raw) ?: raw
+    parseToMarkdown(plain) ?: FormattedText.plain(plain)
+  } else {
+    editingItem.formattedText ?: FormattedText.plain(raw)
+  }
+}
+{
+  constructor(editingItem: ChatItem, liveMessage: LiveMessage? = null, useLinkPreviews: Boolean): this(
+    ComposeMessage(resolveEditingRawText(editingItem)),
+    resolveEditingFormattedText(editingItem),
     liveMessage,
     chatItemPreview(editingItem),
     ComposeContextItem.EditingItem(editingItem),
