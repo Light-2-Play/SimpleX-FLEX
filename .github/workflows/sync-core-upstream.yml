@@ -1,0 +1,187 @@
+name: Sync SimpleX Core Only
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Ветка или тег в simplex-chat/simplex-chat (например: stable, master, v6.4.0)"
+        required: true
+        default: "stable"
+      target_branch:
+        description: "Целевая ветка форка для PR"
+        required: true
+        default: "FLEX"
+      sync_build_scripts:
+        description: "Также обновить scripts/ (сборочные скрипты ядра Android/Desktop)"
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    # Автопроверка раз в неделю (понедельник, 06:00 UTC)
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-core-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-core:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: https://github.com/simplex-chat/simplex-chat.git
+      UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'stable' }}
+      TARGET_BRANCH: ${{ github.event.inputs.target_branch || 'FLEX' }}
+      SYNC_SCRIPTS: ${{ github.event.inputs.sync_build_scripts || 'false' }}
+
+    steps:
+      - name: Checkout fork branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+
+      - name: Clone upstream SimpleX Chat
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" /tmp/upstream
+          UPSTREAM_SHA=$(git -C /tmp/upstream rev-parse --short HEAD)
+          UPSTREAM_FULL_SHA=$(git -C /tmp/upstream rev-parse HEAD)
+          UPSTREAM_MSG=$(git -C /tmp/upstream log -1 --pretty=%s)
+          CORE_VERSION=$(grep -iE '^version:' /tmp/upstream/simplex-chat.cabal | awk '{print $2}' || echo "unknown")
+
+          echo "UPSTREAM_SHA=$UPSTREAM_SHA" >> "$GITHUB_ENV"
+          echo "UPSTREAM_FULL_SHA=$UPSTREAM_FULL_SHA" >> "$GITHUB_ENV"
+          echo "UPSTREAM_MSG=$UPSTREAM_MSG" >> "$GITHUB_ENV"
+          echo "CORE_VERSION=$CORE_VERSION" >> "$GITHUB_ENV"
+
+      - name: Sync ONLY Core directories and manifests
+        run: |
+          set -euo pipefail
+
+          # Белый список директорий ядра (apps/ сюда НЕ входит)
+          CORE_DIRS=(
+            "src"
+            "app"
+            "tests"
+            "nix"
+            "packages"
+          )
+
+          # Белый список корневых файлов сборки и зависимостей ядра
+          CORE_FILES=(
+            "simplex-chat.cabal"
+            "cabal.project"
+            "cabal.project.freeze"
+            "package.yaml"
+            "stack.yaml"
+            "stack.yaml.lock"
+            "flake.nix"
+            "flake.lock"
+          )
+
+          for dir in "${CORE_DIRS[@]}"; do
+            if [ -d "/tmp/upstream/$dir" ]; then
+              mkdir -p "./$dir"
+              rsync -a --delete "/tmp/upstream/$dir/" "./$dir/"
+              echo "Synced dir: $dir/"
+            fi
+          done
+
+          for file in "${CORE_FILES[@]}"; do
+            if [ -f "/tmp/upstream/$file" ]; then
+              cp "/tmp/upstream/$file" "./$file"
+              echo "Synced file: $file"
+            fi
+          done
+
+          if [ "$SYNC_SCRIPTS" = "true" ] && [ -d "/tmp/upstream/scripts" ]; then
+            mkdir -p "./scripts"
+            rsync -a --delete "/tmp/upstream/scripts/" "./scripts/"
+            echo "Synced dir: scripts/"
+          fi
+
+      - name: Safety check (ensure apps/ is untouched)
+        run: |
+          if git status --porcelain | grep -E '^.{2} apps/'; then
+            echo "::error::Обнаружены изменения в apps/ — синхронизация прервана для защиты кода форка."
+            exit 1
+          fi
+
+      - name: Check for changes and analyze FFI/API impact
+        id: changes
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "Ядро уже актуально относительно $UPSTREAM_REF ($UPSTREAM_SHA)."
+            exit 0
+          fi
+
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          CHANGED_COUNT=$(git diff --cached --name-only | wc -l | tr -d ' ')
+          echo "changed_count=$CHANGED_COUNT" >> "$GITHUB_OUTPUT"
+
+          # Проверяем, затронуты ли файлы API/FFI, которые могут требовать правок в Kotlin
+          API_HITS=$(git diff --cached --name-only | grep -E 'src/Simplex/Chat/(Mobile|Controller|View|Events|Protocol|Messages/CIContent)' || true)
+          {
+            echo "api_hits<<EOF"
+            echo "$API_HITS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          STAT_SUMMARY=$(git diff --cached --stat | tail -n 1)
+          echo "stat_summary=$STAT_SUMMARY" >> "$GITHUB_OUTPUT"
+
+      - name: Commit, push and open Pull Request
+        if: steps.changes.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          SAFE_REF=$(echo "$UPSTREAM_REF" | tr '/:@' '-')
+          SYNC_BRANCH="sync/core-${SAFE_REF}-${UPSTREAM_SHA}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$SYNC_BRANCH"
+          git commit -m "chore(core): sync SimpleX core from ${UPSTREAM_REF} (${CORE_VERSION} @ ${UPSTREAM_SHA})"
+          git push --force-with-lease origin "$SYNC_BRANCH"
+
+          API_WARNING=""
+          if [ -n "${{ steps.changes.outputs.api_hits }}" ]; then
+            API_WARNING="
+          ### Внимание: изменены файлы FFI / JSON-API ядра
+          Проверь совместимость Kotlin-моделей в \`apps/multiplatform/common/.../model/\`:
+          \`\`\`
+          ${{ steps.changes.outputs.api_hits }}
+          \`\`\`
+          "
+          fi
+
+          PR_BODY=$(cat <<EOF
+          Автоматическая синхронизация **только Haskell-ядра** из \`simplex-chat/simplex-chat\`.
+
+          - **Источник:** \`${UPSTREAM_REF}\` (\`${UPSTREAM_FULL_SHA}\`)
+          - **Версия ядра (.cabal):** \`${CORE_VERSION}\`
+          - **Последний коммит upstream:** ${UPSTREAM_MSG}
+          - **Статистика:** \`${{ steps.changes.outputs.stat_summary }}\`
+          - **Папка \`apps/\`:** не затронута (подтверждено проверкой)
+          ${API_WARNING}
+          EOF
+          )
+
+          EXISTING_PR=$(gh pr list --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --body "$PR_BODY"
+          else
+            gh pr create \
+              --base "$TARGET_BRANCH" \
+              --head "$SYNC_BRANCH" \
+              --title "chore(core): update SimpleX core to ${CORE_VERSION} (${UPSTREAM_REF}@${UPSTREAM_SHA})" \
+              --body "$PR_BODY"
+          fi
