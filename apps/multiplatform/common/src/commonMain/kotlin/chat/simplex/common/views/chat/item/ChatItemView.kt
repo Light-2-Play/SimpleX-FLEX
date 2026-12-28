@@ -43,6 +43,9 @@ import kotlin.math.*
 import chat.simplex.common.platform.StorySyncManager
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import chat.simplex.p2p.mail.*
+
+private val processedFlexSq1Handshakes = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
 val LocalVoiceTranscriptionWidget = staticCompositionLocalOf<@Composable (ChatItem) -> Unit> {
   { cItem ->
@@ -140,12 +143,87 @@ fun ChatItemView(
   bubbleInteractionSource: MutableInteractionSource = remember { MutableInteractionSource() },
 ) {
   val cInfo = chat.chatInfo
-  
-  // Скрывает XFTP-сообщения сторис:
+
+  // Скрывает XFTP-сообщения сторис и служебные рукопожатия FLEX SQ1:
   val rawText = cItem.content.text.trim()
   if (rawText.startsWith(StorySyncManager.STORY_TAG_PREFIX)) {
     Box(Modifier.size(0.dp)) {}
     return
+  }
+
+  if (FlexSq1Manager.isHandshakeWireText(rawText)) {
+    val dedupKey = "${cInfo.id}:${cItem.id}"
+    LaunchedEffect(dedupKey) {
+      if (processedFlexSq1Handshakes.add(dedupKey)) {
+        when (val hs = FlexSq1Manager.processIncomingText(cInfo.id, rawText)) {
+          is FlexSq1IncomingResult.HandshakeInitReceived -> {
+            if (!cItem.chatDir.sent) {
+              withBGApi {
+                controller.apiSendMessages(
+                  rh = rhId,
+                  type = cInfo.chatType,
+                  id = cInfo.apiId,
+                  scope = cInfo.groupChatScope(),
+                  sendAsGroup = false,
+                  live = false,
+                  ttl = null,
+                  sign = false,
+                  composedMessages = listOf(
+                    ComposedMessage(null, null, MsgContent.MCText(hs.ackWireText), emptyMap())
+                  )
+                )
+              }
+              showToast("FLEX SQ1 active • Code: ${hs.safetyCode}")
+            }
+          }
+          is FlexSq1IncomingResult.HandshakeAckCompleted -> {
+            if (!cItem.chatDir.sent && hs.safetyCode.isNotBlank()) {
+              showToast("FLEX SQ1 established • Code: ${hs.safetyCode}")
+            }
+          }
+          is FlexSq1IncomingResult.Error -> {
+            showToast("FLEX SQ1: ${hs.reason}")
+          }
+          else -> {}
+        }
+      }
+    }
+    Box(Modifier.size(0.dp)) {}
+    return
+  }
+
+  val cItem = remember(cItem.id, rawText, cItem.meta.itemEdited) {
+    if (!rawText.startsWith(FlexSq1Manager.MESSAGE_PREFIX)) {
+      cItem
+    } else {
+      val resolvedText = FlexSq1Manager.lookupCachedPlaintext(rawText) ?: when (
+        val res = FlexSq1Manager.processIncomingText(cInfo.id, rawText)
+      ) {
+        is FlexSq1IncomingResult.DecryptedMessage -> res.plaintext
+        is FlexSq1IncomingResult.Error -> "[FLEX SQ1: ${res.reason}]"
+        else -> rawText
+      }
+      val oldMc = cItem.content.msgContent
+      val newMc: MsgContent? = when (oldMc) {
+        is MsgContent.MCText -> MsgContent.MCText(resolvedText)
+        is MsgContent.MCLink -> MsgContent.MCText(resolvedText)
+        is MsgContent.MCImage -> MsgContent.MCImage(resolvedText, image = oldMc.image)
+        is MsgContent.MCVideo -> MsgContent.MCVideo(resolvedText, image = oldMc.image, duration = oldMc.duration)
+        is MsgContent.MCVoice -> MsgContent.MCVoice(resolvedText, duration = oldMc.duration)
+        is MsgContent.MCFile -> MsgContent.MCFile(resolvedText)
+        else -> oldMc
+      }
+      val newContent: CIContent = when (val cur = cItem.content) {
+        is CIContent.SndMsgContent -> if (newMc != null) cur.copy(msgContent = newMc) else cur
+        is CIContent.RcvMsgContent -> if (newMc != null) cur.copy(msgContent = newMc) else cur
+        else -> cur
+      }
+      cItem.copy(
+        content = newContent,
+        formattedText = parseToMarkdown(resolvedText),
+        markdownBlocks = null
+      )
+    }
   }
 
   val uriHandler = LocalUriHandler.current
@@ -448,7 +526,7 @@ fun ChatItemView(
                     modifier = Modifier
                       .fillMaxWidth()
                       .padding(horizontal = 8.dp, vertical = 6.dp)
-                      .horizontalScroll(rememberScrollState()), 
+                      .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceEvenly
                   ) {
@@ -468,7 +546,7 @@ fun ChatItemView(
                 }
               }
 
-             @Composable
+              @Composable
               fun DeleteItemMenu() {
                 LiquidGlassDropdownMenu(
                   expanded = showMenu.value,
@@ -601,8 +679,8 @@ fun ChatItemView(
                           showMenu.value = false
                         })
                       }
-                      
-if (cItem.meta.itemDeleted == null && !cItem.isLiveDummy && !live) {
+
+                      if (cItem.meta.itemDeleted == null && !cItem.isLiveDummy && !live) {
                         ItemAction(
                           text = "Portal",
                           composable = { PortalLogoCanvas(size = 22.dp) },
@@ -614,7 +692,7 @@ if (cItem.meta.itemDeleted == null && !cItem.isLiveDummy && !live) {
                           }
                         )
                       }
-                      
+
                       ItemInfoAction(cInfo, cItem, showItemDetails, showMenu)
 
                       if (revealed.value) {
@@ -1601,6 +1679,7 @@ fun deleteMessageAlertDialog(chatItem: ChatItem, questionText: String, chatInfo:
     }
   )
 }
+
 fun showSelectTextDialog(text: String) {
   AlertManager.shared.showAlertDialogButtons(
     title = "Select text",
@@ -1744,7 +1823,7 @@ fun PreviewChatItemView(
     setReaction = { _, _, _, _ -> },
     showItemDetails = { _, _ -> },
     reveal = {},
-    showMemberInfo = { _, _ ->},
+    showMemberInfo = { _, _ -> },
     showChatInfo = {},
     showViaProxy = false,
     showTimestamp = true,
@@ -1832,7 +1911,7 @@ fun PreviewChatItemViewDeletedContent() = BubblePreview {
       setReaction = { _, _, _, _ -> },
       showItemDetails = { _, _ -> },
       reveal = {},
-      showMemberInfo = { _, _ ->},
+      showMemberInfo = { _, _ -> },
       showChatInfo = {},
       showViaProxy = false,
       preview = true,
