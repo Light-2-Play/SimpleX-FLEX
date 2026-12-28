@@ -1,7 +1,6 @@
 package chat.simplex.p2p.mail
 
 import kotlinx.serialization.Serializable
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -33,12 +32,6 @@ data class StealthL1CoverMail(
   val carrierPngBytes: ByteArray
 )
 
-/**
- * Stealth L1 disguise engine for AirMessage Mail:
- * - Zero custom X-headers, zero "am." Message-ID prefixes, zero hidden HTML/Unicode spam traps.
- * - Embeds opaque FLEX Q1 payload inside a structurally valid, CRC32-verified procedural PNG (zTXt chunk).
- * - Wraps encrypted file attachments inside a valid STORED ZIP container to avoid raw .bin spam flags.
- */
 object AirMailStealthL1 {
   private val PNG_SIGNATURE = byteArrayOf(
     0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
@@ -106,9 +99,6 @@ object AirMailStealthL1 {
     return if (isReply) "Re: $base" else base
   }
 
-  /**
-   * Builds a clean cover email (plain + HTML + valid procedural PNG carrying [envelopeBytes]).
-   */
   fun buildCoverMail(
     sessionId: String,
     senderEmail: String,
@@ -132,7 +122,6 @@ object AirMailStealthL1 {
       append("</body></html>")
     }
 
-
     val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
     val prefix = FILE_PREFIXES[rng.nextInt(FILE_PREFIXES.size)]
     val carrierFileName = "${prefix}_${ts}_${100 + rng.nextInt(900)}.png"
@@ -149,11 +138,8 @@ object AirMailStealthL1 {
     )
   }
 
-  /**
-   * Encodes [payload] into a valid, unique procedural PNG image inside a standard zTXt chunk.
-   */
   fun encodePayloadIntoPng(payload: ByteArray): ByteArray {
-    val width = 48 + rng.nextInt(49)  // 48..96 px
+    val width = 48 + rng.nextInt(49)
     val height = 48 + rng.nextInt(49)
 
     val r1 = 40 + rng.nextInt(160)
@@ -165,7 +151,7 @@ object AirMailStealthL1 {
 
     val rawPixels = ByteArrayOutputStream(height * (1 + width * 3))
     for (y in 0 until height) {
-      rawPixels.write(0) // filter type 0 (None)
+      rawPixels.write(0)
       val ty = y.toFloat() / (height - 1).coerceAtLeast(1)
       for (x in 0 until width) {
         val tx = x.toFloat() / (width - 1).coerceAtLeast(1)
@@ -182,22 +168,21 @@ object AirMailStealthL1 {
     val ihdr = ByteBuffer.allocate(13).apply {
       putInt(width)
       putInt(height)
-      put(8) // bit depth
-      put(2) // color type: Truecolor RGB
-      put(0) // compression
-      put(0) // filter
-      put(0) // interlace
+      put(8)
+      put(2)
+      put(0)
+      put(0)
+      put(0)
     }.array()
 
     val idat = zlibCompress(rawPixels.toByteArray(), Deflater.BEST_SPEED)
 
     val kwBytes = STEALTH_CHUNK_KEYWORD.toByteArray(Charsets.ISO_8859_1)
-    // Level 0 (NO_COMPRESSION) produces a valid RFC 1950 zlib stream without wasting CPU on ciphertext
     val zPayload = zlibCompress(payload, Deflater.NO_COMPRESSION)
     val zTxtData = ByteArrayOutputStream(kwBytes.size + 2 + zPayload.size).apply {
       write(kwBytes)
-      write(0) // null terminator
-      write(0) // compression method 0 (zlib/deflate)
+      write(0)
+      write(0)
       write(zPayload)
     }.toByteArray()
 
@@ -210,10 +195,6 @@ object AirMailStealthL1 {
     return out.toByteArray()
   }
 
-  /**
-   * Attempts to extract a hidden FLEX Q1 envelope payload from a PNG attachment.
-   * Returns null if [bytes] is not a Stealth L1 PNG carrier.
-   */
   fun tryExtractPayloadFromPng(bytes: ByteArray): ByteArray? {
     if (bytes.size < 33) return null
     for (i in PNG_SIGNATURE.indices) {
@@ -251,15 +232,11 @@ object AirMailStealthL1 {
         break
       }
 
-      pos = dataEnd + 4 // skip CRC32
+      pos = dataEnd + 4
     }
     return null
   }
 
-  /**
-   * Wraps an encrypted attachment blob into a valid STORED ZIP container so email filters
-   * see a legitimate archive instead of a raw high-entropy .bin drop.
-   */
   fun wrapBlobAsStealthZip(rawBlobFile: File, workDir: File): Pair<String, File> {
     val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
     val zipName = "archive_${ts}_${100 + rng.nextInt(900)}.zip"
@@ -281,10 +258,6 @@ object AirMailStealthL1 {
     return zipName to destZip
   }
 
-  /**
-   * If [downloadedFile] is a Stealth L1 ZIP wrapper, unwraps the inner encrypted blob to [destFile].
-   * Otherwise returns [downloadedFile] unchanged.
-   */
   fun unwrapStealthZipIfNeeded(downloadedFile: File, destFile: File): File {
     if (!downloadedFile.exists() || downloadedFile.length() < 30L) return downloadedFile
     val header = ByteArray(4)
@@ -359,10 +332,9 @@ object AirMailStealthL1 {
     }
   }
 
-    private fun escapeHtml(s: String): String =
+  private fun escapeHtml(s: String): String =
     s.replace("&", "&")
       .replace("<", "<")
       .replace(">", ">")
-      .replace('"' .toString(), """)
+      .replace('"'.toString(), """)
 }
-
