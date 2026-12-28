@@ -856,7 +856,7 @@ fun ChatView(
               },
               addMembers = { groupInfo -> addGroupMembers(view = view, groupInfo = groupInfo, rhId = chatRh, close = { ModalManager.end.closeModals() }) },
               openGroupLink = { groupInfo -> openGroupLink(view = view, groupInfo = groupInfo, rhId = chatRh, close = { ModalManager.end.closeModals() }) },
-              markItemsRead = { itemsIds ->
+                           markItemsRead = { itemsIds ->
                 if (chatInfo.isAirMail) {
                   AirMailBridge.sessionIdFrom(chatInfo)?.let { AirMailManager.setOpenSession(it) }
                   return@ChatLayout
@@ -866,16 +866,16 @@ fun ChatView(
                   return@ChatLayout
                 }
                 withBGApi {
+                  val updatedChatInfo = chatModel.controller.apiChatItemsRead(
+                    chatRh,
+                    chatInfo.chatType,
+                    chatInfo.apiId,
+                    chatInfo.groupChatScope(),
+                    itemsIds
+                  )
                   withContext(Dispatchers.Main) {
                     chatModel.chatsContext.markChatItemsRead(chatRh, chatInfo.id, itemsIds)
                     ntfManager.cancelNotificationsForChat(chatInfo.id)
-                    val updatedChatInfo = chatModel.controller.apiChatItemsRead(
-                      chatRh,
-                      chatInfo.chatType,
-                      chatInfo.apiId,
-                      chatInfo.groupChatScope(),
-                      itemsIds
-                    )
                     if (updatedChatInfo != null) {
                       chatModel.chatsContext.updateChatInfo(chatRh, updatedChatInfo)
                     }
@@ -895,20 +895,21 @@ fun ChatView(
                   return@ChatLayout
                 }
                 withBGApi {
+                  chatModel.controller.apiChatRead(
+                    chatRh,
+                    chatInfo.chatType,
+                    chatInfo.apiId
+                  )
                   withContext(Dispatchers.Main) {
                     chatModel.chatsContext.markChatItemsRead(chatRh, chatInfo.id)
                     ntfManager.cancelNotificationsForChat(chatInfo.id)
-                    chatModel.controller.apiChatRead(
-                      chatRh,
-                      chatInfo.chatType,
-                      chatInfo.apiId
-                    )
                   }
                   withContext(Dispatchers.Main) {
                     chatModel.secondaryChatsContext.value?.markChatItemsRead(chatRh, chatInfo.id)
                   }
                 }
               },
+
               changeNtfsState = { enabled ->
                 if (chatInfo.isAirMessage) {
                   AirMessageBridge.setNotifications(chatInfo, enabled)
