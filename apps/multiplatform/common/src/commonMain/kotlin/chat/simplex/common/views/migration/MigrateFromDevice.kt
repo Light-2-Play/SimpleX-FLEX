@@ -447,23 +447,28 @@ fun LargeProgressView(value: Float, title: String, description: String) {
 private fun MutableState<MigrationFromState>.stopChat() {
   withBGApi {
     try {
-      stopChatAsync(chatModel)
+      if (chatModel.chatRunning.value != false) {
+        stopChatAsync(chatModel)
+      }
       try {
         controller.apiSaveAppSettings(AppSettings.current.prepareForExport())
-        state = if (appPreferences.initialRandomDBPassphrase.get()) MigrationFromState.PassphraseNotSet else MigrationFromState.PassphraseConfirmation
-        platform.androidChatStopped()
-      } catch (e: Exception) {
-        AlertManager.shared.showAlertMsg(
-          title = generalGetString(MR.strings.migrate_from_device_error_saving_settings),
-          text = e.stackTraceToString()
-        )
-        state = MigrationFromState.ChatStopFailed(reason = generalGetString(MR.strings.migrate_from_device_error_saving_settings))
+      } catch (e: Throwable) {
+        Log.e(TAG, "apiSaveAppSettings failed during migration stopChat (continuing): ${e.stackTraceToString()}")
       }
-    } catch (e: Exception) {
-      state = MigrationFromState.ChatStopFailed(reason = e.stackTraceToString().take(10))
+      state = if (appPreferences.initialRandomDBPassphrase.get()) {
+        MigrationFromState.PassphraseNotSet
+      } else {
+        MigrationFromState.PassphraseConfirmation
+      }
+      platform.androidChatStopped()
+    } catch (e: Throwable) {
+      Log.e(TAG, "Migration stopChat failed: ${e.stackTraceToString()}")
+      val reason = e.message?.takeIf { it.isNotBlank() } ?: e.toString()
+      state = MigrationFromState.ChatStopFailed(reason = reason)
     }
   }
 }
+
 
 private suspend fun MutableState<MigrationFromState>.verifyDatabasePassphrase(dbKey: String) {
   val error = controller.testStorageEncryption(dbKey)
@@ -482,8 +487,8 @@ private suspend fun MutableState<MigrationFromState>.verifyDatabasePassphrase(db
 private fun MutableState<MigrationFromState>.exportArchive() {
   withLongRunningApi {
     try {
-      getMigrationTempFilesDirectory().mkdir()
-      val (archivePath, archiveErrors) = exportChatArchive(chatModel, getMigrationTempFilesDirectory(), mutableStateOf(""))
+      val migDir = getMigrationTempFilesDirectory().apply { mkdirs() }
+      val (archivePath, archiveErrors) = exportChatArchive(chatModel, migDir, mutableStateOf(""))
       if (archiveErrors.isEmpty()) {
         uploadArchive(archivePath)
       } else {
@@ -492,7 +497,7 @@ private fun MutableState<MigrationFromState>.exportArchive() {
         }
         state = MigrationFromState.UploadConfirmation
       }
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       AlertManager.shared.showAlertMsg(
         title = generalGetString(MR.strings.migrate_from_device_error_exporting_archive),
         text = e.stackTraceToString()
@@ -501,6 +506,7 @@ private fun MutableState<MigrationFromState>.exportArchive() {
     }
   }
 }
+
 
 private fun MutableState<MigrationFromState>.uploadArchive(archivePath: String) {
   val totalBytes = File(archivePath).length()
@@ -720,9 +726,9 @@ private class MigrationFromChatReceiver(
               }
             }
           }
-        } catch (e: Exception) {
+               } catch (e: Exception) {
           Log.e(TAG, "MigrationChatReceiver recvMsg/processReceivedMsg exception: " + e.stackTraceToString())
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
           Log.e(TAG, "MigrationChatReceiver recvMsg/processReceivedMsg throwable: " + e.stackTraceToString())
           AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error), e.stackTraceToString())
         }
