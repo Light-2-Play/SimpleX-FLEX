@@ -754,14 +754,10 @@ object AirMailCryptoEngine {
       sentAtMs = System.currentTimeMillis()
     )
 
-    return if (session.peerPq2PubB64.isNotBlank()) {
-      sealOuterTier2(
-        blindTag = session.blindTag,
-        peerOuterX25519Pub = AirMailPrimitives.b64Decode(session.peerOuterX25519PubB64),
-        peerPq2Algo = session.peerPq2Algo,
-        peerPq2Pub = AirMailPrimitives.b64Decode(session.peerPq2PubB64),
-        inner = inner
-      )
+        return FlexQ1Engine.sealEnvelope(
+      session = session,
+      inner = inner
+    )
     } else {
       require(session.inviteId.isNotBlank() && session.inviteSecretB64.isNotBlank()) {
         "Missing peer PQ2 public key and invite PSK"
@@ -1129,6 +1125,9 @@ object AirMailCryptoEngine {
     envelope: AirMailOuterEnvelope,
     pendingInviteLookup: (inviteId: String) -> AirMailPendingInvite?
   ): AirMailInnerPacket {
+    if (envelope.v == FlexQ1Engine.ENVELOPE_VERSION || envelope.pq2Algo == FlexQ1Engine.PROTOCOL_ID) {
+      return FlexQ1Engine.unsealEnvelope(local, envelope, pendingInviteLookup)
+    }
     val myOuterPriv = AirMailPrimitives.b64Decode(local.outerX25519PrivB64)
     val ephPub = AirMailPrimitives.b64Decode(envelope.outerEphPubB64)
     val dhSs = AirMailPrimitives.x25519Agree(myOuterPriv, ephPub)
