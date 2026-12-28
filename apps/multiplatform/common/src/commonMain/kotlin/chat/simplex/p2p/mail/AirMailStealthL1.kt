@@ -344,9 +344,9 @@ object AirMailStealthL1 {
     }
   }
 
-  private fun escapeHtml(s: String): String =
-    s.replace("&", "&")
-      .replace("<", "<")
-      .replace(">", ">")
-      .replace(34.toChar().toString(), """)
+    private fun escapeHtml(s: String): String =
+    s.replace("&", "&" + "amp;")
+      .replace("<", "&" + "lt;")
+      .replace(">", "&" + "gt;")
+      .replace(34.toChar().toString(), "&" + "quot;")
 }
