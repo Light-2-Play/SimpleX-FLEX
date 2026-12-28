@@ -34,13 +34,13 @@ data class AirMailFileDescriptor(
 
 object AirMailFileCrypto {
   private val MAGIC = byteArrayOf('A'.code.toByte(), 'M'.code.toByte(), 'F'.code.toByte(), 0x02)
-  const val DEFAULT_CHUNK_SIZE = 64 * 1024 // 64 KB streaming chunks
-  const val MAX_SINGLE_MAIL_FILE_BYTES = 14L * 1024L * 1024L // ~18.6 MB Base64, fits standard SMTP 20-25 MB caps
+  const val DEFAULT_CHUNK_SIZE = 64 * 1024 // 64 KB streaming crypto blocks
+  const val MAX_SINGLE_MAIL_FILE_BYTES = AirMailChunker.MAX_CHUNKED_FILE_BYTES // 128 MiB via IMAP APPEND chunking
 
   /**
    * Streams sourceFile -> encryptedDestFile with 2-Tier Chunked AEAD:
-   *   Tier 1 (Inner): AES-256-GCM per chunk
-   *   Tier 2 (Outer): ChaCha20-Poly1305 per chunk (independent key & cipher family)
+   *   Tier 1 (Inner): AES-256-GCM per block
+   *   Tier 2 (Outer): ChaCha20-Poly1305 per block (independent key & cipher family)
    */
   fun encryptFile(
     sourceFile: File,
@@ -54,7 +54,7 @@ object AirMailFileCrypto {
     require(sourceFile.exists() && sourceFile.isFile) { "Source file does not exist: ${sourceFile.absolutePath}" }
     val plainSize = sourceFile.length()
     require(plainSize in 1L..MAX_SINGLE_MAIL_FILE_BYTES) {
-      "File size ($plainSize bytes) exceeds single-mail limit ($MAX_SINGLE_MAIL_FILE_BYTES bytes)"
+      "File size ($plainSize bytes) exceeds max limit ($MAX_SINGLE_MAIL_FILE_BYTES bytes)"
     }
 
     val fileId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(12))
@@ -65,6 +65,7 @@ object AirMailFileCrypto {
 
     val sha256 = MessageDigest.getInstance("SHA-256")
     val chunkCount = ((plainSize + DEFAULT_CHUNK_SIZE - 1) / DEFAULT_CHUNK_SIZE).toInt()
+    encryptedDestFile.parentFile?.mkdirs()
     val tmpOut = File(encryptedDestFile.parentFile, "${encryptedDestFile.name}.tmp")
 
     try {
@@ -110,7 +111,10 @@ object AirMailFileCrypto {
       }
 
       if (encryptedDestFile.exists()) encryptedDestFile.delete()
-      check(tmpOut.renameTo(encryptedDestFile)) { "Failed finalizing encrypted blob file" }
+      if (!tmpOut.renameTo(encryptedDestFile)) {
+        tmpOut.copyTo(encryptedDestFile, overwrite = true)
+        tmpOut.delete()
+      }
 
       return AirMailFileDescriptor(
         fileId = fileId,
@@ -137,7 +141,7 @@ object AirMailFileCrypto {
 
   /**
    * Streams encryptedFile -> plainDestFile, unwrapping Tier-2 ChaCha20-Poly1305 and Tier-1 AES-256-GCM
-   * per chunk, and verifies the full SHA-256 digest before publishing the decrypted file.
+   * per block, and verifies the full SHA-256 digest before publishing the decrypted file.
    */
   fun decryptFile(
     encryptedFile: File,
@@ -150,6 +154,7 @@ object AirMailFileCrypto {
     val salt = AirMailPrimitives.b64Decode(descriptor.saltB64)
     val expectedSha = AirMailPrimitives.b64Decode(descriptor.sha256B64)
 
+    plainDestFile.parentFile?.mkdirs()
     val tmpPlain = File(plainDestFile.parentFile, "${plainDestFile.name}.tmp")
     val sha256 = MessageDigest.getInstance("SHA-256")
 
@@ -159,7 +164,7 @@ object AirMailFileCrypto {
         inp.readFully(magic)
         check(magic.contentEquals(MAGIC)) { "Invalid AirMail file blob header" }
         val chunkCount = inp.readInt()
-        check(chunkCount == descriptor.chunkCount && chunkCount in 1..4096) {
+        check(chunkCount == descriptor.chunkCount && chunkCount in 1..16384) {
           "Chunk count mismatch ($chunkCount != ${descriptor.chunkCount})"
         }
 
@@ -167,7 +172,7 @@ object AirMailFileCrypto {
           for (chunkIdx in 0 until chunkCount) {
             val isFinal = chunkIdx == chunkCount - 1
             val ctLen = inp.readInt()
-            check(ctLen in 32..(descriptor.chunkSize + 128)) { "Invalid chunk size: $ctLen" }
+            check(ctLen in 32..(descriptor.chunkSize + 128)) { "Invalid block size: $ctLen" }
             val tier2Ct = ByteArray(ctLen)
             inp.readFully(tier2Ct)
 
@@ -190,7 +195,11 @@ object AirMailFileCrypto {
       check(tmpPlain.length() == descriptor.plainSizeBytes) { "Decrypted file size mismatch" }
 
       if (plainDestFile.exists()) plainDestFile.delete()
-      tmpPlain.renameTo(plainDestFile)
+      if (!tmpPlain.renameTo(plainDestFile)) {
+        tmpPlain.copyTo(plainDestFile, overwrite = true)
+        tmpPlain.delete()
+      }
+      true
     } catch (_: Throwable) {
       runCatching { tmpPlain.delete() }
       false
