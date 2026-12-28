@@ -213,9 +213,9 @@ fun ChatItemView(
         is MsgContent.MCFile -> MsgContent.MCFile(resolvedText)
         else -> oldMc
       }
-            val newContent: CIContent = when (val cur = cItem.content) {
-        is CIContent.SndMsgContent -> if (newMc != null) cur.copy(content = newMc) else cur
-        is CIContent.RcvMsgContent -> if (newMc != null) cur.copy(content = newMc) else cur
+             val newContent: CIContent = when (val cur = cItem.content) {
+        is CIContent.SndMsgContent -> if (newMc != null) CIContent.SndMsgContent(newMc) else cur
+        is CIContent.RcvMsgContent -> if (newMc != null) CIContent.RcvMsgContent(newMc) else cur
         else -> cur
       }
 
