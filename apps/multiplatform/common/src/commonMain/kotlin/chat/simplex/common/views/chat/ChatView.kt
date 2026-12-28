@@ -2789,7 +2789,7 @@ fun BoxScope.ChatItemsList(
       return when (chatInfo) {
         is ChatInfo.Direct -> {
           if (chatInfo.isAirMail) {
-            "AirMessage Mail • Double Ratchet + 2-Tier PQE"
+            "AirMessage Mail • FLEX Q1"
           } else if (chatInfo.isAirMessage) {
             AirMessageBridge.airChatFor(chatInfo)?.let {
               if (it.isConnected) "AirMessage PQE channel active" else it.statusLabel
