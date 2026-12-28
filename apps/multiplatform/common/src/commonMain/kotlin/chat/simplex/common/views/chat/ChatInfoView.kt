@@ -85,7 +85,7 @@ fun ChatInfoView(
   val currentUser = remember { chatModel.currentUser }.value
   val connStats = remember(contact.id, connectionStats) { mutableStateOf(connectionStats) }
   val developerTools = chatModel.controller.appPrefs.developerTools.get()
-    val airChat = remember(chat?.chatInfo) { chat?.let { AirMessageBridge.airChatFor(it.chatInfo) } }
+  val airChat = remember(chat?.chatInfo) { chat?.let { AirMessageBridge.airChatFor(it.chatInfo) } }
   if (chat != null && airChat != null) {
     AirMessageNativeChatInfoView(
       chatId = chat.id,
@@ -111,7 +111,7 @@ fun ChatInfoView(
     val chatRh = chat.remoteHostId
     val sendReceipts = remember(contact.id, contact.chatSettings.sendRcpts, currentUser.sendRcptsContacts) { mutableStateOf(SendReceipts.fromBool(contact.chatSettings.sendRcpts, currentUser.sendRcptsContacts)) }
     val chatItemTTL = remember(contact.id) { mutableStateOf(if (contact.chatItemTTL != null) ChatItemTTL.fromSeconds(contact.chatItemTTL) else null) }
-    val deletingItems = rememberSaveable(contact.id) { mutableStateOf(false) } 
+    val deletingItems = rememberSaveable(contact.id) { mutableStateOf(false) }
 
     ChatInfoLayout(
       chat,
@@ -251,11 +251,14 @@ fun ChatInfoLayout(
   syncContactConnection: () -> Unit,
   syncContactConnectionForce: () -> Unit,
   verifyClicked: () -> Unit,
-   close: () -> Unit,
+  close: () -> Unit,
   onSearchClicked: () -> Unit,
   deletingItems: State<Boolean>
 ) {
-  LaunchedEffect(Unit) { LocalNumberManager.ensureLoaded() }
+  LaunchedEffect(Unit) {
+    LocalNumberManager.ensureLoaded()
+    FlexSq1Manager.ensureLoaded()
+  }
   val cStats = connStats.value
   val scrollState = rememberScrollState()
 
@@ -344,7 +347,6 @@ fun ChatInfoLayout(
       SectionDividerSpaced()
     }
 
-    
     ContactStoriesSection(contact.contactId, contact.displayName)
 
     SectionDividerSpaced()
@@ -391,7 +393,7 @@ fun ChatInfoLayout(
         }
       }
 
-val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
+      val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
       SectionItemViewSpaceBetween(
         click = {
           val next = !privateKeyboardEnabled
@@ -412,7 +414,7 @@ val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
           Text(
             text = "Private Keyboard",
             maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis
           )
         }
         DefaultSwitch(
@@ -423,7 +425,7 @@ val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
           }
         )
       }
-      
+
       WallpaperButton {
         ModalManager.end.showModal(cardScreen = true) {
           val chatState = remember { derivedStateOf { chatModel.chats.value.firstOrNull { it.id == chat.id } } }
@@ -444,13 +446,105 @@ val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chat.id)
 
     val conn = contact.activeConn
     if (conn != null) {
+      val sq1States by FlexSq1Manager.chatStatesFlow.collectAsState()
+      val sq1State = remember(chat.id, sq1States) {
+        sq1States[chat.id] ?: FlexSq1Manager.getChatUiState(chat.id)
+      }
+      val baseE2eeLabel = if (conn.connPQEnabled) "Quantum resistant" else "Standard"
+      val modeState = remember(sq1State.mode) { mutableStateOf(sq1State.mode) }
+      val cipherOptions = remember(baseE2eeLabel) {
+        listOf(
+          FlexSmpCipherMode.OFF to "Off ($baseE2eeLabel)",
+          FlexSmpCipherMode.FLEX_SQ1 to "FLEX SQ1 (Semi-Quantum)"
+        )
+      }
+      val clipboard = LocalClipboardManager.current
+
       SectionView {
-        InfoRow("E2E encryption", if (conn.connPQEnabled) "Quantum resistant" else "Standard")
+        InfoRow("E2E encryption", if (sq1State.mode == FlexSmpCipherMode.FLEX_SQ1) "FLEX SQ1" else baseE2eeLabel)
+
+        ExposedDropDownSettingRow(
+          "FLEX Overlay Cipher",
+          cipherOptions,
+          modeState,
+          icon = painterResource(MR.images.ic_shield),
+          enabled = remember(contact.ready, contact.active) { mutableStateOf(contact.ready && contact.active) },
+          onSelected = { selectedMode ->
+            modeState.value = selectedMode
+            RichHaptics.perform(HapticPattern.CLICK)
+            val initWire = FlexSq1Manager.setMode(chat.id, selectedMode)
+            if (initWire != null) {
+              withBGApi {
+                chatModel.controller.apiSendMessages(
+                  rh = chat.remoteHostId,
+                  type = chat.chatInfo.chatType,
+                  id = chat.chatInfo.apiId,
+                  scope = null,
+                  sendAsGroup = false,
+                  live = false,
+                  ttl = null,
+                  sign = false,
+                  composedMessages = listOf(
+                    ComposedMessage(null, null, MsgContent.MCText(initWire), emptyMap())
+                  )
+                )
+              }
+              showToast("FLEX SQ1 handshake sent")
+            } else if (selectedMode == FlexSmpCipherMode.FLEX_SQ1) {
+              showToast("FLEX SQ1 active")
+            } else {
+              showToast("FLEX SQ1 disabled")
+            }
+          }
+        )
+
+        if (sq1State.mode == FlexSmpCipherMode.FLEX_SQ1) {
+          val hsStatusText = when (sq1State.handshakeState) {
+            FlexSq1HandshakeState.ESTABLISHED -> "Established • ML-KEM-1024 + Cascade"
+            FlexSq1HandshakeState.AWAITING_ACK -> "Waiting for peer handshake ACK..."
+            FlexSq1HandshakeState.NONE -> "Not initialized"
+          }
+          InfoRow("SQ1 status", hsStatusText)
+
+          if (sq1State.safetyCode.isNotBlank()) {
+            InfoRowEllipsis("SQ1 safety code", sq1State.safetyCode) {
+              clipboard.setText(AnnotatedString(sq1State.safetyCode))
+              showToast(generalGetString(MR.strings.copied))
+            }
+          }
+
+          if (contact.ready && contact.active) {
+            SettingsActionItem(
+              painterResource(MR.images.ic_sync_problem),
+              "Renegotiate FLEX SQ1 keys",
+              click = {
+                RichHaptics.perform(HapticPattern.CLICK)
+                val initWire = FlexSq1Manager.resetAndInitiateHandshake(chat.id)
+                withBGApi {
+                  chatModel.controller.apiSendMessages(
+                    rh = chat.remoteHostId,
+                    type = chat.chatInfo.chatType,
+                    id = chat.chatInfo.apiId,
+                    scope = null,
+                    sendAsGroup = false,
+                    live = false,
+                    ttl = null,
+                    sign = false,
+                    composedMessages = listOf(
+                      ComposedMessage(null, null, MsgContent.MCText(initWire), emptyMap())
+                    )
+                  )
+                }
+                showToast("New FLEX SQ1 handshake sent")
+              }
+            )
+          }
+        }
       }
       SectionDividerSpaced()
     }
-    
-if (contact.contactLink != null) {
+
+    if (contact.contactLink != null) {
       SectionView(stringResource(MR.strings.address_section_title)) {
         // --- НОВЫЙ EXPRESSIVE QR КОД ---
         Box(
@@ -462,7 +556,7 @@ if (contact.contactLink != null) {
           )
         }
         // -------------------------------
-        
+
         val clipboard = LocalClipboardManager.current
         ShareAddressButton { clipboard.shareText(simplexChatLink(contact.contactLink)) }
       }
@@ -574,7 +668,7 @@ fun ChatInfoHeader(cInfo: ChatInfo, contact: Contact) {
         previewTitle = contact.profile.displayName.trim()
       )
     }
-   if (hasActiveStories && cInfo.image != null) {
+    if (hasActiveStories && cInfo.image != null) {
       Spacer(Modifier.height(6.dp))
       val isGifAvatar = isGifBase64(cInfo.image) || HdGifAvatarManager.rememberGifFile(cInfo.image) != null
       Text(
@@ -663,7 +757,7 @@ fun ContactStoriesSection(contactId: Long, contactDisplayName: String) {
     }
   }
 
- val isLight = MaterialTheme.colors.isLight
+  val isLight = MaterialTheme.colors.isLight
   val primary = MaterialTheme.colors.primary
   val cardBg = if (isLight) lerp(Color.White, primary, 0.055f) else lerp(MaterialTheme.colors.surface, primary, 0.12f)
 
@@ -744,7 +838,7 @@ fun ContactStoriesSection(contactId: Long, contactDisplayName: String) {
       items = stories,
       initialIndex = startIdx.coerceIn(0, stories.lastIndex),
       onDismiss = { viewingStartIndex = null },
-      onDeleteStory = { idToDelete -> 
+      onDeleteStory = { idToDelete ->
         chat.simplex.common.platform.TemporaryContentManager.removeContent(idToDelete)
         scope.launch { chat.simplex.common.platform.StorySyncManager.broadcastStoryDeletion(chatModel, idToDelete) }
       }
@@ -1003,7 +1097,7 @@ fun MuteButton(
 
   InfoViewActionButton(
     modifier = modifier,
-    icon =  painterResource(nextNtfMode.icon),
+    icon = painterResource(nextNtfMode.icon),
     title = stringResource(nextNtfMode.text(false)),
     disabled = disabled,
     disabledLook = disabled,
@@ -1097,7 +1191,7 @@ fun CallButton(
         !contact.active -> { { showCantCallContactDeletedAlert() } }
         !contact.ready -> { { showCantCallContactConnectingAlert() } }
         needToAllowCallsToContact -> { { showNeedToAllowCallsAlert(onConfirm = { allowCallsToContact(chat) }) } }
-        !allowedCallsByPrefs -> { { showCallsProhibitedAlert() }}
+        !allowedCallsByPrefs -> { { showCallsProhibitedAlert() } }
         else -> { { AlertManager.shared.showAlertMsg(title = generalGetString(MR.strings.cant_call_contact_alert_title)) } }
       }
   )
