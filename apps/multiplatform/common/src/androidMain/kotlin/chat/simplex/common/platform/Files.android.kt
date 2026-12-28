@@ -8,6 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import chat.simplex.common.helpers.toURI
 import chat.simplex.common.helpers.toUri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.*
 import java.net.URI
 
@@ -36,7 +38,7 @@ actual fun desktopOpenDir(dir: File) {}
 @Composable
 actual fun rememberFileChooserLauncher(getContent: Boolean, rememberedValue: Any?, onResult: (URI?) -> Unit): FileChooserLauncher {
   val launcher = rememberLauncherForActivityResult(
-    contract = if (getContent) ActivityResultContracts.GetContent() else ActivityResultContracts.CreateDocument(),
+    contract = if (getContent) ActivityResultContracts.GetContent() else ActivityResultContracts.CreateDocument("*/*"),
     onResult = { onResult(it?.toURI()) }
   )
   return FileChooserLauncher(launcher)
@@ -59,7 +61,9 @@ actual class FileChooserLauncher actual constructor() {
   }
 
   actual suspend fun launch(input: String) {
-    launcher.launch(input)
+    withContext(Dispatchers.Main) {
+      launcher.launch(input)
+    }
   }
 }
 
@@ -71,9 +75,13 @@ actual class FileChooserMultipleLauncher actual constructor() {
   }
 
   actual suspend fun launch(input: String) {
-    launcher.launch(input)
+    withContext(Dispatchers.Main) {
+      launcher.launch(input)
+    }
   }
 }
 
 actual fun URI.inputStream(): InputStream? = androidAppContext.contentResolver.openInputStream(toUri())
-actual fun URI.outputStream(): OutputStream = androidAppContext.contentResolver.openOutputStream(toUri())!!
+actual fun URI.outputStream(): OutputStream =
+  androidAppContext.contentResolver.openOutputStream(toUri(), "w")
+    ?: androidAppContext.contentResolver.openOutputStream(toUri())!!
