@@ -637,14 +637,10 @@ fun ComposeView(
     }
   }
 
-  fun wrapWithFlexSq1IfEnabled(targetChat: Chat, mc: MsgContent, isLive: Boolean): Result<MsgContent> {
+   fun wrapWithFlexSq1IfEnabled(targetChat: Chat, mc: MsgContent, isLive: Boolean): Result<MsgContent> {
     val cInfo = targetChat.chatInfo
     if (cInfo !is ChatInfo.Direct || cInfo.isAirMessage) return Result.success(mc)
     if (FlexSq1Manager.getMode(targetChat.id) != FlexSmpCipherMode.FLEX_SQ1) return Result.success(mc)
-
-    if (isLive) {
-      return Result.failure(IllegalStateException("Live typing is disabled while FLEX SQ1 is active"))
-    }
 
     fun encryptText(plain: String): Result<String> {
       if (plain.isEmpty() || FlexSq1Manager.isFlexWireText(plain)) return Result.success(plain)
@@ -654,7 +650,6 @@ fun ComposeView(
 
     return when (mc) {
       is MsgContent.MCText -> encryptText(mc.text).map { MsgContent.MCText(it) }
-      // Strip cleartext link preview metadata when FLEX SQ1 is enabled
       is MsgContent.MCLink -> encryptText(mc.text).map { MsgContent.MCText(it) }
       is MsgContent.MCImage -> encryptText(mc.text).map { MsgContent.MCImage(it, image = mc.image) }
       is MsgContent.MCVideo -> encryptText(mc.text).map { MsgContent.MCVideo(it, image = mc.image, duration = mc.duration) }
@@ -666,14 +661,17 @@ fun ComposeView(
 
   suspend fun send(chat: Chat, mc: MsgContent, quoted: Long?, file: CryptoFile? = null, live: Boolean = false, ttl: Int?, mentions: Map<String, Long>, sign: Boolean = false): ChatItem? {
     val wrappedRes = wrapWithFlexSq1IfEnabled(chat, mc, live)
-    if (wrappedRes.isFailure) {
-      val reason = wrappedRes.exceptionOrNull()?.message ?: "FLEX SQ1 encryption failed"
-      withContext(Dispatchers.Main) {
-        AlertManager.shared.showAlertMsg("FLEX SQ1", reason)
+        if (wrappedRes.isFailure) {
+      if (!live) {
+        val reason = wrappedRes.exceptionOrNull()?.message ?: "FLEX SQ1 encryption failed"
+        withContext(Dispatchers.Main) {
+          AlertManager.shared.showAlertMsg("FLEX SQ1", reason)
+        }
       }
       if (file != null) removeFile(file.filePath)
       return null
     }
+
     val effectiveMc = wrappedRes.getOrThrow()
 
     val cInfo = chat.chatInfo
@@ -900,12 +898,15 @@ fun ComposeView(
       if (oldMsgContent != null) {
         val rawUpdated = updateMsgContent(oldMsgContent)
         val wrapped = wrapWithFlexSq1IfEnabled(chat, rawUpdated, live)
-        if (wrapped.isFailure) {
-          withContext(Dispatchers.Main) {
-            AlertManager.shared.showAlertMsg("FLEX SQ1", wrapped.exceptionOrNull()?.message ?: "Encryption failed")
+                if (wrapped.isFailure) {
+          if (!live) {
+            withContext(Dispatchers.Main) {
+              AlertManager.shared.showAlertMsg("FLEX SQ1", wrapped.exceptionOrNull()?.message ?: "Encryption failed")
+            }
           }
           return null
         }
+
         val updatedItem = chatModel.controller.apiUpdateChatItem(
           rh = chat.remoteHostId,
           type = cInfo.chatType,
@@ -1227,7 +1228,8 @@ fun ComposeView(
     return acc
   }
 
-  suspend fun sendLiveMessage() {
+    suspend fun sendLiveMessage() {
+    if (chat.chatInfo.isAirMail) return
     val cs = composeState.value
     val typedMsg = cs.message.text
     if ((cs.sendEnabled() || cs.contextItem is ComposeContextItem.QuotedItem) && (cs.liveMessage == null || !cs.liveMessage.sent)) {
@@ -1247,6 +1249,7 @@ fun ComposeView(
   }
 
   suspend fun updateLiveMessage() {
+    if (chat.chatInfo.isAirMail) return
     val typedMsg = composeState.value.message
     val liveMessage = composeState.value.liveMessage
     if (liveMessage != null) {
@@ -1261,6 +1264,8 @@ fun ComposeView(
       }
     }
   }
+
+
 
   fun editPrevMessage() {
     if (composeState.value.contextItem != ComposeContextItem.NoContextItem || composeState.value.preview != ComposePreview.NoPreview) return
@@ -1645,7 +1650,7 @@ fun ComposeView(
           sendMessage(null, sign = true)
           resetLinkPreview()
         },
-        sendLiveMessage = if (chat.chatInfo.chatType != ChatType.Local) ::sendLiveMessage else null,
+       sendLiveMessage = if (chat.chatInfo.chatType != ChatType.Local && !chat.chatInfo.isAirMail) ::sendLiveMessage else null,
         updateLiveMessage = ::updateLiveMessage,
         cancelLiveMessage = {
           composeState.value = composeState.value.copy(liveMessage = null)
