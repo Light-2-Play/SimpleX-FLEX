@@ -151,19 +151,25 @@ fun ChatItemView(
     return
   }
 
-   if (FlexSq1Manager.isHandshakeWireText(rawText)) {
+    if (FlexSq1Manager.isHandshakeWireText(rawText)) {
     val dedupKey = "${cInfo.id}:${cItem.id}"
     LaunchedEffect(dedupKey) {
       if (processedFlexSq1Handshakes.add(dedupKey)) {
         if (cItem.isRcvNew) {
           withBGApi {
-            controller.apiChatItemsRead(
+            val updatedChatInfo = controller.apiChatItemsRead(
               rh = rhId,
               type = cInfo.chatType,
               id = cInfo.apiId,
               scope = cInfo.groupChatScope(),
               itemIds = listOf(cItem.id)
             )
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+              chatModel.chatsContext.markChatItemsRead(rhId, cInfo.id, listOf(cItem.id))
+              if (updatedChatInfo != null) {
+                chatModel.chatsContext.updateChatInfo(rhId, updatedChatInfo)
+              }
+            }
           }
         }
         when (val hs = FlexSq1Manager.processIncomingText(cInfo.id, rawText)) {
@@ -203,9 +209,9 @@ fun ChatItemView(
     return
   }
 
-  val cItem = remember(cItem.id, rawText, cItem.meta.itemEdited) {
+  val decryptedFlexSq1 = remember(cItem.id, rawText) {
     if (!rawText.startsWith(FlexSq1Manager.MESSAGE_PREFIX)) {
-      cItem
+      null
     } else {
       val resolvedText = FlexSq1Manager.lookupCachedPlaintext(rawText) ?: when (
         val res = FlexSq1Manager.processIncomingText(cInfo.id, rawText)
@@ -214,29 +220,36 @@ fun ChatItemView(
         is FlexSq1IncomingResult.Error -> "[FLEX SQ1: ${res.reason}]"
         else -> rawText
       }
-      val oldMc = cItem.content.msgContent
-      val newMc: MsgContent? = when (oldMc) {
-        is MsgContent.MCText -> MsgContent.MCText(resolvedText)
-        is MsgContent.MCLink -> MsgContent.MCText(resolvedText)
-        is MsgContent.MCImage -> MsgContent.MCImage(resolvedText, image = oldMc.image)
-        is MsgContent.MCVideo -> MsgContent.MCVideo(resolvedText, image = oldMc.image, duration = oldMc.duration)
-        is MsgContent.MCVoice -> MsgContent.MCVoice(resolvedText, duration = oldMc.duration)
-        is MsgContent.MCFile -> MsgContent.MCFile(resolvedText)
-        else -> oldMc
-      }
-             val newContent: CIContent = when (val cur = cItem.content) {
-        is CIContent.SndMsgContent -> if (newMc != null) CIContent.SndMsgContent(newMc) else cur
-        is CIContent.RcvMsgContent -> if (newMc != null) CIContent.RcvMsgContent(newMc) else cur
-        else -> cur
-      }
-
-      cItem.copy(
-        content = newContent,
-        formattedText = parseToMarkdown(resolvedText),
-        markdownBlocks = null
-      )
+      resolvedText to parseToMarkdown(resolvedText)
     }
   }
+
+  val cItem = if (decryptedFlexSq1 == null) {
+    cItem
+  } else {
+    val (resolvedText, parsedFormatted) = decryptedFlexSq1
+    val oldMc = cItem.content.msgContent
+    val newMc: MsgContent? = when (oldMc) {
+      is MsgContent.MCText -> MsgContent.MCText(resolvedText)
+      is MsgContent.MCLink -> MsgContent.MCText(resolvedText)
+      is MsgContent.MCImage -> MsgContent.MCImage(resolvedText, image = oldMc.image)
+      is MsgContent.MCVideo -> MsgContent.MCVideo(resolvedText, image = oldMc.image, duration = oldMc.duration)
+      is MsgContent.MCVoice -> MsgContent.MCVoice(resolvedText, duration = oldMc.duration)
+      is MsgContent.MCFile -> MsgContent.MCFile(resolvedText)
+      else -> oldMc
+    }
+    val newContent: CIContent = when (val cur = cItem.content) {
+      is CIContent.SndMsgContent -> if (newMc != null) CIContent.SndMsgContent(newMc) else cur
+      is CIContent.RcvMsgContent -> if (newMc != null) CIContent.RcvMsgContent(newMc) else cur
+      else -> cur
+    }
+    cItem.copy(
+      content = newContent,
+      formattedText = parsedFormatted,
+      markdownBlocks = null
+    )
+  }
+
 
   val uriHandler = LocalUriHandler.current
   val sent = cItem.chatDir.sent
