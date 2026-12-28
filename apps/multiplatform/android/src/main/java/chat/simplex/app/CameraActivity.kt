@@ -138,6 +138,8 @@ import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import android.content.Context
+
 
 private enum class Camera2ExtOption(
     val prefKey: String,
@@ -1203,8 +1205,8 @@ class CameraActivity : ComponentActivity() {
                         ) {
                             val maxWheelWidth = maxWidth.coerceAtMost(360.dp)
 
-                            // СЛЕВА: 4:3 и Фонарик под ним
-                            AnimatedVisibility(
+                           // СЛЕВА: 4:3 и Фонарик под ним
+                            androidx.compose.animation.AnimatedVisibility(
                                 visible = !isZoomWheelExpanded,
                                 enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
                                 exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
@@ -1647,7 +1649,7 @@ class CameraActivity : ComponentActivity() {
                             }
 
                             // СПРАВА: кнопка Google Camera2 Extensions (тап — меню режимов, долгое нажатие — быстрый тоггл)
-                            AnimatedVisibility(
+                            androidx.compose.animation.AnimatedVisibility(
                                 visible = !isZoomWheelExpanded && hasAnyCamera2Extensions,
                                 enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
                                 exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
@@ -1793,7 +1795,7 @@ class CameraActivity : ComponentActivity() {
                                 modifier = Modifier.size(52.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                AnimatedVisibility(
+                                androidx.compose.animation.AnimatedVisibility(
                                     visible = isRecordingLocked,
                                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
                                     exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
