@@ -425,7 +425,7 @@ object AirMailManager {
             imapBackoffUntilMs.set(0L)
             imapConsecutiveErrors.set(0)
             decryptFailureCounts.clear()
-            _syncStatusFlow.value = "Active • ${identity.pq1Algo} + ${identity.pq2Algo}"
+            _syncStatusFlow.value = "FLEX Q1 • ${identity.pq1Algo} + ${identity.pq2Algo}"
             publishFlows()
             startPolling()
             identity
