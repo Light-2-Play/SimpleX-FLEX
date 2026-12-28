@@ -96,6 +96,8 @@ data class FlexSq1ChatUiState(
   val pqRekeyInterval: Int = 16
 )
 
+typealias FlexSq1StateMap = Map<String, FlexSq1ChatUiState>
+
 object FlexSq1Manager {
   const val HANDSHAKE_PREFIX = "FQ1I:"
   const val MESSAGE_PREFIX = "FQ1M:"
@@ -118,8 +120,8 @@ object FlexSq1Manager {
   @Volatile private var loaded = false
   private var diskState = FlexSq1DiskState()
 
-  private val _chatStatesFlow = MutableStateFlow>(emptyMap())
-  val chatStatesFlow: StateFlow> = _chatStatesFlow.asStateFlow()
+  private val _chatStatesFlow = MutableStateFlow<FlexSq1StateMap>(emptyMap())
+  val chatStatesFlow: StateFlow<FlexSq1StateMap> = _chatStatesFlow.asStateFlow()
 
   private fun stateFile(): File =
     File(getAppFilePath("flex_settings_dir/flex_sq1")).apply { mkdirs() }
