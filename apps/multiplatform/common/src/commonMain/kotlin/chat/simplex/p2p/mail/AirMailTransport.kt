@@ -1,6 +1,7 @@
 package chat.simplex.p2p.mail
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -16,6 +17,8 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -50,7 +53,7 @@ data class AirMailAccountConfig(
   val useSocksProxy: Boolean = false,
   val socksHost: String = "127.0.0.1",
   val socksPort: Int = 20808,
-  val stealthMode: AirMailStealthMode = AirMailStealthMode.PDF_DOCUMENT
+  val stealthMode: AirMailStealthMode = AirMailStealthMode.OFF
 )
 
 data class FetchedMailItem(
@@ -68,14 +71,26 @@ object AirMailTransport {
   private const val CONNECT_TIMEOUT_MS = 15_000
   private const val READ_TIMEOUT_MS = 30_000
   private const val RECENT_SCAN_LIMIT = 35
+  private const val MAX_STEALTH_L1_ENVELOPE_BYTES = 512 * 1024
   private const val BLOB_START_MARKER = "-----BEGIN AIRMAIL BLOB:"
   private const val BLOB_END_MARKER = "-----END AIRMAIL BLOB-----"
+
+  private val stealthJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+  }
 
   private val UID_REGEX = Regex("\\b\\d+\\b")
   private val UID_FIELD_REGEX = Regex("\\bUID\\s+(\\d+)", RegexOption.IGNORE_CASE)
   private val EXISTS_REGEX = Regex("^\\*\\s+(\\d+)\\s+EXISTS\\b", RegexOption.IGNORE_CASE)
   private val UIDVALIDITY_REGEX = Regex("\\[UIDVALIDITY\\s+(\\d+)\\]", RegexOption.IGNORE_CASE)
   private val LITERAL_REGEX = Regex("\\{(\\d+)\\}\\s*$")
+  private val BOUNDARY_REGEX = Regex("boundary\\s*=\\s*(?:\"([^\"]+)\"|([^\\s;]+))", RegexOption.IGNORE_CASE)
+  private val FILENAME_REGEX = Regex("(?:filename|name)\\s*=\\s*(?:\"([^\"]+)\"|([^\\s;]+))", RegexOption.IGNORE_CASE)
+
+  private val PNG_MAGIC = byteArrayOf(
+    0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+  )
 
   private val SPAM_FOLDER_NAMES = setOf(
     "spam",
@@ -105,6 +120,12 @@ object AirMailTransport {
     fun largestLiteralAsString(): String? =
       literals.maxByOrNull { it.bytes.size }?.let { String(it.bytes, StandardCharsets.UTF_8) }
   }
+
+  private data class MimeLeafPart(
+    val contentType: String,
+    val fileName: String?,
+    val base64Body: String
+  )
 
   private fun isLocalSocksReachable(host: String, port: Int): Boolean = runCatching {
     Socket().use { s ->
@@ -164,21 +185,13 @@ object AirMailTransport {
     encryptedBlobFile: File? = null,
     subjectPrefix: String = "Sync notes",
     threadMessageId: String? = null,
-    workDir: File? = null
+    workDir: File? = null,
+    stealthPreset: AirMailStealthPreset = AirMailStealthPreset.OFF,
+    senderDisplayName: String = ""
   ) {
-    val stealth = cfg.stealthMode
     val txDir = safeWorkDir(workDir, "airmail_tx")
-    val stealthParts = if (stealth != AirMailStealthMode.OFF) {
-      AirMailStealth.packageForTransport(
-        mode = stealth,
-        envelope = envelope,
-        blobName = blobName,
-        encryptedBlobFile = encryptedBlobFile,
-        workDir = txDir
-      )
-    } else {
-      emptyList()
-    }
+    val hasBlob = !blobName.isNullOrBlank() && encryptedBlobFile != null && encryptedBlobFile.exists()
+    var tempStealthZip: File? = null
 
     val raw = openRawSocket(cfg, cfg.smtpHost, cfg.smtpPort)
     var activeSock: Socket = if (cfg.smtpImplicitTls) wrapTls(raw, cfg.smtpHost, cfg.smtpPort) else raw
@@ -189,6 +202,51 @@ object AirMailTransport {
 
       fun writeLine(line: String) {
         out.write((line + "\r\n").toByteArray(StandardCharsets.UTF_8))
+      }
+
+      fun writeBase64Bytes(bytes: ByteArray) {
+        val b64 = Base64.getEncoder().encodeToString(bytes)
+        var pos = 0
+        while (pos < b64.length) {
+          val end = minOf(pos + 76, b64.length)
+          writeLine(b64.substring(pos, end))
+          pos = end
+        }
+      }
+
+      fun writeBase64File(file: File) {
+        val enc = Base64.getEncoder()
+        BufferedInputStream(file.inputStream(), 57 * 1024).use { fis ->
+          val chunk = ByteArray(57 * 1024)
+          while (true) {
+            val read = fis.read(chunk)
+            if (read <= 0) break
+            val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
+            val b64 = enc.encodeToString(slice)
+            var pos = 0
+            while (pos < b64.length) {
+              val end = minOf(pos + 76, b64.length)
+              writeLine(b64.substring(pos, end))
+              pos = end
+            }
+          }
+        }
+      }
+
+      fun writeTextMimePart(mimeType: String, content: String) {
+        val pureAscii = content.all { it.code in 0..127 }
+        writeLine("Content-Type: $mimeType; charset=UTF-8")
+        if (pureAscii) {
+          writeLine("Content-Transfer-Encoding: 7bit")
+          writeLine("")
+          for (line in content.replace("\r\n", "\n").split('\n')) {
+            writeLine(if (line.startsWith(".")) ".$line" else line)
+          }
+        } else {
+          writeLine("Content-Transfer-Encoding: base64")
+          writeLine("")
+          writeBase64Bytes(content.toByteArray(StandardCharsets.UTF_8))
+        }
       }
 
       fun expectCode(expectedPrefix: String): List<String> {
@@ -247,73 +305,94 @@ object AirMailTransport {
       val dateFmt = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss Z", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
       }
-      val msgId = "<${UUID.randomUUID()}@$senderDomain>"
-      val refTag = "ref.am.${envelope.blindTag}@$senderDomain"
-
-      writeLine("From: <${cfg.email}>")
-      writeLine("To: <$toEmail>")
-      writeLine("Date: ${dateFmt.format(Date())}")
-      writeLine("Message-ID: $msgId")
-      writeLine("User-Agent: Mozilla Thunderbird 128.4.0")
-      writeLine("X-AM-Tag: ${envelope.blindTag}")
-
-      if (!threadMessageId.isNullOrBlank()) {
-        val cleanThread = threadMessageId.trim().trim('<', '>')
-        writeLine("In-Reply-To: <$cleanThread>")
-        writeLine("References: <$cleanThread> <$refTag>")
-      } else {
-        writeLine("References: <$refTag>")
-      }
-
       val isReply = subjectPrefix.startsWith("Re:", ignoreCase = true)
-      if (stealth != AirMailStealthMode.OFF) {
-        val decoySubject = AirMailStealth.buildDecoySubject(
-          mode = stealth,
-          seed = threadMessageId ?: toEmail,
-          isReply = isReply
+
+      if (stealthPreset == AirMailStealthPreset.STEALTH_L1) {
+        // Stealth L1: zero custom X-* headers, zero "ref.am." tags, natural multipart/mixed + alternative + valid PNG
+        val packedEnvelope = packStealthL1Envelope(envelope)
+        val seed = threadMessageId ?: toEmail
+        val cover = AirMailStealthL1.buildCoverMail(
+          sessionId = seed,
+          senderEmail = cfg.email,
+          senderName = senderDisplayName,
+          isReply = isReply,
+          envelopeBytes = packedEnvelope
         )
-        val boundary = "AMPart_${UUID.randomUUID().toString().replace("-", "").take(20)}"
-        writeLine("Subject: $decoySubject")
-        writeLine("MIME-Version: 1.0")
-        writeLine("Content-Type: multipart/mixed; boundary=\"$boundary\"")
-        writeLine("")
-        writeLine("This is a multi-part message in MIME format.")
-        writeLine("--$boundary")
-        writeLine("Content-Type: text/plain; charset=UTF-8; format=flowed")
-        writeLine("Content-Transfer-Encoding: 7bit")
-        writeLine("")
-        for (bodyLine in AirMailStealth.buildDecoyBody(stealth).split("\r\n")) {
-          writeLine(if (bodyLine.startsWith(".")) ".$bodyLine" else bodyLine)
+        val cleanSubject = subjectPrefix.replace("\r", " ").replace("\n", " ").trim().ifBlank { cover.subject }
+        val cleanThread = threadMessageId?.trim()?.trim('<', '>')?.takeIf { it.isNotBlank() }
+        val messageId = if (!isReply && cleanThread != null) cleanThread else cover.messageId
+
+        val outerBoundary = "----=_Part_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val altBoundary = "----=_Alt_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+
+        writeLine("From: ${formatFromHeader(senderDisplayName, cfg.email)}")
+        writeLine("To: <$toEmail>")
+        writeLine("Date: ${dateFmt.format(Date())}")
+        writeLine("Message-ID: <$messageId>")
+        if (isReply && cleanThread != null) {
+          writeLine("In-Reply-To: <$cleanThread>")
+          writeLine("References: <$cleanThread>")
         }
+        writeLine("Subject: ${encodeHeaderIfNeeded(cleanSubject)}")
+        writeLine("MIME-Version: 1.0")
+        writeLine("Content-Type: multipart/mixed; boundary=\"$outerBoundary\"")
         writeLine("")
 
-        val enc = Base64.getEncoder()
-        for (part in stealthParts) {
-          writeLine("--$boundary")
-          writeLine("Content-Type: ${part.mimeType}; name=\"${part.fileName}\"")
-          writeLine("Content-Disposition: attachment; filename=\"${part.fileName}\"")
+        // Part 1: Natural multipart/alternative (plain + HTML)
+        writeLine("--$outerBoundary")
+        writeLine("Content-Type: multipart/alternative; boundary=\"$altBoundary\"")
+        writeLine("")
+        writeLine("--$altBoundary")
+        writeTextMimePart("text/plain", cover.plainBody)
+        writeLine("")
+        writeLine("--$altBoundary")
+        writeTextMimePart("text/html", cover.htmlBody)
+        writeLine("")
+        writeLine("--$altBoundary--")
+        writeLine("")
+
+        // Part 2: Valid procedural PNG carrying encrypted FLEX Q1 envelope in zTXt
+        writeLine("--$outerBoundary")
+        writeLine("Content-Type: ${cover.carrierMimeType}; name=\"${cover.carrierFileName}\"")
+        writeLine("Content-Disposition: attachment; filename=\"${cover.carrierFileName}\"")
+        writeLine("Content-Transfer-Encoding: base64")
+        writeLine("")
+        writeBase64Bytes(cover.carrierPngBytes)
+        writeLine("")
+
+        // Part 3 (optional): Attachment blob wrapped in a valid STORED ZIP
+        if (hasBlob) {
+          val (zipName, zipFile) = AirMailStealthL1.wrapBlobAsStealthZip(encryptedBlobFile!!, txDir)
+          tempStealthZip = zipFile
+          writeLine("--$outerBoundary")
+          writeLine("Content-Type: application/zip; name=\"$zipName\"")
+          writeLine("Content-Disposition: attachment; filename=\"$zipName\"")
           writeLine("Content-Transfer-Encoding: base64")
           writeLine("")
-          BufferedInputStream(part.file.inputStream(), 57 * 1024).use { fis ->
-            val chunk = ByteArray(57 * 1024)
-            while (true) {
-              val read = fis.read(chunk)
-              if (read <= 0) break
-              val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
-              val b64 = enc.encodeToString(slice)
-              var pos = 0
-              while (pos < b64.length) {
-                val end = minOf(pos + 76, b64.length)
-                writeLine(b64.substring(pos, end))
-                pos = end
-              }
-            }
-          }
+          writeBase64File(zipFile)
           writeLine("")
         }
-        writeLine("--$boundary--")
+
+        writeLine("--$outerBoundary--")
       } else {
-        val hasBlob = !blobName.isNullOrBlank() && encryptedBlobFile != null && encryptedBlobFile.exists()
+        // Default OFF mode: direct classic FLEX Q1 transport
+        val msgId = "<${UUID.randomUUID()}@$senderDomain>"
+        val refTag = "ref.am.${envelope.blindTag}@$senderDomain"
+
+        writeLine("From: <${cfg.email}>")
+        writeLine("To: <$toEmail>")
+        writeLine("Date: ${dateFmt.format(Date())}")
+        writeLine("Message-ID: $msgId")
+        writeLine("X-AM-Tag: ${envelope.blindTag}")
+
+        if (!threadMessageId.isNullOrBlank()) {
+          val cleanThread = threadMessageId.trim().trim('<', '>')
+          writeLine("In-Reply-To: <$cleanThread>")
+          writeLine("References: <$cleanThread> <$refTag>")
+        } else {
+          writeLine("References: <$refTag>")
+        }
+
         val armored = AirMailCryptoEngine.armorEnvelope(envelope)
         val cleanPrefix = subjectPrefix.replace("\r", " ").replace("\n", " ").trim().ifBlank { "Sync notes" }
         writeLine("Subject: $cleanPrefix [AM:${envelope.blindTag}]")
@@ -374,7 +453,7 @@ object AirMailTransport {
         out.flush()
       }
     } finally {
-      stealthParts.forEach { runCatching { it.file.delete() } }
+      tempStealthZip?.let { runCatching { it.delete() } }
       runCatching { activeSock.close() }
       runCatching { raw.close() }
     }
@@ -515,7 +594,7 @@ object AirMailTransport {
 
         val candidateUids = linkedSetOf<Long>()
 
-        // 1. Targeted fast searches
+        // 1. Targeted fast searches for OFF / legacy messages
         runCatching {
           parseSearchUids(sendCmd("UID SEARCH HEADER References \"ref.am.\"")).forEach { uid ->
             if (!isAlreadyKnown(uid)) candidateUids.add(uid)
@@ -527,7 +606,7 @@ object AirMailTransport {
           }
         }
 
-        // 2. O(1) recent window header scan (last 35 messages by sequence number)
+        // 2. O(1) recent window header scan (covers Stealth L1, legacy stealth, and OFF)
         val startSeq = (existsCount - RECENT_SCAN_LIMIT + 1).coerceAtLeast(1)
         runCatching {
           val hdrResp = sendCmd(
@@ -544,6 +623,7 @@ object AirMailTransport {
               hdrText.contains("x-am-tag", ignoreCase = true) ||
               hdrText.contains("[AM:", ignoreCase = true) ||
               hdrText.contains("multipart/mixed", ignoreCase = true) ||
+              hdrText.contains("multipart/related", ignoreCase = true) ||
               hdrText.contains("application/pdf", ignoreCase = true) ||
               hdrText.contains("application/zip", ignoreCase = true) ||
               hdrText.contains("image/png", ignoreCase = true)
@@ -609,7 +689,10 @@ object AirMailTransport {
     rawMessage: String,
     blobDir: File
   ): FetchedMailItem? {
-    // 1. Stealth PDF / PNG / ZIP container
+    // 1. Stealth L1 (procedural PNG zTXt carrier + optional STORED ZIP attachment)
+    extractStealthL1FromRawMessage(uid, folder, uidValidity, rawMessage, blobDir)?.let { return it }
+
+    // 2. Legacy Stealth PDF / PNG / ZIP container
     val stealthMail = AirMailStealth.extractFromRawBody(rawMessage, blobDir)
     if (stealthMail != null) {
       return FetchedMailItem(
@@ -622,7 +705,7 @@ object AirMailTransport {
       )
     }
 
-    // 2. Classic armor (plain or Quoted-Printable soft-wrapped)
+    // 3. Classic OFF armor (plain, Quoted-Printable, or Base64 text/plain)
     val classicEnv = AirMailCryptoEngine.unarmorEnvelope(rawMessage)
       ?: AirMailCryptoEngine.unarmorEnvelope(decodeQuotedPrintableSoft(rawMessage))
       ?: extractClassicArmorFromBase64TextPart(rawMessage)
@@ -639,6 +722,221 @@ object AirMailTransport {
       )
     }
     return null
+  }
+
+  private fun extractStealthL1FromRawMessage(
+    uid: Long,
+    folder: String,
+    uidValidity: Long,
+    rawMessage: String,
+    blobDir: File
+  ): FetchedMailItem? {
+    val leafParts = mutableListOf<MimeLeafPart>()
+    collectBase64LeafParts(rawMessage, leafParts, depth = 0)
+    if (leafParts.isEmpty()) return null
+
+    var foundEnvelope: AirMailOuterEnvelope? = null
+    var carrierIndex = -1
+    val decodedParts = ArrayList<Pair<MimeLeafPart, ByteArray>>(leafParts.size)
+
+    for (i in leafParts.indices) {
+      val part = leafParts[i]
+      val bytes = runCatching { Base64.getMimeDecoder().decode(part.base64Body) }.getOrNull() ?: continue
+      decodedParts.add(part to bytes)
+      if (foundEnvelope == null && isPngBytes(bytes)) {
+        val rawPayload = AirMailStealthL1.tryExtractPayloadFromPng(bytes)
+        if (rawPayload != null) {
+          val env = unpackStealthL1Envelope(rawPayload)
+          if (env != null) {
+            foundEnvelope = env
+            carrierIndex = decodedParts.lastIndex
+          }
+        }
+      }
+    }
+
+    val envelope = foundEnvelope ?: return null
+
+    var blobFile: File? = null
+    var blobName: String? = null
+    for (i in decodedParts.indices) {
+      if (i == carrierIndex) continue
+      val (part, bytes) = decodedParts[i]
+      val ct = part.contentType.lowercase(Locale.US)
+      if (ct.startsWith("text/")) continue
+      if (bytes.isEmpty()) continue
+
+      blobDir.mkdirs()
+      val safeName = (part.fileName ?: "blob_${System.currentTimeMillis()}.bin")
+        .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+      val dest = File(blobDir, "stl1_rx_${uid}_$safeName")
+      runCatching {
+        dest.writeBytes(bytes)
+        blobFile = dest
+        blobName = part.fileName ?: safeName
+      }
+      if (blobFile != null) break
+    }
+
+    return FetchedMailItem(
+      uid = uid,
+      envelope = envelope,
+      attachmentBlobFile = blobFile,
+      attachmentBlobName = blobName,
+      folder = folder,
+      uidValidity = uidValidity
+    )
+  }
+
+  private fun collectBase64LeafParts(rawPart: String, out: MutableList<MimeLeafPart>, depth: Int) {
+    if (depth > 6) return
+    val sepIdxCrlf = rawPart.indexOf("\r\n\r\n")
+    val sepIdxLf = rawPart.indexOf("\n\n")
+    val (headerBlock, bodyBlock) = when {
+      sepIdxCrlf >= 0 && (sepIdxLf < 0 || sepIdxCrlf < sepIdxLf) ->
+        rawPart.substring(0, sepIdxCrlf) to rawPart.substring(sepIdxCrlf + 4)
+      sepIdxLf >= 0 ->
+        rawPart.substring(0, sepIdxLf) to rawPart.substring(sepIdxLf + 2)
+      else -> return
+    }
+
+    val unfolded = headerBlock
+      .replace("\r\n", "\n")
+      .replace(Regex("\n[ \t]+"), " ")
+
+    var contentType = ""
+    var transferEncoding = ""
+    var contentDisposition = ""
+
+    for (line in unfolded.split('\n')) {
+      val colon = line.indexOf(':')
+      if (colon <= 0) continue
+      val name = line.substring(0, colon).trim().lowercase(Locale.US)
+      val value = line.substring(colon + 1).trim()
+      when (name) {
+        "content-type" -> contentType = value
+        "content-transfer-encoding" -> transferEncoding = value
+        "content-disposition" -> contentDisposition = value
+      }
+    }
+
+    if (contentType.startsWith("multipart/", ignoreCase = true)) {
+      val match = BOUNDARY_REGEX.find(contentType) ?: return
+      val boundary = (match.groupValues[1].ifEmpty { match.groupValues[2] }).trim()
+      if (boundary.isEmpty()) return
+
+      val delimiter = "--$boundary"
+      var searchPos = bodyBlock.indexOf(delimiter)
+      while (searchPos >= 0) {
+        val afterDelim = searchPos + delimiter.length
+        if (afterDelim + 1 < bodyBlock.length && bodyBlock[afterDelim] == '-' && bodyBlock[afterDelim + 1] == '-') {
+          break // closing boundary
+        }
+        val partStart = when {
+          bodyBlock.startsWith("\r\n", afterDelim) -> afterDelim + 2
+          bodyBlock.startsWith("\n", afterDelim) -> afterDelim + 1
+          else -> afterDelim
+        }
+        val nextDelim = bodyBlock.indexOf(delimiter, partStart)
+        if (nextDelim < 0) break
+        val childPart = bodyBlock.substring(partStart, nextDelim).trimEnd('\r', '\n')
+        collectBase64LeafParts(childPart, out, depth + 1)
+        searchPos = nextDelim
+      }
+      return
+    }
+
+    if (transferEncoding.contains("base64", ignoreCase = true)) {
+      val fnMatch = FILENAME_REGEX.find(contentDisposition) ?: FILENAME_REGEX.find(contentType)
+      val fileName = fnMatch?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+      val trimmedBody = bodyBlock.trim()
+      if (trimmedBody.isNotEmpty()) {
+        out.add(MimeLeafPart(contentType = contentType, fileName = fileName, base64Body = trimmedBody))
+      }
+    }
+  }
+
+  private fun isPngBytes(bytes: ByteArray): Boolean {
+    if (bytes.size < PNG_MAGIC.size) return false
+    for (i in PNG_MAGIC.indices) {
+      if (bytes[i] != PNG_MAGIC[i]) return false
+    }
+    return true
+  }
+
+  private fun packStealthL1Envelope(envelope: AirMailOuterEnvelope): ByteArray {
+    val jsonBytes = stealthJson.encodeToString(AirMailOuterEnvelope.serializer(), envelope)
+      .toByteArray(StandardCharsets.UTF_8)
+    val deflater = Deflater(Deflater.DEFAULT_COMPRESSION)
+    try {
+      deflater.setInput(jsonBytes)
+      deflater.finish()
+      val out = ByteArrayOutputStream(jsonBytes.size)
+      val buf = ByteArray(4096)
+      while (!deflater.finished()) {
+        val n = deflater.deflate(buf)
+        if (n > 0) out.write(buf, 0, n)
+      }
+      return out.toByteArray()
+    } finally {
+      deflater.end()
+    }
+  }
+
+  private fun unpackStealthL1Envelope(bytes: ByteArray): AirMailOuterEnvelope? {
+    val decompressed = inflateBounded(bytes, MAX_STEALTH_L1_ENVELOPE_BYTES)
+    if (decompressed != null) {
+      val s = String(decompressed, StandardCharsets.UTF_8)
+      runCatching { stealthJson.decodeFromString(AirMailOuterEnvelope.serializer(), s) }.getOrNull()?.let { return it }
+      AirMailCryptoEngine.unarmorEnvelope(s)?.let { return it }
+    }
+    val rawStr = String(bytes, StandardCharsets.UTF_8)
+    runCatching { stealthJson.decodeFromString(AirMailOuterEnvelope.serializer(), rawStr) }.getOrNull()?.let { return it }
+    return AirMailCryptoEngine.unarmorEnvelope(rawStr)
+  }
+
+  private fun inflateBounded(input: ByteArray, maxBytes: Int): ByteArray? {
+    val inflater = Inflater()
+    return try {
+      inflater.setInput(input)
+      val out = ByteArrayOutputStream()
+      val buf = ByteArray(4096)
+      while (!inflater.finished()) {
+        val count = inflater.inflate(buf)
+        if (count == 0) {
+          if (inflater.needsInput() || inflater.needsDictionary()) break
+        } else {
+          if (out.size() + count > maxBytes) return null
+          out.write(buf, 0, count)
+        }
+      }
+      out.toByteArray().takeIf { it.isNotEmpty() }
+    } catch (_: Throwable) {
+      null
+    } finally {
+      inflater.end()
+    }
+  }
+
+  private fun formatFromHeader(displayName: String, email: String): String {
+    val clean = displayName.replace(Regex("[\\r\\n\"<>]"), " ").trim()
+    if (clean.isEmpty()) return "<$email>"
+    return if (clean.all { it.code in 32..126 }) {
+      "\"$clean\" <$email>"
+    } else {
+      val b64 = Base64.getEncoder().encodeToString(clean.toByteArray(StandardCharsets.UTF_8))
+      "=?UTF-8?B?$b64?= <$email>"
+    }
+  }
+
+  private fun encodeHeaderIfNeeded(value: String): String {
+    val clean = value.replace("\r", " ").replace("\n", " ").trim()
+    return if (clean.all { it.code in 32..126 }) {
+      clean
+    } else {
+      val b64 = Base64.getEncoder().encodeToString(clean.toByteArray(StandardCharsets.UTF_8))
+      "=?UTF-8?B?$b64?="
+    }
   }
 
   /**
@@ -681,7 +979,6 @@ object AirMailTransport {
   }
 
   private fun extractImapListFolderName(afterFlags: String): String? {
-    // Format: "<delim>" "<name>"  or  NIL "<name>"  or  "/" Spam
     val trimmed = afterFlags.trim()
     val afterDelim = when {
       trimmed.startsWith("\"") -> {
