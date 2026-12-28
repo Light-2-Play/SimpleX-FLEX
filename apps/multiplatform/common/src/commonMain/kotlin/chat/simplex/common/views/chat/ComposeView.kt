@@ -1,7 +1,7 @@
 @file:UseSerializers(UriSerializer::class, ComposeMessageSerializer::class)
 package chat.simplex.common.views.chat
 
-import SectionItemView 
+import SectionItemView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -63,6 +63,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import chat.simplex.common.views.ai.*
 import chat.simplex.p2p.*
+import chat.simplex.p2p.mail.*
 
 
 const val MAX_NUMBER_OF_MENTIONS = 3
@@ -111,7 +112,7 @@ object ComposeMessageSerializer : KSerializer<TextRange> {
   override fun serialize(encoder: Encoder, value: TextRange) =
     encoder.encodeLong(packInts(value.start, value.end))
   override fun deserialize(decoder: Decoder): TextRange =
-    decoder.decodeLong().let { value ->  TextRange(unpackInt1(value), unpackInt2(value)) }
+    decoder.decodeLong().let { value -> TextRange(unpackInt1(value), unpackInt2(value)) }
 }
 
 // Spec: spec/client/compose.md#ComposeState
@@ -126,7 +127,7 @@ data class ComposeState(
   val progressByTimeout: Boolean = false,
   val useLinkPreviews: Boolean,
   val mentions: MentionedMembers = emptyMap(),
-// the max file size the user may attach, raised by their active badge unless the chat is incognito; kept in sync on chat switch
+  // the max file size the user may attach, raised by their active badge unless the chat is incognito; kept in sync on chat switch
   val maxFileSize: Long = getMaxFileSize(FileProtocol.XFTP),
   val sendIncognito: Boolean = false
 ) {
@@ -134,10 +135,23 @@ data class ComposeState(
     ComposeMessage(
       when (val mc = editingItem.content.msgContent) {
         is MsgContent.MCChat -> stripTextLink(mc.text, mc.chatLink.connLinkStr)
-        else -> editingItem.content.text
+        else -> {
+          val raw = editingItem.content.text
+          if (raw.startsWith(FlexSq1Manager.MESSAGE_PREFIX)) {
+            FlexSq1Manager.lookupCachedPlaintext(raw) ?: raw
+          } else raw
+        }
       }
     ),
-    editingItem.formattedText ?: FormattedText.plain(editingItem.content.text),
+    run {
+      val raw = editingItem.content.text
+      if (raw.startsWith(FlexSq1Manager.MESSAGE_PREFIX)) {
+        val plain = FlexSq1Manager.lookupCachedPlaintext(raw) ?: raw
+        parseToMarkdown(plain) ?: FormattedText.plain(plain)
+      } else {
+        editingItem.formattedText ?: FormattedText.plain(raw)
+      }
+    },
     liveMessage,
     chatItemPreview(editingItem),
     ComposeContextItem.EditingItem(editingItem),
@@ -355,7 +369,7 @@ fun MutableState<ComposeState>.processPickedFile(uri: URI?, text: String?) {
         value = value.copy(message = if (text != null) ComposeMessage(text) else value.message, preview = ComposePreview.FilePreview(fileName, uri))
       }
     } else if (fileSize != null) {
-showLargeFileAlert(fileSize, value.sendIncognito, chatModel.currentUser.value?.profile)
+      showLargeFileAlert(fileSize, value.sendIncognito, chatModel.currentUser.value?.profile)
     } else {
       RichHaptics.perform(HapticPattern.ERROR)
       showWrongUriAlert()
@@ -368,7 +382,7 @@ suspend fun MutableState<ComposeState>.processPickedMedia(uris: List<URI>, text:
   val content = ArrayList<UploadContent>()
   val imagesPreview = ArrayList<String>()
   uris.forEach { uri ->
-var preview: String? = null
+    var preview: String? = null
     val isVideo = isVideoUri(uri) ||
       uri.toString().contains(".mp4", ignoreCase = true) ||
       uri.toString().contains("VID_", ignoreCase = true) ||
@@ -376,7 +390,7 @@ var preview: String? = null
     val uploadContent: UploadContent? = when {
       !isVideo && isImage(uri) -> {
         val drawable = getDrawableFromUri(uri)
-// Do not show alert in case it's already shown from the function above
+        // Do not show alert in case it's already shown from the function above
         fun bitmapPreview() = getBitmapFromUri(uri, withAlertOnException = !AlertManager.shared.hasAlertsShown())?.let { resizeImageToStrSize(it, maxDataSize = 14000) }
         if (isAnimImage(uri, drawable)) {
           val fileSize = getFileSize(uri)
@@ -384,7 +398,7 @@ var preview: String? = null
             preview = bitmapPreview()
             UploadContent.AnimatedImage(uri)
           } else {
-showLargeFileAlert(fileSize ?: 0, value.sendIncognito, chatModel.currentUser.value?.profile)
+            showLargeFileAlert(fileSize ?: 0, value.sendIncognito, chatModel.currentUser.value?.profile)
             null
           }
         } else {
@@ -399,7 +413,7 @@ showLargeFileAlert(fileSize ?: 0, value.sendIncognito, chatModel.currentUser.val
         UploadContent.Video(uri, durationMs?.div(1000)?.toInt() ?: 0)
       }
     }
-// content and imagesPreview must stay index-aligned and equal-length: both consumers
+    // content and imagesPreview must stay index-aligned and equal-length: both consumers
     // (ComposeImageView and sendMessageAsync) cross-index one list by the other's index.
     // Only pair them when a preview exists; otherwise skip the media entirely.
     if (preview != null && uploadContent != null) {
@@ -498,7 +512,7 @@ fun ComposeView(
   val linkPreviewsEnabled = remember { chatModel.controller.appPrefs.privacyLinkPreviews.state }
   val recState: MutableState<RecordingState> = remember { mutableStateOf(RecordingState.NotStarted) }
   val emojiPickerShown = rememberSaveable { mutableStateOf(false) }
-     val localAiHelperController = LocalFlexAiHelperController.current
+  val localAiHelperController = LocalFlexAiHelperController.current
   val aiHelperController = localAiHelperController ?: rememberFlexAiHelperController(chat.id)
   AttachmentSelection(composeState, attachmentOption, composeState::processPickedFile) { uris, text -> CoroutineScope(Dispatchers.IO).launch { composeState.processPickedMedia(uris, text) } }
 
@@ -620,13 +634,51 @@ fun ComposeView(
     }
   }
 
+  fun wrapWithFlexSq1IfEnabled(targetChat: Chat, mc: MsgContent, isLive: Boolean): Result<MsgContent> {
+    val cInfo = targetChat.chatInfo
+    if (cInfo !is ChatInfo.Direct || cInfo.isAirMessage) return Result.success(mc)
+    if (FlexSq1Manager.getMode(targetChat.id) != FlexSmpCipherMode.FLEX_SQ1) return Result.success(mc)
+
+    if (isLive) {
+      return Result.failure(IllegalStateException("Live typing is disabled while FLEX SQ1 is active"))
+    }
+
+    fun encryptText(plain: String): Result<String> {
+      if (plain.isEmpty() || FlexSq1Manager.isFlexWireText(plain)) return Result.success(plain)
+      return FlexSq1Manager.encryptOutgoingIfEnabled(targetChat.id, plain)
+        ?: Result.success(plain)
+    }
+
+    return when (mc) {
+      is MsgContent.MCText -> encryptText(mc.text).map { MsgContent.MCText(it) }
+      // Strip cleartext link preview metadata when FLEX SQ1 is enabled
+      is MsgContent.MCLink -> encryptText(mc.text).map { MsgContent.MCText(it) }
+      is MsgContent.MCImage -> encryptText(mc.text).map { MsgContent.MCImage(it, image = mc.image) }
+      is MsgContent.MCVideo -> encryptText(mc.text).map { MsgContent.MCVideo(it, image = mc.image, duration = mc.duration) }
+      is MsgContent.MCVoice -> encryptText(mc.text).map { MsgContent.MCVoice(it, duration = mc.duration) }
+      is MsgContent.MCFile -> encryptText(mc.text).map { MsgContent.MCFile(it) }
+      else -> Result.success(mc)
+    }
+  }
+
   suspend fun send(chat: Chat, mc: MsgContent, quoted: Long?, file: CryptoFile? = null, live: Boolean = false, ttl: Int?, mentions: Map<String, Long>, sign: Boolean = false): ChatItem? {
+    val wrappedRes = wrapWithFlexSq1IfEnabled(chat, mc, live)
+    if (wrappedRes.isFailure) {
+      val reason = wrappedRes.exceptionOrNull()?.message ?: "FLEX SQ1 encryption failed"
+      withContext(Dispatchers.Main) {
+        AlertManager.shared.showAlertMsg("FLEX SQ1", reason)
+      }
+      if (file != null) removeFile(file.filePath)
+      return null
+    }
+    val effectiveMc = wrappedRes.getOrThrow()
+
     val cInfo = chat.chatInfo
     val chatItems = if (chat.chatInfo.chatType == ChatType.Local)
       chatModel.controller.apiCreateChatItems(
         rh = chat.remoteHostId,
         noteFolderId = chat.chatInfo.apiId,
-        composedMessages = listOf(ComposedMessage(file, null, mc, mentions))
+        composedMessages = listOf(ComposedMessage(file, null, effectiveMc, mentions))
       )
     else
       chatModel.controller.apiSendMessages(
@@ -638,7 +690,7 @@ fun ComposeView(
         live = live,
         ttl = ttl,
         sign = sign,
-        composedMessages = listOf(ComposedMessage(file, quoted, mc, mentions))
+        composedMessages = listOf(ComposedMessage(file, quoted, effectiveMc, mentions))
       )
     if (!chatItems.isNullOrEmpty()) {
       chatItems.forEach { aChatItem ->
@@ -843,13 +895,21 @@ fun ComposeView(
       val cInfo = chat.chatInfo
       val oldMsgContent = ei.content.msgContent
       if (oldMsgContent != null) {
+        val rawUpdated = updateMsgContent(oldMsgContent)
+        val wrapped = wrapWithFlexSq1IfEnabled(chat, rawUpdated, live)
+        if (wrapped.isFailure) {
+          withContext(Dispatchers.Main) {
+            AlertManager.shared.showAlertMsg("FLEX SQ1", wrapped.exceptionOrNull()?.message ?: "Encryption failed")
+          }
+          return null
+        }
         val updatedItem = chatModel.controller.apiUpdateChatItem(
           rh = chat.remoteHostId,
           type = cInfo.chatType,
           id = cInfo.apiId,
           scope = cInfo.groupChatScope(),
           itemId = ei.meta.itemId,
-          updatedMessage = UpdatedMessage(updateMsgContent(oldMsgContent), cs.memberMentions),
+          updatedMessage = UpdatedMessage(wrapped.getOrThrow(), cs.memberMentions),
           live = live
         )
         if (updatedItem != null) {
@@ -872,18 +932,17 @@ fun ComposeView(
     }
 
     if (toChat.chatInfo.isAirMessage) {
-  val sentAir = AirMessageBridge.handleComposeSend(toChat.chatInfo, cs, msgText, ttl)
-  withContext(Dispatchers.Main) {
-    val chatIsOpen = composeIsForSend() && chatModel.chatId.value == chat.id
-    if (chatIsOpen) {
-      if (sentAir != null) clearState(live = false)
-      else composeState.value = cs.copy(inProgress = false)
+      val sentAir = AirMessageBridge.handleComposeSend(toChat.chatInfo, cs, msgText, ttl)
+      withContext(Dispatchers.Main) {
+        val chatIsOpen = composeIsForSend() && chatModel.chatId.value == chat.id
+        if (chatIsOpen) {
+          if (sentAir != null) clearState(live = false)
+          else composeState.value = cs.copy(inProgress = false)
+        }
+        clearCurrentDraft(toChat)
+      }
+      return sentAir?.let { listOf(it) }
     }
-    clearCurrentDraft(toChat)
-  }
-  return sentAir?.let { listOf(it) }
-}
-
 
     if (cs.contextItem is ComposeContextItem.ForwardingItems) {
       sent = forwardItem(chat.remoteHostId, cs.contextItem.chatItems, cs.contextItem.fromChatInfo, ttl = ttl)
@@ -899,8 +958,7 @@ fun ComposeView(
           }
         }
       }
-    }
-    else if (cs.contextItem is ComposeContextItem.EditingItem) {
+    } else if (cs.contextItem is ComposeContextItem.EditingItem) {
       val ei = cs.contextItem.chatItem
       val updatedMessage = updateMessage(ei, chat, live)
       sent = if (updatedMessage != null) listOf(updatedMessage) else null
@@ -1098,8 +1156,8 @@ fun ComposeView(
         if (composeState.value.linkPreviewAllowed) composeState.value = composeState.value.copy(preview = ComposePreview.NoPreview)
       }
     }
-       if (chat.chatInfo.isAirMessage && s.text.isNotBlank()) {
-       AirMessageBridge.notifyTyping(chat.chatInfo)
+    if (chat.chatInfo.isAirMessage && s.text.isNotBlank()) {
+      AirMessageBridge.notifyTyping(chat.chatInfo)
     }
   }
 
@@ -1269,7 +1327,7 @@ fun ComposeView(
       is ReportReason.Unknown -> null
     }
 
-   if (reportText != null) {
+    if (reportText != null) {
       LiquidGlassSurface(
         modifier = Modifier
           .fillMaxWidth()
@@ -1294,10 +1352,10 @@ fun ComposeView(
       is ComposeContextItem.QuotedItem -> ContextItemView(listOf(contextItem.chatItem), painterResource(MR.images.ic_reply), chatInfo = chat.chatInfo) {
         composeState.value = composeState.value.copy(contextItem = ComposeContextItem.NoContextItem)
       }
-      is ComposeContextItem.EditingItem -> ContextItemView(listOf(contextItem.chatItem), painterResource(MR.images.ic_edit_filled),  chatInfo = chat.chatInfo) {
+      is ComposeContextItem.EditingItem -> ContextItemView(listOf(contextItem.chatItem), painterResource(MR.images.ic_edit_filled), chatInfo = chat.chatInfo) {
         clearState()
       }
-      is ComposeContextItem.ForwardingItems -> ContextItemView(contextItem.chatItems, painterResource(MR.images.ic_forward), showSender = false,  chatInfo = chat.chatInfo) {
+      is ComposeContextItem.ForwardingItems -> ContextItemView(contextItem.chatItems, painterResource(MR.images.ic_forward), showSender = false, chatInfo = chat.chatInfo) {
         composeState.value = composeState.value.copy(contextItem = ComposeContextItem.NoContextItem)
       }
       is ComposeContextItem.ReportedItem -> ContextItemView(listOf(contextItem.chatItem), painterResource(MR.images.ic_flag), chatInfo = chat.chatInfo, contextIconColor = Color.Red) {
@@ -1412,8 +1470,6 @@ fun ComposeView(
     }
   }
 
-
-
   @Composable
   fun ComposeActionButtons() {
     val cInfo = chat.chatInfo
@@ -1445,7 +1501,7 @@ fun ComposeView(
           contactPreference.allow == FeatureAllowed.YES
     }
   }
- LaunchedEffect(Unit) {
+  LaunchedEffect(Unit) {
     snapshotFlow { recState.value }
       .distinctUntilChanged()
       .collect {
@@ -1512,13 +1568,13 @@ fun ComposeView(
   }
 
   LaunchedEffect(chat.chatInfo) {
-  val incognito = if (chat.chatInfo.profileChangeProhibited) chat.chatInfo.incognito else chatModel.controller.appPrefs.incognito.get()
-  composeState.value = composeState.value.copy(
-    maxFileSize = if (chat.chatInfo.isAirMessage) AirMessageManager.MAX_ATTACHMENT_BYTES
-      else getMaxFileSize(FileProtocol.XFTP, if (incognito) null else chatModel.currentUser.value?.profile),
-    sendIncognito = incognito
-  )
-}
+    val incognito = if (chat.chatInfo.profileChangeProhibited) chat.chatInfo.incognito else chatModel.controller.appPrefs.incognito.get()
+    composeState.value = composeState.value.copy(
+      maxFileSize = if (chat.chatInfo.isAirMessage) AirMessageManager.MAX_ATTACHMENT_BYTES
+        else getMaxFileSize(FileProtocol.XFTP, if (incognito) null else chatModel.currentUser.value?.profile),
+      sendIncognito = incognito
+    )
+  }
 
   if (appPlatform.isDesktop) {
     val currentChatId = rememberUpdatedState(chat.id)
@@ -1543,7 +1599,7 @@ fun ComposeView(
     }
   }
 
- @Composable
+  @Composable
   fun SendMsgView_(
     disableSendButton: Boolean,
     placeholder: String? = null,
@@ -1559,45 +1615,45 @@ fun ComposeView(
     CompositionLocalProvider(LocalPrivateKeyboardEnabled provides privateKeyboardEnabled) {
       SendMsgView(
         composeState,
-      showVoiceRecordIcon = true,
-      recState,
-      chat.chatInfo is ChatInfo.Direct,
-      liveMessageAlertShown = chatModel.controller.appPrefs.liveMessageAlertShown,
-      sendMsgEnabled = sendMsgEnabled.value,
-      userCantSendReason = userCantSendReason.value,
-      sendButtonEnabled = sendMsgEnabled.value && !disableSendButton,
-      sendToConnect = sendToConnect,
-      hideSendButton = chat.chatInfo.nextConnect && !nextSendGrpInv.value && composeState.value.whitespaceOnly,
-      nextConnect = chat.chatInfo.nextConnect,
-      needToAllowVoiceToContact = needToAllowVoiceToContact,
-      allowedVoiceByPrefs = allowedVoiceByPrefs,
-      allowVoiceToContact = ::allowVoiceToContact,
-      sendButtonColor = sendButtonColor,
-      timedMessageAllowed = timedMessageAllowed,
-      showSign = (chat.chatInfo as? ChatInfo.Group)?.groupInfo?.useRelays == true,
-      signMessageAlertShown = chatModel.controller.appPrefs.signMessageAlertShown,
-      customDisappearingMessageTimePref = chatModel.controller.appPrefs.customDisappearingMessageTime,
-      placeholder = if (userCantSendReason.value != null) "" else placeholder ?: composeState.value.placeholder,
-      sendMessage = { ttl ->
-        sendMessage(ttl)
-        resetLinkPreview()
-      },
-      sendSignedMessage = {
-        sendMessage(null, sign = true)
-        resetLinkPreview()
-      },
-      sendLiveMessage = if (chat.chatInfo.chatType != ChatType.Local) ::sendLiveMessage else null,
-      updateLiveMessage = ::updateLiveMessage,
-      cancelLiveMessage = {
-        composeState.value = composeState.value.copy(liveMessage = null)
-        chatModel.removeLiveDummy()
-      },
-      editPrevMessage = ::editPrevMessage,
-      onFilesPasted = { composeState.onFilesAttached(it) },
-      onMessageChange = ::onMessageChange,
-      textStyle = textStyle,
-      focusRequester = focusRequester,
-   )
+        showVoiceRecordIcon = true,
+        recState,
+        chat.chatInfo is ChatInfo.Direct,
+        liveMessageAlertShown = chatModel.controller.appPrefs.liveMessageAlertShown,
+        sendMsgEnabled = sendMsgEnabled.value,
+        userCantSendReason = userCantSendReason.value,
+        sendButtonEnabled = sendMsgEnabled.value && !disableSendButton,
+        sendToConnect = sendToConnect,
+        hideSendButton = chat.chatInfo.nextConnect && !nextSendGrpInv.value && composeState.value.whitespaceOnly,
+        nextConnect = chat.chatInfo.nextConnect,
+        needToAllowVoiceToContact = needToAllowVoiceToContact,
+        allowedVoiceByPrefs = allowedVoiceByPrefs,
+        allowVoiceToContact = ::allowVoiceToContact,
+        sendButtonColor = sendButtonColor,
+        timedMessageAllowed = timedMessageAllowed,
+        showSign = (chat.chatInfo as? ChatInfo.Group)?.groupInfo?.useRelays == true,
+        signMessageAlertShown = chatModel.controller.appPrefs.signMessageAlertShown,
+        customDisappearingMessageTimePref = chatModel.controller.appPrefs.customDisappearingMessageTime,
+        placeholder = if (userCantSendReason.value != null) "" else placeholder ?: composeState.value.placeholder,
+        sendMessage = { ttl ->
+          sendMessage(ttl)
+          resetLinkPreview()
+        },
+        sendSignedMessage = {
+          sendMessage(null, sign = true)
+          resetLinkPreview()
+        },
+        sendLiveMessage = if (chat.chatInfo.chatType != ChatType.Local) ::sendLiveMessage else null,
+        updateLiveMessage = ::updateLiveMessage,
+        cancelLiveMessage = {
+          composeState.value = composeState.value.copy(liveMessage = null)
+          chatModel.removeLiveDummy()
+        },
+        editPrevMessage = ::editPrevMessage,
+        onFilesPasted = { composeState.onFilesAttached(it) },
+        onMessageChange = ::onMessageChange,
+        textStyle = textStyle,
+        focusRequester = focusRequester,
+      )
     }
   }
 
@@ -1786,571 +1842,4 @@ fun ComposeView(
           }
         }
       } else {
-        subscriberRelayState?.let { s ->
-          val showProgress = !gInfo.nextConnectPrepared || composeState.value.inProgress
-          val resolvedCount = s.connectedCount + s.removedCount + s.failedCount
-          if (s.total == 0 || s.removedCount + s.failedCount > 0 || resolvedCount < s.total) {
-            SubscriberChannelRelayBar(s.hostnames, s.relayMembers, s.connectedCount, s.removedCount, s.failedCount, s.total, showProgress, relayListExpanded)
-          }
-        }
-      }
-    }
-
-    if (
-      chat.chatInfo is ChatInfo.Group
-      && chatsCtx.secondaryContextFilter is SecondaryContextFilter.GroupChatScopeContext
-      && chatsCtx.secondaryContextFilter.groupScopeInfo is GroupChatScopeInfo.MemberSupport
-      && chatsCtx.secondaryContextFilter.groupScopeInfo.groupMember_ != null
-      && chatsCtx.secondaryContextFilter.groupScopeInfo.groupMember_.memberPending
-      && composeState.value.contextItem == ComposeContextItem.NoContextItem
-      && composeState.value.preview == ComposePreview.NoPreview
-    ) {
-      ComposeContextPendingMemberActionsView(
-        rhId = rhId,
-        groupInfo = chat.chatInfo.groupInfo,
-        member = chatsCtx.secondaryContextFilter.groupScopeInfo.groupMember_
-      )
-    }
-
-    val ctx = composeState.value.contextItem
-    if (ctx is ComposeContextItem.ReportedItem) {
-      ReportReasonView(ctx.reason)
-    }
-
-    val simplexLinkProhibited = chatsCtx.secondaryContextFilter == null && hasSimplexLink.value && !chat.groupFeatureEnabled(GroupFeature.SimplexLinks)
-    val fileProhibited = chatsCtx.secondaryContextFilter == null && composeState.value.attachmentPreview && !chat.groupFeatureEnabled(GroupFeature.Files)
-    val voiceProhibited = composeState.value.preview is ComposePreview.VoicePreview && !chat.chatInfo.featureEnabled(ChatFeature.Voice)
-    val disableSendButton = simplexLinkProhibited || fileProhibited || voiceProhibited
- val hasContextOrPreview = composeState.value.contextItem !is ComposeContextItem.NoContextItem ||
-                              composeState.value.preview !is ComposePreview.NoPreview
-    if (hasContextOrPreview) {
-      LiquidGlassSurface(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 8.dp, vertical = 3.dp),
-        shape = RoundedCornerShape(24.dp),
-        cornerRadius = 24.dp
-      ) {
-        Column {
-          if (simplexLinkProhibited) {
-            MsgNotAllowedView(generalGetString(MR.strings.simplex_links_not_allowed), icon = painterResource(MR.images.ic_link))
-          } else if (fileProhibited) {
-            MsgNotAllowedView(generalGetString(MR.strings.files_and_media_not_allowed), icon = painterResource(MR.images.ic_draft))
-          } else if (voiceProhibited) {
-            MsgNotAllowedView(generalGetString(MR.strings.voice_messages_not_allowed), icon = painterResource(MR.images.ic_mic))
-          }
-          contextItemView()
-          previewView()
-        }
-      }
-    }
-
-   val backdropState = LocalChatBackdrop.current
-    val hasLiveBackdrop = backdropState != null
-    val isLight = MaterialTheme.colors.isLight
-    val primary = MaterialTheme.colors.primary
-    val composeBarTint = remember(isLight, primary, hasLiveBackdrop) {
-      if (isLight) {
-        androidx.compose.ui.graphics.lerp(
-          androidx.compose.ui.graphics.lerp(Color(0xFFF3FAFF), primary, 0.12f),
-          Color.Black,
-          0.11f
-        ).copy(alpha = if (hasLiveBackdrop) 0.27f else 0.93f)
-      } else {
-        androidx.compose.ui.graphics.lerp(
-          androidx.compose.ui.graphics.lerp(Color(0xFF0A141C), primary, 0.16f),
-          Color.Black,
-          0.11f
-        ).copy(alpha = if (hasLiveBackdrop) 0.35f else 0.95f)
-      }
-    }
-
-        SideEffect {
-      aiHelperController.applyTextCallback = { newText ->
-        onMessageChange(ComposeMessage(newText))
-      }
-    }
-
-    if (localAiHelperController == null) {
-      FlexAiHelperAnchorBar(
-        controller = aiHelperController,
-        draftText = composeState.value.message.text,
-        onApplyText = { newText ->
-          onMessageChange(ComposeMessage(newText))
-        }
-      )
-    }
-
-    
-    LiquidGlassSurface(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 8.dp, vertical = 3.dp)
-        .defaultMinSize(minHeight = 52.dp),
-      shape = RoundedCornerShape(28.dp),
-      cornerRadius = 28.dp,
-      tintColor = composeBarTint,
-      contentColor = MaterialTheme.colors.onSurface
-    ) {
-      if (chat.chatInfo is ChatInfo.Group && chat.chatInfo.groupInfo.nextConnectPrepared) {
-        if (chat.chatInfo.groupInfo.businessChat == null) {
-          val isChannel = chat.chatInfo.groupInfo.useRelays
-          ConnectButtonView(
-            text = stringResource(if (isChannel) MR.strings.compose_view_join_channel else MR.strings.compose_view_join_group),
-            icon = if (isChannel) MR.images.ic_bigtop_updates else MR.images.ic_group_filled,
-            connect = { withApi { connectPreparedGroup() } }
-          )
-        } else {
-          SendContactRequestView(
-            disableSendButton = disableSendButton,
-            icon = MR.images.ic_work_filled,
-            sendRequest = { withApi { connectPreparedGroup() } }
-          )
-        }
-      } else if (nextSendGrpInv.value) {
-        Column(Modifier.fillMaxWidth()) {
-          ContextSendMessageToConnect(generalGetString(MR.strings.compose_send_direct_message_to_connect))
-          Divider()
-          Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
-            ComposeActionButtons()
-            Box(Modifier.weight(1f)) {
-              SendMsgView_(
-                disableSendButton = disableSendButton,
-                sendToConnect = { withApi { sendMemberContactInvitation() } }
-              )
-            }
-          }
-        }
-      } else if (
-        chat.chatInfo is ChatInfo.Direct
-        && chat.chatInfo.contact.nextConnectPrepared
-        && chat.chatInfo.contact.preparedContact != null
-      ) {
-        when (chat.chatInfo.contact.preparedContact.uiConnLinkType) {
-          ConnectionMode.Inv ->
-            ConnectButtonView(
-              text = stringResource(MR.strings.compose_view_connect),
-              icon = MR.images.ic_person_add_filled,
-              connect = { withApi { sendConnectPreparedContact() } }
-            )
-          ConnectionMode.Con ->
-            if (chat.chatInfo.contact.isBot) {
-              ConnectButtonView(
-                text = stringResource(MR.strings.compose_view_connect),
-                icon = MR.images.ic_bolt_filled,
-                connect = { withApi { sendConnectPreparedContact() } }
-              )
-            } else {
-              SendContactRequestView(
-                disableSendButton = disableSendButton,
-                icon = MR.images.ic_person_add_filled,
-                sendRequest = { showSendConnectPreparedContactAlert() }
-              )
-            }
-        }
-      } else if (
-        chat.chatInfo is ChatInfo.Direct
-        && chat.chatInfo.contact.nextAcceptContactRequest
-        && chat.chatInfo.contact.contactRequestId != null
-      ) {
-        ComposeContextContactRequestActionsView(
-          rhId = rhId,
-          contactRequestId = chat.chatInfo.contact.contactRequestId
-        )
-      } else if (
-        chat.chatInfo is ChatInfo.Direct
-        && chat.chatInfo.contact.nextAcceptContactRequest
-        && chat.chatInfo.contact.groupDirectInv != null
-      ) {
-        ComposeContextMemberContactActionsView(
-          rhId = rhId,
-          contact = chat.chatInfo.contact,
-          groupDirectInv = chat.chatInfo.contact.groupDirectInv
-        )
-      } else {
-        Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
-          ComposeActionButtons()
-          val broadcastPlaceholder = (chat.chatInfo as? ChatInfo.Group)?.groupInfo?.let { gi ->
-            if (gi.useRelays && gi.membership.memberRole >= GroupMemberRole.Owner && chat.chatInfo.groupChatScope() == null) generalGetString(MR.strings.compose_view_broadcast)
-            else null
-          }
-           Box(Modifier.weight(1f)) {
-            SendMsgView_(disableSendButton = disableSendButton, placeholder = broadcastPlaceholder)
-          }
-        }
-      }
-    }
-  }
-}
-
-private fun showLinkPreviewsConfirmAlert(socksEnabled: Boolean, onChoice: (Boolean?) -> Unit) {
-  AlertManager.shared.showAlertDialogButtonsColumn(
-    title = generalGetString(MR.strings.link_previews_alert_title),
-    text = AnnotatedString(
-      if (socksEnabled)
-        generalGetString(MR.strings.link_previews_alert_desc) + "\n\n" + generalGetString(MR.strings.link_previews_alert_desc_socks)
-      else
-        generalGetString(MR.strings.link_previews_alert_desc)
-    ),
-    onDismissRequest = { onChoice(null) },
-    buttons = {
-      Column {
-        SectionItemView({
-          AlertManager.shared.hideAlert()
-          onChoice(false)
-        }) {
-          Text(stringResource(MR.strings.link_previews_alert_disable), Modifier.fillMaxWidth(), textAlign = TextAlign.Center, color = MaterialTheme.colors.primary)
-        }
-        SectionItemView({
-          AlertManager.shared.hideAlert()
-          onChoice(true)
-        }) {
-          Text(stringResource(MR.strings.link_previews_alert_enable), Modifier.fillMaxWidth(), textAlign = TextAlign.Center, color = if (socksEnabled) MaterialTheme.colors.primary else Color.Red)
-        }
-      }
-    }
-  )
-}
-
-@Composable
-private fun OwnerChannelRelayBar(
-  chatModel: ChatModel,
-  relays: List<GroupRelay>,
-  activeCount: Int,
-  failedCount: Int,
-  removedCount: Int,
-  relayListExpanded: MutableState<Boolean>
-) {
-  val total = relays.size
-  val allBroken = activeCount == 0 && (failedCount + removedCount) == total
-  val members = chatModel.groupMembers.value.associateBy { it.groupMemberId }
-  val sorted = relays.map { relay -> relay to members[relay.groupMemberId] }.sortedBy { relayDisplayName(it.first) }
-  LiquidGlassSurface(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 8.dp, vertical = 3.dp),
-    shape = RoundedCornerShape(20.dp),
-    cornerRadius = 20.dp
-  ) {
-    Column(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(bottom = if (relayListExpanded.value) 6.dp else 0.dp)
-    ) {
-      RelayBarHeader(relayListExpanded) {
-        if (!allBroken && activeCount + failedCount + removedCount < total) {
-          RelayProgressIndicator(active = activeCount, total = total)
-        }
-        if (total == 0) {
-          Text(generalGetString(MR.strings.relay_bar_no_relays), color = MaterialTheme.colors.secondary)
-          Icon(
-            painterResource(MR.images.ic_warning),
-            contentDescription = null,
-            tint = WarningOrange,
-            modifier = Modifier.size(18.dp)
-          )
-        } else if (allBroken) {
-          val statusText = if (removedCount == total) {
-            generalGetString(MR.strings.relay_bar_all_relays_removed)
-          } else if (failedCount == total) {
-            generalGetString(MR.strings.relay_bar_all_relays_failed)
-          } else {
-            generalGetString(MR.strings.relay_bar_no_active_relays)
-          }
-          Text(statusText, color = MaterialTheme.colors.secondary)
-          Icon(
-            painterResource(MR.images.ic_warning),
-            contentDescription = null,
-            tint = WarningOrange,
-            modifier = Modifier.size(18.dp)
-          )
-        } else if (activeCount + failedCount + removedCount >= total) {
-          val statusText = if (failedCount > 0 && removedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_relays_not_active), failedCount + removedCount)
-          } else if (failedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_relays_failed), failedCount)
-          } else {
-            String.format(generalGetString(MR.strings.relay_bar_relays_removed), removedCount)
-          }
-          Text(statusText, color = MaterialTheme.colors.secondary)
-        } else {
-          val statusText = if (failedCount > 0 && removedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_active_with_errors), activeCount, total, failedCount + removedCount)
-          } else if (failedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_active_with_failures), activeCount, total, failedCount)
-          } else if (removedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_active_with_removed), activeCount, total, removedCount)
-          } else {
-            String.format(generalGetString(MR.strings.relay_bar_active), activeCount, total)
-          }
-          Text(statusText, color = MaterialTheme.colors.secondary)
-        }
-      }
-      if (relayListExpanded.value) {
-        if (allBroken) {
-          Text(
-            generalGetString(MR.strings.relay_bar_owner_no_delivery),
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = DEFAULT_PADDING, bottom = 4.dp),
-            color = MaterialTheme.colors.secondary,
-            fontSize = 12.sp
-          )
-        }
-        sorted.forEach { (relay, m) ->
-          val failedErr = m?.activeConn?.connFailedErr
-          RelayBarDetailRow(
-            onClick = if (failedErr != null) {
-              {
-                AlertManager.shared.showAlertMsg(
-                  title = generalGetString(MR.strings.relay_connection_failed),
-                  text = failedErr
-                )
-              }
-            } else null
-          ) {
-            Text(
-              relayDisplayName(relay),
-              color = MaterialTheme.colors.secondary,
-              fontSize = 12.sp
-            )
-            Spacer(Modifier.weight(1f))
-            RelayStatusIndicator(relay.relayStatus, connFailed = failedErr != null, memberStatus = m?.memberStatus)
-          }
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun SubscriberChannelRelayBar(
-  hostnames: List<String>,
-  relayMembers: List<GroupMember>,
-  connectedCount: Int,
-  removedCount: Int,
-  failedCount: Int,
-  total: Int,
-  showProgress: Boolean,
-  relayListExpanded: MutableState<Boolean>
-) {
-  val errorCount = removedCount + failedCount
-  val allBroken = connectedCount == 0 && errorCount == total
-  LiquidGlassSurface(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 8.dp, vertical = 3.dp),
-    shape = RoundedCornerShape(20.dp),
-    cornerRadius = 20.dp
-  ) {
-    Column(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(bottom = if (relayListExpanded.value) 6.dp else 0.dp)
-    ) {
-      RelayBarHeader(relayListExpanded) {
-        if (total == 0) {
-          Text(generalGetString(MR.strings.relay_bar_no_relays), color = MaterialTheme.colors.secondary)
-          Icon(
-            painterResource(MR.images.ic_warning),
-            contentDescription = null,
-            tint = WarningOrange,
-            modifier = Modifier.size(18.dp)
-          )
-        } else if (allBroken) {
-          val statusText = if (removedCount == total) {
-            generalGetString(MR.strings.relay_bar_all_relays_removed)
-          } else if (failedCount == total) {
-            generalGetString(MR.strings.relay_bar_all_relays_failed)
-          } else {
-            generalGetString(MR.strings.relay_bar_no_active_relays)
-          }
-          Text(statusText, color = MaterialTheme.colors.secondary)
-          Icon(
-            painterResource(MR.images.ic_warning),
-            contentDescription = null,
-            tint = WarningOrange,
-            modifier = Modifier.size(18.dp)
-          )
-        } else if (connectedCount + removedCount + failedCount >= total && errorCount > 0) {
-          val statusText = if (failedCount > 0 && removedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_relays_not_active), failedCount + removedCount)
-          } else if (failedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_relays_failed), failedCount)
-          } else {
-            String.format(generalGetString(MR.strings.relay_bar_relays_removed), removedCount)
-          }
-          Text(statusText, color = MaterialTheme.colors.secondary)
-        } else {
-          if (showProgress && connectedCount + errorCount < total) {
-            RelayProgressIndicator(active = connectedCount, total = total)
-          }
-          val statusText = if (failedCount > 0 && removedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_connected_with_errors), connectedCount, total, errorCount)
-          } else if (failedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_connected_with_failures), connectedCount, total, failedCount)
-          } else if (removedCount > 0) {
-            String.format(generalGetString(MR.strings.relay_bar_connected_with_removed), connectedCount, total, removedCount)
-          } else {
-            String.format(generalGetString(MR.strings.relay_bar_connected), connectedCount, total)
-          }
-          Text(statusText, color = MaterialTheme.colors.secondary)
-        }
-      }
-      if (relayListExpanded.value) {
-        if (allBroken) {
-          Text(
-            generalGetString(MR.strings.relay_bar_subscriber_waiting),
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = DEFAULT_PADDING, bottom = 4.dp),
-            color = MaterialTheme.colors.secondary,
-            fontSize = 12.sp
-          )
-        }
-        if (relayMembers.isEmpty()) {
-          hostnames.forEach { relay ->
-            RelayBarDetailRow {
-              Text(
-                String.format(generalGetString(MR.strings.via_relay_hostname), hostFromRelayLink(relay)),
-                color = MaterialTheme.colors.secondary,
-                fontSize = 12.sp
-              )
-              Spacer(Modifier.weight(1f))
-            }
-          }
-        } else {
-          relayMembers.forEach { m ->
-            val host = m.relayLink?.let { hostFromRelayLink(it) }
-            val failedErr = m.activeConn?.connFailedErr
-            RelayBarDetailRow(
-              onClick = if (failedErr != null) {
-                {
-                  AlertManager.shared.showAlertMsg(
-                    title = generalGetString(MR.strings.relay_connection_failed),
-                    text = failedErr
-                  )
-                }
-              } else null
-            ) {
-              Text(
-                String.format(generalGetString(MR.strings.via_relay_hostname), host ?: m.chatViewName),
-                color = MaterialTheme.colors.secondary,
-                fontSize = 12.sp
-              )
-              Spacer(Modifier.weight(1f))
-              val (statusText, statusColor) = relayConnStatus(m)
-              androidx.compose.foundation.Canvas(Modifier.size(8.dp)) {
-                drawCircle(color = statusColor)
-              }
-              Spacer(Modifier.width(4.dp))
-              Text(statusText, color = MaterialTheme.colors.secondary, fontSize = 12.sp)
-              if (failedErr != null) {
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                  painterResource(MR.images.ic_error),
-                  contentDescription = null,
-                  tint = MaterialTheme.colors.primary,
-                  modifier = Modifier.size(14.dp)
-                )
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun RelayBarHeader(
-  expanded: MutableState<Boolean>,
-  content: @Composable RowScope.() -> Unit
-) {
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .clickable { expanded.value = !expanded.value }
-      .padding(start = 12.dp, end = DEFAULT_PADDING_HALF, top = 8.dp, bottom = if (expanded.value) 4.dp else 8.dp),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-    verticalAlignment = Alignment.CenterVertically
-  ) {
-    content()
-    Spacer(Modifier.weight(1f))
-    Icon(
-      painterResource(if (expanded.value) MR.images.ic_chevron_down else MR.images.ic_chevron_up),
-      contentDescription = null,
-      tint = MaterialTheme.colors.secondary,
-      modifier = Modifier.size(20.dp)
-    )
-  }
-}
-
-@Composable
-private fun RelayBarDetailRow(
-  onClick: (() -> Unit)? = null,
-  content: @Composable RowScope.() -> Unit
-) {
-  val modifier = Modifier
-    .fillMaxWidth()
-    .padding(horizontal = 12.dp, vertical = 2.dp)
-  Row(
-    modifier = if (onClick != null) modifier.clickable(onClick = onClick) else modifier,
-    verticalAlignment = Alignment.CenterVertically
-  ) {
-    content()
-  }
-}
-
-private fun ownerRelayState(chat: Chat, chatModel: ChatModel): OwnerRelayState? {
-  val gInfo = (chat.chatInfo as? ChatInfo.Group)?.groupInfo ?: return null
-  if (!gInfo.useRelays || gInfo.membership.memberRole != GroupMemberRole.Owner ||
-    gInfo.membership.memberStatus in listOf(GroupMemberStatus.MemLeft, GroupMemberStatus.MemRemoved, GroupMemberStatus.MemGroupDeleted)
-  ) return null
-  if (ChannelRelaysModel.groupId.value != gInfo.groupId) return null
-  val relays = ChannelRelaysModel.groupRelays.toList()
-  if (relays.isEmpty()) return OwnerRelayState(emptyList(), 0, 0, 0, true)
-  val relayMembers = relays.map { relay ->
-    relay to chatModel.groupMembers.value.firstOrNull { it.groupMemberId == relay.groupMemberId }
-  }
-  val removedCount = relayMembers.count { (_, m) -> relayMemberRemoved(m?.memberStatus) }
-  val activeCount = relayMembers.count { (relay, m) -> !relayMemberRemoved(m?.memberStatus) && relay.relayStatus == RelayStatus.Active && m?.activeConn?.connFailedErr == null }
-  val failedCount = relayMembers.count { (_, m) -> !relayMemberRemoved(m?.memberStatus) && m?.activeConn?.connFailedErr != null }
-  val noActiveRelays = activeCount == 0 && (failedCount + removedCount) == relays.size
-  return OwnerRelayState(relays, activeCount, failedCount, removedCount, noActiveRelays)
-}
-
-private data class OwnerRelayState(
-  val relays: List<GroupRelay>,
-  val activeCount: Int,
-  val failedCount: Int,
-  val removedCount: Int,
-  val noActiveRelays: Boolean
-)
-
-private fun subscriberRelayState(chat: Chat, chatModel: ChatModel): SubscriberRelayState? {
-  val gInfo = (chat.chatInfo as? ChatInfo.Group)?.groupInfo ?: return null
-  if (!gInfo.useRelays || gInfo.membership.memberRole == GroupMemberRole.Owner ||
-    gInfo.membership.memberStatus in listOf(GroupMemberStatus.MemRejected, GroupMemberStatus.MemLeft, GroupMemberStatus.MemRemoved, GroupMemberStatus.MemGroupDeleted)
-  ) return null
-  val hostnames = (chatModel.channelRelayHostnames[gInfo.groupId] ?: emptyList()).sorted()
-  val relayMembers = chatModel.groupMembers.value
-    .filter { it.memberRole == GroupMemberRole.Relay && it.memberStatus !in listOf(GroupMemberStatus.MemRemoved, GroupMemberStatus.MemGroupDeleted) }
-    .sortedBy { hostFromRelayLink(it.relayLink ?: "") }
-  val removedCount = relayMembers.count { relayMemberRemoved(it.memberStatus) }
-  val connectedCount = relayMembers.count { !relayMemberRemoved(it.memberStatus) && it.activeConn?.connStatus == ConnStatus.Ready && it.activeConn?.connFailedErr == null }
-  val failedCount = relayMembers.count { !relayMemberRemoved(it.memberStatus) && it.activeConn?.connFailedErr != null }
-  val total = if (relayMembers.isNotEmpty()) relayMembers.size else hostnames.size
-  if (total == 0 && !chatModel.membersLoaded.value) return null
-  val noActiveRelays = connectedCount == 0 && (removedCount + failedCount) == total
-  return SubscriberRelayState(hostnames, relayMembers, connectedCount, removedCount, failedCount, total, noActiveRelays)
-}
-
-private data class SubscriberRelayState(
-  val hostnames: List<String>,
-  val relayMembers: List<GroupMember>,
-  val connectedCount: Int,
-  val removedCount: Int,
-  val failedCount: Int,
-  val total: Int,
-  val noActiveRelays: Boolean
-)
-
-private fun relayMemberRemoved(status: GroupMemberStatus?): Boolean =
-  status in listOf(GroupMemberStatus.MemLeft, GroupMemberStatus.MemRemoved, GroupMemberStatus.MemGroupDeleted)
+        subscriberRelayState
