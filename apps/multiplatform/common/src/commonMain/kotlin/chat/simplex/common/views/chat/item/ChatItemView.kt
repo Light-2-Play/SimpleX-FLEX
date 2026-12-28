@@ -151,10 +151,21 @@ fun ChatItemView(
     return
   }
 
-  if (FlexSq1Manager.isHandshakeWireText(rawText)) {
+   if (FlexSq1Manager.isHandshakeWireText(rawText)) {
     val dedupKey = "${cInfo.id}:${cItem.id}"
     LaunchedEffect(dedupKey) {
       if (processedFlexSq1Handshakes.add(dedupKey)) {
+        if (cItem.isRcvNew) {
+          withBGApi {
+            controller.apiChatItemsRead(
+              rh = rhId,
+              type = cInfo.chatType,
+              id = cInfo.apiId,
+              scope = cInfo.groupChatScope(),
+              itemIds = listOf(cItem.id)
+            )
+          }
+        }
         when (val hs = FlexSq1Manager.processIncomingText(cInfo.id, rawText)) {
           is FlexSq1IncomingResult.HandshakeInitReceived -> {
             if (!cItem.chatDir.sent) {
