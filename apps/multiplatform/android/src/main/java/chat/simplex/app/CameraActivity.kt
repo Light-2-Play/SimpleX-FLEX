@@ -7,7 +7,6 @@ package chat.simplex.app
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
@@ -30,6 +29,7 @@ import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
@@ -38,7 +38,6 @@ import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
-import androidx.camera.core.AspectRatio
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.extensions.ExtensionMode
@@ -71,15 +70,19 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -117,6 +120,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import chat.simplex.common.platform.BluetoothMicAndroidCore
 import chat.simplex.common.platform.ExpressiveWavyRecordingBar
 import chat.simplex.common.platform.LiquidGlassSurface
 import chat.simplex.common.platform.LocalChatBackdrop
@@ -134,13 +138,35 @@ import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import chat.simplex.common.platform.BluetoothMicAndroidCore
+
+private enum class Camera2ExtOption(
+    val prefKey: String,
+    val extensionMode: Int,
+    val chipLabel: String,
+    val badgeLabel: String,
+    val processingTitle: String
+) {
+    NONE("none", ExtensionMode.NONE, "Off", "", "Обработка снимка"),
+    AUTO("auto", ExtensionMode.AUTO, "Auto", "AUTO", "Улучшение кадра"),
+    HDR("hdr", ExtensionMode.HDR, "HDR", "HDR", "Обработка HDR"),
+    NIGHT("night", ExtensionMode.NIGHT, "Night", "NIGHT", "Ночная съёмка"),
+    BOKEH("bokeh", ExtensionMode.BOKEH, "Portrait", "PORTRAIT", "Портретный режим"),
+    FACE_RETOUCH("retouch", ExtensionMode.FACE_RETOUCH, "Retouch", "RETOUCH", "Обработка кадра");
+
+    companion object {
+        val VENDOR_CANDIDATES = listOf(AUTO, HDR, NIGHT, BOKEH, FACE_RETOUCH)
+
+        fun fromPrefKey(key: String?): Camera2ExtOption =
+            entries.firstOrNull { it.prefKey == key } ?: NONE
+    }
+}
 
 class CameraActivity : ComponentActivity() {
 
     companion object {
         private const val CAMERA_PREFS_NAME = "flex_camera_prefs"
         private const val KEY_ASPECT_RATIO = "selected_aspect_ratio"
+        private const val KEY_EXTENSION_MODE = "selected_camera2_extension"
     }
 
     private var activeRecording: Recording? = null
@@ -182,7 +208,7 @@ class CameraActivity : ComponentActivity() {
         }
     }
 
-  override fun onDestroy() {
+    override fun onDestroy() {
         activeRecording?.stop()
         activeRecording = null
         BluetoothMicAndroidCore.forceRelease(this)
@@ -229,6 +255,7 @@ class CameraActivity : ComponentActivity() {
         }
     }
 
+    @kotlin.OptIn(ExperimentalFoundationApi::class)
     @Composable
     private fun CameraScreen(
         onImageCaptured: () -> Unit,
@@ -276,13 +303,25 @@ class CameraActivity : ComponentActivity() {
 
         var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
         var flipSpinTarget by remember { mutableFloatStateOf(0f) }
-        var isNightSightActive by remember { mutableStateOf(false) }
+
+        // Google Camera2 Extensions state
+        var selectedExtension by remember {
+            mutableStateOf(Camera2ExtOption.fromPrefKey(cameraPrefs.getString(KEY_EXTENSION_MODE, Camera2ExtOption.NONE.prefKey)))
+        }
+        var lastNonOffExtension by remember {
+            mutableStateOf(if (selectedExtension != Camera2ExtOption.NONE) selectedExtension else Camera2ExtOption.NIGHT)
+        }
+        var availableExtensions by remember { mutableStateOf(listOf(Camera2ExtOption.NONE)) }
+        var activeBoundExtension by remember { mutableStateOf(Camera2ExtOption.NONE) }
+        var activeExtensionLatencyMs by remember { mutableLongStateOf(0L) }
+        var isExtensionMenuOpen by remember { mutableStateOf(false) }
+
         var selectedAspectRatio by remember {
             val saved = cameraPrefs.getString(KEY_ASPECT_RATIO, "4:3")
             mutableStateOf(if (saved == "1:1") "1:1" else "4:3")
         }
 
-     val persistentVideoCapture = remember {
+        val persistentVideoCapture = remember {
             val qualitySelector = QualitySelector.from(
                 Quality.HD,
                 FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
@@ -304,6 +343,7 @@ class CameraActivity : ComponentActivity() {
         var currentVideoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(persistentVideoCapture) }
         var isRecordingVideo by remember { mutableStateOf(false) }
         var isSwitchingCamera by remember { mutableStateOf(false) }
+        var pendingVideoFromExtension by remember { mutableStateOf(false) }
 
         var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
         var maxZoomRatio by remember { mutableFloatStateOf(1.0f) }
@@ -315,14 +355,16 @@ class CameraActivity : ComponentActivity() {
         var zoomInteractionCounter by remember { mutableIntStateOf(0) }
 
         LaunchedEffect(isZoomWheelExpanded, isZoomWheelInteracting, zoomInteractionCounter) {
-            if (isZoomWheelExpanded && !isZoomWheelInteracting) {
-                delay(2400L)
-                isZoomWheelExpanded = false
+            if (isZoomWheelExpanded) {
+                isExtensionMenuOpen = false
+                if (!isZoomWheelInteracting) {
+                    delay(2400L)
+                    isZoomWheelExpanded = false
+                }
             }
         }
 
-        var nightSightProgress by remember { mutableIntStateOf(0) }
-        var isProcessingNightSight by remember { mutableStateOf(false) }
+        var isProcessingExtensionCapture by remember { mutableStateOf(false) }
 
         // Динамические токены Monet
         val monetAccent = remember(context) {
@@ -382,35 +424,57 @@ class CameraActivity : ComponentActivity() {
             currentCamera?.let { cam ->
                 if (cam.cameraInfo.hasFlashUnit()) {
                     val nextState = !isTorchOn
-                    cam.cameraControl.enableTorch(nextState)
-                    isTorchOn = nextState
-                    hapticClick()
+                    runCatching {
+                        cam.cameraControl.enableTorch(nextState)
+                        isTorchOn = nextState
+                        hapticClick()
+                    }
                 }
             }
         }
 
+        lateinit var startVideoRecordingRef: (VideoCapture<Recorder>) -> Unit
+
         @OptIn(ExperimentalCamera2Interop::class)
-        fun bindCamera(previewView: PreviewView) {
+        fun bindCamera(previewView: PreviewView, forceBypassExtension: Boolean = false) {
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
 
             cameraProviderFuture.addListener({
-                val cameraProvider = cameraProviderFuture.get()
+                val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull() ?: run {
+                    isSwitchingCamera = false
+                    return@addListener
+                }
 
                 val extensionsManagerFuture = ExtensionsManager.getInstanceAsync(context, cameraProvider)
                 extensionsManagerFuture.addListener({
-                    val extensionsManager = extensionsManagerFuture.get()
+                    val extensionsManager = runCatching { extensionsManagerFuture.get() }.getOrNull()
 
                     val baseSelector = CameraSelector.Builder()
                         .requireLensFacing(lensFacing)
                         .build()
 
-                    val isNightSupported = extensionsManager.isExtensionAvailable(baseSelector, ExtensionMode.NIGHT)
-                    val isVendorNightActive = isNightSightActive && isNightSupported && !isRecordingVideo
+                    val supported = mutableListOf(Camera2ExtOption.NONE)
+                    if (extensionsManager != null) {
+                        for (candidate in Camera2ExtOption.VENDOR_CANDIDATES) {
+                            val isAvail = runCatching {
+                                extensionsManager.isExtensionAvailable(baseSelector, candidate.extensionMode)
+                            }.getOrDefault(false)
+                            if (isAvail) supported.add(candidate)
+                        }
+                    }
+                    availableExtensions = supported
 
-                    val finalCameraSelector = if (isVendorNightActive) {
-                        extensionsManager.getExtensionEnabledCameraSelector(baseSelector, ExtensionMode.NIGHT)
+                    val effectiveExtension = if (
+                        !forceBypassExtension &&
+                        !isRecordingVideo &&
+                        !pendingVideoFromExtension &&
+                        selectedExtension != Camera2ExtOption.NONE &&
+                        selectedExtension in supported &&
+                        extensionsManager != null
+                    ) {
+                        selectedExtension
                     } else {
-                        baseSelector
+                        Camera2ExtOption.NONE
                     }
 
                     fun configureActiveCamera(camera: Camera) {
@@ -425,36 +489,111 @@ class CameraActivity : ComponentActivity() {
                             }
                         }
 
+                        if (!camera.cameraInfo.hasFlashUnit() && isTorchOn) {
+                            isTorchOn = false
+                        }
+
                         val exposureState = camera.cameraInfo.exposureState
-                        if (exposureState.isExposureCompensationSupported && !isNightSightActive) {
-                            camera.cameraControl.setExposureCompensationIndex(0)
+                        if (exposureState.isExposureCompensationSupported && effectiveExtension == Camera2ExtOption.NONE) {
+                            runCatching { camera.cameraControl.setExposureCompensationIndex(0) }
                         }
                     }
+
+                    val rotation = previewView.display?.rotation
+                        ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
+                        ?: Surface.ROTATION_0
+
+                    val isLandscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
+                    val targetRational = when {
+                        selectedAspectRatio == "1:1" -> Rational(1, 1)
+                        isLandscape -> Rational(4, 3)
+                        else -> Rational(3, 4)
+                    }
+
+                    val viewPort = ViewPort.Builder(targetRational, rotation)
+                        .setScaleType(ViewPort.FILL_CENTER)
+                        .build()
 
                     try {
                         cameraProvider.unbindAll()
 
-                        if (isVendorNightActive) {
-                            val nightPreview = Preview.Builder().build().also {
-                                it.setSurfaceProvider(previewView.surfaceProvider)
+                        if (effectiveExtension != Camera2ExtOption.NONE && extensionsManager != null) {
+                            val extSelector = extensionsManager.getExtensionEnabledCameraSelector(
+                                baseSelector,
+                                effectiveExtension.extensionMode
+                            )
+
+                            activeExtensionLatencyMs = runCatching {
+                                extensionsManager.getEstimatedCaptureLatencyRange(
+                                    baseSelector,
+                                    effectiveExtension.extensionMode
+                                )?.upper ?: 0L
+                            }.getOrDefault(0L)
+
+                            fun bindExtensionStreams(useResolutionSelector: Boolean, useViewPort: Boolean): Pair<Camera, ImageCapture> {
+                                val resSelector = if (useResolutionSelector) {
+                                    ResolutionSelector.Builder()
+                                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                                        .build()
+                                } else {
+                                    null
+                                }
+
+                                val extPreviewBuilder = Preview.Builder().setTargetRotation(rotation)
+                                if (resSelector != null) {
+                                    extPreviewBuilder.setResolutionSelector(resSelector)
+                                }
+                                val extPreview = extPreviewBuilder.build().also {
+                                    it.setSurfaceProvider(previewView.surfaceProvider)
+                                }
+
+                                val extCaptureBuilder = ImageCapture.Builder()
+                                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                                    .setTargetRotation(rotation)
+                                if (resSelector != null) {
+                                    extCaptureBuilder.setResolutionSelector(resSelector)
+                                }
+                                val extCapture = extCaptureBuilder.build()
+
+                                val boundCamera = if (useViewPort) {
+                                    val group = UseCaseGroup.Builder()
+                                        .setViewPort(viewPort)
+                                        .addUseCase(extPreview)
+                                        .addUseCase(extCapture)
+                                        .build()
+                                    cameraProvider.bindToLifecycle(lifecycleOwner, extSelector, group)
+                                } else {
+                                    cameraProvider.bindToLifecycle(lifecycleOwner, extSelector, extPreview, extCapture)
+                                }
+                                return boundCamera to extCapture
                             }
 
-                            val nightCapture = ImageCapture.Builder()
-                                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                                .build()
+                            val (camera, extCapture) = try {
+                                bindExtensionStreams(useResolutionSelector = true, useViewPort = true)
+                            } catch (e: Exception) {
+                                Log.w("CameraActivity", "Camera2 Extension ${effectiveExtension.chipLabel} rejected ResolutionSelector, retrying with ViewPort only", e)
+                                cameraProvider.unbindAll()
+                                try {
+                                    bindExtensionStreams(useResolutionSelector = false, useViewPort = true)
+                                } catch (e2: Exception) {
+                                    Log.w("CameraActivity", "Camera2 Extension ${effectiveExtension.chipLabel} rejected ViewPort, retrying bare streams", e2)
+                                    cameraProvider.unbindAll()
+                                    bindExtensionStreams(useResolutionSelector = false, useViewPort = false)
+                                }
+                            }
 
-                            currentImageCapture = nightCapture
+                            currentImageCapture = extCapture
                             currentVideoCapture = null
-
-                            val camera = cameraProvider.bindToLifecycle(
-                                lifecycleOwner,
-                                finalCameraSelector,
-                                nightPreview,
-                                nightCapture
-                            )
+                            activeBoundExtension = effectiveExtension
                             configureActiveCamera(camera)
-                            Log.d("CameraActivity", "Vendor Night Sight successfully bound!")
-                       } else {
+                            Log.d(
+                                "CameraActivity",
+                                "Camera2 Extension bound: ${effectiveExtension.chipLabel} (est. latency <= ${activeExtensionLatencyMs}ms)"
+                            )
+                        } else {
+                            activeBoundExtension = Camera2ExtOption.NONE
+                            activeExtensionLatencyMs = 0L
+
                             val cameraInfo = cameraProvider.getCameraInfo(baseSelector)
                             val camera2Info = Camera2CameraInfo.from(cameraInfo)
 
@@ -467,21 +606,6 @@ class CameraActivity : ComponentActivity() {
                             ) ?: intArrayOf()
 
                             val supportsOis = availableOisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-
-                            val rotation = previewView.display?.rotation
-                                ?: (context as? Activity)?.windowManager?.defaultDisplay?.rotation
-                                ?: Surface.ROTATION_0
-
-                            val isLandscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
-                            val targetRational = when {
-                                selectedAspectRatio == "1:1" -> Rational(1, 1)
-                                isLandscape -> Rational(4, 3)
-                                else -> Rational(3, 4)
-                            }
-
-                            val viewPort = ViewPort.Builder(targetRational, rotation)
-                                .setScaleType(ViewPort.FILL_CENTER)
-                                .build()
 
                             fun bindMatchedStreams(
                                 aspectStrategy: AspectRatioStrategy,
@@ -517,7 +641,7 @@ class CameraActivity : ComponentActivity() {
                                     it.setSurfaceProvider(previewView.surfaceProvider)
                                 }
 
-                                val imageCapture = if (!isRecordingVideo) {
+                                val imageCapture = if (!isRecordingVideo && !pendingVideoFromExtension) {
                                     val captureBuilder = ImageCapture.Builder()
                                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                                         .setResolutionSelector(resolutionSelector)
@@ -563,7 +687,7 @@ class CameraActivity : ComponentActivity() {
                             } catch (e: IllegalArgumentException) {
                                 Log.w("CameraActivity", "4:3 video bind unsupported, falling back to 16:9 matched streams", e)
                                 cameraProvider.unbindAll()
-                              val fallbackRecorder = Recorder.Builder()
+                                val fallbackRecorder = Recorder.Builder()
                                     .setAspectRatio(AspectRatio.RATIO_16_9)
                                     .setQualitySelector(
                                         QualitySelector.from(
@@ -584,9 +708,17 @@ class CameraActivity : ComponentActivity() {
                                 )
                             }
                             configureActiveCamera(camera)
+
+                            if (pendingVideoFromExtension && activeRecording == null) {
+                                pendingVideoFromExtension = false
+                                currentVideoCapture?.let { vc ->
+                                    startVideoRecordingRef(vc)
+                                }
+                            }
                         }
                     } catch (e: Exception) {
                         Log.e("CameraActivity", "Fatal camera binding error", e)
+                        pendingVideoFromExtension = false
                     } finally {
                         isSwitchingCamera = false
                     }
@@ -601,12 +733,14 @@ class CameraActivity : ComponentActivity() {
 
         fun cancelVideoRecording() {
             isCancellingRecording = true
+            pendingVideoFromExtension = false
             activeRecording?.stop()
             activeRecording = null
         }
 
         fun startVideoRecording(videoCapture: VideoCapture<Recorder>) {
             isCancellingRecording = false
+            isExtensionMenuOpen = false
             val videoFile = File(context.cacheDir, "VID_${System.currentTimeMillis()}.mp4")
             val outputOptions = FileOutputOptions.Builder(videoFile).build()
 
@@ -667,14 +801,14 @@ class CameraActivity : ComponentActivity() {
                                 activity.finish()
                             } else {
                                 videoFile.delete()
-                                if (!isClosing && currentImageCapture == null) {
-                                    cachedPreviewView?.let { bindCamera(it) }
+                                if (!isClosing && (currentImageCapture == null || selectedExtension != Camera2ExtOption.NONE)) {
+                                    cachedPreviewView?.let { bindCamera(it, forceBypassExtension = false) }
                                 }
                             }
                         }
                     }
                 }
-          } catch (e: Throwable) {
+            } catch (e: Throwable) {
                 if (btMicAcquired) {
                     BluetoothMicAndroidCore.release(context)
                 }
@@ -682,10 +816,11 @@ class CameraActivity : ComponentActivity() {
                 Log.e("CameraActivity", "Failed to start video recording", e)
             }
         }
+        startVideoRecordingRef = ::startVideoRecording
 
-        LaunchedEffect(lensFacing, isNightSightActive, selectedAspectRatio, cachedPreviewView) {
+        LaunchedEffect(lensFacing, selectedExtension, selectedAspectRatio, cachedPreviewView) {
             cachedPreviewView?.let { pv ->
-                bindCamera(pv)
+                bindCamera(pv, forceBypassExtension = isRecordingVideo || pendingVideoFromExtension)
             }
         }
 
@@ -732,6 +867,7 @@ class CameraActivity : ComponentActivity() {
         }
 
         val supportsZoomWheel = maxZoomRatio > minZoomRatio + 0.05f
+        val hasAnyCamera2Extensions = availableExtensions.size > 1
         val cameraBackdropState = rememberChatBackdropState()
         val zoomAnim = remember { Animatable(1.0f) }
 
@@ -750,6 +886,16 @@ class CameraActivity : ComponentActivity() {
                     currentCamera?.cameraControl?.setZoomRatio(this.value)
                 }
             }
+        }
+
+        val onSelectExtension: (Camera2ExtOption) -> Unit = { option ->
+            selectedExtension = option
+            if (option != Camera2ExtOption.NONE) {
+                lastNonOffExtension = option
+            }
+            cameraPrefs.edit().putString(KEY_EXTENSION_MODE, option.prefKey).apply()
+            hapticClick()
+            cameraBackdropState.pushMotionDelta(if (option != Camera2ExtOption.NONE) -85f else 85f)
         }
 
         val cameraThemeColors = remember(monetAccent, monetOnAccent) {
@@ -778,7 +924,6 @@ class CameraActivity : ComponentActivity() {
                             .captureChatBackdrop(cameraBackdropState)
                             .background(Color.Black)
                     ) {
-                        // Безопасная зона видоискателя: строго между верхней панелью и нижними кнопками (4:3 + Фонарик)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -845,7 +990,7 @@ class CameraActivity : ComponentActivity() {
                                 .align(Alignment.CenterStart)
                                 .size(46.dp)
                                 .expressivePress(closeInteraction, targetScale = 0.90f)
-                               .clickable(
+                                .clickable(
                                     interactionSource = closeInteraction,
                                     indication = LocalIndication.current
                                 ) {
@@ -938,7 +1083,7 @@ class CameraActivity : ComponentActivity() {
                         }
 
                         AnimatedVisibility(
-                            visible = (isNightSightActive && !isRecordingVideo) || isRecordingLocked,
+                            visible = (activeBoundExtension != Camera2ExtOption.NONE && !isRecordingVideo) || isRecordingLocked,
                             enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
                             exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.9f),
                             modifier = Modifier.align(Alignment.CenterEnd)
@@ -951,7 +1096,7 @@ class CameraActivity : ComponentActivity() {
                                 contentColor = if (isRecordingLocked) monetOnAccent else monetAccent
                             ) {
                                 BasicText(
-                                    text = if (isRecordingLocked) "LOCKED" else "NIGHT",
+                                    text = if (isRecordingLocked) "LOCKED" else activeBoundExtension.badgeLabel,
                                     style = TextStyle(
                                         color = if (isRecordingLocked) monetOnAccent else monetAccent,
                                         fontSize = 11.sp,
@@ -964,7 +1109,7 @@ class CameraActivity : ComponentActivity() {
                         }
                     }
 
-                    // 3. Нижняя панель управления (Liquid Glass + Pixel Horizontal Zoom Wheel)
+                    // 3. Нижняя панель управления (Liquid Glass + Camera2 Extensions + Pixel Horizontal Zoom Wheel)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -973,7 +1118,82 @@ class CameraActivity : ComponentActivity() {
                             .padding(bottom = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        // Ряд: [Слева: 4:3 + Фонарик] — [По центру: Зум-капсула / Horizontal Zoom Wheel] — [Справа: Луна]
+                        // Плавающая панель режимов Google Camera2 Extensions
+                        AnimatedVisibility(
+                            visible = isExtensionMenuOpen && hasAnyCamera2Extensions && !isRecordingVideo && !isZoomWheelExpanded,
+                            enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.92f),
+                            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.92f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp)
+                                    .padding(bottom = 8.dp)
+                            ) {
+                                LiquidGlassSurface(
+                                    shape = RoundedCornerShape(percent = 50),
+                                    cornerRadius = 24.dp,
+                                    blurRadius = 7.dp,
+                                    tintColor = cameraGlassTint,
+                                    contentColor = monetAccentSoft
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        availableExtensions.forEach { option ->
+                                            val isSelected = option == activeBoundExtension
+                                            val chipBg by animateColorAsState(
+                                                targetValue = if (isSelected) monetAccent.copy(alpha = 0.92f) else Color.Transparent,
+                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+                                                label = "ExtChipBg"
+                                            )
+                                            val chipTextColor by animateColorAsState(
+                                                targetValue = if (isSelected) monetOnAccent else monetAccentSoft,
+                                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+                                                label = "ExtChipText"
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(percent = 50))
+                                                    .background(chipBg)
+                                                    .then(
+                                                        if (isSelected) {
+                                                            Modifier.border(
+                                                                0.75.dp,
+                                                                Color.White.copy(alpha = 0.45f),
+                                                                RoundedCornerShape(percent = 50)
+                                                            )
+                                                        } else {
+                                                            Modifier
+                                                        }
+                                                    )
+                                                    .clickable {
+                                                        onSelectExtension(option)
+                                                        isExtensionMenuOpen = false
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                BasicText(
+                                                    text = option.chipLabel,
+                                                    style = TextStyle(
+                                                        color = chipTextColor,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        textAlign = TextAlign.Center
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Ряд: [Слева: 4:3 + Фонарик] — [По центру: Зум-капсула / Horizontal Zoom Wheel] — [Справа: Camera2 Extensions]
                         BoxWithConstraints(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -984,7 +1204,7 @@ class CameraActivity : ComponentActivity() {
                             val maxWheelWidth = maxWidth.coerceAtMost(360.dp)
 
                             // СЛЕВА: 4:3 и Фонарик под ним
-                            androidx.compose.animation.AnimatedVisibility(
+                            AnimatedVisibility(
                                 visible = !isZoomWheelExpanded,
                                 enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
                                 exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
@@ -1192,7 +1412,6 @@ class CameraActivity : ComponentActivity() {
 
                                                             if (didDrag && stepDx != 0f) {
                                                                 change.consume()
-                                                                // Тянем шкалу влево -> приближаем (механика Pixel Camera)
                                                                 val deltaLog = (-stepDx / pxPerOctave) * ln(2f)
                                                                 trackedLogZoom = (trackedLogZoom + deltaLog).coerceIn(logMin, logMax)
                                                                 val newZoom = exp(trackedLogZoom).coerceIn(minSafe, maxSafe)
@@ -1216,7 +1435,6 @@ class CameraActivity : ComponentActivity() {
 
                                                         if (!didDrag && !expandedByHold) {
                                                             if (!wasExpandedAtDown) {
-                                                                // Короткий тап по пресету в свёрнутой капсуле
                                                                 if (lensPresets.isNotEmpty() && size.width > 0) {
                                                                     val idx = ((down.position.x / size.width.toFloat()) * lensPresets.size)
                                                                         .toInt()
@@ -1224,7 +1442,6 @@ class CameraActivity : ComponentActivity() {
                                                                     onSelectLens(lensPresets[idx].first)
                                                                 }
                                                             } else {
-                                                                // Тап по шкале в раскрытом колесе: плавно доезжаем до нажатой отметки
                                                                 val offsetFromCenter = down.position.x - (size.width / 2f)
                                                                 if (abs(offsetFromCenter) > with(density) { 10.dp.toPx() }) {
                                                                     val targetLog = (ln(currentZoomRatio.coerceIn(minSafe, maxSafe)) + (offsetFromCenter / pxPerOctave) * ln(2f))
@@ -1259,7 +1476,6 @@ class CameraActivity : ComponentActivity() {
                                             contentAlignment = Alignment.Center
                                         ) {
                                             if (isZoomWheelExpanded) {
-                                                // Раскрытое горизонтальное колесо с рисками и метками объективов
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxSize()
@@ -1277,7 +1493,6 @@ class CameraActivity : ComponentActivity() {
                                                         val totalTicks = (totalOctaves * ticksPerOctave).roundToInt()
                                                         val tickBottomY = size.height - 9.dp.toPx()
 
-                                                        // Мелкие и средние риски
                                                         for (i in 0..totalTicks) {
                                                             val tickOctave = i / ticksPerOctave.toFloat()
                                                             val x = centerX + (tickOctave - currentOctave) * pxPerOctave
@@ -1303,7 +1518,6 @@ class CameraActivity : ComponentActivity() {
                                                             )
                                                         }
 
-                                                        // Главные риски пресетов (0.5x, 1x, 2x, 5x, 10x...)
                                                         majorWheelMarks.forEach { (markZoom, _) ->
                                                             val markOctave = log2(markZoom / minSafe)
                                                             val x = centerX + (markOctave - currentOctave) * pxPerOctave
@@ -1323,7 +1537,6 @@ class CameraActivity : ComponentActivity() {
                                                             )
                                                         }
 
-                                                        // Фиксированный центральный указатель (Monet Accent)
                                                         val needleH = 22.dp.toPx()
                                                         drawLine(
                                                             color = monetAccent,
@@ -1334,7 +1547,6 @@ class CameraActivity : ComponentActivity() {
                                                         )
                                                     }
 
-                                                    // Подписи опорных пресетов над рисками
                                                     val halfWheelPx = with(density) { (targetWheelWidth / 2f).toPx().coerceAtLeast(1f) }
                                                     majorWheelMarks.forEach { (markZoom, markLabel) ->
                                                         val markOctave = log2(markZoom / minSafe)
@@ -1360,7 +1572,6 @@ class CameraActivity : ComponentActivity() {
                                                     }
                                                 }
                                             } else {
-                                                // Свёрнутая капсула пресетов объективов
                                                 val activePresetIdx = remember(currentZoomRatio, lensPresets) {
                                                     var bestIdx = 0
                                                     for (i in lensPresets.indices) {
@@ -1435,55 +1646,130 @@ class CameraActivity : ComponentActivity() {
                                 }
                             }
 
-                            // СПРАВА: кнопка ночного режима
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = !isZoomWheelExpanded,
+                            // СПРАВА: кнопка Google Camera2 Extensions (тап — меню режимов, долгое нажатие — быстрый тоггл)
+                            AnimatedVisibility(
+                                visible = !isZoomWheelExpanded && hasAnyCamera2Extensions,
                                 enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.88f),
                                 exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f),
                                 modifier = Modifier.align(Alignment.CenterEnd)
                             ) {
-                                val nightInteraction = remember { MutableInteractionSource() }
-                                val nightTint by animateColorAsState(
-                                    targetValue = if (isNightSightActive) activeGlassTint else cameraGlassTint,
+                                val extInteraction = remember { MutableInteractionSource() }
+                                val isExtHighlighted = activeBoundExtension != Camera2ExtOption.NONE || isExtensionMenuOpen
+                                val extTint by animateColorAsState(
+                                    targetValue = if (isExtHighlighted) activeGlassTint else cameraGlassTint,
                                     animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                    label = "NightTint"
+                                    label = "ExtTint"
                                 )
-                                val nightIconColor by animateColorAsState(
-                                    targetValue = if (isNightSightActive) monetOnAccent else monetAccentSoft,
+                                val extIconColor by animateColorAsState(
+                                    targetValue = if (isExtHighlighted) monetOnAccent else monetAccentSoft,
                                     animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                                    label = "NightIcon"
+                                    label = "ExtIcon"
                                 )
 
                                 LiquidGlassSurface(
                                     modifier = Modifier
                                         .size(44.dp)
-                                        .expressivePress(nightInteraction, targetScale = 0.90f)
-                                        .clickable(
-                                            interactionSource = nightInteraction,
+                                        .expressivePress(extInteraction, targetScale = 0.90f)
+                                        .combinedClickable(
+                                            interactionSource = extInteraction,
                                             indication = LocalIndication.current,
-                                            enabled = !isRecordingVideo
-                                        ) {
-                                            val nextNight = !isNightSightActive
-                                            isNightSightActive = nextNight
-                                            hapticClick()
-                                            cameraBackdropState.pushMotionDelta(if (nextNight) -90f else 90f)
-                                        },
+                                            enabled = !isRecordingVideo && !isProcessingExtensionCapture,
+                                            onClick = {
+                                                hapticTick()
+                                                if (availableExtensions.size == 2) {
+                                                    val onlyExt = availableExtensions.last()
+                                                    onSelectExtension(
+                                                        if (activeBoundExtension == onlyExt) Camera2ExtOption.NONE else onlyExt
+                                                    )
+                                                } else {
+                                                    isExtensionMenuOpen = !isExtensionMenuOpen
+                                                }
+                                            },
+                                            onLongClick = {
+                                                isExtensionMenuOpen = false
+                                                val target = if (activeBoundExtension != Camera2ExtOption.NONE) {
+                                                    Camera2ExtOption.NONE
+                                                } else {
+                                                    if (lastNonOffExtension in availableExtensions) lastNonOffExtension
+                                                    else availableExtensions.lastOrNull() ?: Camera2ExtOption.NONE
+                                                }
+                                                onSelectExtension(target)
+                                            }
+                                        ),
                                     shape = CircleShape,
                                     cornerRadius = 22.dp,
                                     blurRadius = 6.dp,
-                                    tintColor = nightTint,
-                                    contentColor = nightIconColor,
+                                    tintColor = extTint,
+                                    contentColor = extIconColor,
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Canvas(modifier = Modifier.size(18.dp)) {
-                                        val path = Path().apply {
-                                            moveTo(size.width * 0.75f, size.height * 0.15f)
-                                            cubicTo(size.width * 0.35f, size.height * 0.15f, size.width * 0.15f, size.height * 0.45f, size.width * 0.25f, size.height * 0.85f)
-                                            cubicTo(size.width * 0.55f, size.height * 1.05f, size.width * 0.95f, size.height * 0.85f, size.width * 0.95f, size.height * 0.65f)
-                                            cubicTo(size.width * 0.65f, size.height * 0.70f, size.width * 0.55f, size.height * 0.35f, size.width * 0.75f, size.height * 0.15f)
-                                            close()
+                                    when (activeBoundExtension) {
+                                        Camera2ExtOption.NIGHT -> {
+                                            Canvas(modifier = Modifier.size(18.dp)) {
+                                                val path = Path().apply {
+                                                    moveTo(size.width * 0.75f, size.height * 0.15f)
+                                                    cubicTo(size.width * 0.35f, size.height * 0.15f, size.width * 0.15f, size.height * 0.45f, size.width * 0.25f, size.height * 0.85f)
+                                                    cubicTo(size.width * 0.55f, size.height * 1.05f, size.width * 0.95f, size.height * 0.85f, size.width * 0.95f, size.height * 0.65f)
+                                                    cubicTo(size.width * 0.65f, size.height * 0.70f, size.width * 0.55f, size.height * 0.35f, size.width * 0.75f, size.height * 0.15f)
+                                                    close()
+                                                }
+                                                drawPath(path = path, color = extIconColor)
+                                            }
                                         }
-                                        drawPath(path = path, color = nightIconColor)
+                                        Camera2ExtOption.HDR -> {
+                                            BasicText(
+                                                text = "HDR",
+                                                style = TextStyle(
+                                                    color = extIconColor,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            )
+                                        }
+                                        Camera2ExtOption.AUTO -> {
+                                            BasicText(
+                                                text = "AUTO",
+                                                style = TextStyle(
+                                                    color = extIconColor,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            )
+                                        }
+                                        Camera2ExtOption.BOKEH -> {
+                                            Canvas(modifier = Modifier.size(18.dp)) {
+                                                val stroke = 2.dp.toPx()
+                                                drawCircle(
+                                                    color = extIconColor,
+                                                    radius = size.minDimension * 0.42f,
+                                                    style = Stroke(width = stroke)
+                                                )
+                                                drawCircle(
+                                                    color = extIconColor,
+                                                    radius = size.minDimension * 0.18f
+                                                )
+                                            }
+                                        }
+                                        Camera2ExtOption.FACE_RETOUCH, Camera2ExtOption.NONE -> {
+                                            // 4-point sparkle icon (Camera2 Extensions)
+                                            Canvas(modifier = Modifier.size(19.dp)) {
+                                                val cx = size.width / 2f
+                                                val cy = size.height / 2f
+                                                val r = size.minDimension * 0.48f
+                                                val inner = r * 0.28f
+                                                val star = Path().apply {
+                                                    moveTo(cx, cy - r)
+                                                    quadraticTo(cx + inner * 0.3f, cy - inner * 0.3f, cx + r, cy)
+                                                    quadraticTo(cx + inner * 0.3f, cy + inner * 0.3f, cx, cy + r)
+                                                    quadraticTo(cx - inner * 0.3f, cy + inner * 0.3f, cx - r, cy)
+                                                    quadraticTo(cx - inner * 0.3f, cy - inner * 0.3f, cx, cy - r)
+                                                    close()
+                                                }
+                                                drawPath(path = star, color = extIconColor)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1507,7 +1793,7 @@ class CameraActivity : ComponentActivity() {
                                 modifier = Modifier.size(52.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                androidx.compose.animation.AnimatedVisibility(
+                                AnimatedVisibility(
                                     visible = isRecordingLocked,
                                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f),
                                     exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.8f)
@@ -1641,7 +1927,7 @@ class CameraActivity : ComponentActivity() {
                                             scaleY = shutterScale
                                         }
                                         .border(2.5.dp, shutterRingBorderColor, CircleShape)
-                                        .pointerInput(currentImageCapture, currentVideoCapture, currentCamera, isNightSightActive, isRecordingLocked) {
+                                        .pointerInput(currentImageCapture, currentVideoCapture, activeBoundExtension, activeExtensionLatencyMs, isRecordingLocked) {
                                             awaitEachGesture {
                                                 val down = awaitFirstDown(requireUnconsumed = false)
                                                 down.consume()
@@ -1672,14 +1958,22 @@ class CameraActivity : ComponentActivity() {
 
                                                     val timerJob = coroutineScope.launch {
                                                         delay(350)
-                                                        currentVideoCapture?.let { vc ->
-                                                            if (activeRecording == null) {
+                                                        if (activeRecording == null) {
+                                                            val vc = currentVideoCapture
+                                                            if (vc != null) {
                                                                 startVideoRecording(vc)
                                                                 if (latestDy <= -lockThresholdPx) {
                                                                     lockedInThisGesture = true
                                                                     isRecordingLocked = true
                                                                     lockDragOffsetY = 0f
                                                                     hapticHeavy()
+                                                                }
+                                                            } else {
+                                                                // Активно Camera2 Extension: перепривязываем в видео-режим и стартуем запись
+                                                                pendingVideoFromExtension = true
+                                                                isExtensionMenuOpen = false
+                                                                cachedPreviewView?.let { pv ->
+                                                                    bindCamera(pv, forceBypassExtension = true)
                                                                 }
                                                             }
                                                         }
@@ -1710,30 +2004,35 @@ class CameraActivity : ComponentActivity() {
                                                     timerJob.cancel()
                                                     lockDragOffsetY = 0f
 
-                                                    if (lockedInThisGesture || isRecordingLocked) {
+                                                    if (pendingVideoFromExtension && activeRecording == null && !isRecordingVideo) {
+                                                        // Палец отпустили до завершения перепривязки видео — возвращаем расширение
+                                                        pendingVideoFromExtension = false
+                                                        cachedPreviewView?.let { pv ->
+                                                            bindCamera(pv, forceBypassExtension = false)
+                                                        }
+                                                    } else if (lockedInThisGesture || isRecordingLocked) {
                                                         // Запись заблокирована — продолжаем снимать без удержания пальца
                                                     } else if (activeRecording != null || isRecordingVideo) {
                                                         hapticClick()
                                                         stopVideoRecording()
                                                     } else {
                                                         hapticClick()
+                                                        isExtensionMenuOpen = false
                                                         cameraBackdropState.pushMotionDelta(-110f)
                                                         currentImageCapture?.let { capture ->
-                                                            if (isNightSightActive) {
-                                                                isProcessingNightSight = true
+                                                            val showOverlay = activeBoundExtension == Camera2ExtOption.NIGHT ||
+                                                                (activeBoundExtension != Camera2ExtOption.NONE && activeExtensionLatencyMs >= 450L)
+                                                            if (showOverlay) {
+                                                                isProcessingExtensionCapture = true
                                                             }
                                                             takePhoto(
                                                                 imageCapture = capture,
-                                                                camera = currentCamera,
-                                                                isNightMode = isNightSightActive,
-                                                                scope = coroutineScope,
-                                                                onProgress = { frame -> nightSightProgress = frame },
                                                                 onSuccess = {
-                                                                    isProcessingNightSight = false
+                                                                    isProcessingExtensionCapture = false
                                                                     onImageCaptured()
                                                                 },
                                                                 onError = { exc ->
-                                                                    isProcessingNightSight = false
+                                                                    isProcessingExtensionCapture = false
                                                                     onError(exc)
                                                                 }
                                                             )
@@ -1790,15 +2089,16 @@ class CameraActivity : ComponentActivity() {
                                         .clickable(
                                             interactionSource = flipInteraction,
                                             indication = LocalIndication.current,
-                                            enabled = !isSwitchingCamera && !isProcessingNightSight
+                                            enabled = !isSwitchingCamera && !isProcessingExtensionCapture
                                         ) {
                                             isSwitchingCamera = true
                                             hapticClick()
                                             flipSpinTarget += 180f
                                             isZoomWheelExpanded = false
+                                            isExtensionMenuOpen = false
                                             cameraBackdropState.pushMotionDelta(120f)
                                             if (isTorchOn) {
-                                                currentCamera?.cameraControl?.enableTorch(false)
+                                                runCatching { currentCamera?.cameraControl?.enableTorch(false) }
                                                 isTorchOn = false
                                             }
                                             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
@@ -1840,9 +2140,9 @@ class CameraActivity : ComponentActivity() {
                         }
                     }
 
-                    // 4. Стеклянный оверлей обработки ночной съёмки
+                    // 4. Стеклянный оверлей обработки мультикадровых Camera2 Extensions
                     AnimatedVisibility(
-                        visible = isProcessingNightSight,
+                        visible = isProcessingExtensionCapture,
                         enter = fadeIn(tween(180)),
                         exit = fadeOut(tween(180)),
                         modifier = Modifier.fillMaxSize()
@@ -1874,7 +2174,7 @@ class CameraActivity : ComponentActivity() {
                                         verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
                                         BasicText(
-                                            text = "Ночная съёмка",
+                                            text = activeBoundExtension.processingTitle,
                                             style = TextStyle(
                                                 color = Color.White,
                                                 fontSize = 18.sp,
@@ -1891,7 +2191,11 @@ class CameraActivity : ComponentActivity() {
                                             strokeWidth = 3.dp
                                         )
                                         BasicText(
-                                            text = "Держите камеру неподвижно\nКадр $nightSightProgress из auto",
+                                            text = if (activeBoundExtension == Camera2ExtOption.NIGHT) {
+                                                "Держите камеру неподвижно"
+                                            } else {
+                                                "Camera2 Extension • обработка кадра"
+                                            },
                                             style = TextStyle(
                                                 color = monetAccentSoft,
                                                 fontSize = 13.5.sp,
@@ -1911,10 +2215,6 @@ class CameraActivity : ComponentActivity() {
 
     private fun takePhoto(
         imageCapture: ImageCapture,
-        camera: Camera? = null,
-        isNightMode: Boolean = false,
-        scope: kotlinx.coroutines.CoroutineScope? = null,
-        onProgress: ((Int) -> Unit)? = null,
         onSuccess: () -> Unit,
         onError: (Exception) -> Unit
     ) {
@@ -1943,7 +2243,6 @@ class CameraActivity : ComponentActivity() {
             setResult(Activity.RESULT_OK, resultIntent)
             runOnUiThread {
                 onSuccess()
-                finish()
             }
         }
 
