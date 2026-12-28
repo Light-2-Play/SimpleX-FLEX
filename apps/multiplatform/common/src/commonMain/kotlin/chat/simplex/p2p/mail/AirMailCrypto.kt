@@ -754,22 +754,10 @@ object AirMailCryptoEngine {
       sentAtMs = System.currentTimeMillis()
     )
 
-        return FlexQ1Engine.sealEnvelope(
+     return FlexQ1Engine.sealEnvelope(
       session = session,
       inner = inner
     )
-    } else {
-      require(session.inviteId.isNotBlank() && session.inviteSecretB64.isNotBlank()) {
-        "Missing peer PQ2 public key and invite PSK"
-      }
-      sealOuterTier2PskV2(
-        blindTag = session.blindTag,
-        peerOuterX25519Pub = AirMailPrimitives.b64Decode(session.peerOuterX25519PubB64),
-        inviteId = session.inviteId,
-        inviteSecret = AirMailPrimitives.b64Decode(session.inviteSecretB64),
-        inner = inner
-      )
-    }
   }
 
   fun decryptEnvelope(
