@@ -446,7 +446,7 @@ fun ChatInfoLayout(
 
     val conn = contact.activeConn
     if (conn != null) {
-      val sq1States by FlexSq1Manager.chatStatesFlow.collectAsState()
+     val sq1States = FlexSq1Manager.chatStatesFlow.collectAsState().value
       val sq1State = remember(chat.id, sq1States) {
         sq1States[chat.id] ?: FlexSq1Manager.getChatUiState(chat.id)
       }
