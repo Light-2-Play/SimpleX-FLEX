@@ -36,6 +36,8 @@ import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.collections.ArrayList
 import kotlinx.coroutines.*
+import androidx.compose.runtime.saveable.rememberSaveable
+
 
 @Composable
 fun DatabaseView() {
@@ -185,19 +187,48 @@ fun DatabaseManagementView() {
   val prefs = m.controller.appPrefs
   val useKeychain = remember { mutableStateOf(prefs.storeDBPassphrase.get()) }
   val chatLastStart = remember { mutableStateOf(prefs.chatLastStart.get()) }
-  val chatArchiveFile = remember { mutableStateOf<String?>(null) }
-  val stopped = remember { m.chatRunning }.value == false
+    val chatArchiveFile = rememberSaveable { mutableStateOf<String?>(null) }
+  val stopped = m.chatRunning.value == false
   val saveArchiveLauncher = rememberFileChooserLauncher(false) { to: URI? ->
     val archive = chatArchiveFile.value
-    if (archive != null && to != null) {
-      copyFileToFile(File(archive), to) {}
-    }
-    // delete no matter the database was exported or canceled the export process
     if (archive != null) {
-      File(archive).delete()
       chatArchiveFile.value = null
+      if (to != null) {
+        progressIndicator.value = true
+        withLongRunningApi {
+          try {
+            val src = File(archive)
+            if (!src.exists()) {
+              AlertManager.shared.showAlertMsg(
+                generalGetString(MR.strings.error_exporting_chat_database),
+                generalGetString(MR.strings.migrate_from_device_exported_file_doesnt_exist)
+              )
+            } else {
+              src.inputStream().use { input ->
+                to.outputStream().use { output ->
+                  input.copyTo(output)
+                  output.flush()
+                }
+              }
+              showToast(generalGetString(MR.strings.chat_database_exported_title))
+            }
+          } catch (e: Throwable) {
+            Log.e(TAG, "Error copying exported archive: ${e.stackTraceToString()}")
+            AlertManager.shared.showAlertMsg(
+              generalGetString(MR.strings.error_exporting_chat_database),
+              e.toString()
+            )
+          } finally {
+            runCatching { File(archive).delete() }
+            progressIndicator.value = false
+          }
+        }
+      } else {
+        runCatching { File(archive).delete() }
+      }
     }
   }
+
   val appFilesCountAndSize = remember { mutableStateOf(directoryFileCountAndSize(appFilesDir.absolutePath)) }
   val importArchiveLauncher = rememberFileChooserLauncher(true) { to: URI? ->
     if (to != null) {
@@ -487,6 +518,7 @@ fun authStopChat(m: ChatModel, progressIndicator: MutableState<Boolean>? = null,
 
 private fun stopChat(m: ChatModel, progressIndicator: MutableState<Boolean>? = null, onStop: (() -> Unit)? = null) {
   withBGApi {
+    var stoppedOk = false
     try {
       progressIndicator?.value = true
       stopChatAsync(m)
@@ -496,12 +528,17 @@ private fun stopChat(m: ChatModel, progressIndicator: MutableState<Boolean>? = n
       if (appPlatform.isDesktop) {
         ModalManager.end.closeModals()
       }
-      onStop?.invoke()
-    } catch (e: Error) {
+      stoppedOk = true
+    } catch (e: Throwable) {
       m.chatRunning.value = true
       AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error_stopping_chat), e.toString())
     } finally {
-      progressIndicator?.value = false
+      if (!stoppedOk || onStop == null) {
+        progressIndicator?.value = false
+      }
+    }
+    if (stoppedOk) {
+      onStop?.invoke()
     }
   }
 }
@@ -526,6 +563,9 @@ fun stopChatRunBlockStartChat(
         block()
       } catch (e: Throwable) {
         Log.e(TAG, e.stackTraceToString())
+        AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error), e.toString())
+      } finally {
+        progressIndicator.value = false
       }
     }
   } else {
@@ -536,15 +576,19 @@ fun stopChatRunBlockStartChat(
           block()
         } catch (e: Throwable) {
           Log.e(TAG, e.stackTraceToString())
+          AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error), e.toString())
           true
         }
         if (canStart) {
           startChat(chatModel, chatLastStart, chatModel.chatDbChanged, progressIndicator)
+        } else {
+          progressIndicator.value = false
         }
       }
     }
   }
 }
+
 
 suspend fun deleteChatAsync(m: ChatModel) {
   m.controller.apiDeleteStorage()
@@ -638,11 +682,17 @@ suspend fun exportChatArchive(
   val archiveTime = Clock.System.now()
   val ts = SimpleDateFormat("yyyy-MM-dd'T'HHmmss", Locale.US).format(Date.from(archiveTime.toJavaInstant()))
   val archiveName = "simplex-chat.$ts.zip"
-  val archivePath = "${(storagePath ?: databaseExportDir).absolutePath}${File.separator}$archiveName"
+  val targetDir = (storagePath ?: databaseExportDir).apply { mkdirs() }
+  databaseExportDir.mkdirs()
+  val archivePath = "${targetDir.absolutePath}${File.separator}$archiveName"
   val config = ArchiveConfig(archivePath, parentTempDirectory = databaseExportDir.toString())
   // Settings should be saved before changing a passphrase, otherwise the database needs to be migrated first
   if (!m.chatDbChanged.value) {
-    controller.apiSaveAppSettings(AppSettings.current.prepareForExport())
+    try {
+      controller.apiSaveAppSettings(AppSettings.current.prepareForExport())
+    } catch (e: Throwable) {
+      Log.e(TAG, "apiSaveAppSettings failed during export (continuing): ${e.stackTraceToString()}")
+    }
   }
   wallpapersDir.mkdirs()
   val archiveErrors = m.controller.apiExportArchive(config)
@@ -757,9 +807,11 @@ suspend fun importArchive(
 
 private fun saveArchiveFromURI(importedArchiveURI: URI): String? {
   return try {
+    databaseExportDir.mkdirs()
     val inputStream = importedArchiveURI.inputStream()
-    val archiveName = getFileName(importedArchiveURI)
-    if (inputStream != null && archiveName != null) {
+    val rawName = getFileName(importedArchiveURI)?.substringAfterLast('/')?.substringAfterLast('\\')
+    val archiveName = rawName?.takeIf { it.isNotBlank() } ?: "imported_archive.zip"
+    if (inputStream != null) {
       val archivePath = "$databaseExportDir${File.separator}$archiveName"
       val destFile = File(archivePath)
       // resolves symlinks, so it also catches a final component linking outside the folder
@@ -767,18 +819,25 @@ private fun saveArchiveFromURI(importedArchiveURI: URI): String? {
         Log.e(TAG, "saveArchiveFromURI path outside of export folder")
         return null
       }
-      Files.copy(inputStream, destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+      inputStream.use { inp ->
+        Files.copy(inp, destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+      }
       archivePath
     } else {
       Log.e(TAG, "saveArchiveFromURI null inputStream")
+      AlertManager.shared.showAlertMsg(
+        generalGetString(MR.strings.error_saving_database),
+        "Unable to open selected archive stream"
+      )
       null
     }
-  } catch (e: Exception) {
+  } catch (e: Throwable) {
     AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error_saving_database), e.stackTraceToString())
     Log.e(TAG, "saveArchiveFromURI error: ${e.stackTraceToString()}")
     null
   }
 }
+
 
 private fun deleteChatAlert(onConfirm: () -> Unit) {
   AlertManager.shared.showAlertDialog(
