@@ -115,22 +115,6 @@ object ComposeMessageSerializer : KSerializer<TextRange> {
     decoder.decodeLong().let { value -> TextRange(unpackInt1(value), unpackInt2(value)) }
 }
 
-// Spec: spec/client/compose.md#ComposeState
-@Serializable
-data class ComposeState(
-  val message: ComposeMessage = ComposeMessage(),
-  val parsedMessage: List<FormattedText> = emptyList(),
-  val liveMessage: LiveMessage? = null,
-  val preview: ComposePreview = ComposePreview.NoPreview,
-  val contextItem: ComposeContextItem = ComposeContextItem.NoContextItem,
-  val inProgress: Boolean = false,
-  val progressByTimeout: Boolean = false,
-  val useLinkPreviews: Boolean,
-  val mentions: MentionedMembers = emptyMap(),
-  // the max file size the user may attach, raised by their active badge unless the chat is incognito; kept in sync on chat switch
-  val maxFileSize: Long = getMaxFileSize(FileProtocol.XFTP),
-  val sendIncognito: Boolean = false
-) 
 private fun resolveEditingRawText(editingItem: ChatItem): String =
   when (val mc = editingItem.content.msgContent) {
     is MsgContent.MCChat -> stripTextLink(mc.text, mc.chatLink.connLinkStr)
@@ -151,7 +135,23 @@ private fun resolveEditingFormattedText(editingItem: ChatItem): List<FormattedTe
     editingItem.formattedText ?: FormattedText.plain(raw)
   }
 }
-{
+
+// Spec: spec/client/compose.md#ComposeState
+@Serializable
+data class ComposeState(
+  val message: ComposeMessage = ComposeMessage(),
+  val parsedMessage: List<FormattedText> = emptyList(),
+  val liveMessage: LiveMessage? = null,
+  val preview: ComposePreview = ComposePreview.NoPreview,
+  val contextItem: ComposeContextItem = ComposeContextItem.NoContextItem,
+  val inProgress: Boolean = false,
+  val progressByTimeout: Boolean = false,
+  val useLinkPreviews: Boolean,
+  val mentions: MentionedMembers = emptyMap(),
+  // the max file size the user may attach, raised by their active badge unless the chat is incognito; kept in sync on chat switch
+  val maxFileSize: Long = getMaxFileSize(FileProtocol.XFTP),
+  val sendIncognito: Boolean = false
+) {
   constructor(editingItem: ChatItem, liveMessage: LiveMessage? = null, useLinkPreviews: Boolean): this(
     ComposeMessage(resolveEditingRawText(editingItem)),
     resolveEditingFormattedText(editingItem),
