@@ -198,8 +198,8 @@ object AirMailManager {
   // Anti-spam outgoing burst coalescing & SMTP pacing
   private const val BURST_DEBOUNCE_MS = 2_000L
   private const val MAX_BURST_HOLD_MS = 8_000L
-  private const val CONTROL_COALESCE_MS = 15_000L
-  private const val RECEIPT_COALESCE_MS = 35_000L
+  private const val CONTROL_COALESCE_MS = 10_000L
+  private const val RECEIPT_COALESCE_MS = 4_000L
   private const val MIN_SMTP_GAP_MS = 10_000L
   private const val SMTP_JITTER_MS = 3_000L
   private const val MAX_EMAILS_PER_HOUR = 45
@@ -310,7 +310,9 @@ object AirMailManager {
   }
 
   fun hasPendingOutbox(): Boolean = synchronized(persistLock) {
-    diskState.pendingOutbox.isNotEmpty() || pendingOutgoing.values.any { q -> synchronized(q) { q.isNotEmpty() } }
+    diskState.pendingOutbox.isNotEmpty() ||
+      pendingOutgoing.values.any { q -> synchronized(q) { q.isNotEmpty() } } ||
+      pendingControlFrames.values.any { q -> synchronized(q) { q.isNotEmpty() } }
   }
 
   fun isRecentlyActive(): Boolean =
@@ -328,7 +330,7 @@ object AirMailManager {
         triggerBackgroundSyncAsync(forceOutbox = true)
       }
     } else if (!inForeground && changed) {
-      // Immediately commit & send any messages typed right before minimizing the app
+      // Immediately commit & send any messages/receipts queued right before minimizing the app
       scope.launch {
         flushAllBurstQueuesToOutbox()
         if (hasPendingOutbox()) {
@@ -363,7 +365,7 @@ object AirMailManager {
       }
       pruneExpiredMessagesLocked()
       if (diskState.account != null && diskState.identity != null) {
-        _syncStatusFlow.value = "Active • ${diskState.identity?.pq1Algo} + ${diskState.identity?.pq2Algo}"
+        _syncStatusFlow.value = "Active • FLEX Q1"
       }
       publishFlows()
       if (diskState.account != null && diskState.identity != null) {
@@ -425,7 +427,7 @@ object AirMailManager {
             imapBackoffUntilMs.set(0L)
             imapConsecutiveErrors.set(0)
             decryptFailureCounts.clear()
-            _syncStatusFlow.value = "FLEX Q1 • ${identity.pq1Algo} + ${identity.pq2Algo}"
+            _syncStatusFlow.value = "Active • FLEX Q1"
             publishFlows()
             startPolling()
             identity
@@ -514,17 +516,30 @@ object AirMailManager {
     scope.launch {
       var readIds: List<String> = emptyList()
       mutex.withLock {
-        val hadUnread = (diskState.unreadBySession[sessionId] ?: 0) > 0
-        if (hadUnread) {
+        var changed = false
+        if ((diskState.unreadBySession[sessionId] ?: 0) > 0) {
           diskState.unreadBySession[sessionId] = 0
+          changed = true
+        }
+        val list = diskState.messagesBySession[sessionId]
+        if (list != null) {
+          val newlyRead = mutableListOf<String>()
+          for (i in list.indices) {
+            val m = list[i]
+            if (!m.outgoing && !m.isDeleted && m.status != AirMailDeliveryStatus.READ) {
+              list[i] = m.copy(status = AirMailDeliveryStatus.READ)
+              newlyRead.add(m.id)
+            }
+          }
+          if (newlyRead.isNotEmpty()) {
+            readIds = newlyRead.takeLast(48)
+            changed = true
+          }
+        }
+        if (changed) {
           persist()
           publishFlows()
         }
-        readIds = diskState.messagesBySession[sessionId]
-          .orEmpty()
-          .filter { !it.outgoing && !it.isDeleted }
-          .takeLast(24)
-          .map { it.id }
       }
       if (readIds.isNotEmpty()) {
         queueControlFrame(
@@ -981,9 +996,9 @@ object AirMailManager {
 
   /**
    * Complete background cycle safe for AlarmManager / WorkManager / NetworkCallback:
-   * 1. Flushes any in-memory burst queues to persistent disk outbox.
-   * 2. Delivers due persistent outbox messages/files over SMTP.
-   * 3. Polls IMAP (INBOX + Spam) for incoming messages/files.
+   * 1. Flushes any in-memory burst & control queues to persistent disk outbox.
+   * 2. Delivers due persistent outbox messages/files/receipts over SMTP.
+   * 3. Polls IMAP (INBOX + Spam) for incoming messages/files/receipts.
    * Returns (sentCount to receivedCount).
    */
   suspend fun syncAndFlushBackground(forceOutbox: Boolean = false): Pair<Int, Int> = withContext(Dispatchers.IO) {
@@ -1077,6 +1092,14 @@ object AirMailManager {
         }
       }
     }
+    val controlSessionIds = pendingControlFrames.keys.toList()
+    for (sid in controlSessionIds) {
+      controlFlushJobs.remove(sid)?.cancel()
+      val drained = drainPendingControlFrames(sid)
+      if (drained.isNotEmpty()) {
+        commitItemsToOutbox(sid, drained.map { QueuedOutgoingItem(it) })
+      }
+    }
   }
 
   private fun drainPendingOutgoing(sessionId: String): List<QueuedOutgoingItem> {
@@ -1129,6 +1152,16 @@ object AirMailManager {
     synchronized(queue) {
       when (frame.type) {
         "RECEIPT" -> {
+          // If READ is queued for msgIds, drop redundant DELIVERED entries for the same IDs
+          if (frame.receiptType == "READ") {
+            val readSet = frame.msgIds.toSet()
+            val delivIdx = queue.indexOfFirst { it.type == "RECEIPT" && it.receiptType == "DELIVERED" }
+            if (delivIdx >= 0) {
+              val remaining = queue[delivIdx].msgIds.filterNot { it in readSet }
+              if (remaining.isEmpty()) queue.removeAt(delivIdx)
+              else queue[delivIdx] = queue[delivIdx].copy(msgIds = remaining)
+            }
+          }
           val existingIdx = queue.indexOfFirst { it.type == "RECEIPT" && it.receiptType == frame.receiptType }
           if (existingIdx >= 0) {
             val mergedIds = (queue[existingIdx].msgIds + frame.msgIds).distinct().takeLast(48)
@@ -1144,6 +1177,8 @@ object AirMailManager {
         else -> queue.add(frame)
       }
     }
+    notifyOutboxState()
+
     controlFlushJobs.remove(sessionId)?.cancel()
     controlFlushJobs[sessionId] = scope.launch {
       delay(delayMs)
@@ -1151,7 +1186,7 @@ object AirMailManager {
       if (drained.isNotEmpty()) {
         val committed = commitItemsToOutbox(sessionId, drained.map { QueuedOutgoingItem(it) })
         if (committed) {
-          flushPendingOutbox(allowPacingWait = false)
+          flushPendingOutbox(allowPacingWait = true)
         }
       }
     }
@@ -1395,9 +1430,8 @@ object AirMailManager {
     smtpSendTimestamps.addLast(now)
     smtpConsecutiveErrors.set(0)
     smtpBackoffUntilMs.set(0L)
-    val local = diskState.identity
-    if (local != null) {
-      setSyncStatus("Active • ${local.pq1Algo} + ${local.pq2Algo}")
+    if (diskState.identity != null) {
+      setSyncStatus("Active • FLEX Q1")
     }
   }
 
@@ -1468,7 +1502,7 @@ object AirMailManager {
         } else if (lastScanDiag.isNotBlank()) {
           setSyncStatus("Active • $lastScanDiag")
         } else {
-          setSyncStatus("Active • ${local.pq1Algo} + ${local.pq2Algo}")
+          setSyncStatus("Active • FLEX Q1")
         }
       }.onFailure { e ->
         val errs = imapConsecutiveErrors.incrementAndGet()
@@ -1664,6 +1698,7 @@ object AirMailManager {
           }
         }
 
+        val isActivelyViewing = appInForeground && openSessionId == sid
         val ts = frame.ts.takeIf { it > 0L } ?: inner.sentAtMs
         val msg = AirMailMessage(
           id = msgId,
@@ -1672,7 +1707,7 @@ object AirMailManager {
           text = frame.text.orEmpty(),
           sentAtMs = ts,
           delivered = true,
-          status = AirMailDeliveryStatus.DELIVERED,
+          status = if (isActivelyViewing) AirMailDeliveryStatus.READ else AirMailDeliveryStatus.DELIVERED,
           replyToId = frame.replyToId?.ifBlank { null },
           replyToText = frame.replyToText?.ifBlank { null },
           replyToSender = frame.replyToSender?.ifBlank { null },
@@ -1686,7 +1721,7 @@ object AirMailManager {
         )
         list.add(msg)
         list.sortBy { it.sentAtMs }
-        if (!(appInForeground && openSessionId == sid)) {
+        if (!isActivelyViewing) {
           diskState.unreadBySession[sid] = (diskState.unreadBySession[sid] ?: 0) + 1
         }
         msg
@@ -1740,10 +1775,27 @@ object AirMailManager {
       "RECEIPT" -> {
         val ids = frame.msgIds.toSet()
         val targetStatus = if (frame.receiptType == "READ") AirMailDeliveryStatus.READ else AirMailDeliveryStatus.DELIVERED
+        val maxReadTs = if (targetStatus == AirMailDeliveryStatus.READ) {
+          list.filter { it.outgoing && it.id in ids }.maxOfOrNull { it.sentAtMs } ?: Long.MIN_VALUE
+        } else {
+          Long.MIN_VALUE
+        }
         for (i in list.indices) {
           val m = list[i]
-          if (m.outgoing && m.id in ids) {
-            if (m.status != AirMailDeliveryStatus.READ) {
+          if (!m.outgoing) continue
+          val matched = m.id in ids || (
+            targetStatus == AirMailDeliveryStatus.READ &&
+              m.sentAtMs <= maxReadTs &&
+              m.status != AirMailDeliveryStatus.FAILED
+            )
+          if (matched) {
+            val shouldUpgrade = when (targetStatus) {
+              AirMailDeliveryStatus.READ -> m.status != AirMailDeliveryStatus.READ
+              AirMailDeliveryStatus.DELIVERED ->
+                m.status == AirMailDeliveryStatus.SENDING || m.status == AirMailDeliveryStatus.SENT
+              else -> false
+            }
+            if (shouldUpgrade) {
               list[i] = m.copy(delivered = true, status = targetStatus)
             }
           }
