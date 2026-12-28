@@ -1360,7 +1360,9 @@ object AirMailManager {
               encryptedBlobFile = blobFile,
               subjectPrefix = entry.subjectPrefix,
               threadMessageId = entry.threadId,
-              workDir = tempBlobDir()
+              workDir = tempBlobDir(),
+              stealthPreset = entry.stealthPreset,
+              senderDisplayName = currentLocalProfile().displayName
             )
           }
 
