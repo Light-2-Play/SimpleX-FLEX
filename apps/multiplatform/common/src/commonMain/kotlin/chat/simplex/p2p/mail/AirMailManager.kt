@@ -66,7 +66,8 @@ data class AirMailChatMeta(
   val peerAvatar: String? = null,
   val disappearingSeconds: Int = 0,
   val isVerified: Boolean = false,
-  val isMuted: Boolean = false
+  val isMuted: Boolean = false,
+  val stealthPreset: AirMailStealthPreset = AirMailStealthPreset.OFF
 )
 
 @Serializable
@@ -84,7 +85,8 @@ data class AirMailChatSummary(
   val unreadCount: Int,
   val disappearingSeconds: Int = 0,
   val isVerified: Boolean = false,
-  val isMuted: Boolean = false
+  val isMuted: Boolean = false,
+  val stealthPreset: AirMailStealthPreset = AirMailStealthPreset.OFF
 ) {
   val effectiveName: String
     get() = localAlias.trim().ifEmpty { peerDisplayName }
@@ -154,7 +156,8 @@ private data class AirMailOutboxEntry(
   val trackedMsgIds: List<String> = emptyList(),
   val createdAtMs: Long = 0L,
   val attempts: Int = 0,
-  val nextRetryAtMs: Long = 0L
+  val nextRetryAtMs: Long = 0L,
+  val stealthPreset: AirMailStealthPreset = AirMailStealthPreset.OFF
 )
 
 @Serializable
@@ -499,7 +502,9 @@ object AirMailManager {
       } else {
         diskState.sessions[session.sessionId] = session
         diskState.messagesBySession.getOrPut(session.sessionId) { mutableListOf() }
-        diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
+        diskState.metaBySession.getOrPut(session.sessionId) {
+          AirMailChatMeta(stealthPreset = AirMailStealthPreset.OFF)
+        }
       }
       persist()
     }
@@ -854,6 +859,17 @@ object AirMailManager {
       mutex.withLock {
         val meta = diskState.metaBySession[sessionId] ?: AirMailChatMeta()
         diskState.metaBySession[sessionId] = meta.copy(isVerified = verified)
+        persist()
+        publishFlows()
+      }
+    }
+  }
+
+  fun setStealthPreset(sessionId: String, preset: AirMailStealthPreset) {
+    scope.launch {
+      mutex.withLock {
+        val meta = diskState.metaBySession[sessionId] ?: AirMailChatMeta()
+        diskState.metaBySession[sessionId] = meta.copy(stealthPreset = preset)
         persist()
         publishFlows()
       }
@@ -1256,10 +1272,19 @@ object AirMailManager {
       val batchPayload = (FRAME_BATCH_PREFIX + wireJson.encodeToString(AirMailFrameBatch.serializer(), AirMailFrameBatch(frames = allFrames)))
         .toByteArray(Charsets.UTF_8)
 
-      val topic = THREAD_TOPICS[(sessionId.hashCode() and 0x7FFFFFFF) % THREAD_TOPICS.size]
-      val subjectPrefix = if (session.pendingInitialHandshake) topic else "Re: $topic"
-      val senderDomain = account.email.substringAfter("@", "airmail.local").ifBlank { "airmail.local" }
-      val threadId = "am.${sessionId.filter { it.isLetterOrDigit() }.take(20).lowercase()}@$senderDomain"
+      val stealthPreset = diskState.metaBySession[sessionId]?.stealthPreset ?: AirMailStealthPreset.OFF
+      val isInitial = session.pendingInitialHandshake
+      val subjectPrefix: String
+      val threadId: String
+      if (stealthPreset == AirMailStealthPreset.STEALTH_L1) {
+        subjectPrefix = AirMailStealthL1.pickNeutralSubject(sessionId, isReply = !isInitial)
+        threadId = AirMailStealthL1.buildNeutralThreadId(sessionId, account.email)
+      } else {
+        val topic = THREAD_TOPICS[(sessionId.hashCode() and 0x7FFFFFFF) % THREAD_TOPICS.size]
+        subjectPrefix = if (isInitial) topic else "Re: $topic"
+        val senderDomain = account.email.substringAfter("@", "airmail.local").ifBlank { "airmail.local" }
+        threadId = "am.${sessionId.filter { it.isLetterOrDigit() }.take(20).lowercase()}@$senderDomain"
+      }
 
       val envelope = AirMailCryptoEngine.encryptMessage(
         local = local,
@@ -1278,7 +1303,8 @@ object AirMailManager {
         trackedMsgIds = trackedIds,
         createdAtMs = System.currentTimeMillis(),
         attempts = 0,
-        nextRetryAtMs = 0L
+        nextRetryAtMs = 0L,
+        stealthPreset = stealthPreset
       )
       diskState.pendingOutbox.add(entry)
       persist()
@@ -1580,7 +1606,9 @@ object AirMailManager {
         migrateSessionDataLocked(staleSamePeer.sessionId, session)
       } else {
         diskState.sessions[session.sessionId] = session
-        diskState.metaBySession.getOrPut(session.sessionId) { AirMailChatMeta() }
+        diskState.metaBySession.getOrPut(session.sessionId) {
+          AirMailChatMeta(stealthPreset = AirMailStealthPreset.OFF)
+        }
       }
 
       val plainStr = String(plaintextBytes, Charsets.UTF_8)
@@ -1688,13 +1716,19 @@ object AirMailManager {
         if (desc != null && blobFile != null && blobFile.exists()) {
           val safeName = desc.originalFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file.bin" }
           val destFile = File(getAppFilePath("airmail_${msgId}_$safeName"))
-          if (AirMailFileCrypto.decryptFile(blobFile, desc, destFile)) {
-            attPath = destFile.absolutePath
-            attName = desc.originalFileName
-            attMime = desc.mimeType
-            attKind = wireLabelToKind(desc.kind)
-            attDurationMs = desc.durationSec * 1000
-            attPreview = desc.previewBase64
+          val unwrappedTmp = File(tempBlobDir(), "unwrapped_${msgId}.bin")
+          val effectiveBlob = AirMailStealthL1.unwrapStealthZipIfNeeded(blobFile, unwrappedTmp)
+          try {
+            if (AirMailFileCrypto.decryptFile(effectiveBlob, desc, destFile)) {
+              attPath = destFile.absolutePath
+              attName = desc.originalFileName
+              attMime = desc.mimeType
+              attKind = wireLabelToKind(desc.kind)
+              attDurationMs = desc.durationSec * 1000
+              attPreview = desc.previewBase64
+            }
+          } finally {
+            if (effectiveBlob == unwrappedTmp) runCatching { unwrappedTmp.delete() }
           }
         }
 
@@ -1915,7 +1949,8 @@ object AirMailManager {
         unreadCount = diskState.unreadBySession[s.sessionId] ?: 0,
         disappearingSeconds = meta.disappearingSeconds,
         isVerified = meta.isVerified,
-        isMuted = meta.isMuted
+        isMuted = meta.isMuted,
+        stealthPreset = meta.stealthPreset
       )
     }.sortedByDescending { it.lastTimestampMs }
     _chatsFlow.value = chats
