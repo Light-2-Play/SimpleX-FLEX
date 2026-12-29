@@ -412,7 +412,10 @@ object AirMailManager {
       runCatching {
         val f = stateFile()
         if (f.exists()) {
-          diskState = json.decodeFromString(AirMailDiskState.serializer(), f.readText())
+          val decrypted = AirMailLocalStateCrypto.readStateText(f, purpose = "airmail_state.json")
+          if (!decrypted.isNullOrBlank()) {
+            diskState = json.decodeFromString(AirMailDiskState.serializer(), decrypted)
+          }
         }
       }
       val prunedMsgs = pruneExpiredMessagesLocked()
@@ -2709,17 +2712,15 @@ object AirMailManager {
   private fun persist() {
     synchronized(persistLock) {
       runCatching {
-        val tmp = File(storageDir(), "airmail_state.json.tmp")
-        tmp.writeText(json.encodeToString(diskState))
-        val target = stateFile()
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-          target.writeText(tmp.readText())
-          tmp.delete()
-        }
+        AirMailLocalStateCrypto.writeStateText(
+          target = stateFile(),
+          purpose = "airmail_state.json",
+          plaintextJson = json.encodeToString(diskState)
+        )
       }
     }
   }
+
 
   private fun publishFlows() {
     val isConfigured = diskState.account != null && diskState.identity != null
