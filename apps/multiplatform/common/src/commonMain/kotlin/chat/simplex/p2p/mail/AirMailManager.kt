@@ -900,11 +900,11 @@ object AirMailManager {
           diskState.metaBySession[sessionId]?.fileTransportServer ?: AirMailFileTransportServerConfig()
         }
         val useCloudStorage = ftsCfg.isCloudStorageActive()
-        val maxFileBytes = if (useCloudStorage) {
-          AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
-        } else {
-          AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES
-        }
+       val maxFileBytes = if (useCloudStorage) {
+  AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
+} else {
+  AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES.toLong()
+}
 
         // Ensure the initial 2-Tier PQE handshake is sent over IMAP first on a brand-new chat
         val needsInitialHandshake = mutex.withLock {
