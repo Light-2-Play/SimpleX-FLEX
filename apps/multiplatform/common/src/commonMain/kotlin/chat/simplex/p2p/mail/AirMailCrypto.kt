@@ -118,7 +118,9 @@ private class ReflectiveBcLightweightKem(
       val kp = kem.generateKeyPair()
       val enc = kem.encapsulate(kp.publicKey)
       val dec = kem.decapsulate(kp.privateKey, enc.ciphertext)
-      if (enc.sharedSecret.contentEquals(dec)) kem else null
+      val ok = enc.sharedSecret.contentEquals(dec)
+      FlexMemory.zeroize(kp.privateKey, enc.sharedSecret, dec)
+      if (ok) kem else null
     }.getOrNull()
   }
 }
@@ -211,24 +213,31 @@ object AirMailPrimitives {
   fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
 
   fun hkdfSha512(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
-    val actualSalt = if (salt.isEmpty()) ByteArray(64) else salt
+    val zeroSalt = if (salt.isEmpty()) ByteArray(64) else null
+    val actualSalt = zeroSalt ?: salt
     val prk = hmacSha512(actualSalt, ikm)
     val out = ByteArray(length)
     var t = ByteArray(0)
     var offset = 0
     var counter = 1
-    while (offset < length) {
-      val input = ByteArray(t.size + info.size + 1)
-      System.arraycopy(t, 0, input, 0, t.size)
-      System.arraycopy(info, 0, input, t.size, info.size)
-      input[input.lastIndex] = counter.toByte()
-      t = hmacSha512(prk, input)
-      val toCopy = minOf(t.size, length - offset)
-      System.arraycopy(t, 0, out, offset, toCopy)
-      offset += toCopy
-      counter++
+    try {
+      while (offset < length) {
+        val input = ByteArray(t.size + info.size + 1)
+        System.arraycopy(t, 0, input, 0, t.size)
+        System.arraycopy(info, 0, input, t.size, info.size)
+        input[input.lastIndex] = counter.toByte()
+        val prevT = t
+        t = hmacSha512(prk, input)
+        FlexMemory.zeroize(prevT, input)
+        val toCopy = minOf(t.size, length - offset)
+        System.arraycopy(t, 0, out, offset, toCopy)
+        offset += toCopy
+        counter++
+      }
+      return out
+    } finally {
+      FlexMemory.zeroize(prk, t, zeroSalt)
     }
-    return out
   }
 
   fun aesGcmEncrypt(key32: ByteArray, nonce12: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
@@ -372,7 +381,8 @@ data class AirMailInnerPacket(
   val n: Int,
   val nonceB64: String,
   val ciphertextB64: String,
-  val sentAtMs: Long
+  val sentAtMs: Long,
+  val pqUpgradeSigB64: String? = null
 )
 
 @Serializable
@@ -423,8 +433,8 @@ data class AirMailRatchetSession(
 
 object AirMailCryptoEngine {
   const val OUTER_ALGO_PSK_V2 = "PSK-X25519"
-  private const val MAX_SKIPPED_KEYS = 256
-  private const val MAX_SKIP_PER_MSG = 64
+  private const val MAX_SKIPPED_KEYS = 1024
+  private const val MAX_SKIP_PER_MSG = 128
 
   private val wireJson = Json {
     ignoreUnknownKeys = true
@@ -440,22 +450,26 @@ object AirMailCryptoEngine {
     val pq1Kp = pq1.generateKeyPair()
     val pq2Kp = pq2.generateKeyPair()
 
-    return AirMailLocalIdentity(
-      email = email.trim().lowercase(),
-      displayName = displayName.trim().ifEmpty { email.substringBefore("@") },
-      ed25519PrivB64 = AirMailPrimitives.b64Encode(ed.privateKey),
-      ed25519PubB64 = AirMailPrimitives.b64Encode(ed.publicKey),
-      idX25519PrivB64 = AirMailPrimitives.b64Encode(idDh.privateKey),
-      idX25519PubB64 = AirMailPrimitives.b64Encode(idDh.publicKey),
-      outerX25519PrivB64 = AirMailPrimitives.b64Encode(outerDh.privateKey),
-      outerX25519PubB64 = AirMailPrimitives.b64Encode(outerDh.publicKey),
-      pq1Algo = pq1.algorithmId,
-      pq1PrivB64 = AirMailPrimitives.b64Encode(pq1Kp.privateKey),
-      pq1PubB64 = AirMailPrimitives.b64Encode(pq1Kp.publicKey),
-      pq2Algo = pq2.algorithmId,
-      pq2PrivB64 = AirMailPrimitives.b64Encode(pq2Kp.privateKey),
-      pq2PubB64 = AirMailPrimitives.b64Encode(pq2Kp.publicKey)
-    )
+    try {
+      return AirMailLocalIdentity(
+        email = email.trim().lowercase(),
+        displayName = displayName.trim().ifEmpty { email.substringBefore("@") },
+        ed25519PrivB64 = AirMailPrimitives.b64Encode(ed.privateKey),
+        ed25519PubB64 = AirMailPrimitives.b64Encode(ed.publicKey),
+        idX25519PrivB64 = AirMailPrimitives.b64Encode(idDh.privateKey),
+        idX25519PubB64 = AirMailPrimitives.b64Encode(idDh.publicKey),
+        outerX25519PrivB64 = AirMailPrimitives.b64Encode(outerDh.privateKey),
+        outerX25519PubB64 = AirMailPrimitives.b64Encode(outerDh.publicKey),
+        pq1Algo = pq1.algorithmId,
+        pq1PrivB64 = AirMailPrimitives.b64Encode(pq1Kp.privateKey),
+        pq1PubB64 = AirMailPrimitives.b64Encode(pq1Kp.publicKey),
+        pq2Algo = pq2.algorithmId,
+        pq2PrivB64 = AirMailPrimitives.b64Encode(pq2Kp.privateKey),
+        pq2PubB64 = AirMailPrimitives.b64Encode(pq2Kp.publicKey)
+      )
+    } finally {
+      FlexMemory.zeroize(ed.privateKey, idDh.privateKey, outerDh.privateKey, pq1Kp.privateKey, pq2Kp.privateKey)
+    }
   }
 
   /**
@@ -463,13 +477,18 @@ object AirMailCryptoEngine {
    */
   fun generatePendingInvite(): AirMailPendingInvite {
     val dh = AirMailPrimitives.generateX25519()
-    return AirMailPendingInvite(
-      inviteId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(12)),
-      inviteSecretB64 = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(32)),
-      inviteDhPrivB64 = AirMailPrimitives.b64Encode(dh.privateKey),
-      inviteDhPubB64 = AirMailPrimitives.b64Encode(dh.publicKey),
-      createdAtMs = System.currentTimeMillis()
-    )
+    val secret = AirMailPrimitives.randomBytes(32)
+    try {
+      return AirMailPendingInvite(
+        inviteId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(12)),
+        inviteSecretB64 = AirMailPrimitives.b64Encode(secret),
+        inviteDhPrivB64 = AirMailPrimitives.b64Encode(dh.privateKey),
+        inviteDhPubB64 = AirMailPrimitives.b64Encode(dh.publicKey),
+        createdAtMs = System.currentTimeMillis()
+      )
+    } finally {
+      FlexMemory.zeroize(dh.privateKey, secret)
+    }
   }
 
   fun buildCompactInvite(
@@ -509,7 +528,8 @@ object AirMailCryptoEngine {
   }
 
   /**
-   * Computes a human-verifiable 6-group Safety Code bound to both peers' identities AND the unique per-invite secret.
+   * Computes a human-verifiable 6-group Safety Code bound to both peers' Ed25519 + X25519 identities
+   * and the unique per-invite secret. Both initial and upgrade PQ1/PQ2 keys are signed by Ed25519.
    */
   fun computeSafetyFingerprint(local: AirMailLocalIdentity, session: AirMailRatchetSession): String {
     val mine = "${local.ed25519PubB64}:${local.idX25519PubB64}"
@@ -526,7 +546,7 @@ object AirMailCryptoEngine {
   }
 
   /**
-   * Initiates a session from a compact v2 invite (QR / NFC / link) with unique per-link 256-bit secret.
+   * Initiates a session from a compact v2/v3 invite with unique per-link 256-bit secret.
    */
   fun initSessionFromCompactInvite(
     local: AirMailLocalIdentity,
@@ -540,50 +560,65 @@ object AirMailCryptoEngine {
     require(inviteSecret.size >= 32) { "Invalid invite secret" }
 
     val eph = AirMailPrimitives.generateX25519()
-    val dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
-    val dh2 = AirMailPrimitives.x25519Agree(eph.privateKey, peerIdPub)
-    val dh3 = AirMailPrimitives.x25519Agree(eph.privateKey, peerInviteDhPub)
-
-    val ikm = concat(dh1, dh2, dh3, inviteSecret)
-    val masterRk = AirMailPrimitives.hkdfSha512(
-      ikm = ikm,
-      salt = peer.id.toByteArray(Charsets.UTF_8),
-      info = "AirMail-V2-PSK-RootKey|${peer.p1}".toByteArray(Charsets.UTF_8),
-      length = 32
-    )
-
     val dhSelf = AirMailPrimitives.generateX25519()
-    val dhStep = AirMailPrimitives.x25519Agree(dhSelf.privateKey, peerInviteDhPub)
-    val (rk1, sendCk) = kdfRootKey(masterRk, dhStep, inviteSecret)
+    var dh1: ByteArray? = null
+    var dh2: ByteArray? = null
+    var dh3: ByteArray? = null
+    var ikm: ByteArray? = null
+    var masterRk: ByteArray? = null
+    var dhStep: ByteArray? = null
+    var rk1: ByteArray? = null
+    var sendCk: ByteArray? = null
 
-    val blindTag = computeBlindTag(myIdPub, peerIdPub, peer.id)
-    val sessionId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(12))
+    try {
+      dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
+      dh2 = AirMailPrimitives.x25519Agree(eph.privateKey, peerIdPub)
+      dh3 = AirMailPrimitives.x25519Agree(eph.privateKey, peerInviteDhPub)
 
-    return AirMailRatchetSession(
-      sessionId = sessionId,
-      peerEmail = peer.e.trim().lowercase(),
-      peerDisplayName = peer.n.trim().ifEmpty { peer.e.substringBefore("@") },
-      peerEd25519PubB64 = peer.ed,
-      peerIdX25519PubB64 = peer.x,
-      peerOuterX25519PubB64 = peer.ox,
-      peerPq1Algo = peer.p1,
-      peerPq1PubB64 = "",
-      peerPq2Algo = peer.p2,
-      peerPq2PubB64 = "",
-      blindTag = blindTag,
-      rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
-      sendChainKeyB64 = AirMailPrimitives.b64Encode(sendCk),
-      recvChainKeyB64 = null,
-      dhSelfPrivB64 = AirMailPrimitives.b64Encode(dhSelf.privateKey),
-      dhSelfPubB64 = AirMailPrimitives.b64Encode(dhSelf.publicKey),
-      dhRemotePubB64 = peer.dh,
-      currentEpochPq1CtB64 = null,
-      pendingInitialHandshake = true,
-      initEphPubB64 = AirMailPrimitives.b64Encode(eph.publicKey),
-      inviteId = peer.id,
-      inviteSecretB64 = peer.s,
-      sendOwnPqUpgrade = false
-    )
+      ikm = concat(dh1, dh2, dh3, inviteSecret)
+      masterRk = AirMailPrimitives.hkdfSha512(
+        ikm = ikm,
+        salt = peer.id.toByteArray(Charsets.UTF_8),
+        info = "AirMail-V2-PSK-RootKey|${peer.p1}".toByteArray(Charsets.UTF_8),
+        length = 32
+      )
+
+      dhStep = AirMailPrimitives.x25519Agree(dhSelf.privateKey, peerInviteDhPub)
+      val stepPair = kdfRootKey(masterRk, dhStep, inviteSecret)
+      rk1 = stepPair.first
+      sendCk = stepPair.second
+
+      val blindTag = computeBlindTag(myIdPub, peerIdPub, peer.id)
+      val sessionId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(12))
+
+      return AirMailRatchetSession(
+        sessionId = sessionId,
+        peerEmail = peer.e.trim().lowercase(),
+        peerDisplayName = peer.n.trim().ifEmpty { peer.e.substringBefore("@") },
+        peerEd25519PubB64 = peer.ed,
+        peerIdX25519PubB64 = peer.x,
+        peerOuterX25519PubB64 = peer.ox,
+        peerPq1Algo = peer.p1,
+        peerPq1PubB64 = "",
+        peerPq2Algo = peer.p2,
+        peerPq2PubB64 = "",
+        blindTag = blindTag,
+        rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
+        sendChainKeyB64 = AirMailPrimitives.b64Encode(sendCk),
+        recvChainKeyB64 = null,
+        dhSelfPrivB64 = AirMailPrimitives.b64Encode(dhSelf.privateKey),
+        dhSelfPubB64 = AirMailPrimitives.b64Encode(dhSelf.publicKey),
+        dhRemotePubB64 = peer.dh,
+        currentEpochPq1CtB64 = null,
+        pendingInitialHandshake = true,
+        initEphPubB64 = AirMailPrimitives.b64Encode(eph.publicKey),
+        inviteId = peer.id,
+        inviteSecretB64 = peer.s,
+        sendOwnPqUpgrade = false
+      )
+    } finally {
+      FlexMemory.zeroize(myIdPriv, inviteSecret, eph.privateKey, dhSelf.privateKey, dh1, dh2, dh3, ikm, masterRk, dhStep, rk1, sendCk)
+    }
   }
 
   /**
@@ -600,47 +635,63 @@ object AirMailCryptoEngine {
     val pq1Kem = AirMailPqRegistry.resolveById(peer.pq1Algo)
 
     val eph = AirMailPrimitives.generateX25519()
-    val dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
-    val dh2 = AirMailPrimitives.x25519Agree(eph.privateKey, peerIdPub)
-    val pq1Enc = pq1Kem.encapsulate(peerPq1Pub)
-
-    val ikm = concat(dh1, dh2, pq1Enc.sharedSecret)
-    val masterRk = AirMailPrimitives.hkdfSha512(
-      ikm = ikm,
-      salt = ByteArray(64),
-      info = "AirMail-PQXDH-RootKey-v1|${peer.pq1Algo}".toByteArray(Charsets.UTF_8),
-      length = 32
-    )
-
     val dhSelf = AirMailPrimitives.generateX25519()
-    val dhStep = AirMailPrimitives.x25519Agree(dhSelf.privateKey, peerIdPub)
-    val (rk1, sendCk) = kdfRootKey(masterRk, dhStep, null)
+    var dh1: ByteArray? = null
+    var dh2: ByteArray? = null
+    var pq1Ss: ByteArray? = null
+    var ikm: ByteArray? = null
+    var masterRk: ByteArray? = null
+    var dhStep: ByteArray? = null
+    var rk1: ByteArray? = null
+    var sendCk: ByteArray? = null
 
-    val blindTag = computeBlindTag(myIdPub, peerIdPub)
-    val sessionId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(12))
+    try {
+      dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
+      dh2 = AirMailPrimitives.x25519Agree(eph.privateKey, peerIdPub)
+      val pq1Enc = pq1Kem.encapsulate(peerPq1Pub)
+      pq1Ss = pq1Enc.sharedSecret
 
-    return AirMailRatchetSession(
-      sessionId = sessionId,
-      peerEmail = peer.email.trim().lowercase(),
-      peerDisplayName = peer.displayName,
-      peerEd25519PubB64 = peer.ed25519PubB64,
-      peerIdX25519PubB64 = peer.idX25519PubB64,
-      peerOuterX25519PubB64 = peer.outerX25519PubB64,
-      peerPq1Algo = peer.pq1Algo,
-      peerPq1PubB64 = peer.pq1PubB64,
-      peerPq2Algo = peer.pq2Algo,
-      peerPq2PubB64 = peer.pq2PubB64,
-      blindTag = blindTag,
-      rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
-      sendChainKeyB64 = AirMailPrimitives.b64Encode(sendCk),
-      recvChainKeyB64 = null,
-      dhSelfPrivB64 = AirMailPrimitives.b64Encode(dhSelf.privateKey),
-      dhSelfPubB64 = AirMailPrimitives.b64Encode(dhSelf.publicKey),
-      dhRemotePubB64 = peer.idX25519PubB64,
-      currentEpochPq1CtB64 = AirMailPrimitives.b64Encode(pq1Enc.ciphertext),
-      pendingInitialHandshake = true,
-      initEphPubB64 = AirMailPrimitives.b64Encode(eph.publicKey)
-    )
+      ikm = concat(dh1, dh2, pq1Ss)
+      masterRk = AirMailPrimitives.hkdfSha512(
+        ikm = ikm,
+        salt = ByteArray(64),
+        info = "AirMail-PQXDH-RootKey-v1|${peer.pq1Algo}".toByteArray(Charsets.UTF_8),
+        length = 32
+      )
+
+      dhStep = AirMailPrimitives.x25519Agree(dhSelf.privateKey, peerIdPub)
+      val stepPair = kdfRootKey(masterRk, dhStep, null)
+      rk1 = stepPair.first
+      sendCk = stepPair.second
+
+      val blindTag = computeBlindTag(myIdPub, peerIdPub)
+      val sessionId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(12))
+
+      return AirMailRatchetSession(
+        sessionId = sessionId,
+        peerEmail = peer.email.trim().lowercase(),
+        peerDisplayName = peer.displayName,
+        peerEd25519PubB64 = peer.ed25519PubB64,
+        peerIdX25519PubB64 = peer.idX25519PubB64,
+        peerOuterX25519PubB64 = peer.outerX25519PubB64,
+        peerPq1Algo = peer.pq1Algo,
+        peerPq1PubB64 = peer.pq1PubB64,
+        peerPq2Algo = peer.pq2Algo,
+        peerPq2PubB64 = peer.pq2PubB64,
+        blindTag = blindTag,
+        rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
+        sendChainKeyB64 = AirMailPrimitives.b64Encode(sendCk),
+        recvChainKeyB64 = null,
+        dhSelfPrivB64 = AirMailPrimitives.b64Encode(dhSelf.privateKey),
+        dhSelfPubB64 = AirMailPrimitives.b64Encode(dhSelf.publicKey),
+        dhRemotePubB64 = peer.idX25519PubB64,
+        currentEpochPq1CtB64 = AirMailPrimitives.b64Encode(pq1Enc.ciphertext),
+        pendingInitialHandshake = true,
+        initEphPubB64 = AirMailPrimitives.b64Encode(eph.publicKey)
+      )
+    } finally {
+      FlexMemory.zeroize(myIdPriv, eph.privateKey, dhSelf.privateKey, dh1, dh2, pq1Ss, ikm, masterRk, dhStep, rk1, sendCk)
+    }
   }
 
   fun encryptMessage(
@@ -653,152 +704,248 @@ object AirMailCryptoEngine {
         session.dhRemotePubB64 ?: error("Missing remote DH key")
       )
       val newDhSelf = AirMailPrimitives.generateX25519()
-      val dhOut = AirMailPrimitives.x25519Agree(newDhSelf.privateKey, remoteDhPub)
+      var dhOut: ByteArray? = null
+      var pq1Ss: ByteArray? = null
+      var curRk: ByteArray? = null
+      var nextRk: ByteArray? = null
+      var nextSendCk: ByteArray? = null
+      try {
+        dhOut = AirMailPrimitives.x25519Agree(newDhSelf.privateKey, remoteDhPub)
 
-      val pq1Ss: ByteArray?
-      val pq1CtB64: String?
-      if (session.peerPq1PubB64.isNotBlank()) {
-        val pq1Kem = AirMailPqRegistry.resolveById(session.peerPq1Algo)
-        val pq1Enc = pq1Kem.encapsulate(AirMailPrimitives.b64Decode(session.peerPq1PubB64))
-        pq1Ss = pq1Enc.sharedSecret
-        pq1CtB64 = AirMailPrimitives.b64Encode(pq1Enc.ciphertext)
-      } else if (session.inviteSecretB64.isNotBlank()) {
-        pq1Ss = AirMailPrimitives.b64Decode(session.inviteSecretB64)
-        pq1CtB64 = null
-      } else {
-        pq1Ss = null
-        pq1CtB64 = null
+        val pq1CtB64: String?
+        if (session.peerPq1PubB64.isNotBlank()) {
+          val pq1Kem = AirMailPqRegistry.resolveById(session.peerPq1Algo)
+          val pq1Enc = pq1Kem.encapsulate(AirMailPrimitives.b64Decode(session.peerPq1PubB64))
+          pq1Ss = pq1Enc.sharedSecret
+          pq1CtB64 = AirMailPrimitives.b64Encode(pq1Enc.ciphertext)
+        } else if (session.inviteSecretB64.isNotBlank()) {
+          pq1Ss = AirMailPrimitives.b64Decode(session.inviteSecretB64)
+          pq1CtB64 = null
+        } else {
+          pq1Ss = null
+          pq1CtB64 = null
+        }
+
+        curRk = AirMailPrimitives.b64Decode(session.rootKeyB64)
+        val rkPair = kdfRootKey(curRk, dhOut, pq1Ss)
+        nextRk = rkPair.first
+        nextSendCk = rkPair.second
+
+        session.prevSendCount = session.sendCount
+        session.sendCount = 0
+        session.dhSelfPrivB64 = AirMailPrimitives.b64Encode(newDhSelf.privateKey)
+        session.dhSelfPubB64 = AirMailPrimitives.b64Encode(newDhSelf.publicKey)
+        session.rootKeyB64 = AirMailPrimitives.b64Encode(nextRk)
+        session.sendChainKeyB64 = AirMailPrimitives.b64Encode(nextSendCk)
+        session.currentEpochPq1CtB64 = pq1CtB64
+      } finally {
+        FlexMemory.zeroize(newDhSelf.privateKey, dhOut, pq1Ss, curRk, nextRk, nextSendCk)
       }
-
-      val curRk = AirMailPrimitives.b64Decode(session.rootKeyB64)
-      val (nextRk, nextSendCk) = kdfRootKey(curRk, dhOut, pq1Ss)
-
-      session.prevSendCount = session.sendCount
-      session.sendCount = 0
-      session.dhSelfPrivB64 = AirMailPrimitives.b64Encode(newDhSelf.privateKey)
-      session.dhSelfPubB64 = AirMailPrimitives.b64Encode(newDhSelf.publicKey)
-      session.rootKeyB64 = AirMailPrimitives.b64Encode(nextRk)
-      session.sendChainKeyB64 = AirMailPrimitives.b64Encode(nextSendCk)
-      session.currentEpochPq1CtB64 = pq1CtB64
     }
 
     val curSendCk = AirMailPrimitives.b64Decode(session.sendChainKeyB64!!)
-    val (nextSendCk, msgKey) = kdfChainKey(curSendCk)
-    session.sendChainKeyB64 = AirMailPrimitives.b64Encode(nextSendCk)
+    var nextSendCk: ByteArray? = null
+    var msgKey: ByteArray? = null
+    var edPriv: ByteArray? = null
 
-    val msgNum = session.sendCount
-    session.sendCount = msgNum + 1
+    try {
+      val ckPair = kdfChainKey(curSendCk)
+      nextSendCk = ckPair.first
+      msgKey = ckPair.second
+      session.sendChainKeyB64 = AirMailPrimitives.b64Encode(nextSendCk)
 
-    val nonce = AirMailPrimitives.randomBytes(12)
-    val aad = "AM-INNER|${session.sessionId}|${session.dhSelfPubB64}|${session.prevSendCount}|$msgNum"
-      .toByteArray(Charsets.UTF_8)
-    val ct = AirMailPrimitives.aesGcmEncrypt(msgKey, nonce, plaintext, aad)
+      val msgNum = session.sendCount
+      session.sendCount = msgNum + 1
 
-    val isInitial = session.pendingInitialHandshake
-    val isV2Init = isInitial && session.inviteId.isNotBlank() && session.inviteSecretB64.isNotBlank()
-    val attachOwnPq = isInitial || session.sendOwnPqUpgrade
+      val nonce = AirMailPrimitives.randomBytes(12)
+      val aad = "AM-INNER|${session.sessionId}|${session.dhSelfPubB64}|${session.prevSendCount}|$msgNum"
+        .toByteArray(Charsets.UTF_8)
+      val ct = AirMailPrimitives.aesGcmEncrypt(msgKey, nonce, plaintext, aad)
 
-    val initSigB64 = if (isV2Init) {
-      val transcript = buildInitTranscriptV2(
+      val isInitial = session.pendingInitialHandshake
+      val isV2Init = isInitial && session.inviteId.isNotBlank() && session.inviteSecretB64.isNotBlank()
+      val attachOwnPq = isInitial || session.sendOwnPqUpgrade
+
+      if (isInitial || session.sendOwnPqUpgrade) {
+        edPriv = AirMailPrimitives.b64Decode(local.ed25519PrivB64)
+      }
+
+      val initSigB64 = if (isV2Init) {
+        val transcript = buildInitTranscriptV2(
+          sessionId = session.sessionId,
+          inviteId = session.inviteId,
+          inviteSecretB64 = session.inviteSecretB64,
+          idX25519Pub = local.idX25519PubB64,
+          outerX25519Pub = local.outerX25519PubB64,
+          pq1Pub = local.pq1PubB64,
+          pq2Pub = local.pq2PubB64,
+          ephPub = session.initEphPubB64.orEmpty(),
+          dhPub = session.dhSelfPubB64
+        )
+        AirMailPrimitives.b64Encode(AirMailPrimitives.ed25519Sign(edPriv!!, transcript))
+      } else if (isInitial) {
+        val transcript = buildInitTranscript(
+          sessionId = session.sessionId,
+          idX25519Pub = local.idX25519PubB64,
+          outerX25519Pub = local.outerX25519PubB64,
+          pq1Pub = local.pq1PubB64,
+          pq2Pub = local.pq2PubB64,
+          ephPub = session.initEphPubB64.orEmpty(),
+          dhPub = session.dhSelfPubB64,
+          pq1Ct = session.currentEpochPq1CtB64.orEmpty()
+        )
+        AirMailPrimitives.b64Encode(AirMailPrimitives.ed25519Sign(edPriv!!, transcript))
+      } else null
+
+      // Authenticate responder's PQ1/PQ2 key upgrade with Ed25519 signature bound to session & peer
+      val pqUpgradeSigB64 = if (session.sendOwnPqUpgrade && !isInitial) {
+        val upgradeTranscript = buildPqUpgradeTranscript(
+          sessionId = session.sessionId,
+          peerEd25519Pub = session.peerEd25519PubB64,
+          pq1Algo = local.pq1Algo,
+          pq1Pub = local.pq1PubB64,
+          pq2Algo = local.pq2Algo,
+          pq2Pub = local.pq2PubB64
+        )
+        AirMailPrimitives.b64Encode(AirMailPrimitives.ed25519Sign(edPriv!!, upgradeTranscript))
+      } else null
+
+      val inner = AirMailInnerPacket(
         sessionId = session.sessionId,
-        inviteId = session.inviteId,
-        inviteSecretB64 = session.inviteSecretB64,
-        idX25519Pub = local.idX25519PubB64,
-        outerX25519Pub = local.outerX25519PubB64,
-        pq1Pub = local.pq1PubB64,
-        pq2Pub = local.pq2PubB64,
-        ephPub = session.initEphPubB64.orEmpty(),
-        dhPub = session.dhSelfPubB64
+        senderEmail = local.email,
+        senderDisplayName = local.displayName,
+        isInitial = isInitial,
+        inviteId = if (isV2Init) session.inviteId else null,
+        initEd25519PubB64 = if (isInitial) local.ed25519PubB64 else null,
+        initIdX25519PubB64 = if (isInitial) local.idX25519PubB64 else null,
+        initOuterX25519PubB64 = if (isInitial) local.outerX25519PubB64 else null,
+        initPq1Algo = if (attachOwnPq) local.pq1Algo else null,
+        initPq1PubB64 = if (attachOwnPq) local.pq1PubB64 else null,
+        initPq2Algo = if (attachOwnPq) local.pq2Algo else null,
+        initPq2PubB64 = if (attachOwnPq) local.pq2PubB64 else null,
+        initEphX25519PubB64 = if (isInitial) session.initEphPubB64 else null,
+        initSigB64 = initSigB64,
+        dhPubB64 = session.dhSelfPubB64,
+        pq1Algo = session.peerPq1Algo,
+        pq1CtB64 = session.currentEpochPq1CtB64,
+        pn = session.prevSendCount,
+        n = msgNum,
+        nonceB64 = AirMailPrimitives.b64Encode(nonce),
+        ciphertextB64 = AirMailPrimitives.b64Encode(ct),
+        sentAtMs = System.currentTimeMillis(),
+        pqUpgradeSigB64 = pqUpgradeSigB64
       )
-      AirMailPrimitives.b64Encode(
-        AirMailPrimitives.ed25519Sign(AirMailPrimitives.b64Decode(local.ed25519PrivB64), transcript)
-      )
-    } else if (isInitial) {
-      val transcript = buildInitTranscript(
-        sessionId = session.sessionId,
-        idX25519Pub = local.idX25519PubB64,
-        outerX25519Pub = local.outerX25519PubB64,
-        pq1Pub = local.pq1PubB64,
-        pq2Pub = local.pq2PubB64,
-        ephPub = session.initEphPubB64.orEmpty(),
-        dhPub = session.dhSelfPubB64,
-        pq1Ct = session.currentEpochPq1CtB64.orEmpty()
-      )
-      AirMailPrimitives.b64Encode(
-        AirMailPrimitives.ed25519Sign(AirMailPrimitives.b64Decode(local.ed25519PrivB64), transcript)
-      )
-    } else null
 
-    val inner = AirMailInnerPacket(
-      sessionId = session.sessionId,
-      senderEmail = local.email,
-      senderDisplayName = local.displayName,
-      isInitial = isInitial,
-      inviteId = if (isV2Init) session.inviteId else null,
-      initEd25519PubB64 = if (isInitial) local.ed25519PubB64 else null,
-      initIdX25519PubB64 = if (isInitial) local.idX25519PubB64 else null,
-      initOuterX25519PubB64 = if (isInitial) local.outerX25519PubB64 else null,
-      initPq1Algo = if (attachOwnPq) local.pq1Algo else null,
-      initPq1PubB64 = if (attachOwnPq) local.pq1PubB64 else null,
-      initPq2Algo = if (attachOwnPq) local.pq2Algo else null,
-      initPq2PubB64 = if (attachOwnPq) local.pq2PubB64 else null,
-      initEphX25519PubB64 = if (isInitial) session.initEphPubB64 else null,
-      initSigB64 = initSigB64,
-      dhPubB64 = session.dhSelfPubB64,
-      pq1Algo = session.peerPq1Algo,
-      pq1CtB64 = session.currentEpochPq1CtB64,
-      pn = session.prevSendCount,
-      n = msgNum,
-      nonceB64 = AirMailPrimitives.b64Encode(nonce),
-      ciphertextB64 = AirMailPrimitives.b64Encode(ct),
-      sentAtMs = System.currentTimeMillis()
-    )
-
-     return FlexQ1Engine.sealEnvelope(
-      session = session,
-      inner = inner
-    )
+      return FlexQ1Engine.sealEnvelope(
+        session = session,
+        inner = inner
+      )
+    } finally {
+      FlexMemory.zeroize(curSendCk, nextSendCk, msgKey, edPriv)
+    }
   }
 
+  /**
+   * Transactional decryption:
+   * - Never mutates an existing [AirMailRatchetSession] until inner Double Ratchet AEAD succeeds.
+   * - Clears [sendOwnPqUpgrade] ONLY when the outer layer genuinely used Tier-2 PQ KEM (not PSK fallback).
+   * - Verifies Ed25519 signature on PQ1/PQ2 key upgrades when present.
+   */
   fun decryptEnvelope(
     local: AirMailLocalIdentity,
     envelope: AirMailOuterEnvelope,
     existingSessionLookup: (sessionId: String, senderEmail: String) -> AirMailRatchetSession?,
     pendingInviteLookup: (inviteId: String) -> AirMailPendingInvite? = { null }
   ): Pair<AirMailRatchetSession, Pair<AirMailInnerPacket, ByteArray>> {
-    val inner = unsealOuterTier2(local, envelope, pendingInviteLookup)
-    var session = existingSessionLookup(inner.sessionId, inner.senderEmail)
+    val (inner, usedPskFallback) = unsealOuterTier2Detailed(local, envelope, pendingInviteLookup)
+    val existing = existingSessionLookup(inner.sessionId, inner.senderEmail)
 
-    if (session == null) {
+    if (existing == null) {
       require(inner.isInitial) { "Received non-initial AirMessage Mail packet for unknown session" }
-      session = if (!inner.inviteId.isNullOrBlank()) {
+      val newSession = if (!inner.inviteId.isNullOrBlank()) {
         val pendingInvite = pendingInviteLookup(inner.inviteId)
           ?: error("Unknown or expired AirMessage Mail invite (${inner.inviteId})")
         initSessionAsResponderV2(local, inner, pendingInvite)
       } else {
         initSessionAsResponder(local, inner)
       }
-    } else {
-      if (session.pendingInitialHandshake && !inner.isInitial) {
-        session.pendingInitialHandshake = false
-        session.initEphPubB64 = null
+      val plaintext = decryptInnerDoubleRatchet(local, newSession, inner)
+      return newSession to (inner to plaintext)
+    }
+
+    // Operate strictly on an isolated deep copy; commit only after AEAD authentication succeeds
+    val working = existing.copy(skippedKeys = existing.skippedKeys.toMutableMap())
+    val plaintext = decryptInnerDoubleRatchet(local, working, inner)
+
+    // Authenticated post-AEAD state transitions
+    if (working.pendingInitialHandshake && !inner.isInitial) {
+      working.pendingInitialHandshake = false
+      working.initEphPubB64 = null
+    }
+    if (working.sendOwnPqUpgrade && !usedPskFallback) {
+      working.sendOwnPqUpgrade = false
+    }
+
+    val wantsPq1Upgrade = working.peerPq1PubB64.isBlank() && !inner.initPq1PubB64.isNullOrBlank()
+    val wantsPq2Upgrade = working.peerPq2PubB64.isBlank() && !inner.initPq2PubB64.isNullOrBlank()
+    if (wantsPq1Upgrade || wantsPq2Upgrade) {
+      val nextPq1Algo = inner.initPq1Algo ?: working.peerPq1Algo
+      val nextPq1Pub = inner.initPq1PubB64 ?: working.peerPq1PubB64
+      val nextPq2Algo = inner.initPq2Algo ?: working.peerPq2Algo
+      val nextPq2Pub = inner.initPq2PubB64 ?: working.peerPq2PubB64
+
+      if (!inner.pqUpgradeSigB64.isNullOrBlank()) {
+        val upgradeTranscript = buildPqUpgradeTranscript(
+          sessionId = working.sessionId,
+          peerEd25519Pub = local.ed25519PubB64,
+          pq1Algo = nextPq1Algo,
+          pq1Pub = nextPq1Pub,
+          pq2Algo = nextPq2Algo,
+          pq2Pub = nextPq2Pub
+        )
+        check(
+          AirMailPrimitives.ed25519Verify(
+            AirMailPrimitives.b64Decode(working.peerEd25519PubB64),
+            upgradeTranscript,
+            AirMailPrimitives.b64Decode(inner.pqUpgradeSigB64)
+          )
+        ) { "Invalid Ed25519 signature on PQ1/PQ2 key upgrade" }
       }
-      if (session.sendOwnPqUpgrade && envelope.pq2Algo != OUTER_ALGO_PSK_V2) {
-        session.sendOwnPqUpgrade = false
+
+      if (wantsPq1Upgrade) {
+        working.peerPq1Algo = nextPq1Algo
+        working.peerPq1PubB64 = nextPq1Pub
       }
-      // Seamlessly upgrade peer's PQ1 & PQ2 public keys on first reply from a compact v2 invite
-      if (session.peerPq1PubB64.isBlank() && !inner.initPq1PubB64.isNullOrBlank()) {
-        session.peerPq1Algo = inner.initPq1Algo ?: session.peerPq1Algo
-        session.peerPq1PubB64 = inner.initPq1PubB64
-      }
-      if (session.peerPq2PubB64.isBlank() && !inner.initPq2PubB64.isNullOrBlank()) {
-        session.peerPq2Algo = inner.initPq2Algo ?: session.peerPq2Algo
-        session.peerPq2PubB64 = inner.initPq2PubB64
+      if (wantsPq2Upgrade) {
+        working.peerPq2Algo = nextPq2Algo
+        working.peerPq2PubB64 = nextPq2Pub
       }
     }
 
-    val plaintext = decryptInnerDoubleRatchet(local, session, inner)
-    return session to (inner to plaintext)
+    applyRatchetState(existing, working)
+    return existing to (inner to plaintext)
+  }
+
+  private fun applyRatchetState(target: AirMailRatchetSession, src: AirMailRatchetSession) {
+    target.peerPq1Algo = src.peerPq1Algo
+    target.peerPq1PubB64 = src.peerPq1PubB64
+    target.peerPq2Algo = src.peerPq2Algo
+    target.peerPq2PubB64 = src.peerPq2PubB64
+    target.rootKeyB64 = src.rootKeyB64
+    target.sendChainKeyB64 = src.sendChainKeyB64
+    target.recvChainKeyB64 = src.recvChainKeyB64
+    target.dhSelfPrivB64 = src.dhSelfPrivB64
+    target.dhSelfPubB64 = src.dhSelfPubB64
+    target.dhRemotePubB64 = src.dhRemotePubB64
+    target.currentEpochPq1CtB64 = src.currentEpochPq1CtB64
+    target.pendingInitialHandshake = src.pendingInitialHandshake
+    target.initEphPubB64 = src.initEphPubB64
+    target.sendCount = src.sendCount
+    target.recvCount = src.recvCount
+    target.prevSendCount = src.prevSendCount
+    target.sendOwnPqUpgrade = src.sendOwnPqUpgrade
+    target.skippedKeys.clear()
+    target.skippedKeys.putAll(src.skippedKeys)
   }
 
   private fun initSessionAsResponderV2(
@@ -842,47 +989,62 @@ object AirMailCryptoEngine {
     val peerIdPub = AirMailPrimitives.b64Decode(peerIdPubB64)
     val initEphPub = AirMailPrimitives.b64Decode(initEphPubB64)
 
-    val dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
-    val dh2 = AirMailPrimitives.x25519Agree(myIdPriv, initEphPub)
-    val dh3 = AirMailPrimitives.x25519Agree(inviteDhPriv, initEphPub)
+    var dh1: ByteArray? = null
+    var dh2: ByteArray? = null
+    var dh3: ByteArray? = null
+    var ikm: ByteArray? = null
+    var masterRk: ByteArray? = null
+    var dhStep: ByteArray? = null
+    var rk1: ByteArray? = null
+    var recvCk: ByteArray? = null
 
-    val ikm = concat(dh1, dh2, dh3, inviteSecret)
-    val masterRk = AirMailPrimitives.hkdfSha512(
-      ikm = ikm,
-      salt = invite.inviteId.toByteArray(Charsets.UTF_8),
-      info = "AirMail-V2-PSK-RootKey|${local.pq1Algo}".toByteArray(Charsets.UTF_8),
-      length = 32
-    )
+    try {
+      dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
+      dh2 = AirMailPrimitives.x25519Agree(myIdPriv, initEphPub)
+      dh3 = AirMailPrimitives.x25519Agree(inviteDhPriv, initEphPub)
 
-    val senderDhPub = AirMailPrimitives.b64Decode(inner.dhPubB64)
-    val dhStep = AirMailPrimitives.x25519Agree(inviteDhPriv, senderDhPub)
-    val (rk1, recvCk) = kdfRootKey(masterRk, dhStep, inviteSecret)
+      ikm = concat(dh1, dh2, dh3, inviteSecret)
+      masterRk = AirMailPrimitives.hkdfSha512(
+        ikm = ikm,
+        salt = invite.inviteId.toByteArray(Charsets.UTF_8),
+        info = "AirMail-V2-PSK-RootKey|${local.pq1Algo}".toByteArray(Charsets.UTF_8),
+        length = 32
+      )
 
-    val blindTag = computeBlindTag(myIdPub, peerIdPub, invite.inviteId)
+      val senderDhPub = AirMailPrimitives.b64Decode(inner.dhPubB64)
+      dhStep = AirMailPrimitives.x25519Agree(inviteDhPriv, senderDhPub)
+      val rkPair = kdfRootKey(masterRk, dhStep, inviteSecret)
+      rk1 = rkPair.first
+      recvCk = rkPair.second
 
-    return AirMailRatchetSession(
-      sessionId = inner.sessionId,
-      peerEmail = inner.senderEmail.trim().lowercase(),
-      peerDisplayName = inner.senderDisplayName,
-      peerEd25519PubB64 = peerEdPubB64,
-      peerIdX25519PubB64 = peerIdPubB64,
-      peerOuterX25519PubB64 = peerOuterPubB64,
-      peerPq1Algo = peerPq1Algo,
-      peerPq1PubB64 = peerPq1PubB64,
-      peerPq2Algo = peerPq2Algo,
-      peerPq2PubB64 = peerPq2PubB64,
-      blindTag = blindTag,
-      rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
-      sendChainKeyB64 = null,
-      recvChainKeyB64 = AirMailPrimitives.b64Encode(recvCk),
-      dhSelfPrivB64 = invite.inviteDhPrivB64,
-      dhSelfPubB64 = invite.inviteDhPubB64,
-      dhRemotePubB64 = inner.dhPubB64,
-      pendingInitialHandshake = false,
-      inviteId = invite.inviteId,
-      inviteSecretB64 = invite.inviteSecretB64,
-      sendOwnPqUpgrade = true
-    )
+      val blindTag = computeBlindTag(myIdPub, peerIdPub, invite.inviteId)
+
+      return AirMailRatchetSession(
+        sessionId = inner.sessionId,
+        peerEmail = inner.senderEmail.trim().lowercase(),
+        peerDisplayName = inner.senderDisplayName,
+        peerEd25519PubB64 = peerEdPubB64,
+        peerIdX25519PubB64 = peerIdPubB64,
+        peerOuterX25519PubB64 = peerOuterPubB64,
+        peerPq1Algo = peerPq1Algo,
+        peerPq1PubB64 = peerPq1PubB64,
+        peerPq2Algo = peerPq2Algo,
+        peerPq2PubB64 = peerPq2PubB64,
+        blindTag = blindTag,
+        rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
+        sendChainKeyB64 = null,
+        recvChainKeyB64 = AirMailPrimitives.b64Encode(recvCk),
+        dhSelfPrivB64 = invite.inviteDhPrivB64,
+        dhSelfPubB64 = invite.inviteDhPubB64,
+        dhRemotePubB64 = inner.dhPubB64,
+        pendingInitialHandshake = false,
+        inviteId = invite.inviteId,
+        inviteSecretB64 = invite.inviteSecretB64,
+        sendOwnPqUpgrade = true
+      )
+    } finally {
+      FlexMemory.zeroize(myIdPriv, inviteDhPriv, inviteSecret, dh1, dh2, dh3, ikm, masterRk, dhStep, rk1, recvCk)
+    }
   }
 
   private fun initSessionAsResponder(
@@ -899,6 +1061,10 @@ object AirMailCryptoEngine {
     val initEphPubB64 = inner.initEphX25519PubB64 ?: error("Missing initiator ephemeral key")
     val initSigB64 = inner.initSigB64 ?: error("Missing initiator Ed25519 signature")
     val pq1CtB64 = inner.pq1CtB64 ?: error("Missing initiator PQ1 ciphertext")
+
+    require(inner.pq1Algo.equals(local.pq1Algo, ignoreCase = true)) {
+      "Initiator PQ1 algorithm mismatch (${inner.pq1Algo} != ${local.pq1Algo})"
+    }
 
     val transcript = buildInitTranscript(
       sessionId = inner.sessionId,
@@ -925,44 +1091,59 @@ object AirMailCryptoEngine {
     val initEphPub = AirMailPrimitives.b64Decode(initEphPubB64)
     val pq1Ct = AirMailPrimitives.b64Decode(pq1CtB64)
 
-    val dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
-    val dh2 = AirMailPrimitives.x25519Agree(myIdPriv, initEphPub)
-    val pq1Ss = AirMailPqRegistry.resolveById(inner.pq1Algo).decapsulate(myPq1Priv, pq1Ct)
+    var dh1: ByteArray? = null
+    var dh2: ByteArray? = null
+    var pq1Ss: ByteArray? = null
+    var ikm: ByteArray? = null
+    var masterRk: ByteArray? = null
+    var dhStep: ByteArray? = null
+    var rk1: ByteArray? = null
+    var recvCk: ByteArray? = null
 
-    val ikm = concat(dh1, dh2, pq1Ss)
-    val masterRk = AirMailPrimitives.hkdfSha512(
-      ikm = ikm,
-      salt = ByteArray(64),
-      info = "AirMail-PQXDH-RootKey-v1|${inner.pq1Algo}".toByteArray(Charsets.UTF_8),
-      length = 32
-    )
+    try {
+      dh1 = AirMailPrimitives.x25519Agree(myIdPriv, peerIdPub)
+      dh2 = AirMailPrimitives.x25519Agree(myIdPriv, initEphPub)
+      pq1Ss = AirMailPqRegistry.resolveById(inner.pq1Algo).decapsulate(myPq1Priv, pq1Ct)
 
-    val senderDhPub = AirMailPrimitives.b64Decode(inner.dhPubB64)
-    val dhStep = AirMailPrimitives.x25519Agree(myIdPriv, senderDhPub)
-    val (rk1, recvCk) = kdfRootKey(masterRk, dhStep, null)
+      ikm = concat(dh1, dh2, pq1Ss)
+      masterRk = AirMailPrimitives.hkdfSha512(
+        ikm = ikm,
+        salt = ByteArray(64),
+        info = "AirMail-PQXDH-RootKey-v1|${inner.pq1Algo}".toByteArray(Charsets.UTF_8),
+        length = 32
+      )
 
-    val blindTag = computeBlindTag(myIdPub, peerIdPub)
+      val senderDhPub = AirMailPrimitives.b64Decode(inner.dhPubB64)
+      dhStep = AirMailPrimitives.x25519Agree(myIdPriv, senderDhPub)
+      val rkPair = kdfRootKey(masterRk, dhStep, null)
+      rk1 = rkPair.first
+      recvCk = rkPair.second
 
-    return AirMailRatchetSession(
-      sessionId = inner.sessionId,
-      peerEmail = inner.senderEmail.trim().lowercase(),
-      peerDisplayName = inner.senderDisplayName,
-      peerEd25519PubB64 = peerEdPubB64,
-      peerIdX25519PubB64 = peerIdPubB64,
-      peerOuterX25519PubB64 = peerOuterPubB64,
-      peerPq1Algo = peerPq1Algo,
-      peerPq1PubB64 = peerPq1PubB64,
-      peerPq2Algo = peerPq2Algo,
-      peerPq2PubB64 = peerPq2PubB64,
-      blindTag = blindTag,
-      rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
-      sendChainKeyB64 = null,
-      recvChainKeyB64 = AirMailPrimitives.b64Encode(recvCk),
-      dhSelfPrivB64 = local.idX25519PrivB64,
-      dhSelfPubB64 = local.idX25519PubB64,
-      dhRemotePubB64 = inner.dhPubB64,
-      pendingInitialHandshake = false
-    )
+      val blindTag = computeBlindTag(myIdPub, peerIdPub)
+
+      return AirMailRatchetSession(
+        sessionId = inner.sessionId,
+        peerEmail = inner.senderEmail.trim().lowercase(),
+        peerDisplayName = inner.senderDisplayName,
+        peerEd25519PubB64 = peerEdPubB64,
+        peerIdX25519PubB64 = peerIdPubB64,
+        peerOuterX25519PubB64 = peerOuterPubB64,
+        peerPq1Algo = peerPq1Algo,
+        peerPq1PubB64 = peerPq1PubB64,
+        peerPq2Algo = peerPq2Algo,
+        peerPq2PubB64 = peerPq2PubB64,
+        blindTag = blindTag,
+        rootKeyB64 = AirMailPrimitives.b64Encode(rk1),
+        sendChainKeyB64 = null,
+        recvChainKeyB64 = AirMailPrimitives.b64Encode(recvCk),
+        dhSelfPrivB64 = local.idX25519PrivB64,
+        dhSelfPubB64 = local.idX25519PubB64,
+        dhRemotePubB64 = inner.dhPubB64,
+        pendingInitialHandshake = false
+      )
+    } finally {
+      FlexMemory.zeroize(myIdPriv, myPq1Priv, dh1, dh2, pq1Ss, ikm, masterRk, dhStep, rk1, recvCk)
+    }
   }
 
   private fun decryptInnerDoubleRatchet(
@@ -979,7 +1160,11 @@ object AirMailCryptoEngine {
     val cachedMsgKeyB64 = session.skippedKeys.remove(skippedId)
     if (cachedMsgKeyB64 != null) {
       val mk = AirMailPrimitives.b64Decode(cachedMsgKeyB64)
-      return AirMailPrimitives.aesGcmDecrypt(mk, nonce, ct, aad)
+      try {
+        return AirMailPrimitives.aesGcmDecrypt(mk, nonce, ct, aad)
+      } finally {
+        FlexMemory.zeroize(mk)
+      }
     }
 
     if (inner.dhPubB64 != session.dhRemotePubB64) {
@@ -987,36 +1172,60 @@ object AirMailCryptoEngine {
 
       val myDhPriv = AirMailPrimitives.b64Decode(session.dhSelfPrivB64)
       val newRemoteDhPub = AirMailPrimitives.b64Decode(inner.dhPubB64)
-      val dhOut = AirMailPrimitives.x25519Agree(myDhPriv, newRemoteDhPub)
+      var dhOut: ByteArray? = null
+      var myPq1Priv: ByteArray? = null
+      var pq1Ss: ByteArray? = null
+      var curRk: ByteArray? = null
+      var nextRk: ByteArray? = null
+      var nextRecvCk: ByteArray? = null
 
-      val pq1Ss = when {
-        inner.pq1CtB64 != null -> {
-          val myPq1Priv = AirMailPrimitives.b64Decode(local.pq1PrivB64)
-          AirMailPqRegistry.resolveById(inner.pq1Algo).decapsulate(myPq1Priv, AirMailPrimitives.b64Decode(inner.pq1CtB64))
+      try {
+        dhOut = AirMailPrimitives.x25519Agree(myDhPriv, newRemoteDhPub)
+
+        pq1Ss = when {
+          inner.pq1CtB64 != null -> {
+            require(inner.pq1Algo.equals(local.pq1Algo, ignoreCase = true)) {
+              "PQ1 algorithm mismatch (${inner.pq1Algo} != ${local.pq1Algo})"
+            }
+            myPq1Priv = AirMailPrimitives.b64Decode(local.pq1PrivB64)
+            AirMailPqRegistry.resolveById(inner.pq1Algo).decapsulate(myPq1Priv, AirMailPrimitives.b64Decode(inner.pq1CtB64))
+          }
+          session.inviteSecretB64.isNotBlank() -> AirMailPrimitives.b64Decode(session.inviteSecretB64)
+          else -> null
         }
-        session.inviteSecretB64.isNotBlank() -> AirMailPrimitives.b64Decode(session.inviteSecretB64)
-        else -> null
+
+        curRk = AirMailPrimitives.b64Decode(session.rootKeyB64)
+        val rkPair = kdfRootKey(curRk, dhOut, pq1Ss)
+        nextRk = rkPair.first
+        nextRecvCk = rkPair.second
+
+        session.rootKeyB64 = AirMailPrimitives.b64Encode(nextRk)
+        session.recvChainKeyB64 = AirMailPrimitives.b64Encode(nextRecvCk)
+        session.dhRemotePubB64 = inner.dhPubB64
+        session.recvCount = 0
+        session.sendChainKeyB64 = null
+      } finally {
+        FlexMemory.zeroize(myDhPriv, myPq1Priv, dhOut, pq1Ss, curRk, nextRk, nextRecvCk)
       }
-
-      val curRk = AirMailPrimitives.b64Decode(session.rootKeyB64)
-      val (nextRk, nextRecvCk) = kdfRootKey(curRk, dhOut, pq1Ss)
-
-      session.rootKeyB64 = AirMailPrimitives.b64Encode(nextRk)
-      session.recvChainKeyB64 = AirMailPrimitives.b64Encode(nextRecvCk)
-      session.dhRemotePubB64 = inner.dhPubB64
-      session.recvCount = 0
-      session.sendChainKeyB64 = null
     }
 
     skipMessageKeys(session, inner.n)
     val curRecvCk = AirMailPrimitives.b64Decode(
       session.recvChainKeyB64 ?: error("Missing receiving chain key")
     )
-    val (nextRecvCk, msgKey) = kdfChainKey(curRecvCk)
-    session.recvChainKeyB64 = AirMailPrimitives.b64Encode(nextRecvCk)
-    session.recvCount += 1
+    var nextRecvCk: ByteArray? = null
+    var msgKey: ByteArray? = null
+    try {
+      val ckPair = kdfChainKey(curRecvCk)
+      nextRecvCk = ckPair.first
+      msgKey = ckPair.second
+      session.recvChainKeyB64 = AirMailPrimitives.b64Encode(nextRecvCk)
+      session.recvCount += 1
 
-    return AirMailPrimitives.aesGcmDecrypt(msgKey, nonce, ct, aad)
+      return AirMailPrimitives.aesGcmDecrypt(msgKey, nonce, ct, aad)
+    } finally {
+      FlexMemory.zeroize(curRecvCk, nextRecvCk, msgKey)
+    }
   }
 
   private fun skipMessageKeys(session: AirMailRatchetSession, until: Int) {
@@ -1027,137 +1236,94 @@ object AirMailCryptoEngine {
     require(delta <= MAX_SKIP_PER_MSG) { "Too many skipped email messages ($delta)" }
 
     var ck = AirMailPrimitives.b64Decode(ckB64)
-    while (session.recvCount < until) {
-      val (nextCk, mk) = kdfChainKey(ck)
-      ck = nextCk
-      if (session.skippedKeys.size >= MAX_SKIPPED_KEYS) {
-        val oldest = session.skippedKeys.keys.firstOrNull()
-        if (oldest != null) session.skippedKeys.remove(oldest)
+    try {
+      while (session.recvCount < until) {
+        val (nextCk, mk) = kdfChainKey(ck)
+        FlexMemory.zeroize(ck)
+        ck = nextCk
+        if (session.skippedKeys.size >= MAX_SKIPPED_KEYS) {
+          val oldest = session.skippedKeys.keys.firstOrNull()
+          if (oldest != null) session.skippedKeys.remove(oldest)
+        }
+        session.skippedKeys["$dhB64:${session.recvCount}"] = AirMailPrimitives.b64Encode(mk)
+        FlexMemory.zeroize(mk)
+        session.recvCount += 1
       }
-      session.skippedKeys["$dhB64:${session.recvCount}"] = AirMailPrimitives.b64Encode(mk)
-      session.recvCount += 1
+      session.recvChainKeyB64 = AirMailPrimitives.b64Encode(ck)
+    } finally {
+      FlexMemory.zeroize(ck)
     }
-    session.recvChainKeyB64 = AirMailPrimitives.b64Encode(ck)
   }
 
-  private fun sealOuterTier2(
-    blindTag: String,
-    peerOuterX25519Pub: ByteArray,
-    peerPq2Algo: String,
-    peerPq2Pub: ByteArray,
-    inner: AirMailInnerPacket
-  ): AirMailOuterEnvelope {
-    val pq2 = AirMailPqRegistry.resolveById(peerPq2Algo)
-    val pq2Enc = pq2.encapsulate(peerPq2Pub)
-    val eph = AirMailPrimitives.generateX25519()
-    val dhSs = AirMailPrimitives.x25519Agree(eph.privateKey, peerOuterX25519Pub)
-
-    val outerKey = AirMailPrimitives.hkdfSha512(
-      ikm = concat(dhSs, pq2Enc.sharedSecret),
-      salt = blindTag.toByteArray(Charsets.UTF_8),
-      info = "AirMail-Tier2-OuterSeal-v1|${pq2.algorithmId}".toByteArray(Charsets.UTF_8),
-      length = 32
-    )
-    val outerNonce = AirMailPrimitives.randomBytes(12)
-    val innerBytes = wireJson.encodeToString(inner).toByteArray(Charsets.UTF_8)
-    val ephPubB64 = AirMailPrimitives.b64Encode(eph.publicKey)
-    val outerAad = "AM-OUTER|v1|$blindTag|${pq2.algorithmId}|$ephPubB64".toByteArray(Charsets.UTF_8)
-    val sealed = AirMailPrimitives.chachaEncrypt(outerKey, outerNonce, innerBytes, outerAad)
-
-    return AirMailOuterEnvelope(
-      v = 1,
-      blindTag = blindTag,
-      pq2Algo = pq2.algorithmId,
-      pq2CtB64 = AirMailPrimitives.b64Encode(pq2Enc.ciphertext),
-      outerEphPubB64 = ephPubB64,
-      outerNonceB64 = AirMailPrimitives.b64Encode(outerNonce),
-      sealedInnerB64 = AirMailPrimitives.b64Encode(sealed)
-    )
-  }
-
-  private fun sealOuterTier2PskV2(
-    blindTag: String,
-    peerOuterX25519Pub: ByteArray,
-    inviteId: String,
-    inviteSecret: ByteArray,
-    inner: AirMailInnerPacket
-  ): AirMailOuterEnvelope {
-    val eph = AirMailPrimitives.generateX25519()
-    val dhSs = AirMailPrimitives.x25519Agree(eph.privateKey, peerOuterX25519Pub)
-
-    val outerKey = AirMailPrimitives.hkdfSha512(
-      ikm = concat(dhSs, inviteSecret),
-      salt = blindTag.toByteArray(Charsets.UTF_8),
-      info = "AirMail-Tier2-OuterSeal-v2-PSK|$inviteId".toByteArray(Charsets.UTF_8),
-      length = 32
-    )
-    val outerNonce = AirMailPrimitives.randomBytes(12)
-    val innerBytes = wireJson.encodeToString(inner).toByteArray(Charsets.UTF_8)
-    val ephPubB64 = AirMailPrimitives.b64Encode(eph.publicKey)
-    val outerAad = "AM-OUTER|v2|$blindTag|$OUTER_ALGO_PSK_V2|$inviteId|$ephPubB64".toByteArray(Charsets.UTF_8)
-    val sealed = AirMailPrimitives.chachaEncrypt(outerKey, outerNonce, innerBytes, outerAad)
-
-    return AirMailOuterEnvelope(
-      v = 2,
-      blindTag = blindTag,
-      pq2Algo = OUTER_ALGO_PSK_V2,
-      pq2CtB64 = inviteId,
-      outerEphPubB64 = ephPubB64,
-      outerNonceB64 = AirMailPrimitives.b64Encode(outerNonce),
-      sealedInnerB64 = AirMailPrimitives.b64Encode(sealed)
-    )
-  }
-
-  private fun unsealOuterTier2(
+  private fun unsealOuterTier2Detailed(
     local: AirMailLocalIdentity,
     envelope: AirMailOuterEnvelope,
     pendingInviteLookup: (inviteId: String) -> AirMailPendingInvite?
-  ): AirMailInnerPacket {
+  ): Pair<AirMailInnerPacket, Boolean> {
     if (envelope.v == FlexQ1Engine.ENVELOPE_VERSION || envelope.pq2Algo == FlexQ1Engine.PROTOCOL_ID) {
-      return FlexQ1Engine.unsealEnvelope(local, envelope, pendingInviteLookup)
+      val res = FlexQ1Engine.unsealEnvelopeDetailed(local, envelope, pendingInviteLookup)
+      return res.inner to res.usedPskFallback
     }
     val myOuterPriv = AirMailPrimitives.b64Decode(local.outerX25519PrivB64)
     val ephPub = AirMailPrimitives.b64Decode(envelope.outerEphPubB64)
-    val dhSs = AirMailPrimitives.x25519Agree(myOuterPriv, ephPub)
-    val outerNonce = AirMailPrimitives.b64Decode(envelope.outerNonceB64)
+    var dhSs: ByteArray? = null
+    var myPq2Priv: ByteArray? = null
+    var pq2Ss: ByteArray? = null
+    var ikm: ByteArray? = null
+    var outerKey: ByteArray? = null
 
-    val outerKey: ByteArray
-    val outerAad: ByteArray
+    try {
+      dhSs = AirMailPrimitives.x25519Agree(myOuterPriv, ephPub)
+      val outerNonce = AirMailPrimitives.b64Decode(envelope.outerNonceB64)
 
-    if (envelope.pq2Algo == OUTER_ALGO_PSK_V2) {
-      val inviteId = envelope.pq2CtB64
-      val invite = pendingInviteLookup(inviteId)
-        ?: error("Unknown or expired AirMessage Mail invite ($inviteId)")
-      val inviteSecret = AirMailPrimitives.b64Decode(invite.inviteSecretB64)
-      outerKey = AirMailPrimitives.hkdfSha512(
-        ikm = concat(dhSs, inviteSecret),
-        salt = envelope.blindTag.toByteArray(Charsets.UTF_8),
-        info = "AirMail-Tier2-OuterSeal-v2-PSK|$inviteId".toByteArray(Charsets.UTF_8),
-        length = 32
+      val outerAad: ByteArray
+      val usedPskFallback: Boolean
+
+      if (envelope.pq2Algo == OUTER_ALGO_PSK_V2) {
+        usedPskFallback = true
+        val inviteId = envelope.pq2CtB64
+        val invite = pendingInviteLookup(inviteId)
+          ?: error("Unknown or expired AirMessage Mail invite ($inviteId)")
+        pq2Ss = AirMailPrimitives.b64Decode(invite.inviteSecretB64)
+        ikm = concat(dhSs, pq2Ss)
+        outerKey = AirMailPrimitives.hkdfSha512(
+          ikm = ikm,
+          salt = envelope.blindTag.toByteArray(Charsets.UTF_8),
+          info = "AirMail-Tier2-OuterSeal-v2-PSK|$inviteId".toByteArray(Charsets.UTF_8),
+          length = 32
+        )
+        outerAad = "AM-OUTER|v2|${envelope.blindTag}|$OUTER_ALGO_PSK_V2|$inviteId|${envelope.outerEphPubB64}"
+          .toByteArray(Charsets.UTF_8)
+      } else {
+        usedPskFallback = false
+        require(envelope.pq2Algo.equals(local.pq2Algo, ignoreCase = true)) {
+          "Legacy PQ2 algorithm mismatch (${envelope.pq2Algo} != ${local.pq2Algo})"
+        }
+        myPq2Priv = AirMailPrimitives.b64Decode(local.pq2PrivB64)
+        val pq2Ct = AirMailPrimitives.b64Decode(envelope.pq2CtB64)
+        pq2Ss = AirMailPqRegistry.resolveById(envelope.pq2Algo).decapsulate(myPq2Priv, pq2Ct)
+        ikm = concat(dhSs, pq2Ss)
+        outerKey = AirMailPrimitives.hkdfSha512(
+          ikm = ikm,
+          salt = envelope.blindTag.toByteArray(Charsets.UTF_8),
+          info = "AirMail-Tier2-OuterSeal-v1|${envelope.pq2Algo}".toByteArray(Charsets.UTF_8),
+          length = 32
+        )
+        outerAad = "AM-OUTER|v1|${envelope.blindTag}|${envelope.pq2Algo}|${envelope.outerEphPubB64}"
+          .toByteArray(Charsets.UTF_8)
+      }
+
+      val innerBytes = AirMailPrimitives.chachaDecrypt(
+        key32 = outerKey,
+        nonce12 = outerNonce,
+        ciphertext = AirMailPrimitives.b64Decode(envelope.sealedInnerB64),
+        aad = outerAad
       )
-      outerAad = "AM-OUTER|v2|${envelope.blindTag}|$OUTER_ALGO_PSK_V2|$inviteId|${envelope.outerEphPubB64}"
-        .toByteArray(Charsets.UTF_8)
-    } else {
-      val myPq2Priv = AirMailPrimitives.b64Decode(local.pq2PrivB64)
-      val pq2Ct = AirMailPrimitives.b64Decode(envelope.pq2CtB64)
-      val pq2Ss = AirMailPqRegistry.resolveById(envelope.pq2Algo).decapsulate(myPq2Priv, pq2Ct)
-      outerKey = AirMailPrimitives.hkdfSha512(
-        ikm = concat(dhSs, pq2Ss),
-        salt = envelope.blindTag.toByteArray(Charsets.UTF_8),
-        info = "AirMail-Tier2-OuterSeal-v1|${envelope.pq2Algo}".toByteArray(Charsets.UTF_8),
-        length = 32
-      )
-      outerAad = "AM-OUTER|v1|${envelope.blindTag}|${envelope.pq2Algo}|${envelope.outerEphPubB64}"
-        .toByteArray(Charsets.UTF_8)
+      val packet = wireJson.decodeFromString(AirMailInnerPacket.serializer(), String(innerBytes, Charsets.UTF_8))
+      return packet to usedPskFallback
+    } finally {
+      FlexMemory.zeroize(myOuterPriv, myPq2Priv, dhSs, pq2Ss, ikm, outerKey)
     }
-
-    val innerBytes = AirMailPrimitives.chachaDecrypt(
-      key32 = outerKey,
-      nonce12 = outerNonce,
-      ciphertext = AirMailPrimitives.b64Decode(envelope.sealedInnerB64),
-      aad = outerAad
-    )
-    return wireJson.decodeFromString(AirMailInnerPacket.serializer(), String(innerBytes, Charsets.UTF_8))
   }
 
   private fun buildInitTranscript(
@@ -1187,17 +1353,37 @@ object AirMailCryptoEngine {
     "AM-INIT-V2|$sessionId|$inviteId|$inviteSecretB64|$idX25519Pub|$outerX25519Pub|$pq1Pub|$pq2Pub|$ephPub|$dhPub"
       .toByteArray(Charsets.UTF_8)
 
+  private fun buildPqUpgradeTranscript(
+    sessionId: String,
+    peerEd25519Pub: String,
+    pq1Algo: String,
+    pq1Pub: String,
+    pq2Algo: String,
+    pq2Pub: String
+  ): ByteArray =
+    "AM-PQ-UPGRADE-V1|$sessionId|$peerEd25519Pub|$pq1Algo|$pq1Pub|$pq2Algo|$pq2Pub"
+      .toByteArray(Charsets.UTF_8)
+
   private fun kdfRootKey(rootKey: ByteArray, dhOut: ByteArray, pq1Ss: ByteArray?): Pair<ByteArray, ByteArray> {
     val ikm = if (pq1Ss != null) concat(dhOut, pq1Ss) else dhOut
     val info = if (pq1Ss != null) "AirMail-DR-RK-PQ1-v1" else "AirMail-DR-RK-v1"
     val derived = AirMailPrimitives.hkdfSha512(ikm, rootKey, info.toByteArray(Charsets.UTF_8), 64)
-    return derived.copyOfRange(0, 32) to derived.copyOfRange(32, 64)
+    try {
+      return derived.copyOfRange(0, 32) to derived.copyOfRange(32, 64)
+    } finally {
+      if (ikm !== dhOut) FlexMemory.zeroize(ikm)
+      FlexMemory.zeroize(derived)
+    }
   }
 
   private fun kdfChainKey(chainKey: ByteArray): Pair<ByteArray, ByteArray> {
-    val nextCk = AirMailPrimitives.hmacSha512(chainKey, byteArrayOf(0x02)).copyOfRange(0, 32)
-    val msgKey = AirMailPrimitives.hmacSha512(chainKey, byteArrayOf(0x01)).copyOfRange(0, 32)
-    return nextCk to msgKey
+    val rawCk = AirMailPrimitives.hmacSha512(chainKey, byteArrayOf(0x02))
+    val rawMk = AirMailPrimitives.hmacSha512(chainKey, byteArrayOf(0x01))
+    try {
+      return rawCk.copyOfRange(0, 32) to rawMk.copyOfRange(0, 32)
+    } finally {
+      FlexMemory.zeroize(rawCk, rawMk)
+    }
   }
 
   private fun concat(vararg arrays: ByteArray): ByteArray {
