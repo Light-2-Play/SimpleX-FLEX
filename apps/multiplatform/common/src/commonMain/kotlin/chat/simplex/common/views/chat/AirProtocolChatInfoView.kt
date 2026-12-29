@@ -376,8 +376,16 @@ fun AirMailNativeChatInfoView(
   val refreshPainter = rememberVectorPainter(Icons.Default.Refresh)
   val account = remember { AirMailManager.currentAccount() }
   val fingerprint = remember(sessionId) { AirMailManager.safetyFingerprintFor(sessionId) }
-  val myInvite = remember(sessionId) { AirMailManager.generateNewInvite() }
-  val myInviteUri = myInvite?.uri.orEmpty()
+ var myInvite by remember(sessionId) { mutableStateOf<AirMailGeneratedInvite?>(null) }
+  var showInviteQr by remember(sessionId) { mutableStateOf(false) }
+
+  fun ensureInviteGenerated(): AirMailGeneratedInvite? {
+    val existing = myInvite
+    if (existing != null) return existing
+    val created = AirMailManager.generateNewInvite()
+    myInvite = created
+    return created
+  }
   val msgCount = messagesBySession[sessionId]?.size ?: 0
 
   val ttlState = remember(summary.disappearingSeconds) { mutableStateOf(summary.disappearingSeconds) }
@@ -623,28 +631,55 @@ fun AirMailNativeChatInfoView(
       "Optional Cloud Storage server for file delivery in this chat. Every file is encrypted with FLEX Q1 (2-Tier PQE + Double Ratchet) and deleted from Cloud Storage immediately after the peer receives it."
     )
 
-    if (myInviteUri.isNotBlank()) {
+        if (account != null) {
       SectionDividerSpaced()
       SectionView(stringResource(MR.strings.address_section_title)) {
-        Box(
-          modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
-          contentAlignment = Alignment.Center
-        ) {
-          SmartLinkQRCode(uri = myInviteUri)
-        }
-        ShareAddressButton {
-          clipboard.shareText(myInviteUri)
+        SettingsActionItem(
+          painterResource(MR.images.ic_share_filled),
+          if (showInviteQr) "Hide QR code" else "Show QR code",
+          click = {
+            RichHaptics.perform(HapticPattern.CLICK)
+            if (!showInviteQr) {
+              ensureInviteGenerated()
+            }
+            showInviteQr = !showInviteQr
+          }
+        )
+
+        if (showInviteQr) {
+          val activeInvite = myInvite
+          if (activeInvite != null && activeInvite.uri.isNotBlank()) {
+            Box(
+              modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+              contentAlignment = Alignment.Center
+            ) {
+              SmartLinkQRCode(uri = activeInvite.uri)
+            }
+          }
         }
 
-        if (appPlatform.isAndroid && NfcBridge.isSupported && myInvite != null) {
+        ShareAddressButton {
+          val uri = ensureInviteGenerated()?.uri.orEmpty()
+          if (uri.isNotBlank()) {
+            clipboard.shareText(uri)
+          }
+        }
+
+        if (appPlatform.isAndroid && NfcBridge.isSupported) {
           SettingsActionItem(
             painterResource(MR.images.ic_share_filled),
             "Share via NFC",
-            click = { openAirMailNfcShareModal(myInvite.uri, myInvite.inviteSafetyCode) }
+            click = {
+              val inv = ensureInviteGenerated()
+              if (inv != null) {
+                openAirMailNfcShareModal(inv.uri, inv.inviteSafetyCode)
+              }
+            }
           )
         }
       }
     }
+
 
     SectionDividerSpaced()
 
