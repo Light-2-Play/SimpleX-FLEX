@@ -386,7 +386,7 @@ object AirMailFileTransportServer {
     val url = URL(urlStr)
     val isHttps = url.protocol.equals("https", ignoreCase = true)
     val port = if (url.port > 0) url.port else if (isHttps) 443 else 80
-    val path = (url.rawPath.ifEmpty { "/" }) + (url.rawQuery?.let { "?$it" } ?: "")
+    val path = url.file.ifEmpty { "/" } 
     val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) url.host else "${url.host}:$port"
 
     val rawSock = Socket(proxy)
