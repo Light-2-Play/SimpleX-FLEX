@@ -69,7 +69,7 @@ object AirMailFileCrypto {
   private val LEGACY_MAGIC = byteArrayOf('A'.code.toByte(), 'M'.code.toByte(), 'F'.code.toByte(), 0x02)
 
   const val DEFAULT_CHUNK_SIZE = 64 * 1024 // 64 KB streaming crypto blocks
-  const val MAX_SINGLE_MAIL_FILE_BYTES = AirMailChunker.MAX_CHUNKED_FILE_BYTES // 128 MiB for IMAP chunks
+  const val MAX_SINGLE_MAIL_FILE_BYTES: Long = AirMailChunker.MAX_CHUNKED_FILE_BYTES.toLong()
 
   private val headerJson = Json {
     ignoreUnknownKeys = true
