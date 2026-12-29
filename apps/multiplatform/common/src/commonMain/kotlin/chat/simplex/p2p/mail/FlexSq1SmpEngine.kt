@@ -10,6 +10,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
 enum class FlexSmpCipherMode {
@@ -78,7 +79,8 @@ private data class FlexSq1DiskState(
   val identity: FlexSq1LocalIdentity? = null,
   val modesByChat: MutableMap<String, FlexSmpCipherMode> = mutableMapOf(),
   val sessionsByChat: MutableMap<String, FlexSq1Session> = mutableMapOf(),
-  val plaintextCache: MutableMap<String, String> = mutableMapOf()
+  val plaintextCache: MutableMap<String, String> = mutableMapOf(),
+  val seenHandshakeSids: MutableSet<String> = mutableSetOf()
 )
 
 sealed class FlexSq1IncomingResult {
@@ -106,6 +108,8 @@ object FlexSq1Manager {
   private const val MAX_SKIPPED_KEYS = 128
   private const val MAX_SKIP_PER_MSG = 48
   private const val MAX_CACHE_ENTRIES = 3000
+  private const val MAX_SEEN_HANDSHAKE_SIDS = 256
+  private const val MAX_PQ_CT_BYTES = 8 * 1024
 
   private const val HDR_VERSION: Byte = 1
   private const val FLAG_HAS_PQ_CT: Int = 0x01
@@ -119,6 +123,8 @@ object FlexSq1Manager {
   private val lock = Any()
   @Volatile private var loaded = false
   private var diskState = FlexSq1DiskState()
+  // Read-only UI index (wireHash -> plaintext) populated only from authenticated per-chat entries
+  private val uiPlaintextIndex = ConcurrentHashMap<String, String>()
 
   private val _chatStatesFlow = MutableStateFlow<FlexSq1StateMap>(emptyMap())
   val chatStatesFlow: StateFlow<FlexSq1StateMap> = _chatStatesFlow.asStateFlow()
@@ -150,6 +156,7 @@ object FlexSq1Manager {
         diskState = diskState.copy(identity = generateLocalIdentity())
         persistLocked()
       }
+      rebuildUiPlaintextIndexLocked()
       publishStatesLocked()
     }
   }
@@ -197,6 +204,10 @@ object FlexSq1Manager {
     }
   }
 
+  /**
+   * Transactional encryption: runs on an isolated session copy and commits ratchet state
+   * ONLY after verifying the resulting wire frame fits within [MAX_SMP_WIRE_CHARS].
+   */
   fun encryptOutgoingIfEnabled(chatId: String, plaintext: String): Result<String>? {
     ensureLoaded()
     synchronized(lock) {
@@ -209,11 +220,13 @@ object FlexSq1Manager {
       }
 
       return runCatching {
-        val wire = encryptMessageLocked(session, plaintext)
+        val working = session.copy(skippedKeys = session.skippedKeys.toMutableMap())
+        val wire = encryptMessageLocked(working, plaintext)
         require(wire.length <= MAX_SMP_WIRE_CHARS) {
           "Message too large for 16 KB SMP frame (${wire.length} chars)"
         }
-        cachePlaintextLocked(wire, plaintext)
+        applySessionState(session, working)
+        cachePlaintextLocked(chatId, wire, plaintext)
         persistLocked()
         publishStatesLocked()
         wire
@@ -223,8 +236,11 @@ object FlexSq1Manager {
 
   fun lookupCachedPlaintext(wireText: String): String? {
     ensureLoaded()
-    val hash = wireCacheKey(wireText.trim())
-    return synchronized(lock) { diskState.plaintextCache[hash] }
+    val hash = wireHash(wireText.trim())
+    uiPlaintextIndex[hash]?.let { return it }
+    return synchronized(lock) {
+      diskState.plaintextCache[hash]
+    }
   }
 
   fun processIncomingText(chatId: String, rawText: String): FlexSq1IncomingResult {
@@ -237,7 +253,9 @@ object FlexSq1Manager {
         return processHandshakeLocked(chatId, trimmed)
       }
 
-      val cached = diskState.plaintextCache[wireCacheKey(trimmed)]
+      // Per-chat scoped cache lookup prevents cross-chat ciphertext replay
+      val scopedKey = scopedCacheKey(chatId, trimmed)
+      val cached = diskState.plaintextCache[scopedKey]
       if (cached != null) {
         return FlexSq1IncomingResult.DecryptedMessage(cached, wasPqRekeyed = false)
       }
@@ -248,9 +266,12 @@ object FlexSq1Manager {
         return FlexSq1IncomingResult.Error("FLEX SQ1 handshake incomplete")
       }
 
+      // Transactional decryption on a deep copy; commit ONLY after both AEAD tags verify
       return runCatching {
-        val (plain, pqRekeyed) = decryptMessageLocked(session, trimmed)
-        cachePlaintextLocked(trimmed, plain)
+        val working = session.copy(skippedKeys = session.skippedKeys.toMutableMap())
+        val (plain, pqRekeyed) = decryptMessageLocked(working, trimmed)
+        applySessionState(session, working)
+        cachePlaintextLocked(chatId, trimmed, plain)
         persistLocked()
         publishStatesLocked()
         FlexSq1IncomingResult.DecryptedMessage(plain, pqRekeyed)
@@ -258,6 +279,28 @@ object FlexSq1Manager {
         FlexSq1IncomingResult.Error(e.message ?: "FLEX SQ1 decrypt failed")
       }
     }
+  }
+
+  private fun applySessionState(target: FlexSq1Session, src: FlexSq1Session) {
+    target.state = src.state
+    target.peerEd25519PubB64 = src.peerEd25519PubB64
+    target.peerIdX25519PubB64 = src.peerIdX25519PubB64
+    target.peerPq1PubB64 = src.peerPq1PubB64
+    target.headerKeyB64 = src.headerKeyB64
+    target.rootKeyB64 = src.rootKeyB64
+    target.sendChainKeyB64 = src.sendChainKeyB64
+    target.recvChainKeyB64 = src.recvChainKeyB64
+    target.dhSelfPrivB64 = src.dhSelfPrivB64
+    target.dhSelfPubB64 = src.dhSelfPubB64
+    target.dhRemotePubB64 = src.dhRemotePubB64
+    target.sendCount = src.sendCount
+    target.recvCount = src.recvCount
+    target.prevSendCount = src.prevSendCount
+    target.ratchetEpoch = src.ratchetEpoch
+    target.msgsSincePq = src.msgsSincePq
+    target.safetyCode = src.safetyCode
+    target.skippedKeys.clear()
+    target.skippedKeys.putAll(src.skippedKeys)
   }
 
   private fun generateLocalIdentity(): FlexSq1LocalIdentity {
@@ -318,29 +361,50 @@ object FlexSq1Manager {
 
   private fun processHandshakeLocked(chatId: String, rawWire: String): FlexSq1IncomingResult {
     val local = diskState.identity ?: return FlexSq1IncomingResult.Error("Missing local SQ1 identity")
+    if (rawWire.length > MAX_SMP_WIRE_CHARS) {
+      return FlexSq1IncomingResult.Error("Oversized FLEX SQ1 handshake")
+    }
     val payload = rawWire.removePrefix(HANDSHAKE_PREFIX).trim()
     val wire = runCatching {
       val jsonStr = String(AirMailPrimitives.b64Decode(payload), Charsets.UTF_8)
       json.decodeFromString(FlexSq1HandshakeWire.serializer(), jsonStr)
     }.getOrElse { return FlexSq1IncomingResult.Error("Malformed FLEX SQ1 handshake") }
 
+    if (wire.v != 1 || wire.sid.isBlank() || wire.sid.length > 64) {
+      return FlexSq1IncomingResult.Error("Unsupported FLEX SQ1 handshake version or SID")
+    }
+
     if (wire.ed == local.ed25519PubB64) {
       val existingCode = diskState.sessionsByChat[chatId]?.safetyCode.orEmpty()
       return FlexSq1IncomingResult.HandshakeAckCompleted(existingCode)
     }
 
-    val transcript = buildHandshakeTranscript(wire.stage, wire.sid, wire.x, wire.eph, wire.pq, wire.ct.orEmpty())
-    val verified = AirMailPrimitives.ed25519Verify(
-      AirMailPrimitives.b64Decode(wire.ed),
-      transcript,
-      AirMailPrimitives.b64Decode(wire.sig)
-    )
+    val verified = runCatching {
+      val peerEd = AirMailPrimitives.b64Decode(wire.ed)
+      val peerX = AirMailPrimitives.b64Decode(wire.x)
+      val peerEph = AirMailPrimitives.b64Decode(wire.eph)
+      val sig = AirMailPrimitives.b64Decode(wire.sig)
+      if (peerEd.size != 32 || peerX.size != 32 || peerEph.size != 32 || sig.size != 64) return@runCatching false
+      val transcript = buildHandshakeTranscript(wire.stage, wire.sid, wire.x, wire.eph, wire.pq, wire.ct.orEmpty())
+      AirMailPrimitives.ed25519Verify(peerEd, transcript, sig)
+    }.getOrDefault(false)
     if (!verified) return FlexSq1IncomingResult.Error("Invalid FLEX SQ1 Ed25519 signature")
 
     return when (wire.stage) {
-      1 -> handleStage1InitLocked(chatId, local, wire)
-      2 -> handleStage2AckLocked(chatId, local, wire)
+      1 -> runCatching { handleStage1InitLocked(chatId, local, wire) }
+        .getOrElse { FlexSq1IncomingResult.Error(it.message ?: "FLEX SQ1 INIT failed") }
+      2 -> runCatching { handleStage2AckLocked(chatId, local, wire) }
+        .getOrElse { FlexSq1IncomingResult.Error(it.message ?: "FLEX SQ1 ACK failed") }
       else -> FlexSq1IncomingResult.Error("Unsupported FLEX SQ1 handshake stage ${wire.stage}")
+    }
+  }
+
+  private fun recordSeenHandshakeSidLocked(chatId: String, sid: String) {
+    val key = "$chatId|$sid"
+    diskState.seenHandshakeSids.add(key)
+    if (diskState.seenHandshakeSids.size > MAX_SEEN_HANDSHAKE_SIDS) {
+      val oldest = diskState.seenHandshakeSids.firstOrNull()
+      if (oldest != null) diskState.seenHandshakeSids.remove(oldest)
     }
   }
 
@@ -349,6 +413,15 @@ object FlexSq1Manager {
     local: FlexSq1LocalIdentity,
     peerWire: FlexSq1HandshakeWire
   ): FlexSq1IncomingResult {
+    // Reject replayed old INIT handshakes so a relay cannot reset an established session
+    val replayKey = "$chatId|${peerWire.sid}"
+    val existing = diskState.sessionsByChat[chatId]
+    if (replayKey in diskState.seenHandshakeSids ||
+      (existing != null && existing.sessionId == peerWire.sid && existing.state == FlexSq1HandshakeState.ESTABLISHED)
+    ) {
+      return FlexSq1IncomingResult.HandshakeAckCompleted(existing?.safetyCode.orEmpty())
+    }
+
     val bobEph = AirMailPrimitives.generateX25519()
     val bobIdPriv = AirMailPrimitives.b64Decode(local.idX25519PrivB64)
     val bobEdPriv = AirMailPrimitives.b64Decode(local.ed25519PrivB64)
@@ -413,9 +486,6 @@ object FlexSq1Manager {
         safetyCode = safetyCode
       )
 
-      diskState.modesByChat[chatId] = FlexSmpCipherMode.FLEX_SQ1
-      diskState.sessionsByChat[chatId] = session
-
       val ackTranscript = buildHandshakeTranscript(2, peerWire.sid, local.idX25519PubB64, bobEphPubB64, local.pq1PubB64, ctB64)
       val ackSig = AirMailPrimitives.b64Encode(AirMailPrimitives.ed25519Sign(bobEdPriv, ackTranscript))
       val ackObj = FlexSq1HandshakeWire(
@@ -432,6 +502,9 @@ object FlexSq1Manager {
         json.encodeToString(ackObj).toByteArray(Charsets.UTF_8)
       )
 
+      diskState.modesByChat[chatId] = FlexSmpCipherMode.FLEX_SQ1
+      diskState.sessionsByChat[chatId] = session
+      recordSeenHandshakeSidLocked(chatId, peerWire.sid)
       persistLocked()
       publishStatesLocked()
       return FlexSq1IncomingResult.HandshakeInitReceived(ackWire, safetyCode)
@@ -507,6 +580,7 @@ object FlexSq1Manager {
       session.msgsSincePq = 0
       session.safetyCode = safetyCode
 
+      recordSeenHandshakeSidLocked(chatId, session.sessionId)
       persistLocked()
       publishStatesLocked()
       return FlexSq1IncomingResult.HandshakeAckCompleted(safetyCode)
@@ -623,6 +697,7 @@ object FlexSq1Manager {
   }
 
   private fun decryptMessageLocked(session: FlexSq1Session, rawWire: String): Pair<String, Boolean> {
+    require(rawWire.length <= MAX_SMP_WIRE_CHARS + 2048) { "FLEX SQ1 wire frame exceeds bound" }
     val local = diskState.identity ?: error("Missing local SQ1 identity")
     val blob = AirMailPrimitives.b64Decode(rawWire.removePrefix(MESSAGE_PREFIX).trim())
     require(blob.size >= 32 + 12 + 2 + 16) { "FLEX SQ1 packet too short" }
@@ -660,10 +735,17 @@ object FlexSq1Manager {
       val headerPlain = AirMailPrimitives.chachaDecrypt(metaKey, outerNonce, encHeader, metaAad)
       val hdr = decodePacketHeader(headerPlain)
 
-      val pqStart = hdrEnd
-      val pqEnd = pqStart + hdr.pqCtLen
-      val outEnd = pqEnd + hdr.outerCtLen
-      require(pqEnd >= pqStart && outEnd == blob.size) { "FLEX SQ1 frame size mismatch" }
+      require(hdr.pn >= 0 && hdr.n >= 0 && hdr.pqCtLen in 0..MAX_PQ_CT_BYTES && hdr.outerCtLen >= 32) {
+        "Invalid FLEX SQ1 header values"
+      }
+      val pqStartL = hdrEnd.toLong()
+      val pqEndL = pqStartL + hdr.pqCtLen.toLong()
+      val outEndL = pqEndL + hdr.outerCtLen.toLong()
+      require(outEndL == blob.size.toLong()) { "FLEX SQ1 frame size mismatch" }
+
+      val pqStart = pqStartL.toInt()
+      val pqEnd = pqEndL.toInt()
+      val outEnd = outEndL.toInt()
 
       val whitenedPqCt = blob.copyOfRange(pqStart, pqEnd)
       val rawPqCt = FlexKmac.xorWithKeystream(whitenedPqCt, ctWhitenKey, outerNonce, "FLEX-SQ1-PQ-WHITEN")
@@ -775,7 +857,8 @@ object FlexSq1Manager {
     try {
       return out.copyOfRange(0, 32) to out.copyOfRange(32, 64)
     } finally {
-      FlexMemory.zeroize(ikm, out)
+      if (ikm !== dhOut) FlexMemory.zeroize(ikm)
+      FlexMemory.zeroize(out)
     }
   }
 
@@ -842,15 +925,32 @@ object FlexSq1Manager {
     return hash.take(12).joinToString("") { "%02X".format(it) }.chunked(4).joinToString(" ")
   }
 
-  private fun wireCacheKey(wireText: String): String =
-    AirMailPrimitives.b64Encode(AirMailPrimitives.sha256(wireText.toByteArray(Charsets.UTF_8)).copyOfRange(0, 16))
+  private fun wireHash(wireText: String): String =
+    AirMailPrimitives.b64Encode(AirMailPrimitives.sha256(wireText.toByteArray(Charsets.UTF_8)))
 
-  private fun cachePlaintextLocked(wireText: String, plaintext: String) {
+  private fun scopedCacheKey(chatId: String, wireText: String): String =
+    "$chatId|${wireHash(wireText)}"
+
+  private fun cachePlaintextLocked(chatId: String, wireText: String, plaintext: String) {
     if (diskState.plaintextCache.size >= MAX_CACHE_ENTRIES) {
       val oldest = diskState.plaintextCache.keys.firstOrNull()
-      if (oldest != null) diskState.plaintextCache.remove(oldest)
+      if (oldest != null) {
+        diskState.plaintextCache.remove(oldest)
+        val oldHash = oldest.substringAfter('|', oldest)
+        uiPlaintextIndex.remove(oldHash)
+      }
     }
-    diskState.plaintextCache[wireCacheKey(wireText)] = plaintext
+    val h = wireHash(wireText)
+    diskState.plaintextCache["$chatId|$h"] = plaintext
+    uiPlaintextIndex[h] = plaintext
+  }
+
+  private fun rebuildUiPlaintextIndexLocked() {
+    uiPlaintextIndex.clear()
+    for ((k, v) in diskState.plaintextCache) {
+      val h = k.substringAfter('|', k)
+      uiPlaintextIndex[h] = v
+    }
   }
 
   private fun buildUiStateLocked(chatId: String): FlexSq1ChatUiState {
