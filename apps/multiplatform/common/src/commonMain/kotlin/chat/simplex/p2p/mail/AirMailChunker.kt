@@ -47,10 +47,30 @@ object AirMailChunker {
   const val MIN_RAW_CHUNK_BYTES = 256 * 1024
   const val MAX_CHUNKED_FILE_BYTES = 128 * 1024 * 1024 // 128 MiB per file
 
+  // Anti-DoS bounds (128 MiB / 256 KiB = 512 chunks + FXQ1 container header margin)
+  private const val MAX_TOTAL_CHUNKS = 520
+  private const val MAX_SINGLE_CHUNK_BYTES = 16L * 1024L * 1024L
+  private const val MAX_ASSEMBLED_BLOB_BYTES = MAX_CHUNKED_FILE_BYTES.toLong() + 2L * 1024L * 1024L
+  private const val MAX_PENDING_TRANSFERS = 64
+  private const val MAX_TRANSFER_ID_LEN = 64
+
+  private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
   private val metaJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
   }
+
+  private fun sanitizeTransferId(raw: String): String? {
+    val cleaned = raw.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").take(MAX_TRANSFER_ID_LEN)
+    return cleaned.takeIf { it.isNotEmpty() }
+  }
+
+  private fun isChildDirectory(parent: File, child: File): Boolean = runCatching {
+    val p = parent.canonicalPath
+    val c = child.canonicalPath
+    c.startsWith(p + File.separator)
+  }.getOrDefault(false)
 
   /**
    * Computes a safe raw chunk size that fits cleanly inside the server's IMAP APPENDLIMIT
@@ -87,12 +107,23 @@ object AirMailChunker {
     chunkSizeBytes: Int
   ): List<SlicedChunkFile> {
     val totalBytes = encryptedBlobFile.length()
-    require(totalBytes > 0L) { "Encrypted blob is empty" }
+    require(totalBytes in 1L..MAX_ASSEMBLED_BLOB_BYTES) {
+      "Encrypted blob size out of bounds ($totalBytes bytes)"
+    }
+    val safeId = sanitizeTransferId(transferId) ?: error("Invalid transferId")
 
-    val safeChunkSize = chunkSizeBytes.coerceAtLeast(MIN_RAW_CHUNK_BYTES)
+    val safeChunkSize = chunkSizeBytes.coerceIn(MIN_RAW_CHUNK_BYTES, 8 * 1024 * 1024)
     val fullHash = sha256Hex(encryptedBlobFile)
-    val totalChunks = ((totalBytes + safeChunkSize - 1L) / safeChunkSize).toInt().coerceAtLeast(1)
-    val txDir = File(outDir, "tx_$transferId").apply { mkdirs() }
+    val totalChunksL = (totalBytes + safeChunkSize - 1L) / safeChunkSize
+    require(totalChunksL in 1L..MAX_TOTAL_CHUNKS.toLong()) {
+      "Chunk count exceeds safety limit ($totalChunksL)"
+    }
+    val totalChunks = totalChunksL.toInt()
+    outDir.mkdirs()
+    val txDir = File(outDir, "tx_$safeId")
+    require(isChildDirectory(outDir, txDir)) { "Invalid chunk output directory" }
+    txDir.mkdirs()
+
     val result = ArrayList<SlicedChunkFile>(totalChunks)
 
     BufferedInputStream(encryptedBlobFile.inputStream(), 64 * 1024).use { inp ->
@@ -116,7 +147,7 @@ object AirMailChunker {
         result.add(
           SlicedChunkFile(
             meta = AirMailChunkMeta(
-              transferId = transferId,
+              transferId = safeId,
               chunkIndex = idx,
               totalChunks = totalChunks,
               chunkSha256 = chunkHash,
@@ -133,7 +164,7 @@ object AirMailChunker {
 
   /**
    * Stores an incoming verified chunk on disk (supports out-of-order arrival).
-   * Returns [AssembledChunkTransfer] once all chunks and message metadata are present and verified.
+   * Enforces strict chunk-count, per-chunk, total-size, and transfer-slot DoS bounds.
    */
   fun ingestIncomingChunk(
     rxRootDir: File,
@@ -141,23 +172,59 @@ object AirMailChunker {
     chunkBlobFile: File,
     pendingMessageMeta: AirMailPendingChunkMessage? = null
   ): Pair<Boolean, AssembledChunkTransfer?> {
-    if (meta.totalChunks <= 0 || meta.chunkIndex !in 0 until meta.totalChunks) {
+    if (meta.totalChunks !in 1..MAX_TOTAL_CHUNKS || meta.chunkIndex !in 0 until meta.totalChunks) {
       return false to null
     }
+    if (meta.totalBlobBytes !in 1L..MAX_ASSEMBLED_BLOB_BYTES) {
+      return false to null
+    }
+    if (!SHA256_HEX_REGEX.matches(meta.chunkSha256) || !SHA256_HEX_REGEX.matches(meta.fullBlobSha256)) {
+      return false to null
+    }
+    if (!chunkBlobFile.exists() || chunkBlobFile.length() !in 1L..MAX_SINGLE_CHUNK_BYTES) {
+      return false to null
+    }
+    if (pendingMessageMeta != null) {
+      if (pendingMessageMeta.totalChunks != meta.totalChunks ||
+        !pendingMessageMeta.fullBlobSha256.equals(meta.fullBlobSha256, ignoreCase = true)
+      ) {
+        return false to null
+      }
+    }
+
+    val safeId = sanitizeTransferId(meta.transferId) ?: return false to null
+
     val actualHash = runCatching { sha256Hex(chunkBlobFile) }.getOrNull() ?: return false to null
     if (!actualHash.equals(meta.chunkSha256, ignoreCase = true)) {
       return false to null
     }
 
-    val safeId = meta.transferId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "tr" }
-    val trDir = File(rxRootDir, "rx_$safeId").apply { mkdirs() }
+    rxRootDir.mkdirs()
+    val trDir = File(rxRootDir, "rx_$safeId")
+    if (!isChildDirectory(rxRootDir, trDir)) {
+      return false to null
+    }
+
+    if (!trDir.exists()) {
+      enforcePendingTransferCap(rxRootDir)
+      trDir.mkdirs()
+    }
+
     val partFile = File(trDir, "chunk_%04d.part".format(meta.chunkIndex))
     val partTmp = File(trDir, "chunk_%04d.tmp".format(meta.chunkIndex))
 
     runCatching {
+      var copied = 0L
       BufferedInputStream(chunkBlobFile.inputStream(), 64 * 1024).use { inp ->
         BufferedOutputStream(partTmp.outputStream(), 64 * 1024).use { out ->
-          inp.copyTo(out)
+          val buf = ByteArray(64 * 1024)
+          while (true) {
+            val n = inp.read(buf)
+            if (n <= 0) break
+            copied += n
+            if (copied > MAX_SINGLE_CHUNK_BYTES) error("Chunk exceeds safety bound")
+            out.write(buf, 0, n)
+          }
           out.flush()
         }
       }
@@ -173,8 +240,16 @@ object AirMailChunker {
 
     val msgMetaFile = File(trDir, "pending_msg.json")
     if (pendingMessageMeta != null) {
+      val msgMetaTmp = File(trDir, "pending_msg.json.tmp")
       runCatching {
-        msgMetaFile.writeText(metaJson.encodeToString(AirMailPendingChunkMessage.serializer(), pendingMessageMeta))
+        msgMetaTmp.writeText(metaJson.encodeToString(AirMailPendingChunkMessage.serializer(), pendingMessageMeta))
+        if (msgMetaFile.exists()) msgMetaFile.delete()
+        if (!msgMetaTmp.renameTo(msgMetaFile)) {
+          msgMetaFile.writeText(msgMetaTmp.readText())
+          msgMetaTmp.delete()
+        }
+      }.onFailure {
+        runCatching { msgMetaTmp.delete() }
       }
     }
 
@@ -182,28 +257,47 @@ object AirMailChunker {
       return true to null
     }
 
-    for (i in 0 until meta.totalChunks) {
+    val loadedMeta = runCatching {
+      metaJson.decodeFromString(AirMailPendingChunkMessage.serializer(), msgMetaFile.readText())
+    }.getOrNull() ?: return true to null
+
+    if (loadedMeta.totalChunks != meta.totalChunks ||
+      !loadedMeta.fullBlobSha256.equals(meta.fullBlobSha256, ignoreCase = true)
+    ) {
+      return false to null
+    }
+
+    for (i in 0 until loadedMeta.totalChunks) {
       if (!File(trDir, "chunk_%04d.part".format(i)).exists()) {
         return true to null
       }
     }
 
-    val loadedMeta = runCatching {
-      metaJson.decodeFromString(AirMailPendingChunkMessage.serializer(), msgMetaFile.readText())
-    }.getOrNull() ?: return true to null
-
     val assembled = File(trDir, "assembled.bin")
     val assembleOk = runCatching {
+      val md = MessageDigest.getInstance("SHA-256")
+      var totalWritten = 0L
+      val buf = ByteArray(64 * 1024)
       BufferedOutputStream(assembled.outputStream(), 64 * 1024).use { out ->
-        for (i in 0 until meta.totalChunks) {
+        for (i in 0 until loadedMeta.totalChunks) {
           val p = File(trDir, "chunk_%04d.part".format(i))
           BufferedInputStream(p.inputStream(), 64 * 1024).use { inp ->
-            inp.copyTo(out)
+            while (true) {
+              val n = inp.read(buf)
+              if (n <= 0) break
+              totalWritten += n
+              if (totalWritten > MAX_ASSEMBLED_BLOB_BYTES || totalWritten > meta.totalBlobBytes) {
+                error("Assembled blob exceeds declared/max size")
+              }
+              md.update(buf, 0, n)
+              out.write(buf, 0, n)
+            }
           }
         }
         out.flush()
       }
-      sha256Hex(assembled).equals(meta.fullBlobSha256, ignoreCase = true)
+      val actualFullHash = md.digest().joinToString("") { "%02x".format(it) }
+      totalWritten == meta.totalBlobBytes && actualFullHash.equals(loadedMeta.fullBlobSha256, ignoreCase = true)
     }.getOrDefault(false)
 
     if (!assembleOk) {
@@ -216,6 +310,16 @@ object AirMailChunker {
       assembledBlobFile = assembled,
       transferDir = trDir
     )
+  }
+
+  private fun enforcePendingTransferCap(rxRootDir: File) {
+    pruneStaleTransfers(rxRootDir)
+    val dirs = rxRootDir.listFiles()
+      ?.filter { it.isDirectory && it.name.startsWith("rx_") }
+      ?: return
+    if (dirs.size < MAX_PENDING_TRANSFERS) return
+    val toEvict = dirs.sortedBy { it.lastModified() }.take(dirs.size - MAX_PENDING_TRANSFERS + 1)
+    toEvict.forEach { runCatching { it.deleteRecursively() } }
   }
 
   fun pruneStaleTransfers(rxRootDir: File, maxAgeMs: Long = 48L * 3600L * 1000L) {
