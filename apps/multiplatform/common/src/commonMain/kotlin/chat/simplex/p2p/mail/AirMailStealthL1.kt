@@ -1,6 +1,8 @@
 package chat.simplex.p2p.mail
 
 import kotlinx.serialization.Serializable
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -8,6 +10,7 @@ import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.zip.CRC32
 import java.util.zip.Deflater
@@ -38,6 +41,9 @@ object AirMailStealthL1 {
   )
   private const val STEALTH_CHUNK_KEYWORD = "Raw profile type xmp"
   private const val MAX_EXTRACTED_ENVELOPE_BYTES = 512 * 1024
+  private const val MAX_UNWRAP_BLOB_BYTES = 32L * 1024L * 1024L
+  private const val MAX_PNG_CHUNKS = 128
+  private const val STREAM_BUF_SIZE = 64 * 1024
   private val rng = SecureRandom()
 
   private val SUBJECT_TEMPLATES = listOf(
@@ -80,6 +86,11 @@ object AirMailStealthL1 {
     "draft",
     "scan"
   )
+
+  private fun utcTimestampStamp(): String =
+    SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).apply {
+      timeZone = TimeZone.getTimeZone("UTC")
+    }.format(Date())
 
   fun buildNeutralThreadId(sessionId: String, senderEmail: String): String {
     val domain = senderEmail.substringAfter("@", "mail.local")
@@ -132,7 +143,7 @@ object AirMailStealthL1 {
       append("</body></html>")
     }
 
-    val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+    val ts = utcTimestampStamp()
     val prefix = FILE_PREFIXES[rng.nextInt(FILE_PREFIXES.size)]
     val suffix = (100 + rng.nextInt(900)).toString()
     val carrierFileName = prefix + "_" + ts + "_" + suffix + ".png"
@@ -189,7 +200,8 @@ object AirMailStealthL1 {
     val idat = zlibCompress(rawPixels.toByteArray(), Deflater.BEST_SPEED)
 
     val kwBytes = STEALTH_CHUNK_KEYWORD.toByteArray(Charsets.ISO_8859_1)
-    val zPayload = zlibCompress(payload, Deflater.NO_COMPRESSION)
+    // Use standard zlib compression to avoid anomalous uncompressed-zlib DPI fingerprints
+    val zPayload = zlibCompress(payload, Deflater.DEFAULT_COMPRESSION)
     val zTxtData = ByteArrayOutputStream(kwBytes.size + 2 + zPayload.size).apply {
       write(kwBytes)
       write(0)
@@ -213,14 +225,23 @@ object AirMailStealthL1 {
     }
 
     var pos = PNG_SIGNATURE.size
-    while (pos + 12 <= bytes.size) {
+    var chunksSeen = 0
+    while (pos + 12 <= bytes.size && chunksSeen < MAX_PNG_CHUNKS) {
+      chunksSeen++
       val len = ByteBuffer.wrap(bytes, pos, 4).int
       if (len < 0 || pos + 12L + len > bytes.size) return null
-      val type = String(bytes, pos + 4, 4, Charsets.ISO_8859_1)
+      val typeStart = pos + 4
       val dataStart = pos + 8
       val dataEnd = dataStart + len
+      val type = String(bytes, typeStart, 4, Charsets.ISO_8859_1)
 
       if (type == "zTXt" && len > STEALTH_CHUNK_KEYWORD.length + 2) {
+        val storedCrc = ByteBuffer.wrap(bytes, dataEnd, 4).int
+        val computedCrc = CRC32().apply {
+          update(bytes, typeStart, 4 + len)
+        }.value.toInt()
+        if (storedCrc != computedCrc) return null
+
         var nul = -1
         for (i in dataStart until dataEnd) {
           if (bytes[i] == 0.toByte()) {
@@ -248,28 +269,49 @@ object AirMailStealthL1 {
     return null
   }
 
+  /**
+   * Streams [rawBlobFile] into a STORED ZIP container without loading the full blob into RAM.
+   */
   fun wrapBlobAsStealthZip(rawBlobFile: File, workDir: File): Pair<String, File> {
-    val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+    val ts = utcTimestampStamp()
     val suffix = (100 + rng.nextInt(900)).toString()
     val zipName = "archive_" + ts + "_" + suffix + ".zip"
     val destZip = File(workDir, "stl1_" + UUID.randomUUID().toString() + ".zip")
-    val rawBytes = rawBlobFile.readBytes()
-    val crc = CRC32().apply { update(rawBytes) }.value
 
-    ZipOutputStream(destZip.outputStream().buffered()).use { zos ->
+    val fileLen = rawBlobFile.length()
+    val crc = CRC32()
+    val buf = ByteArray(STREAM_BUF_SIZE)
+    BufferedInputStream(rawBlobFile.inputStream(), STREAM_BUF_SIZE).use { inp ->
+      while (true) {
+        val r = inp.read(buf)
+        if (r <= 0) break
+        crc.update(buf, 0, r)
+      }
+    }
+
+    ZipOutputStream(BufferedOutputStream(destZip.outputStream(), STREAM_BUF_SIZE)).use { zos ->
       zos.setMethod(ZipOutputStream.STORED)
       val entry = ZipEntry("document_data.dat").apply {
-        size = rawBytes.size.toLong()
-        compressedSize = rawBytes.size.toLong()
-        this.crc = crc
+        size = fileLen
+        compressedSize = fileLen
+        this.crc = crc.value
       }
       zos.putNextEntry(entry)
-      zos.write(rawBytes)
+      BufferedInputStream(rawBlobFile.inputStream(), STREAM_BUF_SIZE).use { inp ->
+        while (true) {
+          val r = inp.read(buf)
+          if (r <= 0) break
+          zos.write(buf, 0, r)
+        }
+      }
       zos.closeEntry()
     }
     return zipName to destZip
   }
 
+  /**
+   * Bounded ZIP unwrapper with zip-bomb protection ([MAX_UNWRAP_BLOB_BYTES]) and cleanup on failure.
+   */
   fun unwrapStealthZipIfNeeded(downloadedFile: File, destFile: File): File {
     if (!downloadedFile.exists() || downloadedFile.length() < 30L) return downloadedFile
     val header = ByteArray(4)
@@ -278,18 +320,37 @@ object AirMailStealthL1 {
       header[2] == 0x03.toByte() && header[3] == 0x04.toByte()
     if (!isZip) return downloadedFile
 
-    return runCatching {
-      ZipInputStream(downloadedFile.inputStream().buffered()).use { zis ->
+    var ok = false
+    return try {
+      ZipInputStream(BufferedInputStream(downloadedFile.inputStream(), STREAM_BUF_SIZE)).use { zis ->
         val entry = zis.nextEntry ?: return downloadedFile
-        if (entry.name == "document_data.dat") {
-          destFile.outputStream().buffered().use { out -> zis.copyTo(out) }
-          zis.closeEntry()
-          destFile
-        } else {
-          downloadedFile
+        if (entry.isDirectory || entry.name != "document_data.dat") {
+          return downloadedFile
         }
+        destFile.parentFile?.mkdirs()
+        var totalWritten = 0L
+        BufferedOutputStream(destFile.outputStream(), STREAM_BUF_SIZE).use { out ->
+          val buf = ByteArray(STREAM_BUF_SIZE)
+          while (true) {
+            val r = zis.read(buf)
+            if (r <= 0) break
+            totalWritten += r
+            if (totalWritten > MAX_UNWRAP_BLOB_BYTES) {
+              error("Stealth L1 ZIP payload exceeds max allowed size")
+            }
+            out.write(buf, 0, r)
+          }
+          out.flush()
+        }
+        zis.closeEntry()
+        ok = totalWritten > 0L
+        if (ok) destFile else downloadedFile
       }
-    }.getOrDefault(downloadedFile)
+    } catch (_: Throwable) {
+      downloadedFile
+    } finally {
+      if (!ok) runCatching { destFile.delete() }
+    }
   }
 
   private fun writePngChunk(out: ByteArrayOutputStream, type: String, data: ByteArray) {
@@ -344,7 +405,7 @@ object AirMailStealthL1 {
     }
   }
 
-    private fun escapeHtml(s: String): String =
+  private fun escapeHtml(s: String): String =
     s.replace("&", "&" + "amp;")
       .replace("<", "&" + "lt;")
       .replace(">", "&" + "gt;")
