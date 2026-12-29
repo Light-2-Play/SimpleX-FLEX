@@ -22,3 +22,8 @@
 
 -keep class com.google.ai.edge.litertlm.** { *; }
 -dontwarn com.google.ai.edge.litertlm.**
+
+-keep class org.bouncycastle.pqc.crypto.hqc.** { *; }
+-keep class org.bouncycastle.pqc.crypto.frodo.** { *; }
+-keep class org.bouncycastle.pqc.crypto.mlkem.** { *; }
+
