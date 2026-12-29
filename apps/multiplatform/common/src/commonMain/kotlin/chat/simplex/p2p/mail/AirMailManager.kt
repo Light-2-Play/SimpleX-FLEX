@@ -350,9 +350,13 @@ object AirMailManager {
       t.startsWith(INVITE_PREFIX, ignoreCase = true)
   }
 
-  fun isInvitePassphraseRequired(rawUri: String?): Boolean {
+    fun isInvitePassphraseRequired(rawUri: String?): Boolean {
     val t = rawUri?.trim() ?: return false
-    return t.startsWith(INVITE_PREFIX_V3, ignoreCase = true) && AirMailInviteCrypto.requiresPassphrase(t)
+    val pipeIdx = t.indexOf('|')
+    if (pipeIdx > 0 && t.substring(pipeIdx + 1).trim().isNotEmpty()) return false
+    val cleanUri = if (pipeIdx > 0) t.substring(0, pipeIdx).trim() else t
+    return cleanUri.startsWith(INVITE_PREFIX_V3, ignoreCase = true) &&
+      AirMailInviteCrypto.requiresPassphrase(cleanUri)
   }
 
   fun ensureLoaded() {
