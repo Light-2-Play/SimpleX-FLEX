@@ -64,7 +64,8 @@ data class AirMailAccountConfig(
   val stealthMode: AirMailStealthMode = AirMailStealthMode.OFF,
   val draftsFolderOverride: String = "",
   val maxChunkBytes: Int = AirMailChunker.DEFAULT_RAW_CHUNK_BYTES,
-  val ownDraftTtlHours: Int = 24
+  val ownDraftTtlHours: Int = 24,
+  val strictPeerDraftIsolation: Boolean = true
 )
 
 @Serializable
@@ -567,6 +568,8 @@ object AirMailTransport {
       private set
     var existsCount: Int = 0
       private set
+    var supportsUidPlus: Boolean = false
+      private set
     var supportsIdle: Boolean = false
       private set
     var appendLimitBytes: Long = 20L * 1024L * 1024L
@@ -611,10 +614,31 @@ object AirMailTransport {
       updateMailboxMeta(selectResp.lines)
     }
 
+    /**
+     * Uses RFC 4315 UID EXPUNGE so ONLY the exact verified UIDs are removed.
+     * Other users' drafts or personal drafts marked \Deleted elsewhere are never affected.
+     */
+    private fun expungeExactUids(uids: List<Long>) {
+      if (uids.isEmpty()) return
+      runCatching {
+        if (supportsUidPlus) {
+          val resp = sendCmd("UID EXPUNGE ${uids.joinToString(",")}")
+          updateMailboxMeta(resp.lines)
+        } else if (!cfg.strictPeerDraftIsolation) {
+          val resp = sendCmd("EXPUNGE")
+          updateMailboxMeta(resp.lines)
+        }
+      }
+    }
+
+    
     private fun parseCapabilitiesFromText(text: String) {
       val upper = text.uppercase(Locale.US)
       if (upper.contains(" IDLE") || upper.endsWith("IDLE")) {
         supportsIdle = true
+      }
+      if (upper.contains(" UIDPLUS") || upper.endsWith("UIDPLUS")) {
+        supportsUidPlus = true
       }
       APPENDLIMIT_REGEX.find(text)?.groupValues?.get(1)?.toLongOrNull()?.let { lim ->
         if (lim > 0L) appendLimitBytes = lim
@@ -889,8 +913,8 @@ object AirMailTransport {
 
       if (candidates.isEmpty()) return 0
 
-      var acceptedCount = 0
-      var deletedAny = false
+           var acceptedCount = 0
+      val deletedUids = mutableListOf<Long>()
 
       for ((uid, headerMsgId) in candidates.sortedBy { it.first }) {
         val fetchResp = runCatching { sendCmd("UID FETCH $uid BODY.PEEK[]") }.getOrNull() ?: continue
@@ -908,37 +932,30 @@ object AirMailTransport {
           extracted.attachmentBlobFile?.let { runCatching { it.delete() } }
         }
 
-        // Strict safety rule: ONLY delete a peer draft after authenticated decryption & safe persistence
+        // Strict safety rule: ONLY delete a peer draft after authenticated FLEX Q1 decryption & disk save
         if (accepted) {
           acceptedCount++
           if (cfg.deleteProcessedMail) {
             runCatching {
               sendCmd("UID STORE $uid +FLAGS.SILENT (\\Deleted)")
-              deletedAny = true
+              deletedUids.add(uid)
             }
           }
         }
       }
 
-      if (deletedAny) {
-        runCatching {
-          val expResp = sendCmd("EXPUNGE")
-          updateMailboxMeta(expResp.lines)
-        }
-      }
-
+      expungeExactUids(deletedUids)
       return acceptedCount
-    }
 
     /**
      * Garbage-collects ONLY expired drafts authored by this local device.
      * Double-checks Message-ID before marking \Deleted so a peer's draft can NEVER be harmed.
      */
-    fun cleanupExpiredOwnDrafts(
+        fun cleanupExpiredOwnDrafts(
       expired: List<AirMailOwnDraftRecord>,
       onCleaned: (messageId: String) -> Unit
     ) {
-      var deletedAny = false
+      val deletedUids = mutableListOf<Long>()
       for (rec in expired) {
         if (!rec.folder.equals(draftsFolder, ignoreCase = true)) {
           onCleaned(rec.messageId)
@@ -955,12 +972,11 @@ object AirMailTransport {
         val actualMsgId = MESSAGE_ID_HEADER_REGEX.find(hdrText)?.groupValues?.get(1)?.trim()
 
         if (actualMsgId == null) {
-          // Already picked up and deleted by peer
           onCleaned(rec.messageId)
         } else if (actualMsgId.equals(rec.messageId, ignoreCase = true)) {
           runCatching {
             sendCmd("UID STORE ${rec.uid} +FLAGS.SILENT (\\Deleted)")
-            deletedAny = true
+            deletedUids.add(rec.uid)
             onCleaned(rec.messageId)
           }
         } else {
@@ -968,13 +984,9 @@ object AirMailTransport {
           onCleaned(rec.messageId)
         }
       }
-      if (deletedAny) {
-        runCatching {
-          val expResp = sendCmd("EXPUNGE")
-          updateMailboxMeta(expResp.lines)
-        }
-      }
+      expungeExactUids(deletedUids)
     }
+
 
     private fun nextTag(): String = "A%04d".format(tagCounter++)
 
