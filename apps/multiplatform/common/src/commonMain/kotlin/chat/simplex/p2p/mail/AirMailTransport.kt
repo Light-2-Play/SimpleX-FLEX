@@ -946,6 +946,7 @@ object AirMailTransport {
 
       expungeExactUids(deletedUids)
       return acceptedCount
+    }
 
     /**
      * Garbage-collects ONLY expired drafts authored by this local device.
