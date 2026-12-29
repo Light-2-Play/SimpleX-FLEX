@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -276,7 +277,7 @@ fun AirMessageNativeChatInfoView(
     SectionView(title = stringResource(MR.strings.conn_stats_section_title_servers)) {
       InfoRow("E2E encryption", "Quantum resistant (PQE)")
       InfoRow("Transport", if (airChat.isHost) "Tor Onion v3 (Host)" else "Tor Onion v3 (Client)")
-       InfoRowEllipsis("Status", airChat.statusLabel) {
+      InfoRowEllipsis("Status", airChat.statusLabel) {
         clipboard.setText(AnnotatedString(airChat.statusLabel))
         showToast(generalGetString(MR.strings.copied))
       }
@@ -531,7 +532,7 @@ fun AirMailNativeChatInfoView(
 
     SectionDividerSpaced()
 
-        // Encryption & Email transport info
+    // Encryption & Email transport info
     val stealthState = remember(summary.stealthPreset) { mutableStateOf(summary.stealthPreset) }
     val stealthOptions = remember {
       listOf(
@@ -564,6 +565,63 @@ fun AirMailNativeChatInfoView(
       }
     }
 
+    SectionDividerSpaced()
+
+    // Optional per-chat File Transport Server (Cloud Storage + strict FLEX Q1 + auto-delete)
+    val ftsCfg = summary.fileTransportServer
+    val ftsModeState = remember(ftsCfg.mode) { mutableStateOf(ftsCfg.mode) }
+    val ftsModeOptions = remember {
+      AirMailFileTransportMode.entries.map { it to it.displayName }
+    }
+    SectionView(title = "File Transport Server") {
+      ExposedDropDownSettingRow(
+        "File transport",
+        ftsModeOptions,
+        ftsModeState,
+        icon = painterResource(MR.images.ic_share_filled),
+        enabled = remember { mutableStateOf(true) },
+        onSelected = { mode ->
+          RichHaptics.perform(HapticPattern.CLICK)
+          if (mode == AirMailFileTransportMode.IMAP_CHUNKS) {
+            ftsModeState.value = mode
+            AirMailManager.setFileTransportServer(
+              sessionId = sessionId,
+              config = ftsCfg.copy(mode = AirMailFileTransportMode.IMAP_CHUNKS),
+              verifyBeforeSave = false
+            ) {
+              showToast("File transport: IMAP Drafts")
+            }
+          } else {
+            openAirMailFileTransportServerModal(
+              sessionId = sessionId,
+              contactName = summary.effectiveName,
+              currentConfig = ftsCfg
+            )
+          }
+        }
+      )
+
+      if (ftsCfg.isCloudStorageActive()) {
+        InfoRow("Cloud storage", "${ftsCfg.preset.displayName} • Active")
+        InfoRow("File encryption", "FLEX Q1 (2-Tier PQE + DR)")
+        InfoRow("Auto-delete", if (ftsCfg.autoDeleteOnReceive) "Immediate on receive" else "Off")
+        SettingsActionItem(
+          painterResource(MR.images.ic_lock),
+          "Configure Cloud Storage",
+          click = {
+            RichHaptics.perform(HapticPattern.CLICK)
+            openAirMailFileTransportServerModal(
+              sessionId = sessionId,
+              contactName = summary.effectiveName,
+              currentConfig = ftsCfg
+            )
+          }
+        )
+      }
+    }
+    SectionTextFooter(
+      "Optional Cloud Storage server for file delivery in this chat. Every file is encrypted with FLEX Q1 (2-Tier PQE + Double Ratchet) and deleted from Cloud Storage immediately after the peer receives it."
+    )
 
     if (myInviteUri.isNotBlank()) {
       SectionDividerSpaced()
@@ -577,7 +635,7 @@ fun AirMailNativeChatInfoView(
         ShareAddressButton {
           clipboard.shareText(myInviteUri)
         }
-        
+
         if (appPlatform.isAndroid && NfcBridge.isSupported && myInvite != null) {
           SettingsActionItem(
             painterResource(MR.images.ic_share_filled),
@@ -585,7 +643,6 @@ fun AirMailNativeChatInfoView(
             click = { openAirMailNfcShareModal(myInvite.uri, myInvite.inviteSafetyCode) }
           )
         }
-
       }
     }
 
@@ -832,6 +889,232 @@ private fun AirPrivateKeyboardRow(chatId: String, enabled: Boolean) {
   }
 }
 
+private fun openAirMailFileTransportServerModal(
+  sessionId: String,
+  contactName: String,
+  currentConfig: AirMailFileTransportServerConfig
+) {
+  ModalManager.end.showModalCloseable { close ->
+    val presetState = remember { mutableStateOf(currentConfig.preset) }
+    val presetOptions = remember {
+      AirMailCloudStoragePreset.entries.map { it to it.displayName }
+    }
+    var webdavUrl by remember { mutableStateOf(currentConfig.effectiveBaseUrl()) }
+    var username by remember { mutableStateOf(currentConfig.username) }
+    var appPassword by remember { mutableStateOf(currentConfig.appPassword) }
+    var remoteDir by remember {
+      mutableStateOf(currentConfig.remoteDir.ifBlank { "/simplex_flex_files" })
+    }
+    var autoDelete by remember { mutableStateOf(currentConfig.autoDeleteOnReceive) }
+    var syncWithPeer by remember { mutableStateOf(currentConfig.syncConfigWithPeer) }
+    var isVerifying by remember { mutableStateOf(false) }
+    var statusError by remember { mutableStateOf<String?>(null) }
+
+    val enabledState = remember(isVerifying) { mutableStateOf(!isVerifying) }
+
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .padding(DEFAULT_PADDING),
+      verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+      Text(
+        text = "File Transport Server",
+        style = MaterialTheme.typography.h1,
+        fontWeight = FontWeight.SemiBold
+      )
+      Text(
+        text = "Connect a Cloud Storage (WebDAV) disk for file transfers with $contactName. All files are encrypted with FLEX Q1 (2-Tier PQE + Double Ratchet) and auto-deleted from the cloud as soon as the recipient downloads them.",
+        style = MaterialTheme.typography.body2,
+        color = MaterialTheme.colors.secondary
+      )
+
+      SectionView("Cloud Storage") {
+        ExposedDropDownSettingRow(
+          "Provider",
+          presetOptions,
+          presetState,
+          icon = painterResource(MR.images.ic_share_filled),
+          enabled = enabledState,
+          onSelected = { preset ->
+            presetState.value = preset
+            statusError = null
+            if (preset.defaultWebdavUrl.isNotEmpty()) {
+              webdavUrl = preset.defaultWebdavUrl
+            }
+          }
+        )
+      }
+
+      if (presetState.value == AirMailCloudStoragePreset.NEXTCLOUD ||
+        presetState.value == AirMailCloudStoragePreset.CUSTOM_WEBDAV
+      ) {
+        OutlinedTextField(
+          value = webdavUrl,
+          onValueChange = {
+            webdavUrl = it
+            statusError = null
+          },
+          label = { Text("WebDAV URL (https://.../remote.php/dav/files/user)") },
+          singleLine = true,
+          enabled = !isVerifying,
+          modifier = Modifier.fillMaxWidth()
+        )
+      }
+
+      OutlinedTextField(
+        value = username,
+        onValueChange = {
+          username = it
+          statusError = null
+        },
+        label = { Text("Username / Email") },
+        singleLine = true,
+        enabled = !isVerifying,
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      OutlinedTextField(
+        value = appPassword,
+        onValueChange = {
+          appPassword = it
+          statusError = null
+        },
+        label = { Text("App Password") },
+        singleLine = true,
+        enabled = !isVerifying,
+        visualTransformation = PasswordVisualTransformation(),
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      OutlinedTextField(
+        value = remoteDir,
+        onValueChange = {
+          remoteDir = it
+          statusError = null
+        },
+        label = { Text("Drop Folder Path") },
+        singleLine = true,
+        enabled = !isVerifying,
+        modifier = Modifier.fillMaxWidth()
+      )
+
+      SectionView {
+        SectionItemViewSpaceBetween(
+          click = {
+            if (!isVerifying) {
+              autoDelete = !autoDelete
+              RichHaptics.perform(if (autoDelete) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+            }
+          }
+        ) {
+          Text(
+            text = "Auto-delete from cloud on receive",
+            modifier = Modifier.weight(1f).padding(end = 12.dp)
+          )
+          DefaultSwitch(
+            checked = autoDelete,
+            onCheckedChange = {
+              autoDelete = it
+              RichHaptics.perform(if (it) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+            },
+            enabled = !isVerifying
+          )
+        }
+
+        SectionItemViewSpaceBetween(
+          click = {
+            if (!isVerifying) {
+              syncWithPeer = !syncWithPeer
+              RichHaptics.perform(if (syncWithPeer) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+            }
+          }
+        ) {
+          Text(
+            text = "Share server config with peer (FLEX Q1)",
+            modifier = Modifier.weight(1f).padding(end = 12.dp)
+          )
+          DefaultSwitch(
+            checked = syncWithPeer,
+            onCheckedChange = {
+              syncWithPeer = it
+              RichHaptics.perform(if (it) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+            },
+            enabled = !isVerifying
+          )
+        }
+      }
+
+      if (statusError != null) {
+        Text(
+          text = statusError!!,
+          fontSize = 13.sp,
+          color = MaterialTheme.colors.error
+        )
+      }
+
+      Button(
+        onClick = {
+          if (isVerifying) return@Button
+          isVerifying = true
+          statusError = null
+          val cfg = AirMailFileTransportServerConfig(
+            mode = AirMailFileTransportMode.CLOUD_STORAGE,
+            preset = presetState.value,
+            webdavUrl = webdavUrl.trim(),
+            username = username.trim(),
+            appPassword = appPassword.trim(),
+            remoteDir = remoteDir.trim().ifEmpty { "/simplex_flex_files" },
+            autoDeleteOnReceive = autoDelete,
+            syncConfigWithPeer = syncWithPeer
+          )
+          AirMailManager.setFileTransportServer(sessionId, cfg, verifyBeforeSave = true) { res ->
+            isVerifying = false
+            res.onSuccess {
+              RichHaptics.perform(HapticPattern.SUCCESS)
+              showToast("Cloud Storage active (FLEX Q1 + Auto-Delete)")
+              close()
+            }.onFailure { err ->
+              RichHaptics.perform(HapticPattern.ERROR)
+              statusError = err.message ?: "Cloud Storage verification failed"
+            }
+          }
+        },
+        enabled = !isVerifying && username.isNotBlank() && appPassword.isNotBlank(),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp)
+      ) {
+        Text(if (isVerifying) "Verifying Cloud Storage..." else "Verify & Save")
+      }
+
+      if (currentConfig.isCloudStorageActive()) {
+        OutlinedButton(
+          onClick = {
+            if (isVerifying) return@OutlinedButton
+            RichHaptics.perform(HapticPattern.CLICK)
+            AirMailManager.setFileTransportServer(
+              sessionId = sessionId,
+              config = currentConfig.copy(mode = AirMailFileTransportMode.IMAP_CHUNKS),
+              verifyBeforeSave = false
+            ) {
+              showToast("Switched back to IMAP Drafts Chunks")
+              close()
+            }
+          },
+          enabled = !isVerifying,
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp)
+        ) {
+          Text("Disable Cloud Storage (Use IMAP Drafts)")
+        }
+      }
+
+      SectionBottomSpacer()
+    }
+  }
+}
+
 private fun openAirVerifyCodeModal(
   contactName: String,
   fingerprint: String,
@@ -928,7 +1211,7 @@ private fun openAirVerifyCodeModal(
             checked = isVerified,
             onCheckedChange = {
               isVerified = it
-              onSetVerified(it)
+              onSetVerified(isVerified)
             }
           )
         }
