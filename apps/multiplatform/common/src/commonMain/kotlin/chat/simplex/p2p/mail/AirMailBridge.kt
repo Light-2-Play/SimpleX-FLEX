@@ -6,17 +6,25 @@ import chat.simplex.common.views.chat.*
 import chat.simplex.common.views.helpers.*
 import kotlinx.coroutines.*
 import kotlinx.datetime.Instant
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.InputStream
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 object AirMailBridge {
   private const val AIRMAIL_CONTACT_ID_BASE = -1_200_000_000L
   const val AIRMAIL_CONN_PREFIX = "airmail:"
   private const val AIRMAIL_BANNER_ITEM_ID = -10_001L
+  private const val MAX_PREVIEW_CACHE_ENTRIES = 300
+  private const val STREAM_BUF_SIZE = 64 * 1024
 
   private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
 
+  private val contactIdLock = Any()
+  private val sessionIdToContactId = ConcurrentHashMap<String, Long>()
   private val contactIdToSessionId = ConcurrentHashMap<Long, String>()
   private val msgIdToItemId = ConcurrentHashMap<String, Long>()
   private val itemIdToMsgId = ConcurrentHashMap<Long, String>()
@@ -26,6 +34,62 @@ object AirMailBridge {
   @Volatile private var bridgeStarted = false
   @Volatile private var activeSearchQuery: String = ""
   @Volatile private var activeContentTag: MsgContentTag? = null
+
+  private val appFilesCanonicalRoot: String by lazy {
+    runCatching { File(getAppFilePath("")).canonicalPath }.getOrDefault("")
+  }
+
+  private fun isInsideAppDir(file: File): Boolean {
+    val root = appFilesCanonicalRoot
+    if (root.isEmpty()) return false
+    return runCatching {
+      val path = file.canonicalPath
+      path == root || path.startsWith(root + File.separator)
+    }.getOrDefault(false)
+  }
+
+  private fun bridgeTempDir(): File =
+    File(getAppFilePath("flex_settings_dir/airmail/bridge_tmp")).apply { mkdirs() }
+
+  private sealed class StreamCopyResult {
+    data class Ok(val file: File) : StreamCopyResult()
+    object TooLarge : StreamCopyResult()
+    object Failed : StreamCopyResult()
+  }
+
+  private fun copyInputStreamBounded(input: InputStream?, maxBytes: Long): StreamCopyResult {
+    if (input == null) return StreamCopyResult.Failed
+    val tmp = File(bridgeTempDir(), "tx_${UUID.randomUUID()}.tmp")
+    var total = 0L
+    var ok = false
+    return try {
+      BufferedInputStream(input, STREAM_BUF_SIZE).use { inp ->
+        BufferedOutputStream(tmp.outputStream(), STREAM_BUF_SIZE).use { out ->
+          val buf = ByteArray(STREAM_BUF_SIZE)
+          while (true) {
+            val r = inp.read(buf)
+            if (r <= 0) break
+            total += r
+            if (total > maxBytes) {
+              return StreamCopyResult.TooLarge
+            }
+            out.write(buf, 0, r)
+          }
+          out.flush()
+        }
+      }
+      if (total <= 0L) {
+        StreamCopyResult.Failed
+      } else {
+        ok = true
+        StreamCopyResult.Ok(tmp)
+      }
+    } catch (_: Throwable) {
+      StreamCopyResult.Failed
+    } finally {
+      if (!ok) runCatching { tmp.delete() }
+    }
+  }
 
   fun ensureBridgeStarted() {
     AirMailManager.ensureLoaded()
@@ -42,9 +106,20 @@ object AirMailBridge {
   }
 
   fun contactIdFor(sessionId: String): Long {
-    val cid = AIRMAIL_CONTACT_ID_BASE - ((sessionId.hashCode().toLong() and 0x1FFFFFFFL) + 1L)
-    contactIdToSessionId[cid] = sessionId
-    return cid
+    sessionIdToContactId[sessionId]?.let { return it }
+    synchronized(contactIdLock) {
+      sessionIdToContactId[sessionId]?.let { return it }
+      var candidate = AIRMAIL_CONTACT_ID_BASE - ((sessionId.hashCode().toLong() and 0x1FFFFFFFL) + 1L)
+      while (true) {
+        val owner = contactIdToSessionId[candidate]
+        if (owner == null || owner == sessionId) {
+          contactIdToSessionId[candidate] = sessionId
+          sessionIdToContactId[sessionId] = candidate
+          return candidate
+        }
+        candidate--
+      }
+    }
   }
 
   fun chatIdFor(sessionId: String): String = "@${contactIdFor(sessionId)}"
@@ -157,6 +232,14 @@ object AirMailBridge {
     }
 
     val replyToId = (ctx as? ComposeContextItem.QuotedItem)?.chatItem?.id?.let { msgIdFor(it) }
+    val cloudActive = chat.fileTransportServer.isCloudStorageActive()
+    val maxFileBytes = if (cloudActive) {
+      AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
+    } else {
+      AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES
+    }
+    val maxFileMb = maxFileBytes / (1024L * 1024L)
+    val limitLabel = if (cloudActive) "${maxFileMb} MB Cloud Storage" else "${maxFileMb} MB AirMessage Mail"
 
     val sentItem: AirMailMessage? = when (val preview = cs.preview) {
       is ComposePreview.MediaPreview -> {
@@ -167,65 +250,89 @@ object AirMailBridge {
             val previewStr = preview.images.getOrNull(idx)
             when (item) {
               is UploadContent.SimpleImage -> {
-                val bytes = runCatching { resizeImageFileToDataSize(item.uri, 1_500_000L) }.getOrNull()
-                  ?: runCatching { item.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) {
-                  val name = getFileName(item.uri) ?: "photo_${System.currentTimeMillis()}.jpg"
-                  val sent = AirMailManager.sendBinaryAttachment(
+                val resized = runCatching { resizeImageFileToDataSize(item.uri, 1_500_000L) }.getOrNull()
+                val name = getFileName(item.uri) ?: "photo_${System.currentTimeMillis()}.jpg"
+                val sent = if (resized != null && resized.isNotEmpty()) {
+                  AirMailManager.sendBinaryAttachment(
                     sessionId = sid,
                     kind = AirMailManager.KIND_IMAGE,
                     fileName = name,
                     mimeType = "image/jpeg",
-                    bytes = bytes,
+                    bytes = resized,
                     caption = cap,
                     previewBase64 = previewStr,
                     replyToId = if (idx == 0) replyToId else null,
                     ttlSeconds = ttl
                   )
-                  if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
-                    imagePreviewCache[sent.attachmentPath] = previewStr
+                } else {
+                  when (val cp = copyInputStreamBounded(runCatching { item.uri.inputStream() }.getOrNull(), maxFileBytes)) {
+                    is StreamCopyResult.Ok -> try {
+                      AirMailManager.sendFileFromPath(
+                        sessionId = sid,
+                        kind = AirMailManager.KIND_IMAGE,
+                        sourceFile = cp.file,
+                        fileName = name,
+                        mimeType = "image/jpeg",
+                        caption = cap,
+                        previewBase64 = previewStr,
+                        replyToId = if (idx == 0) replyToId else null,
+                        ttlSeconds = ttl
+                      )
+                    } finally {
+                      runCatching { cp.file.delete() }
+                    }
+                    StreamCopyResult.TooLarge -> {
+                      withContext(Dispatchers.Main) { showToast("Image exceeds $limitLabel limit") }
+                      null
+                    }
+                    StreamCopyResult.Failed -> null
                   }
-                  if (sent != null) lastSent = sent
                 }
+                if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
+                  putImagePreview(sent.attachmentPath, previewStr)
+                }
+                if (sent != null) lastSent = sent
               }
+
               is UploadContent.AnimatedImage -> {
-                val bytes = runCatching { item.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) {
-                  if (bytes.size > AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES) {
-                    withContext(Dispatchers.Main) { showToast("GIF exceeds 14 MB AirMessage Mail limit") }
-                  } else {
+                when (val cp = copyInputStreamBounded(runCatching { item.uri.inputStream() }.getOrNull(), maxFileBytes)) {
+                  is StreamCopyResult.Ok -> try {
                     val name = getFileName(item.uri) ?: "anim_${System.currentTimeMillis()}.gif"
-                    val sent = AirMailManager.sendBinaryAttachment(
+                    val sent = AirMailManager.sendFileFromPath(
                       sessionId = sid,
                       kind = AirMailManager.KIND_IMAGE,
+                      sourceFile = cp.file,
                       fileName = name,
                       mimeType = "image/gif",
-                      bytes = bytes,
                       caption = cap,
                       previewBase64 = previewStr,
                       replyToId = if (idx == 0) replyToId else null,
                       ttlSeconds = ttl
                     )
                     if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
-                      imagePreviewCache[sent.attachmentPath] = previewStr
+                      putImagePreview(sent.attachmentPath, previewStr)
                     }
                     if (sent != null) lastSent = sent
+                  } finally {
+                    runCatching { cp.file.delete() }
                   }
+                  StreamCopyResult.TooLarge -> {
+                    withContext(Dispatchers.Main) { showToast("GIF exceeds $limitLabel limit") }
+                  }
+                  StreamCopyResult.Failed -> {}
                 }
               }
+
               is UploadContent.Video -> {
-                val bytes = runCatching { item.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) {
-                  if (bytes.size > AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES) {
-                    withContext(Dispatchers.Main) { showToast("Video exceeds 14 MB AirMessage Mail limit") }
-                  } else {
+                when (val cp = copyInputStreamBounded(runCatching { item.uri.inputStream() }.getOrNull(), maxFileBytes)) {
+                  is StreamCopyResult.Ok -> try {
                     val name = getFileName(item.uri) ?: "video_${System.currentTimeMillis()}.mp4"
-                    val sent = AirMailManager.sendBinaryAttachment(
+                    val sent = AirMailManager.sendFileFromPath(
                       sessionId = sid,
                       kind = AirMailManager.KIND_VIDEO,
+                      sourceFile = cp.file,
                       fileName = name,
                       mimeType = "video/mp4",
-                      bytes = bytes,
                       caption = cap,
                       durationMs = item.duration * 1000,
                       previewBase64 = previewStr,
@@ -233,10 +340,16 @@ object AirMailBridge {
                       ttlSeconds = ttl
                     )
                     if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
-                      imagePreviewCache[sent.attachmentPath] = previewStr
+                      putImagePreview(sent.attachmentPath, previewStr)
                     }
                     if (sent != null) lastSent = sent
+                  } finally {
+                    runCatching { cp.file.delete() }
                   }
+                  StreamCopyResult.TooLarge -> {
+                    withContext(Dispatchers.Main) { showToast("Video exceeds $limitLabel limit") }
+                  }
+                  StreamCopyResult.Failed -> {}
                 }
               }
             }
@@ -250,45 +363,49 @@ object AirMailBridge {
           runCatching { RecorderInterface.stopRecording?.invoke() }
           runCatching { AudioPlayer.stop(preview.voice) }
           val f = File(preview.voice)
-          val bytes = runCatching { f.readBytes() }.getOrNull()
-          val sent = if (bytes != null && bytes.isNotEmpty()) {
-            AirMailManager.sendBinaryAttachment(
-              sessionId = sid,
-              kind = AirMailManager.KIND_VOICE,
-              fileName = f.name,
-              mimeType = "audio/mp4",
-              bytes = bytes,
-              caption = cleanText,
-              durationMs = preview.durationMs,
-              replyToId = replyToId,
-              ttlSeconds = ttl
-            )
-          } else null
-          runCatching { f.delete() }
-          sent
+          try {
+            if (f.exists() && f.length() in 1L..maxFileBytes) {
+              AirMailManager.sendFileFromPath(
+                sessionId = sid,
+                kind = AirMailManager.KIND_VOICE,
+                sourceFile = f,
+                fileName = f.name,
+                mimeType = "audio/mp4",
+                caption = cleanText,
+                durationMs = preview.durationMs,
+                replyToId = replyToId,
+                ttlSeconds = ttl
+              )
+            } else null
+          } finally {
+            runCatching { f.delete() }
+          }
         }
       }
 
       is ComposePreview.FilePreview -> {
         withContext(Dispatchers.IO) {
-          val bytes = runCatching { preview.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
-          if (bytes != null && bytes.isNotEmpty()) {
-            if (bytes.size > AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES) {
-              withContext(Dispatchers.Main) { showToast("File exceeds 14 MB AirMessage Mail limit") }
-              null
-            } else {
-              AirMailManager.sendBinaryAttachment(
+          when (val cp = copyInputStreamBounded(runCatching { preview.uri.inputStream() }.getOrNull(), maxFileBytes)) {
+            is StreamCopyResult.Ok -> try {
+              AirMailManager.sendFileFromPath(
                 sessionId = sid,
                 kind = AirMailManager.KIND_FILE,
+                sourceFile = cp.file,
                 fileName = preview.fileName,
                 mimeType = "application/octet-stream",
-                bytes = bytes,
                 caption = cleanText,
                 replyToId = replyToId,
                 ttlSeconds = ttl
               )
+            } finally {
+              runCatching { cp.file.delete() }
             }
-          } else null
+            StreamCopyResult.TooLarge -> {
+              withContext(Dispatchers.Main) { showToast("File exceeds $limitLabel limit") }
+              null
+            }
+            StreamCopyResult.Failed -> null
+          }
         }
       }
 
@@ -349,7 +466,7 @@ object AirMailBridge {
       connId = -contactId,
       agentConnId = "$AIRMAIL_CONN_PREFIX${mailChat.sessionId}",
       peerChatVRange = VersionRange(1, 15),
-      connStatus = ConnStatus.Ready, // Email transport is store-and-forward -> always ready to send
+      connStatus = ConnStatus.Ready,
       connLevel = 0,
       viaGroupLink = false,
       customUserProfileId = null,
@@ -497,10 +614,10 @@ object AirMailBridge {
     }
 
     val attPath = msg.attachmentPath
-    val attFile = attPath?.let { File(it) }
+    val attFile = attPath?.let { File(it) }?.takeIf { it.exists() && it.isFile && isInsideAppDir(it) }
     val ciFile: CIFile? = if (!msg.isDeleted && msg.attachmentKind != AirMailManager.KIND_NONE && attFile != null) {
       val storedInAppDir = runCatching {
-        attFile.parentFile?.canonicalPath == File(getAppFilePath("")).canonicalPath
+        attFile.parentFile?.canonicalPath == appFilesCanonicalRoot
       }.getOrDefault(false)
       val sourcePath = if (storedInAppDir) attFile.name else attFile.absolutePath
       CIFile(
@@ -601,17 +718,25 @@ object AirMailBridge {
     )
   }
 
+  private fun putImagePreview(path: String, preview: String) {
+    if (imagePreviewCache.size >= MAX_PREVIEW_CACHE_ENTRIES) {
+      val firstKey = imagePreviewCache.keys.firstOrNull()
+      if (firstKey != null) imagePreviewCache.remove(firstKey)
+    }
+    imagePreviewCache[path] = preview
+  }
+
   private fun getOrLoadImagePreview(path: String): String {
     imagePreviewCache[path]?.let { return it }
     if (previewJobs.putIfAbsent(path, true) == null) {
       ioScope.launch {
         val f = File(path)
-        if (f.exists()) {
+        if (f.exists() && f.isFile && isInsideAppDir(f)) {
           val preview = runCatching {
             resizeImageFileToStrSize(f.toURI(), maxDataSize = 14000)
           }.getOrNull()
           if (!preview.isNullOrEmpty()) {
-            imagePreviewCache[path] = preview
+            putImagePreview(path, preview)
             withContext(Dispatchers.Main) {
               syncChatsToModel(AirMailManager.snapshotFlow.value)
             }
