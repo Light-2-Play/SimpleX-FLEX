@@ -19,6 +19,15 @@ data class FlexQ1Policy(
 )
 
 /**
+ * Detailed unseal result exposing whether the outer layer used the initial v2 PSK fallback
+ * instead of the peer's full Tier-2 PQ KEM public key.
+ */
+data class FlexQ1UnsealResult(
+  val inner: AirMailInnerPacket,
+  val usedPskFallback: Boolean
+)
+
+/**
  * Explicit RAM hygiene utility for wiping temporary secret buffers immediately after use.
  */
 object FlexMemory {
@@ -121,14 +130,6 @@ object FlexPadding {
 /**
  * FLEX Q1: Two-Tier Post-Quantum Engine with Zero-Cleartext Binary Metadata Masking,
  * PADMÉ length hiding, KMAC256 Dual-PRF combiner, and explicit memory zeroization.
- *
- * Wire binary layout (100% uniform random appearance):
- *   [32B outerEphPub]
- *   [12B outerNonce]
- *   [2B  maskedMetaLen]
- *   [N B encMetaHeader (ChaCha20-Poly1305)]
- *   [M B whitenedPq2Ct (KMAC256 XOR stream)]
- *   [K B sealedInner   (ChaCha20-Poly1305 over PADMÉ-padded inner packet)]
  */
 object FlexQ1Engine {
   const val PROTOCOL_ID = "FLEX-Q1"
@@ -145,6 +146,7 @@ object FlexQ1Engine {
 
   private const val FLAG_HAS_INVITE_ID: Int = 0x01
   private const val FLAG_PADDED_PADME: Int = 0x02
+  private const val MAX_PQ2_CT_BYTES = 256 * 1024
 
   @Volatile
   var defaultPolicy: FlexQ1Policy = FlexQ1Policy()
@@ -170,38 +172,54 @@ object FlexQ1Engine {
     inner: AirMailInnerPacket,
     policy: FlexQ1Policy = defaultPolicy
   ): AirMailOuterEnvelope {
-    val binary = sealToBinary(
-      peerOuterX25519Pub = AirMailPrimitives.b64Decode(session.peerOuterX25519PubB64),
-      peerPq2Algo = session.peerPq2Algo,
-      peerPq2Pub = if (session.peerPq2PubB64.isNotBlank()) AirMailPrimitives.b64Decode(session.peerPq2PubB64) else null,
-      inviteId = session.inviteId.takeIf { it.isNotBlank() },
-      inviteSecret = if (session.inviteSecretB64.isNotBlank()) AirMailPrimitives.b64Decode(session.inviteSecretB64) else null,
-      inner = inner,
-      policy = policy
-    )
-    val wireTag = if (policy.rotateBlindTagPerEnvelope) generateEphemeralBlindTag() else session.blindTag
-    return AirMailOuterEnvelope(
-      v = ENVELOPE_VERSION,
-      blindTag = wireTag,
-      pq2Algo = PROTOCOL_ID,
-      pq2CtB64 = "",
-      outerEphPubB64 = "",
-      outerNonceB64 = "",
-      sealedInnerB64 = AirMailPrimitives.b64Encode(binary)
-    )
+    val peerOuterPub = AirMailPrimitives.b64Decode(session.peerOuterX25519PubB64)
+    val peerPq2Pub = if (session.peerPq2PubB64.isNotBlank()) AirMailPrimitives.b64Decode(session.peerPq2PubB64) else null
+    val inviteSecret = if (session.inviteSecretB64.isNotBlank()) AirMailPrimitives.b64Decode(session.inviteSecretB64) else null
+    try {
+      val binary = sealToBinary(
+        peerOuterX25519Pub = peerOuterPub,
+        peerPq2Algo = session.peerPq2Algo,
+        peerPq2Pub = peerPq2Pub,
+        inviteId = session.inviteId.takeIf { it.isNotBlank() },
+        inviteSecret = inviteSecret,
+        inner = inner,
+        policy = policy
+      )
+      val wireTag = if (policy.rotateBlindTagPerEnvelope) generateEphemeralBlindTag() else session.blindTag
+      return AirMailOuterEnvelope(
+        v = ENVELOPE_VERSION,
+        blindTag = wireTag,
+        pq2Algo = PROTOCOL_ID,
+        pq2CtB64 = "",
+        outerEphPubB64 = "",
+        outerNonceB64 = "",
+        sealedInnerB64 = AirMailPrimitives.b64Encode(binary)
+      )
+    } finally {
+      FlexMemory.zeroize(inviteSecret)
+    }
   }
 
   /**
-   * Unseals a FLEX Q1 [AirMailOuterEnvelope] (v = 3).
+   * Unseals a FLEX Q1 [AirMailOuterEnvelope] (v = 3) and reports whether PSK fallback was used.
+   */
+  fun unsealEnvelopeDetailed(
+    local: AirMailLocalIdentity,
+    envelope: AirMailOuterEnvelope,
+    pendingInviteLookup: (inviteId: String) -> AirMailPendingInvite?
+  ): FlexQ1UnsealResult {
+    val binary = AirMailPrimitives.b64Decode(envelope.sealedInnerB64)
+    return unsealFromBinaryDetailed(local, binary, pendingInviteLookup)
+  }
+
+  /**
+   * Backward-compatible convenience wrapper returning only [AirMailInnerPacket].
    */
   fun unsealEnvelope(
     local: AirMailLocalIdentity,
     envelope: AirMailOuterEnvelope,
     pendingInviteLookup: (inviteId: String) -> AirMailPendingInvite?
-  ): AirMailInnerPacket {
-    val binary = AirMailPrimitives.b64Decode(envelope.sealedInnerB64)
-    return unsealFromBinary(local, binary, pendingInviteLookup)
-  }
+  ): AirMailInnerPacket = unsealEnvelopeDetailed(local, envelope, pendingInviteLookup).inner
 
   fun sealToBinary(
     peerOuterX25519Pub: ByteArray,
@@ -330,16 +348,16 @@ object FlexQ1Engine {
       return out.toByteArray()
     } finally {
       FlexMemory.zeroize(
-        eph.privateKey, dhSs, pq2Ss, metaKeyMaterial, metaKey, lenMask, ctWhitenKey, outerKey, outerNonce2, inviteSecret
+        eph.privateKey, dhSs, pq2Ss, metaKeyMaterial, metaKey, lenMask, ctWhitenKey, outerKey, outerNonce2
       )
     }
   }
 
-  fun unsealFromBinary(
+  fun unsealFromBinaryDetailed(
     local: AirMailLocalIdentity,
     blob: ByteArray,
     pendingInviteLookup: (inviteId: String) -> AirMailPendingInvite?
-  ): AirMailInnerPacket {
+  ): FlexQ1UnsealResult {
     require(blob.size >= 32 + 12 + 2 + 16) { "FLEX Q1 packet too short" }
 
     val ephPub = blob.copyOfRange(0, 32)
@@ -381,10 +399,17 @@ object FlexQ1Engine {
       val metaPlain = AirMailPrimitives.chachaDecrypt(metaKey, outerNonce, encMeta, metaAad)
       val meta = decodeMetaHeader(metaPlain)
 
-      val ctStart = metaEnd
-      val ctEnd = ctStart + meta.pq2CtLen
-      val innerEnd = ctEnd + meta.innerCtLen
-      require(ctEnd >= ctStart && innerEnd == blob.size) { "FLEX Q1 frame length mismatch" }
+      require(meta.pq2CtLen in 0..MAX_PQ2_CT_BYTES && meta.innerCtLen >= 16) {
+        "Invalid FLEX Q1 section lengths (pq2=${meta.pq2CtLen}, inner=${meta.innerCtLen})"
+      }
+      val ctStartL = metaEnd.toLong()
+      val ctEndL = ctStartL + meta.pq2CtLen.toLong()
+      val innerEndL = ctEndL + meta.innerCtLen.toLong()
+      require(innerEndL == blob.size.toLong()) { "FLEX Q1 frame length mismatch" }
+
+      val ctStart = ctStartL.toInt()
+      val ctEnd = ctEndL.toInt()
+      val innerEnd = innerEndL.toInt()
 
       val whitenedPq2Ct = blob.copyOfRange(ctStart, ctEnd)
       val rawPq2Ct = FlexKmac.xorWithKeystream(
@@ -394,13 +419,19 @@ object FlexQ1Engine {
         customization = "FLEX-Q1-CT-WHITEN"
       )
 
-      pq2Ss = if (meta.algoCode == ALGO_PSK_V2) {
+      val usedPskFallback = meta.algoCode == ALGO_PSK_V2
+      pq2Ss = if (usedPskFallback) {
+        require(meta.pq2CtLen == 0 && meta.inviteId.isNotBlank()) { "Invalid FLEX Q1 PSK-V2 metadata" }
         val inv = pendingInviteLookup(meta.inviteId)
           ?: error("Unknown or expired FLEX Q1 invite (${meta.inviteId})")
         AirMailPrimitives.b64Decode(inv.inviteSecretB64)
       } else {
-        myPq2Priv = AirMailPrimitives.b64Decode(local.pq2PrivB64)
         val algoName = codeToAlgoName(meta.algoCode)
+        require(algoName.equals(local.pq2Algo, ignoreCase = true)) {
+          "FLEX Q1 PQ2 algorithm mismatch (got $algoName, expected ${local.pq2Algo})"
+        }
+        require(rawPq2Ct.isNotEmpty()) { "Empty PQ2 ciphertext" }
+        myPq2Priv = AirMailPrimitives.b64Decode(local.pq2PrivB64)
         AirMailPqRegistry.resolveById(algoName).decapsulate(myPq2Priv, rawPq2Ct)
       }
 
@@ -434,13 +465,20 @@ object FlexQ1Engine {
         decryptedInner
       }
 
-      return wireJson.decodeFromString(AirMailInnerPacket.serializer(), String(rawJsonBytes, Charsets.UTF_8))
+      val packet = wireJson.decodeFromString(AirMailInnerPacket.serializer(), String(rawJsonBytes, Charsets.UTF_8))
+      return FlexQ1UnsealResult(inner = packet, usedPskFallback = usedPskFallback)
     } finally {
       FlexMemory.zeroize(
         myOuterPriv, myPq2Priv, dhSs, pq2Ss, metaKeyMaterial, metaKey, ctWhitenKey, lenMask, outerKey, outerNonce2
       )
     }
   }
+
+  fun unsealFromBinary(
+    local: AirMailLocalIdentity,
+    blob: ByteArray,
+    pendingInviteLookup: (inviteId: String) -> AirMailPendingInvite?
+  ): AirMailInnerPacket = unsealFromBinaryDetailed(local, blob, pendingInviteLookup).inner
 
   private data class DecodedMeta(
     val algoCode: Byte,
