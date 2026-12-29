@@ -149,9 +149,13 @@ object FlexSq1Manager {
       runCatching {
         val f = stateFile()
         if (f.exists()) {
-          diskState = json.decodeFromString(FlexSq1DiskState.serializer(), f.readText())
+          val decrypted = AirMailLocalStateCrypto.readStateText(f, purpose = "flex_sq1_state.json")
+          if (!decrypted.isNullOrBlank()) {
+            diskState = json.decodeFromString(FlexSq1DiskState.serializer(), decrypted)
+          }
         }
       }
+
       if (diskState.identity == null) {
         diskState = diskState.copy(identity = generateLocalIdentity())
         persistLocked()
@@ -971,16 +975,14 @@ object FlexSq1Manager {
 
   private fun persistLocked() {
     runCatching {
-      val target = stateFile()
-      val tmp = File(target.parentFile, "${target.name}.tmp")
-      tmp.writeText(json.encodeToString(diskState))
-      if (target.exists()) target.delete()
-      if (!tmp.renameTo(target)) {
-        target.writeText(tmp.readText())
-        tmp.delete()
-      }
+      AirMailLocalStateCrypto.writeStateText(
+        target = stateFile(),
+        purpose = "flex_sq1_state.json",
+        plaintextJson = json.encodeToString(diskState)
+      )
     }
   }
+
 
   private fun concat(vararg arrays: ByteArray): ByteArray {
     val total = arrays.sumOf { it.size }
