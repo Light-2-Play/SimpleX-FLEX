@@ -11,6 +11,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.net.URL
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -185,7 +187,8 @@ private data class AirMailDiskState(
   val pendingInvites: MutableMap<String, AirMailPendingInvite> = mutableMapOf(),
   val pendingOutbox: MutableList<AirMailOutboxEntry> = mutableListOf(),
   val ownDrafts: MutableList<AirMailOwnDraftRecord> = mutableListOf(),
-  val pendingCloudDownloads: MutableList<AirMailPendingCloudDownload> = mutableListOf()
+  val pendingCloudDownloads: MutableList<AirMailPendingCloudDownload> = mutableListOf(),
+  val uploadedCloudUrls: MutableMap<String, String> = mutableMapOf() // remoteUrl -> sessionId (prevents FTS_ACK SSRF/cred leak)
 )
 
 private data class QueuedOutgoingItem(
@@ -205,6 +208,7 @@ object AirMailManager {
 
   private const val FRAME_BATCH_PREFIX = "AMF2|"
   private const val IDLE_THRESHOLD_MS = 10L * 60L * 1000L
+  private const val PENDING_INVITE_MAX_AGE_MS = 7L * 24L * 3_600_000L
 
   // Outgoing burst coalescing (reduces total IMAP APPEND count -> stronger anti-ban)
   private const val BURST_DEBOUNCE_MS = 1_200L
@@ -212,6 +216,8 @@ object AirMailManager {
   private const val CONTROL_COALESCE_MS = 6_000L
   private const val RECEIPT_COALESCE_MS = 2_500L
   private const val MAX_OUTBOX_ATTEMPTS = 12
+
+  private val IPV4_LITERAL_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
 
   private val THREAD_TOPICS = listOf(
     "Sync notes",
@@ -284,6 +290,45 @@ object AirMailManager {
   private fun rxChunkDir(): File = File(storageDir(), "rx_chunks").apply { mkdirs() }
   private fun stateFile(): File = File(storageDir(), "airmail_state.json")
 
+  /**
+   * Enforces HTTPS-only Cloud Storage URLs and blocks loopback / private-LAN / link-local SSRF targets.
+   */
+  private fun isSafeHttpsCloudUrl(rawUrl: String): Boolean {
+    val trimmed = rawUrl.trim()
+    if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+    if (trimmed.contains("..")) return false
+    val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return false
+    if (!parsed.protocol.equals("https", ignoreCase = true)) return false
+    if (!parsed.userInfo.isNullOrEmpty()) return false
+    val host = parsed.host.trim().lowercase(Locale.US).trim('[', ']')
+    if (host.isEmpty()) return false
+    if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+      return false
+    }
+    // Block IPv6 loopback / link-local / unique-local literals
+    if (host.contains(':')) {
+      if (host == "::1" || host == "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+        return false
+      }
+      return true
+    }
+    // Block IPv4 private / loopback / link-local / CGNAT literals
+    val m = IPV4_LITERAL_REGEX.matchEntire(host)
+    if (m != null) {
+      val a = m.groupValues[1].toIntOrNull() ?: return false
+      val b = m.groupValues[2].toIntOrNull() ?: return false
+      val c = m.groupValues[3].toIntOrNull() ?: return false
+      val d = m.groupValues[4].toIntOrNull() ?: return false
+      if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+      if (a == 0 || a == 10 || a == 127) return false
+      if (a == 169 && b == 254) return false
+      if (a == 172 && b in 16..31) return false
+      if (a == 192 && b == 168) return false
+      if (a == 100 && b in 64..127) return false
+    }
+    return true
+  }
+
   fun setLocalProfileProvider(provider: () -> AirMailProfilePayload) {
     localProfileProvider = provider
   }
@@ -350,7 +395,7 @@ object AirMailManager {
       t.startsWith(INVITE_PREFIX, ignoreCase = true)
   }
 
-    fun isInvitePassphraseRequired(rawUri: String?): Boolean {
+  fun isInvitePassphraseRequired(rawUri: String?): Boolean {
     val t = rawUri?.trim() ?: return false
     val pipeIdx = t.indexOf('|')
     if (pipeIdx > 0 && t.substring(pipeIdx + 1).trim().isNotEmpty()) return false
@@ -370,7 +415,11 @@ object AirMailManager {
           diskState = json.decodeFromString(AirMailDiskState.serializer(), f.readText())
         }
       }
-      pruneExpiredMessagesLocked()
+      val prunedMsgs = pruneExpiredMessagesLocked()
+      val prunedInvites = pruneExpiredPendingInvitesLocked()
+      if (prunedMsgs || prunedInvites) {
+        persist()
+      }
       AirMailChunker.pruneStaleTransfers(rxChunkDir())
       if (diskState.account != null && diskState.identity != null) {
         _syncStatusFlow.value = "Active • IMAP IDLE • FLEX Q1"
@@ -776,7 +825,10 @@ object AirMailManager {
     replyToId: String? = null,
     ttlSeconds: Int? = null
   ): AirMailMessage? {
-    val maxAllowed = if (diskState.metaBySession[sessionId]?.fileTransportServer?.isCloudStorageActive() == true) {
+    val cloudActive = synchronized(persistLock) {
+      diskState.metaBySession[sessionId]?.fileTransportServer?.isCloudStorageActive() == true
+    }
+    val maxAllowed = if (cloudActive) {
       AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
     } else {
       AirMailChunker.MAX_CHUNKED_FILE_BYTES.toLong()
@@ -816,7 +868,10 @@ object AirMailManager {
     replyToId: String? = null,
     ttlSeconds: Int? = null
   ): AirMailMessage? {
-    val maxAllowed = if (diskState.metaBySession[sessionId]?.fileTransportServer?.isCloudStorageActive() == true) {
+    val cloudActive = synchronized(persistLock) {
+      diskState.metaBySession[sessionId]?.fileTransportServer?.isCloudStorageActive() == true
+    }
+    val maxAllowed = if (cloudActive) {
       AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
     } else {
       AirMailChunker.MAX_CHUNKED_FILE_BYTES.toLong()
@@ -903,12 +958,12 @@ object AirMailManager {
         val ftsCfg = mutex.withLock {
           diskState.metaBySession[sessionId]?.fileTransportServer ?: AirMailFileTransportServerConfig()
         }
-        val useCloudStorage = ftsCfg.isCloudStorageActive()
-       val maxFileBytes = if (useCloudStorage) {
-  AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
-} else {
-  AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES.toLong()
-}
+        val useCloudStorage = ftsCfg.isCloudStorageActive() && isSafeHttpsCloudUrl(ftsCfg.effectiveBaseUrl())
+        val maxFileBytes = if (useCloudStorage) {
+          AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
+        } else {
+          AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES.toLong()
+        }
 
         // Ensure the initial 2-Tier PQE handshake is sent over IMAP first on a brand-new chat
         val needsInitialHandshake = mutex.withLock {
@@ -969,6 +1024,16 @@ object AirMailManager {
           )
           runCatching { fullEncryptedBlob.delete() }
 
+          // Track exact uploaded URL so FTS_ACK can ONLY purge files actually uploaded by this device
+          mutex.withLock {
+            diskState.uploadedCloudUrls[pointer.remoteUrl] = sessionId
+            if (diskState.uploadedCloudUrls.size > 500) {
+              val oldest = diskState.uploadedCloudUrls.keys.firstOrNull()
+              if (oldest != null) diskState.uploadedCloudUrls.remove(oldest)
+            }
+            persist()
+          }
+
           val wireFrame = AirMailWireFrame(
             type = "MSG",
             msgId = prepared.id,
@@ -988,6 +1053,10 @@ object AirMailManager {
             AirMailTransport.wakeUpIdleSession()
           } else {
             AirMailFileTransportServer.deleteRemoteFile(pointer, diskState.account)
+            mutex.withLock {
+              diskState.uploadedCloudUrls.remove(pointer.remoteUrl)
+              persist()
+            }
             updateOutgoingMessageStatuses(sessionId, itemsToSend.mapNotNull { it.trackedMsgId }, ok = false)
           }
           return@launch
@@ -1234,8 +1303,14 @@ object AirMailManager {
     onComplete: (Result<Unit>) -> Unit = {}
   ) {
     scope.launch {
-      val verifyRes = if (config.isCloudStorageActive() && verifyBeforeSave) {
-        AirMailFileTransportServer.verifyServer(config, diskState.account)
+      val verifyRes = if (config.isCloudStorageActive()) {
+        if (!isSafeHttpsCloudUrl(config.effectiveBaseUrl())) {
+          Result.failure(IllegalArgumentException("Cloud Storage URL must be a public HTTPS address"))
+        } else if (verifyBeforeSave) {
+          AirMailFileTransportServer.verifyServer(config, diskState.account)
+        } else {
+          Result.success(Unit)
+        }
       } else {
         Result.success(Unit)
       }
@@ -1310,6 +1385,7 @@ object AirMailManager {
         }
         diskState.pendingOutbox.removeAll { it.sessionId == sessionId }
         diskState.pendingCloudDownloads.removeAll { it.sessionId == sessionId }
+        diskState.uploadedCloudUrls.entries.removeAll { it.value == sessionId }
         diskState.messagesBySession[sessionId]?.forEach { m ->
           m.attachmentPath?.let { runCatching { File(it).delete() } }
         }
@@ -1958,6 +2034,9 @@ object AirMailManager {
     }.getOrThrow()
 
     diskState.sessions[updatedSession.sessionId] = updatedSession
+    if (!updatedSession.sendOwnPqUpgrade && updatedSession.inviteId.isNotBlank()) {
+      diskState.pendingInvites.remove(updatedSession.inviteId)
+    }
     persist()
     return decoded.second
   }
@@ -2012,6 +2091,11 @@ object AirMailManager {
         diskState.metaBySession.getOrPut(session.sessionId) {
           AirMailChatMeta(stealthPreset = AirMailStealthPreset.OFF)
         }
+      }
+
+      // Burn one-time invite once full Tier-2 PQ handshake upgrade has completed
+      if (!session.sendOwnPqUpgrade && session.inviteId.isNotBlank()) {
+        diskState.pendingInvites.remove(session.inviteId)
       }
 
       val plainStr = String(plaintextBytes, Charsets.UTF_8)
@@ -2134,8 +2218,11 @@ object AirMailManager {
         val desc = frame.fileDescriptor
         val blobFile = fetched.attachmentBlobFile
 
-        // Cloud Storage File Transport Server path (strict FLEX Q1 + immediate auto-delete)
+        // Cloud Storage File Transport Server path (strict HTTPS + anti-SSRF + FLEX Q1 + immediate auto-delete)
         if (pointer != null && desc != null) {
+          if (!isSafeHttpsCloudUrl(pointer.remoteUrl)) {
+            return true to null
+          }
           val isActivelyViewing = appInForeground && openSessionId == sid
           val ts = frame.ts.takeIf { it > 0L } ?: inner.sentAtMs
           val placeholderMsg = AirMailMessage(
@@ -2272,8 +2359,17 @@ object AirMailManager {
 
       "FTS_ACK" -> {
         val url = frame.ftsDeleteUrl?.takeIf { it.isNotBlank() } ?: return true to null
-        val ftsCfg = diskState.metaBySession[sid]?.fileTransportServer
-        if (ftsCfg != null && ftsCfg.isCloudStorageActive()) {
+        val ftsCfg = diskState.metaBySession[sid]?.fileTransportServer ?: return true to null
+        val expectedPrefix = "${ftsCfg.effectiveBaseUrl()}${ftsCfg.normalizedRemoteDir()}/"
+        val uploadedForSession = diskState.uploadedCloudUrls[url] == sid
+
+        // Strict guard: only send credentials + DELETE for exact URLs uploaded by this device for this chat
+        if (ftsCfg.isCloudStorageActive() &&
+          uploadedForSession &&
+          isSafeHttpsCloudUrl(url) &&
+          url.startsWith(expectedPrefix)
+        ) {
+          diskState.uploadedCloudUrls.remove(url)
           scope.launch {
             AirMailFileTransportServer.deleteRemoteFile(
               remoteUrl = url,
@@ -2288,6 +2384,12 @@ object AirMailManager {
 
       "FTS_CFG" -> {
         val synced = frame.ftsConfigSync ?: return true to null
+        // Reject non-HTTPS or private/loopback Cloud Storage endpoints from peer
+        if (synced.mode == AirMailFileTransportMode.CLOUD_STORAGE &&
+          !isSafeHttpsCloudUrl(synced.effectiveBaseUrl())
+        ) {
+          return true to null
+        }
         val meta = diskState.metaBySession[sid] ?: AirMailChatMeta()
         diskState.metaBySession[sid] = meta.copy(fileTransportServer = synced)
         true to null
@@ -2459,6 +2561,14 @@ object AirMailManager {
       diskState.pendingCloudDownloads.firstOrNull { it.id == taskId }
     } ?: return
 
+    if (!isSafeHttpsCloudUrl(task.pointer.remoteUrl)) {
+      mutex.withLock {
+        diskState.pendingCloudDownloads.removeAll { it.id == taskId }
+        persist()
+      }
+      return
+    }
+
     val releaseLock = acquireWakeLock("AirMailCloudRx", 180_000L)
     val encTmp = File(tempBlobDir(), "cloud_rx_${task.msgId}.bin")
     try {
@@ -2561,6 +2671,11 @@ object AirMailManager {
     "VIDEO" -> KIND_VIDEO
     "VOICE" -> KIND_VOICE
     else -> KIND_FILE
+  }
+
+  private fun pruneExpiredPendingInvitesLocked(): Boolean {
+    val cutoff = System.currentTimeMillis() - PENDING_INVITE_MAX_AGE_MS
+    return diskState.pendingInvites.entries.removeAll { it.value.createdAtMs in 1L until cutoff }
   }
 
   private fun pruneExpiredMessagesLocked(): Boolean {
