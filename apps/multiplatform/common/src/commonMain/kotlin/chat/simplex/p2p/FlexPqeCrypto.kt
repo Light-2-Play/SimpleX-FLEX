@@ -162,15 +162,19 @@ object FlexPqeCrypto {
     aEphXPub: ByteArray,
     aKemPub: ByteArray,
     kemCt: ByteArray,
-    channelSecret: ByteArray
+    channelSecret: ByteArray,
+    hostX25519Pub: ByteArray? = null,
+    hostEd25519Pub: ByteArray? = null
   ): ByteArray {
     val md = MessageDigest.getInstance("SHA-256")
-    md.update("AMSS-v1:transcript".toByteArray(Charsets.US_ASCII))
+    md.update("AMSS-v2:transcript".toByteArray(Charsets.US_ASCII))
     md.update(ByteBuffer.allocate(4).putInt(sessionId).array())
     md.update(bEphXPub)
     md.update(aEphXPub)
     md.update(aKemPub)
     md.update(kemCt)
+    if (hostX25519Pub != null) md.update(hostX25519Pub)
+    if (hostEd25519Pub != null) md.update(hostEd25519Pub)
     md.update(channelSecret)
     return md.digest()
   }
@@ -194,30 +198,43 @@ object FlexPqeCrypto {
     aEphXPub: ByteArray,
     aKemPub: ByteArray
   ): EncapsulationResult {
+    require(aEphXPub.size == X25519_KEY_SIZE) { "Invalid responder X25519 key length" }
+    require(aKemPub.size == MLKEM_PUB_SIZE) { "Invalid ML-KEM-768 public key length" }
+
     val peerKemPub = MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, aKemPub)
     val kemRes = MLKEMGenerator(rng).generateEncapsulated(peerKemPub)
     val pqSecret = kemRes.secret
     val kemCt = kemRes.encapsulation
 
-    val xEph = x25519Agree(bEphX.priv, aEphXPub)
-    val xStatic = x25519Agree(bEphX.priv, peer.x25519Pub)
+    var xEph: ByteArray? = null
+    var xStatic: ByteArray? = null
+    var ikm: ByteArray? = null
 
-    val salt = ByteBuffer.allocate(4 + X25519_KEY_SIZE * 2)
-      .putInt(sessionId)
-      .put(bEphX.pub)
-      .put(aEphXPub)
-      .array()
-    val ikm = pqSecret + xEph + xStatic + peer.channelSecret
-    val txKey = hkdf(ikm, salt, "airmsg-i2r-v3".toByteArray(), 32)
-    val rxKey = hkdf(ikm, salt, "airmsg-r2i-v3".toByteArray(), 32)
-    val transcriptHash = computeTranscriptHash(sessionId, bEphX.pub, aEphXPub, aKemPub, kemCt, peer.channelSecret)
+    try {
+      xEph = x25519Agree(bEphX.priv, aEphXPub)
+      xStatic = x25519Agree(bEphX.priv, peer.x25519Pub)
 
-    pqSecret.fill(0)
-    xEph.fill(0)
-    xStatic.fill(0)
-    ikm.fill(0)
+      val transcriptHash = computeTranscriptHash(
+        sessionId = sessionId,
+        bEphXPub = bEphX.pub,
+        aEphXPub = aEphXPub,
+        aKemPub = aKemPub,
+        kemCt = kemCt,
+        channelSecret = peer.channelSecret,
+        hostX25519Pub = peer.x25519Pub,
+        hostEd25519Pub = peer.ed25519Pub
+      )
+      ikm = pqSecret + xEph + xStatic + peer.channelSecret
+      val txKey = hkdf(ikm, transcriptHash, "airmsg-i2r-v3".toByteArray(), 32)
+      val rxKey = hkdf(ikm, transcriptHash, "airmsg-r2i-v3".toByteArray(), 32)
 
-    return EncapsulationResult(kemCt, PqeSession(sessionId, txKey, rxKey, transcriptHash))
+      return EncapsulationResult(kemCt, PqeSession(sessionId, txKey, rxKey, transcriptHash))
+    } finally {
+      pqSecret.fill(0)
+      xEph?.fill(0)
+      xStatic?.fill(0)
+      ikm?.fill(0)
+    }
   }
 
   fun completeResponderHandshake(
@@ -230,36 +247,56 @@ object FlexPqeCrypto {
     aKemPriv: ByteArray,
     kemCt: ByteArray
   ): PqeSession {
+    require(bEphXPub.size == X25519_KEY_SIZE) { "Invalid initiator X25519 key length" }
+    require(aKemPub.size == MLKEM_PUB_SIZE) { "Invalid ML-KEM-768 public key length" }
+    require(kemCt.size == MLKEM_CT_SIZE) { "Invalid ML-KEM-768 ciphertext length" }
+
     val pqSecret = MLKEMExtractor(
       MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, aKemPriv)
     ).extractSecret(kemCt)
-    val xEph = x25519Agree(aEphX.priv, bEphXPub)
-    val xStatic = x25519Agree(self.x25519Priv, bEphXPub)
+    var xEph: ByteArray? = null
+    var xStatic: ByteArray? = null
+    var ikm: ByteArray? = null
 
-    val salt = ByteBuffer.allocate(4 + X25519_KEY_SIZE * 2)
-      .putInt(sessionId)
-      .put(bEphXPub)
-      .put(aEphX.pub)
-      .array()
-    val ikm = pqSecret + xEph + xStatic + channelSecret
-    val rxKey = hkdf(ikm, salt, "airmsg-i2r-v3".toByteArray(), 32)
-    val txKey = hkdf(ikm, salt, "airmsg-r2i-v3".toByteArray(), 32)
-    val transcriptHash = computeTranscriptHash(sessionId, bEphXPub, aEphX.pub, aKemPub, kemCt, channelSecret)
+    try {
+      xEph = x25519Agree(aEphX.priv, bEphXPub)
+      xStatic = x25519Agree(self.x25519Priv, bEphXPub)
 
-    pqSecret.fill(0)
-    xEph.fill(0)
-    xStatic.fill(0)
-    ikm.fill(0)
+      val transcriptHash = computeTranscriptHash(
+        sessionId = sessionId,
+        bEphXPub = bEphXPub,
+        aEphXPub = aEphX.pub,
+        aKemPub = aKemPub,
+        kemCt = kemCt,
+        channelSecret = channelSecret,
+        hostX25519Pub = self.x25519Pub,
+        hostEd25519Pub = self.ed25519Pub
+      )
+      ikm = pqSecret + xEph + xStatic + channelSecret
+      val rxKey = hkdf(ikm, transcriptHash, "airmsg-i2r-v3".toByteArray(), 32)
+      val txKey = hkdf(ikm, transcriptHash, "airmsg-r2i-v3".toByteArray(), 32)
 
-    return PqeSession(sessionId, txKey, rxKey, transcriptHash)
+      return PqeSession(sessionId, txKey, rxKey, transcriptHash)
+    } finally {
+      pqSecret.fill(0)
+      xEph?.fill(0)
+      xStatic?.fill(0)
+      ikm?.fill(0)
+    }
   }
 
   private fun x25519Agree(priv: ByteArray, pub: ByteArray): ByteArray {
+    require(priv.size == X25519_KEY_SIZE && pub.size == X25519_KEY_SIZE) {
+      "X25519 keys must be 32 bytes"
+    }
     val out = ByteArray(32)
     X25519Agreement().apply {
       init(X25519PrivateKeyParameters(priv, 0))
       calculateAgreement(X25519PublicKeyParameters(pub, 0), out, 0)
     }
+    var acc = 0
+    for (b in out) acc = acc or (b.toInt() and 0xFF)
+    check(acc != 0) { "Invalid X25519 low-order public key" }
     return out
   }
 
@@ -283,8 +320,8 @@ object FlexPqeCrypto {
     cipher.init(true, AEADParameters(KeyParameter(key), 128, nonce12, aad))
     val out = ByteArray(cipher.getOutputSize(plain.size))
     val len = cipher.processBytes(plain, 0, plain.size, out, 0)
-    cipher.doFinal(out, len)
-    return out
+    val finalLen = cipher.doFinal(out, len)
+    return out.copyOf(len + finalLen)
   }
 
   fun aeadDecrypt(key: ByteArray, nonce12: ByteArray, ct: ByteArray, aad: ByteArray): ByteArray? = runCatching {
@@ -321,9 +358,13 @@ class PqeSession(
   private val txCounter = AtomicLong(1L)
   private var maxRxSeq = 0L
   private var replayMask = 0L
+  @Volatile private var closed = false
 
+  @Synchronized
   fun encryptFrame(aad: ByteArray, plaintext: ByteArray): ByteArray {
+    check(!closed) { "PqeSession is closed" }
     val seq = txCounter.getAndIncrement()
+    check(seq > 0L && seq < Long.MAX_VALUE - 16L) { "PqeSession nonce space exhausted; rekey required" }
     val nonce = ByteBuffer.allocate(12).putInt(0).putLong(seq).array()
     val ct = FlexPqeCrypto.aeadEncrypt(txKey, nonce, plaintext, aad)
     return ByteBuffer.allocate(8 + ct.size).putLong(seq).put(ct).array()
@@ -331,7 +372,7 @@ class PqeSession(
 
   @Synchronized
   fun decryptFrame(aad: ByteArray, frame: ByteArray): ByteArray? {
-    if (frame.size < 8 + 16) return null
+    if (closed || frame.size < 8 + 16) return null
     val seq = ByteBuffer.wrap(frame, 0, 8).long
     if (seq <= 0L) return null
 
@@ -353,5 +394,13 @@ class PqeSession(
       replayMask = replayMask or (1L shl diff)
     }
     return plain
+  }
+
+  @Synchronized
+  fun close() {
+    if (closed) return
+    closed = true
+    txKey.fill(0)
+    rxKey.fill(0)
   }
 }
