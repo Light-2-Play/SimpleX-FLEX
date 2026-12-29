@@ -51,6 +51,12 @@ object AirMailStealth {
   private const val ZIP_ENVELOPE_ENTRY = "meta/index.dat"
   private const val ZIP_BLOB_PREFIX = "data/"
 
+  // Anti-zip-bomb & disk-exhaustion bounds
+  private const val MAX_ZIP_ENTRIES = 16
+  private const val MAX_ZIP_ENVELOPE_BYTES = 512 * 1024
+  private const val MAX_ZIP_BLOB_BYTES = 32L * 1024L * 1024L
+  private const val MAX_MIME_PART_BYTES = 32L * 1024L * 1024L
+
   private val MAGIC = byteArrayOf(0x53, 0x54, 0x4C, 0x32) // "STL2" (XORed with random mask)
   private val BOUNDARY_REGEX = Regex("""boundary\s*=\s*"?([^"\s;]+)"?""", RegexOption.IGNORE_CASE)
   private val rng = SecureRandom()
@@ -381,7 +387,8 @@ object AirMailStealth {
         val payloadLen = bb.int
         val expectedCrc = bb.int
 
-        if ((kind != KIND_ENVELOPE && kind != KIND_FILE_BLOB) || payloadLen <= 0 || payloadLen > 24 * 1024 * 1024) {
+        val maxLen = if (kind == KIND_ENVELOPE) MAX_ZIP_ENVELOPE_BYTES else 24 * 1024 * 1024
+        if ((kind != KIND_ENVELOPE && kind != KIND_FILE_BLOB) || payloadLen <= 0 || payloadLen > maxLen) {
           return null
         }
         val dataStart = fileLen - FOOTER_SIZE - nameLen.toLong() - payloadLen.toLong()
@@ -475,6 +482,20 @@ object AirMailStealth {
     }
   }
 
+  private fun readZipEntryBounded(zis: ZipInputStream, maxBytes: Int): ByteArray? {
+    val out = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+    val buf = ByteArray(8 * 1024)
+    var total = 0
+    while (true) {
+      val r = zis.read(buf)
+      if (r <= 0) break
+      total += r
+      if (total > maxBytes) return null
+      out.write(buf, 0, r)
+    }
+    return out.toByteArray()
+  }
+
   private fun unpackZipContainer(zipFile: File, targetDir: File): UnwrapPiece? {
     var env: AirMailOuterEnvelope? = null
     var blobFile: File? = null
@@ -482,19 +503,21 @@ object AirMailStealth {
 
     return runCatching {
       ZipInputStream(BufferedInputStream(FileInputStream(zipFile), STREAM_BUF_SIZE)).use { zis ->
-        while (true) {
+        var entriesSeen = 0
+        while (entriesSeen < MAX_ZIP_ENTRIES) {
           val entry = zis.nextEntry ?: break
+          entriesSeen++
           val name = entry.name
-          if (name == ZIP_ENVELOPE_ENTRY) {
-            val all = zis.readBytes()
-            if (all.size > 8) {
+          if (name == ZIP_ENVELOPE_ENTRY && env == null) {
+            val all = readZipEntryBounded(zis, MAX_ZIP_ENVELOPE_BYTES)
+            if (all != null && all.size > 8) {
               val mask = all.copyOfRange(0, 8)
               val payload = all.copyOfRange(8, all.size)
               XorKeystream(mask, "ZENV").xorInPlace(payload)
               val armored = String(payload, StandardCharsets.UTF_8)
               env = AirMailCryptoEngine.unarmorEnvelope(armored)
             }
-          } else if (name.startsWith(ZIP_BLOB_PREFIX) && !entry.isDirectory) {
+          } else if (name.startsWith(ZIP_BLOB_PREFIX) && !entry.isDirectory && blobFile == null) {
             val mask = ByteArray(8)
             var mOff = 0
             while (mOff < 8) {
@@ -505,24 +528,43 @@ object AirMailStealth {
             if (mOff == 8) {
               val ks = XorKeystream(mask, "ZBLB")
               val outFile = File(targetDir, "zipblob_${System.nanoTime()}.bin")
+              var exceeded = false
+              var totalWritten = 0L
               BufferedOutputStream(FileOutputStream(outFile), STREAM_BUF_SIZE).use { out ->
                 val buf = ByteArray(STREAM_BUF_SIZE)
                 while (true) {
                   val r = zis.read(buf)
                   if (r <= 0) break
+                  totalWritten += r
+                  if (totalWritten > MAX_ZIP_BLOB_BYTES) {
+                    exceeded = true
+                    break
+                  }
                   ks.xorInPlace(buf, r)
                   out.write(buf, 0, r)
                 }
               }
-              blobFile = outFile
-              blobName = name.removePrefix(ZIP_BLOB_PREFIX)
+              if (exceeded || totalWritten == 0L) {
+                runCatching { outFile.delete() }
+                if (exceeded) return@use
+              } else {
+                blobFile = outFile
+                blobName = name.removePrefix(ZIP_BLOB_PREFIX)
+              }
             }
           }
           zis.closeEntry()
         }
       }
-      if (env == null && blobFile == null) null else UnwrapPiece(env, blobFile, blobName)
-    }.getOrNull()
+      if (env == null && blobFile == null) {
+        null
+      } else {
+        UnwrapPiece(env, blobFile, blobName)
+      }
+    }.getOrElse {
+      blobFile?.let { runCatching { it.delete() } }
+      null
+    }
   }
 
   private fun isZipFile(f: File): Boolean {
@@ -537,7 +579,7 @@ object AirMailStealth {
 
   /**
    * Extracts all Base64-encoded MIME attachment parts from a clean RFC822 message (BODY.PEEK[]).
-   * Handles explicit MIME boundaries (including hyphen-prefixed ones) and single-part Base64 bodies.
+   * Bounded to [MAX_MIME_PART_BYTES] per part to prevent disk exhaustion.
    */
   private fun extractBase64MimePartsToFiles(rawMessage: String, targetDir: File): List<File> {
     val result = mutableListOf<File>()
@@ -555,21 +597,25 @@ object AirMailStealth {
           if (trimmed == "--$b" || trimmed == "--$b--") return true
         }
       }
-      // Fallback when a relay strips top headers: any --boundary token with no spaces
       return knownBoundaries.isEmpty() && !trimmed.contains(' ') && trimmed.length in 8..100
     }
 
     val lines = rawMessage.split('\n')
-    var state = 1 // Start in top-level RFC822 headers (handles both multipart and single-part messages)
+    var state = 1
     var partIsBase64 = false
     var currentFile: File? = null
     var currentOut: BufferedOutputStream? = null
+    var currentPartBytes = 0L
+    var currentPartExceeded = false
     val b64Buf = StringBuilder(16 * 1024)
     val decoder = Base64.getDecoder()
 
     fun flushB64(finalFlush: Boolean) {
       val out = currentOut ?: return
-      if (b64Buf.isEmpty()) return
+      if (currentPartExceeded || b64Buf.isEmpty()) {
+        b64Buf.setLength(0)
+        return
+      }
       val usableLen = if (finalFlush) {
         val rem = b64Buf.length % 4
         if (rem != 0) b64Buf.append("=".repeat(4 - rem))
@@ -582,7 +628,14 @@ object AirMailStealth {
       b64Buf.delete(0, usableLen)
       runCatching {
         val bytes = decoder.decode(chunkStr)
-        if (bytes.isNotEmpty()) out.write(bytes)
+        if (bytes.isNotEmpty()) {
+          currentPartBytes += bytes.size
+          if (currentPartBytes > MAX_MIME_PART_BYTES) {
+            currentPartExceeded = true
+          } else {
+            out.write(bytes)
+          }
+        }
       }
     }
 
@@ -591,7 +644,7 @@ object AirMailStealth {
         flushB64(finalFlush = true)
         runCatching { currentOut?.close() }
         val f = currentFile
-        if (f != null && f.exists() && f.length() > 0L) {
+        if (!currentPartExceeded && f != null && f.exists() && f.length() > 0L) {
           result.add(f)
         } else {
           f?.let { runCatching { it.delete() } }
@@ -599,6 +652,8 @@ object AirMailStealth {
       }
       currentOut = null
       currentFile = null
+      currentPartBytes = 0L
+      currentPartExceeded = false
       b64Buf.setLength(0)
       partIsBase64 = false
     }
@@ -615,15 +670,15 @@ object AirMailStealth {
         }
 
         when (state) {
-          0 -> {
-            // Scanning between boundaries (e.g., prologue/epilogue)
-          }
+          0 -> {}
           1 -> {
             if (trimmed.isEmpty()) {
               if (partIsBase64) {
                 val f = File(targetDir, "mimepart_${System.nanoTime()}.bin")
                 currentFile = f
                 currentOut = BufferedOutputStream(FileOutputStream(f), STREAM_BUF_SIZE)
+                currentPartBytes = 0L
+                currentPartExceeded = false
                 state = 2
               } else {
                 state = 0
@@ -640,7 +695,7 @@ object AirMailStealth {
             }
           }
           2 -> {
-            if (trimmed.isNotEmpty()) {
+            if (!currentPartExceeded && trimmed.isNotEmpty()) {
               for (ch in trimmed) {
                 if ((ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') || ch == '+' || ch == '/' || ch == '=') {
                   b64Buf.append(ch)
@@ -763,7 +818,7 @@ object AirMailStealth {
 
   private class XorKeystream(mask: ByteArray, domain: String) {
     private val md = MessageDigest.getInstance("SHA-256")
-    private val base = domain.toByteArray(StandardCharsets.UTF_8) + mask
+    private val base = domain.toByteArray(Charsets.UTF_8) + mask
     private var counter = 0
     private var block = ByteArray(0)
     private var pos = 0
