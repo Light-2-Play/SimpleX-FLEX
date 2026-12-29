@@ -65,7 +65,9 @@ data class AirMailChatMeta(
   val disappearingSeconds: Int = 0,
   val isVerified: Boolean = false,
   val isMuted: Boolean = false,
-  val stealthPreset: AirMailStealthPreset = AirMailStealthPreset.OFF
+  val stealthPreset: AirMailStealthPreset = AirMailStealthPreset.OFF,
+  val channelScopeId: String = "",
+  val joinedViaInvite: Boolean = false
 )
 
 @Serializable
@@ -103,7 +105,10 @@ data class AirMailGeneratedInvite(
   val inviteId: String,
   val uri: String,
   val inviteSafetyCode: String,
-  val createdAtMs: Long
+  val createdAtMs: Long,
+  val unlockCode: String? = null,
+  val includesImapCreds: Boolean = false,
+  val expiresAtMs: Long = 0L
 )
 
 typealias AirMailMessagesBySession = Map<String, List<AirMailMessage>>
@@ -184,8 +189,9 @@ private data class QueuedOutgoingItem(
 )
 
 object AirMailManager {
-  const val INVITE_PREFIX = "airmail://v1#"
+   const val INVITE_PREFIX = "airmail://v1#"
   const val INVITE_PREFIX_V2 = "airmail://v2#"
+  const val INVITE_PREFIX_V3 = "airmail://v3#"
   const val KIND_NONE: Byte = 0
   const val KIND_IMAGE: Byte = 2
   const val KIND_VOICE: Byte = 3
@@ -329,11 +335,18 @@ object AirMailManager {
     return AirMailProfilePayload(displayName = diskState.identity?.displayName ?: "SimpleX User")
   }
 
-  fun isAirMailInviteUri(raw: String?): Boolean {
+    fun isAirMailInviteUri(raw: String?): Boolean {
     val t = raw?.trim() ?: return false
-    return t.startsWith(INVITE_PREFIX_V2, ignoreCase = true) ||
+    return t.startsWith(INVITE_PREFIX_V3, ignoreCase = true) ||
+      t.startsWith(INVITE_PREFIX_V2, ignoreCase = true) ||
       t.startsWith(INVITE_PREFIX, ignoreCase = true)
   }
+
+  fun isInvitePassphraseRequired(rawUri: String?): Boolean {
+    val t = rawUri?.trim() ?: return false
+    return t.startsWith(INVITE_PREFIX_V3, ignoreCase = true) && AirMailInviteCrypto.requiresPassphrase(t)
+  }
+
 
   fun ensureLoaded() {
     if (loaded) return
@@ -417,9 +430,22 @@ object AirMailManager {
     }
   }
 
-  fun generateNewInvite(): AirMailGeneratedInvite? {
+    /**
+   * Generates a FLEX SQ1 / Q1 protected v3 invite link containing IMAP Dead-Drop credentials.
+   * - If [passphrase] is null and [requireUnlockCode] is true, auto-generates an 8-char unlock code
+   *   (send it out-of-band separately from the link).
+   * - If [requireUnlockCode] is false and [passphrase] is blank, produces a 1-click authenticated link.
+   */
+  fun generateProtectedInvite(
+    passphrase: String? = null,
+    includeImapCredentials: Boolean = true,
+    requireUnlockCode: Boolean = true,
+    ttlHours: Int = 24,
+    defaultStealthPreset: AirMailStealthPreset = AirMailStealthPreset.OFF
+  ): AirMailGeneratedInvite? {
     ensureLoaded()
     val local = diskState.identity ?: return null
+    val account = diskState.account
     val pending = AirMailCryptoEngine.generatePendingInvite()
     synchronized(persistLock) {
       diskState.pendingInvites[pending.inviteId] = pending
@@ -429,49 +455,163 @@ object AirMailManager {
       }
       persist()
     }
+
     val compact = AirMailCryptoEngine.buildCompactInvite(
       local = local,
       invite = pending,
       displayNameOverride = currentLocalProfile().displayName
     )
-    val compactBytes = wireJson.encodeToString(AirMailCompactInvite.serializer(), compact)
-      .toByteArray(Charsets.UTF_8)
-    val uri = INVITE_PREFIX_V2 + AirMailPrimitives.b64Encode(compactBytes)
+
+    val imapBootstrap = if (includeImapCredentials && account != null) {
+      AirMailInviteImapBootstrap(
+        email = account.email,
+        username = account.username,
+        appPassword = account.appPassword,
+        imapHost = account.imapHost,
+        imapPort = account.imapPort,
+        draftsFolderOverride = account.draftsFolderOverride,
+        maxChunkBytes = account.maxChunkBytes
+      )
+    } else {
+      null
+    }
+
+    val now = System.currentTimeMillis()
+    val expiresAtMs = if (ttlHours > 0) now + ttlHours * 3_600_000L else 0L
+    val scopeId = AirMailPrimitives.b64Encode(AirMailPrimitives.randomBytes(16))
+
+    val effectiveSecret = when {
+      !passphrase.isNullOrBlank() -> passphrase.trim()
+      requireUnlockCode && imapBootstrap != null -> AirMailInviteCrypto.generateUnlockCode()
+      else -> null
+    }
+
+    val v3Payload = AirMailInviteV3Payload(
+      v = 3,
+      compactInvite = compact,
+      imap = imapBootstrap,
+      channelScopeId = scopeId,
+      defaultStealthPreset = defaultStealthPreset,
+      createdAtMs = now,
+      expiresAtMs = expiresAtMs
+    )
+
+    val (uri, unlockCode) = AirMailInviteCrypto.sealInviteV3(v3Payload, effectiveSecret)
     val code = AirMailCryptoEngine.computeInviteSafetyCode(local, pending)
     return AirMailGeneratedInvite(
       inviteId = pending.inviteId,
       uri = uri,
       inviteSafetyCode = code,
-      createdAtMs = pending.createdAtMs
+      createdAtMs = pending.createdAtMs,
+      unlockCode = unlockCode,
+      includesImapCreds = imapBootstrap != null,
+      expiresAtMs = expiresAtMs
     )
   }
 
+  fun generateNewInvite(): AirMailGeneratedInvite? =
+    generateProtectedInvite(
+      passphrase = null,
+      includeImapCredentials = true,
+      requireUnlockCode = true,
+      ttlHours = 24
+    )
+
+
   fun exportInviteUri(): String? = generateNewInvite()?.uri
 
-  fun connectFromInviteUri(rawUri: String): Result<AirMailRatchetSession> = runCatching {
+    fun connectFromInviteUri(
+    rawUri: String,
+    passphrase: String? = null,
+    replaceExistingAccount: Boolean = false
+  ): Result<AirMailRatchetSession> = runCatching {
     ensureLoaded()
-    val local = diskState.identity ?: error("Configure AirMessage Mail account first")
     val trimmed = rawUri.trim()
 
+    var channelScopeId = ""
+    var initialStealth = AirMailStealthPreset.OFF
+    var joinedViaV3 = false
+    var shouldStartPolling = false
+
     val (peerEmail, session) = when {
+      trimmed.startsWith(INVITE_PREFIX_V3, ignoreCase = true) -> {
+        val v3 = AirMailInviteCrypto.unsealInviteV3(trimmed, passphrase)
+        joinedViaV3 = true
+        channelScopeId = v3.channelScopeId
+        initialStealth = v3.defaultStealthPreset
+
+        // Automatically bootstrap IMAP Dead-Drop account from the FLEX SQ1/Q1 invite
+        val bootstrap = v3.imap
+        var local = diskState.identity
+        if (bootstrap != null) {
+          val existingAcc = diskState.account
+          val differentMailbox = existingAcc != null &&
+            (!existingAcc.email.equals(bootstrap.email, ignoreCase = true) ||
+              !existingAcc.imapHost.equals(bootstrap.imapHost, ignoreCase = true))
+
+          if (differentMailbox && !replaceExistingAccount && diskState.sessions.isNotEmpty()) {
+            error("Another AirMessage Mail mailbox (${existingAcc!!.email}) is active. Confirm switching mailbox to accept this invite.")
+          }
+
+          val newAccount = AirMailAccountConfig(
+            email = bootstrap.email,
+            username = bootstrap.username,
+            appPassword = bootstrap.appPassword,
+            imapHost = bootstrap.imapHost,
+            imapPort = bootstrap.imapPort,
+            deleteProcessedMail = true,
+            useSocksProxy = existingAcc?.useSocksProxy ?: false,
+            socksHost = existingAcc?.socksHost ?: "127.0.0.1",
+            socksPort = existingAcc?.socksPort ?: 20808,
+            draftsFolderOverride = bootstrap.draftsFolderOverride,
+            maxChunkBytes = bootstrap.maxChunkBytes,
+            ownDraftTtlHours = existingAcc?.ownDraftTtlHours ?: 24,
+            strictPeerDraftIsolation = true
+          )
+
+          val nextIdentity = if (local != null && local.email.equals(bootstrap.email, ignoreCase = true)) {
+            local
+          } else {
+            AirMailCryptoEngine.generateLocalIdentity(
+              bootstrap.email,
+              currentLocalProfile().displayName
+            )
+          }
+
+          synchronized(persistLock) {
+            diskState = diskState.copy(account = newAccount, identity = nextIdentity)
+            persist()
+          }
+          local = nextIdentity
+          shouldStartPolling = true
+        }
+
+        val readyLocal = local ?: error("Configure AirMessage Mail account first")
+        v3.compactInvite.e to AirMailCryptoEngine.initSessionFromCompactInvite(readyLocal, v3.compactInvite)
+      }
+
       trimmed.startsWith(INVITE_PREFIX_V2, ignoreCase = true) -> {
+        val local = diskState.identity ?: error("Configure AirMessage Mail account first")
         val payload = trimmed.substring(INVITE_PREFIX_V2.length)
         val decoded = String(AirMailPrimitives.b64Decode(payload), Charsets.UTF_8)
         val compact = wireJson.decodeFromString(AirMailCompactInvite.serializer(), decoded)
         compact.e to AirMailCryptoEngine.initSessionFromCompactInvite(local, compact)
       }
+
       trimmed.startsWith(INVITE_PREFIX, ignoreCase = true) -> {
+        val local = diskState.identity ?: error("Configure AirMessage Mail account first")
         val payload = trimmed.substring(INVITE_PREFIX.length)
         val decoded = String(AirMailPrimitives.b64Decode(payload), Charsets.UTF_8)
         val peerBundle = json.decodeFromString(AirMailPublicBundle.serializer(), decoded)
         peerBundle.email to AirMailCryptoEngine.initSessionAsInitiator(local, peerBundle)
       }
+
       else -> error("Not a valid AirMessage Mail invite link")
     }
 
+    val activeLocal = diskState.identity ?: error("Local identity unavailable")
     synchronized(persistLock) {
-      // Allow multiple independent encrypted chats on a single shared Dead-Drop mailbox!
-      val isSharedDeadDrop = peerEmail.equals(local.email, ignoreCase = true)
+      val isSharedDeadDrop = peerEmail.equals(activeLocal.email, ignoreCase = true)
       val existing = diskState.sessions[session.sessionId] ?: if (!isSharedDeadDrop) {
         diskState.sessions.values.firstOrNull { it.peerEmail.equals(peerEmail, ignoreCase = true) }
       } else {
@@ -484,15 +624,24 @@ object AirMailManager {
         diskState.sessions[session.sessionId] = session
         diskState.messagesBySession.getOrPut(session.sessionId) { mutableListOf() }
         diskState.metaBySession.getOrPut(session.sessionId) {
-          AirMailChatMeta(stealthPreset = AirMailStealthPreset.OFF)
+          AirMailChatMeta(
+            stealthPreset = initialStealth,
+            channelScopeId = channelScopeId,
+            joinedViaInvite = joinedViaV3
+          )
         }
       }
       persist()
     }
     publishFlows()
+    if (shouldStartPolling) {
+      AirMailAntiBanGuard.resetThrottle()
+      startPolling()
+    }
     queueLocalProfileFrame(session.sessionId)
     session
   }
+
 
   fun setOpenSession(sessionId: String?) {
     openSessionId = sessionId
