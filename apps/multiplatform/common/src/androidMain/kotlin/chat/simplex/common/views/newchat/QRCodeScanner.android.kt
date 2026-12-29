@@ -46,6 +46,9 @@ import chat.simplex.common.views.helpers.withApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import chat.simplex.common.views.chat.AirMailQrRouter
+import chat.simplex.common.views.helpers.ModalManager
+
 
 const val QR_SCANNER_RESULT_KEY = "QR_SCANNER_RESULT"
 private const val QR_SCANNER_ACTIVITY_CLASS = "chat.simplex.app.QRCodeScannerActivity"
@@ -216,7 +219,7 @@ val currentOnBarcode by rememberUpdatedState(onBarcode)
     context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
   }
 
-  val scannerLauncher = rememberLauncherForActivityResult(
+   val scannerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.StartActivityForResult()
   ) { result ->
     if (result.resultCode == Activity.RESULT_OK) {
@@ -227,6 +230,24 @@ val currentOnBarcode by rememberUpdatedState(onBarcode)
           try {
             // Ждём завершения onResume() у MainActivity перед переходом модалок/алертов
             delay(80L)
+            if (AirMailQrRouter.normalizeScannedLink(code) != null) {
+              withContext(Dispatchers.Main) {
+                isProcessing = false
+                showQRCodeScanner.value = false
+                AirMailQrRouter.tryHandleScannedUri(
+                  rawScanned = code,
+                  onDismissScanner = {
+                    showQRCodeScanner.value = false
+                  },
+                  onConnected = {
+                    ModalManager.start.closeModals()
+                    ModalManager.end.closeModals()
+                  }
+                )
+              }
+              return@withApi
+            }
+
             val handled = currentOnBarcode(code)
             withContext(Dispatchers.Main) {
               isProcessing = false
@@ -244,6 +265,7 @@ val currentOnBarcode by rememberUpdatedState(onBarcode)
       }
     }
   }
+
 
   fun launchScannerActivity() {
     if (!hasCamera) return
