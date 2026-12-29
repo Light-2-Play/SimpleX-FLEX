@@ -509,24 +509,29 @@ object AirMailManager {
     )
   }
 
-  fun generateNewInvite(): AirMailGeneratedInvite? =
+    fun generateNewInvite(): AirMailGeneratedInvite? =
     generateProtectedInvite(
       passphrase = null,
       includeImapCredentials = true,
-      requireUnlockCode = true,
+      requireUnlockCode = false,
       ttlHours = 24
     )
 
 
   fun exportInviteUri(): String? = generateNewInvite()?.uri
 
-    fun connectFromInviteUri(
+     fun connectFromInviteUri(
     rawUri: String,
     passphrase: String? = null,
     replaceExistingAccount: Boolean = false
   ): Result<AirMailRatchetSession> = runCatching {
     ensureLoaded()
-    val trimmed = rawUri.trim()
+    val rawTrimmed = rawUri.trim()
+    val pipeIdx = rawTrimmed.indexOf('|')
+    val trimmed = if (pipeIdx > 0) rawTrimmed.substring(0, pipeIdx).trim() else rawTrimmed
+    val effectivePassphrase = passphrase?.takeIf { it.isNotBlank() }
+      ?: if (pipeIdx > 0) rawTrimmed.substring(pipeIdx + 1).trim().ifEmpty { null } else null
+
 
     var channelScopeId = ""
     var initialStealth = AirMailStealthPreset.OFF
@@ -534,8 +539,8 @@ object AirMailManager {
     var shouldStartPolling = false
 
     val (peerEmail, session) = when {
-      trimmed.startsWith(INVITE_PREFIX_V3, ignoreCase = true) -> {
-        val v3 = AirMailInviteCrypto.unsealInviteV3(trimmed, passphrase)
+        trimmed.startsWith(INVITE_PREFIX_V3, ignoreCase = true) -> {
+        val v3 = AirMailInviteCrypto.unsealInviteV3(trimmed, effectivePassphrase)
         joinedViaV3 = true
         channelScopeId = v3.channelScopeId
         initialStealth = v3.defaultStealthPreset
