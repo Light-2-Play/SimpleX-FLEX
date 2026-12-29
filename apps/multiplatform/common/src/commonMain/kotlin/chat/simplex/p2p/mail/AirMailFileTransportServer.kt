@@ -10,10 +10,13 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URL
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.Locale
 import java.util.UUID
+import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -50,13 +53,26 @@ data class AirMailFileTransportServerConfig(
     webdavUrl.trim().ifEmpty { preset.defaultWebdavUrl }.trimEnd('/')
 
   fun normalizedRemoteDir(): String {
-    val clean = remoteDir.trim().trim('/')
-    return if (clean.isEmpty()) "" else "/$clean"
+    val segments = sanitizedRemoteDirSegments()
+    return if (segments.isEmpty()) "" else "/" + segments.joinToString("/") { AirMailFileTransportServer.encodePathSegment(it) }
+  }
+
+  internal fun sanitizedRemoteDirSegments(): List<String> {
+    val raw = remoteDir.trim().trim('/')
+    if (raw.isEmpty()) return emptyList()
+    return raw.split('/')
+      .map { it.trim() }
+      .filter { seg ->
+        seg.isNotEmpty() &&
+          seg != "." &&
+          seg != ".." &&
+          seg.none { ch -> ch == '\r' || ch == '\n' || ch.code < 0x20 || ch.code == 0x7F }
+      }
   }
 
   fun isCloudStorageActive(): Boolean =
     mode == AirMailFileTransportMode.CLOUD_STORAGE &&
-      effectiveBaseUrl().startsWith("http", ignoreCase = true) &&
+      AirMailFileTransportServer.isSafeHttpsUrl(effectiveBaseUrl()) &&
       username.isNotBlank() &&
       appPassword.isNotBlank()
 }
@@ -93,6 +109,48 @@ object AirMailFileTransportServer {
   private const val READ_TIMEOUT_MS = 60_000
   private const val MAX_REDIRECTS = 4
 
+  private val IPV4_LITERAL_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
+  internal fun encodePathSegment(segment: String): String =
+    URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+
+  /**
+   * Defense-in-depth HTTPS-only and anti-SSRF validator enforced on all Cloud Storage URLs & redirects.
+   */
+  fun isSafeHttpsUrl(rawUrl: String): Boolean {
+    val trimmed = rawUrl.trim()
+    if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+    if (trimmed.contains("..") || trimmed.any { it == '\r' || it == '\n' || it.code < 0x20 }) return false
+    val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return false
+    if (!parsed.protocol.equals("https", ignoreCase = true)) return false
+    if (!parsed.userInfo.isNullOrEmpty()) return false
+    val host = parsed.host.trim().lowercase(Locale.US).trim('[', ']')
+    if (host.isEmpty()) return false
+    if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+      return false
+    }
+    if (host.contains(':')) {
+      if (host == "::1" || host == "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+        return false
+      }
+      return true
+    }
+    val m = IPV4_LITERAL_REGEX.matchEntire(host)
+    if (m != null) {
+      val a = m.groupValues[1].toIntOrNull() ?: return false
+      val b = m.groupValues[2].toIntOrNull() ?: return false
+      val c = m.groupValues[3].toIntOrNull() ?: return false
+      val d = m.groupValues[4].toIntOrNull() ?: return false
+      if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+      if (a == 0 || a == 10 || a == 127) return false
+      if (a == 169 && b == 254) return false
+      if (a == 172 && b in 16..31) return false
+      if (a == 192 && b == 168) return false
+      if (a == 100 && b in 64..127) return false
+    }
+    return true
+  }
+
   private fun isSocksReachable(host: String, port: Int): Boolean = runCatching {
     Socket().use { s ->
       s.connect(InetSocketAddress(host, port), 400)
@@ -108,6 +166,9 @@ object AirMailFileTransportServer {
   }
 
   private fun basicAuthHeader(username: String, password: String): String {
+    require(!username.contains('\r') && !username.contains('\n') && !password.contains('\r') && !password.contains('\n')) {
+      "Invalid control characters in Cloud Storage credentials"
+    }
     val raw = "$username:$password".toByteArray(StandardCharsets.UTF_8)
     return "Basic " + Base64.getEncoder().encodeToString(raw)
   }
@@ -130,7 +191,7 @@ object AirMailFileTransportServer {
     proxyAccount: AirMailAccountConfig? = null
   ): Result<Unit> = runCatching {
     require(cfg.isCloudStorageActive()) {
-      "Cloud Storage URL, username, and app password are required"
+      "Cloud Storage requires a public HTTPS URL, username, and app password"
     }
     val auth = basicAuthHeader(cfg.username, cfg.appPassword)
     val base = cfg.effectiveBaseUrl()
@@ -148,7 +209,7 @@ object AirMailFileTransportServer {
   }
 
   /**
-   * Streams a FLEX Q1-encrypted file to Cloud Storage via HTTP PUT under a random opaque filename.
+   * Streams a FLEX Q1-encrypted file to Cloud Storage via HTTPS PUT under a neutral opaque filename.
    */
   fun uploadFlexQ1File(
     cfg: AirMailFileTransportServerConfig,
@@ -163,14 +224,16 @@ object AirMailFileTransportServer {
 
     ensureDirectoryHierarchy(cfg, proxyAccount)
 
-    val remoteName = "fxq1_${UUID.randomUUID().toString().replace("-", "").take(20)}.bin"
+    val remoteName = "dat_${UUID.randomUUID().toString().replace("-", "").take(20)}.bin"
     val remoteUrl = "${cfg.effectiveBaseUrl()}${cfg.normalizedRemoteDir()}/$remoteName"
+    require(isSafeHttpsUrl(remoteUrl)) { "Refusing unsafe Cloud Storage upload URL" }
+
     val auth = basicAuthHeader(cfg.username, cfg.appPassword)
     val proxy = resolveProxy(proxyAccount)
     val sha256 = MessageDigest.getInstance("SHA-256")
     val totalLen = encryptedFlexQ1File.length()
 
-    val conn = (URL(remoteUrl).openConnection(proxy) as HttpURLConnection).apply {
+    val conn = (URL(remoteUrl).openConnection(proxy) as HttpsURLConnection).apply {
       requestMethod = "PUT"
       doOutput = true
       instanceFollowRedirects = false
@@ -218,27 +281,32 @@ object AirMailFileTransportServer {
   }
 
   /**
-   * Streams the encrypted FXQ1 container from Cloud Storage and verifies ciphertext SHA-256 + FXQ1 header.
+   * Streams the encrypted FXQ1 container from Cloud Storage over HTTPS only,
+   * validating every redirect target, exact ciphertext size, SHA-256, and FXQ1 header.
    */
   fun downloadFlexQ1File(
     pointer: AirMailCloudFilePointer,
     destFile: File,
     proxyAccount: AirMailAccountConfig? = null
   ): Boolean {
+    if (!isSafeHttpsUrl(pointer.remoteUrl)) return false
     destFile.parentFile?.mkdirs()
     val tmp = File(destFile.parentFile, "${destFile.name}.dl")
     val proxy = resolveProxy(proxyAccount)
     val initialHost = runCatching { URL(pointer.remoteUrl).host }.getOrNull().orEmpty()
-    val auth = basicAuthHeader(pointer.authUsername, pointer.authPassword)
+    val auth = runCatching { basicAuthHeader(pointer.authUsername, pointer.authPassword) }.getOrNull() ?: return false
 
     var currentUrl = pointer.remoteUrl
     var redirects = 0
 
     try {
       while (redirects <= MAX_REDIRECTS) {
+        if (!isSafeHttpsUrl(currentUrl)) return false
         val target = URL(currentUrl)
+        if (!target.protocol.equals("https", ignoreCase = true)) return false
+
         val sameHost = target.host.equals(initialHost, ignoreCase = true)
-        val conn = (target.openConnection(proxy) as HttpURLConnection).apply {
+        val conn = (target.openConnection(proxy) as HttpsURLConnection).apply {
           requestMethod = "GET"
           instanceFollowRedirects = false
           connectTimeout = CONNECT_TIMEOUT_MS
@@ -253,7 +321,9 @@ object AirMailFileTransportServer {
           val code = conn.responseCode
           if (code in listOf(301, 302, 303, 307, 308)) {
             val loc = conn.getHeaderField("Location") ?: return false
-            currentUrl = URL(target, loc).toString()
+            val resolved = URL(target, loc).toString()
+            if (!isSafeHttpsUrl(resolved)) return false
+            currentUrl = resolved
             redirects++
             continue
           }
@@ -278,6 +348,10 @@ object AirMailFileTransportServer {
             }
           }
 
+          if (pointer.encryptedSizeBytes > 0L && totalRead != pointer.encryptedSizeBytes) {
+            runCatching { tmp.delete() }
+            return false
+          }
           val actualHash = md.digest().joinToString("") { "%02x".format(it) }
           if (!actualHash.equals(pointer.encryptedSha256, ignoreCase = true)) {
             runCatching { tmp.delete() }
@@ -303,7 +377,7 @@ object AirMailFileTransportServer {
   }
 
   /**
-   * Immediately deletes the encrypted file from Cloud Storage after User 2 receives and decrypts it.
+   * Immediately deletes the encrypted file from Cloud Storage over HTTPS after User 2 receives it.
    * Treats HTTP 200..299, 404, and 410 as successfully deleted.
    */
   fun deleteRemoteFile(
@@ -313,10 +387,11 @@ object AirMailFileTransportServer {
     proxyAccount: AirMailAccountConfig? = null
   ): Boolean {
     if (remoteUrl.isBlank()) return true
+    if (!isSafeHttpsUrl(remoteUrl)) return false
     val proxy = resolveProxy(proxyAccount)
-    val auth = basicAuthHeader(authUsername, authPassword)
+    val auth = runCatching { basicAuthHeader(authUsername, authPassword) }.getOrNull() ?: return false
     return runCatching {
-      val conn = (URL(remoteUrl).openConnection(proxy) as HttpURLConnection).apply {
+      val conn = (URL(remoteUrl).openConnection(proxy) as HttpsURLConnection).apply {
         requestMethod = "DELETE"
         instanceFollowRedirects = false
         connectTimeout = CONNECT_TIMEOUT_MS
@@ -349,16 +424,15 @@ object AirMailFileTransportServer {
     cfg: AirMailFileTransportServerConfig,
     proxyAccount: AirMailAccountConfig?
   ) {
-    val cleanPath = cfg.remoteDir.trim().trim('/')
-    if (cleanPath.isEmpty()) return
+    val segments = cfg.sanitizedRemoteDirSegments()
+    if (segments.isEmpty()) return
     val base = cfg.effectiveBaseUrl()
     val auth = basicAuthHeader(cfg.username, cfg.appPassword)
     val proxy = resolveProxy(proxyAccount)
 
     var accum = ""
-    for (segment in cleanPath.split('/')) {
-      if (segment.isBlank()) continue
-      accum += "/$segment"
+    for (segment in segments) {
+      accum += "/${encodePathSegment(segment)}"
       val code = sendWebDavMethod(
         urlStr = "$base$accum/",
         method = "MKCOL",
@@ -373,8 +447,8 @@ object AirMailFileTransportServer {
   }
 
   /**
-   * Executes WebDAV control methods (MKCOL, PROPFIND) directly over TLS/TCP socket
-   * so Android's HttpURLConnection never throws ProtocolException.
+   * Executes WebDAV control methods (MKCOL, PROPFIND) strictly over TLS with full hostname verification
+   * so Android's HttpURLConnection never throws ProtocolException and MITM certificates are rejected.
    */
   private fun sendWebDavMethod(
     urlStr: String,
@@ -383,29 +457,32 @@ object AirMailFileTransportServer {
     extraHeaders: Map<String, String>,
     proxy: Proxy
   ): Int {
+    require(isSafeHttpsUrl(urlStr)) { "Refusing non-HTTPS or unsafe WebDAV URL" }
     val url = URL(urlStr)
-    val isHttps = url.protocol.equals("https", ignoreCase = true)
-    val port = if (url.port > 0) url.port else if (isHttps) 443 else 80
-    val path = url.file.ifEmpty { "/" } 
-    val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) url.host else "${url.host}:$port"
+    val port = if (url.port > 0) url.port else 443
+    val path = url.file.ifEmpty { "/" }
+    require(!path.any { it == '\r' || it == '\n' || it == ' ' || it.code < 0x20 }) {
+      "Unsafe characters in WebDAV request path"
+    }
+    val hostHeader = if (port == 443) url.host else "${url.host}:$port"
 
     val rawSock = Socket(proxy)
     rawSock.connect(InetSocketAddress(url.host, port), CONNECT_TIMEOUT_MS)
     rawSock.soTimeout = READ_TIMEOUT_MS
 
-    val activeSock: Socket = if (isHttps) {
-      val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-      (factory.createSocket(rawSock, url.host, port, true) as SSLSocket).apply {
-        soTimeout = READ_TIMEOUT_MS
-        runCatching {
-          val params = sslParameters
-          params.serverNames = listOf(SNIHostName(url.host))
-          sslParameters = params
-        }
-        startHandshake()
+    val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+    val sslSock = (factory.createSocket(rawSock, url.host, port, true) as SSLSocket).apply {
+      soTimeout = READ_TIMEOUT_MS
+      runCatching {
+        val params = sslParameters
+        params.serverNames = listOf(SNIHostName(url.host))
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        sslParameters = params
       }
-    } else {
-      rawSock
+      startHandshake()
+      check(HttpsURLConnection.getDefaultHostnameVerifier().verify(url.host, session)) {
+        "TLS hostname verification failed for ${url.host}"
+      }
     }
 
     try {
@@ -415,20 +492,21 @@ object AirMailFileTransportServer {
         append("Authorization: $authHeader\r\n")
         append("User-Agent: WebDAV-Client/1.0\r\n")
         for ((k, v) in extraHeaders) {
+          require(!k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n'))
           append("$k: $v\r\n")
         }
         append("Content-Length: 0\r\n")
         append("Connection: close\r\n\r\n")
       }
-      val out = BufferedOutputStream(activeSock.getOutputStream())
+      val out = BufferedOutputStream(sslSock.getOutputStream())
       out.write(req.toByteArray(StandardCharsets.UTF_8))
       out.flush()
 
-      val inp = BufferedInputStream(activeSock.getInputStream())
+      val inp = BufferedInputStream(sslSock.getInputStream())
       val statusLine = readAsciiLine(inp) ?: return 0
       return statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
     } finally {
-      runCatching { activeSock.close() }
+      runCatching { sslSock.close() }
       runCatching { rawSock.close() }
     }
   }
