@@ -1163,96 +1163,112 @@ private fun openAirVerifyCodeModal(
     var checkResult by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
 
-    Column(
+    Box(
       modifier = Modifier
         .fillMaxSize()
+        .imePadding()
         .verticalScroll(rememberScrollState())
         .padding(DEFAULT_PADDING),
-      verticalArrangement = Arrangement.spacedBy(14.dp)
+      contentAlignment = Alignment.Center
     ) {
-      Text(
-        text = "Verify $contactName",
-        style = MaterialTheme.typography.h1,
-        fontWeight = FontWeight.SemiBold
-      )
-      Text(
-        text = "Compare this safety code with $contactName over another trusted channel to verify end-to-end encryption.",
-        style = MaterialTheme.typography.body2,
-        color = MaterialTheme.colors.secondary
-      )
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 460.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+      ) {
+        Text(
+          text = "Verify $contactName",
+          style = MaterialTheme.typography.h1,
+          fontWeight = FontWeight.SemiBold,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+          text = "Compare this safety code with $contactName over another trusted channel to verify end-to-end encryption.",
+          style = MaterialTheme.typography.body2,
+          color = MaterialTheme.colors.secondary,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.fillMaxWidth()
+        )
 
-      SectionView("Safety Code") {
-        SectionItemView(click = {
-          clipboard.setText(AnnotatedString(fingerprint))
-          showToast(generalGetString(MR.strings.copied))
-        }) {
+        SectionView("Safety Code") {
+          SectionItemView(click = {
+            clipboard.setText(AnnotatedString(fingerprint))
+            showToast(generalGetString(MR.strings.copied))
+          }) {
+            Text(
+              text = fingerprint,
+              fontFamily = FontFamily.Monospace,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 14.sp,
+              color = MaterialTheme.colors.onSurface,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.fillMaxWidth()
+            )
+          }
+        }
+
+        OutlinedTextField(
+          value = inputCode,
+          onValueChange = {
+            inputCode = it
+            checkResult = null
+          },
+          label = { Text("Paste peer safety code to compare") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth()
+        )
+
+        if (checkResult != null) {
           Text(
-            text = fingerprint,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            color = MaterialTheme.colors.onSurface
+            text = checkResult!!,
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center,
+            color = if (isVerified) MaterialTheme.colors.primary else MaterialTheme.colors.error,
+            modifier = Modifier.fillMaxWidth()
           )
         }
-      }
 
-      OutlinedTextField(
-        value = inputCode,
-        onValueChange = {
-          inputCode = it
-          checkResult = null
-        },
-        label = { Text("Paste peer safety code to compare") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-
-      if (checkResult != null) {
-        Text(
-          text = checkResult!!,
-          fontSize = 13.sp,
-          color = if (isVerified) MaterialTheme.colors.primary else MaterialTheme.colors.error
-        )
-      }
-
-      Button(
-        onClick = {
-          val ok = onVerifyInput(inputCode)
-          if (ok) {
-            isVerified = true
-            checkResult = "Safety code matches — contact verified"
-            RichHaptics.perform(HapticPattern.SUCCESS)
-          } else {
-            checkResult = "Code does not match"
-            RichHaptics.perform(HapticPattern.ERROR)
-          }
-        },
-        enabled = inputCode.isNotBlank(),
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp)
-      ) {
-        Text("Compare & Verify")
-      }
-
-      SectionView {
-        SectionItemViewSpaceBetween(
-          click = {
-            isVerified = !isVerified
-            onSetVerified(isVerified)
-          }
+        Button(
+          onClick = {
+            val ok = onVerifyInput(inputCode)
+            if (ok) {
+              isVerified = true
+              checkResult = "Safety code matches — contact verified"
+              RichHaptics.perform(HapticPattern.SUCCESS)
+            } else {
+              checkResult = "Code does not match"
+              RichHaptics.perform(HapticPattern.ERROR)
+            }
+          },
+          enabled = inputCode.isNotBlank(),
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp)
         ) {
-          Text(if (isVerified) "Contact Verified" else "Mark Contact Verified")
-          DefaultSwitch(
-            checked = isVerified,
-            onCheckedChange = {
-              isVerified = it
+          Text("Compare & Verify")
+        }
+
+        SectionView {
+          SectionItemViewSpaceBetween(
+            click = {
+              isVerified = !isVerified
               onSetVerified(isVerified)
             }
-          )
+          ) {
+            Text(if (isVerified) "Contact Verified" else "Mark Contact Verified")
+            DefaultSwitch(
+              checked = isVerified,
+              onCheckedChange = {
+                isVerified = it
+                onSetVerified(it)
+              }
+            )
+          }
         }
       }
-
-      SectionBottomSpacer()
     }
   }
 }
+
