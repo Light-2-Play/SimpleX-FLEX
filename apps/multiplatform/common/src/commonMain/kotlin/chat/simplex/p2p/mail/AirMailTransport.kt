@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.Deflater
 import java.util.zip.Inflater
+import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -224,6 +225,10 @@ object AirMailTransport {
   private const val IDLE_REFRESH_MAX_MS = 580_000L // 9.6 min (randomized jitter)
   private const val RECENT_SCAN_LIMIT = 80
   private const val MAX_STEALTH_L1_ENVELOPE_BYTES = 512 * 1024
+  private const val MAX_IMAP_LINE_BYTES = 256 * 1024
+  private const val MAX_IMAP_LITERAL_BYTES = 32 * 1024 * 1024
+  private const val MAX_DECODED_ATTACHMENT_BYTES = 24 * 1024 * 1024
+  private const val MAX_MIME_PARTS = 16
   private const val BLOB_START_MARKER = "-----BEGIN AIRMAIL BLOB:"
   private const val BLOB_END_MARKER = "-----END AIRMAIL BLOB-----"
 
@@ -233,6 +238,7 @@ object AirMailTransport {
   }
 
   private val UID_FIELD_REGEX = Regex("\\bUID\\s+(\\d+)", RegexOption.IGNORE_CASE)
+  private val RFC822_SIZE_REGEX = Regex("\\bRFC822\\.SIZE\\s+(\\d+)", RegexOption.IGNORE_CASE)
   private val EXISTS_REGEX = Regex("^\\*\\s+(\\d+)\\s+EXISTS\\b", RegexOption.IGNORE_CASE)
   private val UIDVALIDITY_REGEX = Regex("\\[UIDVALIDITY\\s+(\\d+)\\]", RegexOption.IGNORE_CASE)
   private val APPENDUID_REGEX = Regex("\\[APPENDUID\\s+(\\d+)\\s+(\\d+)\\]", RegexOption.IGNORE_CASE)
@@ -301,6 +307,10 @@ object AirMailTransport {
   }.getOrDefault(false)
 
   private fun openRawSocket(cfg: AirMailAccountConfig, host: String, port: Int): Socket {
+    require(host.isNotBlank() && host.none { it.isWhitespace() || it.code < 0x20 }) {
+      "Invalid IMAP host"
+    }
+    require(port in 1..65535) { "Invalid IMAP port ($port)" }
     val useProxy = cfg.useSocksProxy && isLocalSocksReachable(cfg.socksHost, cfg.socksPort)
     val sock = if (useProxy) {
       Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress(cfg.socksHost, cfg.socksPort)))
@@ -312,17 +322,30 @@ object AirMailTransport {
     return sock
   }
 
+  /**
+   * Wraps the TCP socket in TLS with SNI and strict RFC 2818 hostname verification
+   * to prevent MITM attacks on IMAP credentials.
+   */
   private fun wrapTls(raw: Socket, host: String, port: Int): SSLSocket {
     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
     val ssl = factory.createSocket(raw, host, port, true) as SSLSocket
     ssl.soTimeout = READ_TIMEOUT_MS
-    runCatching {
-      val params = ssl.sslParameters
-      params.serverNames = listOf(SNIHostName(host))
-      ssl.sslParameters = params
+    try {
+      runCatching {
+        val params = ssl.sslParameters
+        params.serverNames = listOf(SNIHostName(host))
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        ssl.sslParameters = params
+      }
+      ssl.startHandshake()
+      check(HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.session)) {
+        "TLS hostname verification failed for $host"
+      }
+      return ssl
+    } catch (t: Throwable) {
+      runCatching { ssl.close() }
+      throw t
     }
-    ssl.startHandshake()
-    return ssl
   }
 
   private fun safeWorkDir(provided: File?, subName: String): File {
@@ -583,8 +606,8 @@ object AirMailTransport {
         ignoredNonAirMailKeys.clear()
       }
 
-      val raw = openRawSocket(cfg, cfg.imapHost, cfg.imapPort)
-      val ssl = wrapTls(raw, cfg.imapHost, cfg.imapPort)
+      val raw = openRawSocket(cfg, cfg.imapHost.trim(), cfg.imapPort)
+      val ssl = wrapTls(raw, cfg.imapHost.trim(), cfg.imapPort)
       rawSock = raw
       sslSock = ssl
       reader = LineByteReader(BufferedInputStream(ssl.getInputStream(), 64 * 1024))
@@ -594,23 +617,26 @@ object AirMailTransport {
       parseCapabilitiesFromText(greeting)
 
       runCatching {
-        val capResp = sendCmd("CAPABILITY")
+        val capResp = sendCmd("CAPABILITY", logLabel = "CAPABILITY")
         capResp.lines.forEach { parseCapabilitiesFromText(it) }
       }
 
       AirMailAntiBanGuard.recordLogin()
-      val loginResp = sendCmd("LOGIN ${imapQuote(cfg.username)} ${imapQuote(cfg.appPassword)}")
+      val loginResp = sendCmd(
+        cmd = "LOGIN ${imapQuote(cfg.username)} ${imapQuote(cfg.appPassword)}",
+        logLabel = "LOGIN"
+      )
       parseCapabilitiesFromText(loginResp.statusLine)
       loginResp.lines.forEach { parseCapabilitiesFromText(it) }
 
       // Refresh post-auth capabilities (many servers only advertise APPENDLIMIT/IDLE after LOGIN)
       runCatching {
-        val capResp = sendCmd("CAPABILITY")
+        val capResp = sendCmd("CAPABILITY", logLabel = "CAPABILITY")
         capResp.lines.forEach { parseCapabilitiesFromText(it) }
       }
 
       draftsFolder = discoverDraftsFolder()
-      val selectResp = sendCmd("SELECT ${imapQuote(draftsFolder)}")
+      val selectResp = sendCmd("SELECT ${imapQuote(draftsFolder)}", logLabel = "SELECT")
       updateMailboxMeta(selectResp.lines)
     }
 
@@ -622,16 +648,15 @@ object AirMailTransport {
       if (uids.isEmpty()) return
       runCatching {
         if (supportsUidPlus) {
-          val resp = sendCmd("UID EXPUNGE ${uids.joinToString(",")}")
+          val resp = sendCmd("UID EXPUNGE ${uids.joinToString(",")}", logLabel = "UID EXPUNGE")
           updateMailboxMeta(resp.lines)
         } else if (!cfg.strictPeerDraftIsolation) {
-          val resp = sendCmd("EXPUNGE")
+          val resp = sendCmd("EXPUNGE", logLabel = "EXPUNGE")
           updateMailboxMeta(resp.lines)
         }
       }
     }
 
-    
     private fun parseCapabilitiesFromText(text: String) {
       val upper = text.uppercase(Locale.US)
       if (upper.contains(" IDLE") || upper.endsWith("IDLE")) {
@@ -654,12 +679,17 @@ object AirMailTransport {
 
     private fun discoverDraftsFolder(): String {
       val override = cfg.draftsFolderOverride.trim()
-      if (override.isNotEmpty()) return override
+      if (override.isNotEmpty()) {
+        require(override.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+          "Invalid characters in Drafts folder override"
+        }
+        return override
+      }
 
       var specialUseDrafts: String? = null
       var fallbackDrafts: String? = null
       runCatching {
-        val listResp = sendCmd("LIST \"\" \"*\"")
+        val listResp = sendCmd("LIST \"\" \"*\"", logLabel = "LIST")
         for (line in listResp.lines) {
           if (!line.startsWith("* LIST ", ignoreCase = true)) continue
           val closeParen = line.indexOf(')')
@@ -669,6 +699,7 @@ object AirMailTransport {
 
           val rest = line.substring(closeParen + 1).trim()
           val folderName = extractImapListFolderName(rest) ?: continue
+          if (folderName.any { it == '\r' || it == '\n' || it == '\u0000' }) continue
 
           if (flags.contains("\\drafts")) {
             specialUseDrafts = folderName
@@ -683,7 +714,7 @@ object AirMailTransport {
     }
 
     fun sendNoop() {
-      val resp = sendCmd("NOOP")
+      val resp = sendCmd("NOOP", logLabel = "NOOP")
       updateMailboxMeta(resp.lines)
     }
 
@@ -711,7 +742,6 @@ object AirMailTransport {
 
       val ack = reader.readLineAscii() ?: error("IMAP EOF entering IDLE")
       if (!ack.startsWith("+")) {
-        // Server rejected IDLE unexpectedly; read until tagged completion
         if (!ack.startsWith("$tag ")) {
           while (true) {
             val l = reader.readLineAscii() ?: error("IMAP EOF after IDLE reject")
@@ -751,7 +781,6 @@ object AirMailTransport {
             return
           }
 
-          // Server pushed a new draft or mailbox update -> exit IDLE immediately to scan!
           EXISTS_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { newCount ->
             existsCount = newCount
             sendDoneOnce()
@@ -855,7 +884,8 @@ object AirMailTransport {
 
     /**
      * Scans recent Drafts headers with BODY.PEEK (never sets \Seen on foreign drafts).
-     * Skips all own drafts and deletes a peer draft ONLY after [onIncomingItem] confirms decryption + disk save.
+     * Skips oversized drafts (> 32 MiB) before fetching body to prevent OOM.
+     * Deletes a peer draft ONLY after [onIncomingItem] confirms decryption + disk save.
      */
     suspend fun scanDrafts(
       isOwnDraft: (folder: String, uidValidity: Long, uid: Long, messageId: String?) -> Boolean,
@@ -863,7 +893,7 @@ object AirMailTransport {
       onRememberOwnDraftUid: (folder: String, uidValidity: Long, uid: Long, messageId: String) -> Unit,
       onIncomingItem: suspend (FetchedMailItem) -> Boolean
     ): Int {
-      val noopResp = sendCmd("NOOP")
+      val noopResp = sendCmd("NOOP", logLabel = "NOOP")
       updateMailboxMeta(noopResp.lines)
       if (existsCount <= 0) return 0
 
@@ -871,7 +901,10 @@ object AirMailTransport {
       val startSeq = (existsCount - RECENT_SCAN_LIMIT + 1).coerceAtLeast(1)
 
       val hdrResp = runCatching {
-        sendCmd("FETCH $startSeq:$existsCount (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT REFERENCES X-AM-TAG CONTENT-TYPE)])")
+        sendCmd(
+          cmd = "FETCH $startSeq:$existsCount (UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT REFERENCES X-AM-TAG CONTENT-TYPE)])",
+          logLabel = "FETCH HEADERS"
+        )
       }.getOrNull() ?: return 0
 
       val candidates = ArrayList<Pair<Long, String?>>()
@@ -895,6 +928,15 @@ object AirMailTransport {
         val ignKey = "${cfg.email.lowercase(Locale.US)}|$draftsFolder:$uidValidity:$uid"
         if (ignKey in ignoredNonAirMailKeys) continue
 
+        // Skip abnormally large drafts before downloading BODY.PEEK[] (OOM protection)
+        val rfc822Size = RFC822_SIZE_REGEX.find(lit.beforeLine)?.groupValues?.get(1)?.toLongOrNull()
+          ?: RFC822_SIZE_REGEX.find(lit.afterLine)?.groupValues?.get(1)?.toLongOrNull()
+          ?: 0L
+        if (rfc822Size > MAX_IMAP_LITERAL_BYTES.toLong()) {
+          ignoredNonAirMailKeys.add(ignKey)
+          continue
+        }
+
         val looksRelevant = hdrText.contains("ref.am.", ignoreCase = true) ||
           hdrText.contains("x-am-tag", ignoreCase = true) ||
           hdrText.contains("[AM:", ignoreCase = true) ||
@@ -913,11 +955,13 @@ object AirMailTransport {
 
       if (candidates.isEmpty()) return 0
 
-           var acceptedCount = 0
+      var acceptedCount = 0
       val deletedUids = mutableListOf<Long>()
 
       for ((uid, headerMsgId) in candidates.sortedBy { it.first }) {
-        val fetchResp = runCatching { sendCmd("UID FETCH $uid BODY.PEEK[]") }.getOrNull() ?: continue
+        val fetchResp = runCatching {
+          sendCmd("UID FETCH $uid BODY.PEEK[]", logLabel = "UID FETCH")
+        }.getOrNull() ?: continue
         val rawMessage = fetchResp.largestLiteralAsString() ?: fetchResp.lines.joinToString("\n")
         val extracted = extractFetchedItem(uid, draftsFolder, uidValidity, rawMessage, effectiveBlobDir, headerMsgId)
 
@@ -937,7 +981,7 @@ object AirMailTransport {
           acceptedCount++
           if (cfg.deleteProcessedMail) {
             runCatching {
-              sendCmd("UID STORE $uid +FLAGS.SILENT (\\Deleted)")
+              sendCmd("UID STORE $uid +FLAGS.SILENT (\\Deleted)", logLabel = "UID STORE")
               deletedUids.add(uid)
             }
           }
@@ -952,7 +996,7 @@ object AirMailTransport {
      * Garbage-collects ONLY expired drafts authored by this local device.
      * Double-checks Message-ID before marking \Deleted so a peer's draft can NEVER be harmed.
      */
-        fun cleanupExpiredOwnDrafts(
+    fun cleanupExpiredOwnDrafts(
       expired: List<AirMailOwnDraftRecord>,
       onCleaned: (messageId: String) -> Unit
     ) {
@@ -967,7 +1011,7 @@ object AirMailTransport {
           continue
         }
         val hdrResp = runCatching {
-          sendCmd("UID FETCH ${rec.uid} (BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+          sendCmd("UID FETCH ${rec.uid} (BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])", logLabel = "UID FETCH MSGID")
         }.getOrNull()
         val hdrText = hdrResp?.largestLiteralAsString().orEmpty()
         val actualMsgId = MESSAGE_ID_HEADER_REGEX.find(hdrText)?.groupValues?.get(1)?.trim()
@@ -976,7 +1020,7 @@ object AirMailTransport {
           onCleaned(rec.messageId)
         } else if (actualMsgId.equals(rec.messageId, ignoreCase = true)) {
           runCatching {
-            sendCmd("UID STORE ${rec.uid} +FLAGS.SILENT (\\Deleted)")
+            sendCmd("UID STORE ${rec.uid} +FLAGS.SILENT (\\Deleted)", logLabel = "UID STORE")
             deletedUids.add(rec.uid)
             onCleaned(rec.messageId)
           }
@@ -988,10 +1032,9 @@ object AirMailTransport {
       expungeExactUids(deletedUids)
     }
 
-
     private fun nextTag(): String = "A%04d".format(tagCounter++)
 
-    private fun sendCmd(cmd: String): ImapResponse {
+    private fun sendCmd(cmd: String, logLabel: String = cmd.substringBefore(' ')): ImapResponse {
       val tag = nextTag()
       synchronized(writeLock) {
         out.write("$tag $cmd\r\n".toByteArray(StandardCharsets.UTF_8))
@@ -1009,7 +1052,11 @@ object AirMailTransport {
         }
         val litMatch = LITERAL_REGEX.find(line)
         if (litMatch != null) {
-          val size = litMatch.groupValues[1].toIntOrNull() ?: 0
+          val sizeL = litMatch.groupValues[1].toLongOrNull() ?: 0L
+          require(sizeL in 0L..MAX_IMAP_LITERAL_BYTES.toLong()) {
+            "IMAP literal exceeds safety limit ($sizeL bytes)"
+          }
+          val size = sizeL.toInt()
           val litBytes = if (size > 0) reader.readExactBytes(size) else ByteArray(0)
           lines.add(line)
           val litObj = ImapLiteral(beforeLine = line, bytes = litBytes)
@@ -1019,7 +1066,8 @@ object AirMailTransport {
         }
         if (line.startsWith("$tag ")) {
           if (!line.startsWith("$tag OK", ignoreCase = true)) {
-            error("IMAP command failed ($cmd): $line")
+            // Never leak command arguments (such as LOGIN password) in exception messages
+            error("IMAP $logLabel failed: $line")
           }
           return ImapResponse(line, lines, literals)
         }
@@ -1042,6 +1090,9 @@ object AirMailTransport {
     }
   }
 
+  private fun sanitizeHeaderToken(raw: String, fallback: String = ""): String =
+    raw.replace(Regex("[\\r\\n\\u0000<>\"\\\\]"), "").trim().ifEmpty { fallback }
+
   /**
    * Builds a clean RFC 5322 draft MIME file on disk for streaming IMAP APPEND.
    * Returns a temporary ZIP file if Stealth L1 wrapped a chunk blob (caller deletes it).
@@ -1054,6 +1105,11 @@ object AirMailTransport {
   ): File? {
     val hasBlob = !req.blobName.isNullOrBlank() && req.encryptedBlobFile != null && req.encryptedBlobFile.exists()
     var tempStealthZip: File? = null
+
+    val safeEmail = sanitizeHeaderToken(cfg.email, "user@mail.local")
+    val safeMessageId = sanitizeHeaderToken(req.messageId, "${UUID.randomUUID()}@mail.local")
+    val safeBlindTag = sanitizeHeaderToken(req.envelope.blindTag, "0000000000")
+    val safeBlobName = req.blobName?.replace(Regex("[^a-zA-Z0-9._-]"), "_")?.ifBlank { "blob.bin" } ?: "blob.bin"
 
     BufferedOutputStream(destMimeFile.outputStream(), 64 * 1024).use { out ->
       fun writeLine(line: String) {
@@ -1114,8 +1170,8 @@ object AirMailTransport {
       if (req.stealthPreset == AirMailStealthPreset.STEALTH_L1) {
         val packedEnvelope = packStealthL1Envelope(req.envelope)
         val cover = AirMailStealthL1.buildCoverMail(
-          sessionId = req.threadMessageId ?: req.messageId,
-          senderEmail = cfg.email,
+          sessionId = req.threadMessageId ?: safeMessageId,
+          senderEmail = safeEmail,
           senderName = req.senderDisplayName,
           isReply = isReply,
           envelopeBytes = packedEnvelope
@@ -1124,9 +1180,9 @@ object AirMailTransport {
         val outerBoundary = "----=_Part_${UUID.randomUUID().toString().replace("-", "").take(20)}"
         val altBoundary = "----=_Alt_${UUID.randomUUID().toString().replace("-", "").take(20)}"
 
-        writeLine("From: ${formatFromHeader(req.senderDisplayName, cfg.email)}")
+        writeLine("From: ${formatFromHeader(req.senderDisplayName, safeEmail)}")
         writeLine("Date: ${dateFmt.format(Date())}")
-        writeLine("Message-ID: <${req.messageId}>")
+        writeLine("Message-ID: <$safeMessageId>")
         writeLine("Subject: ${encodeHeaderIfNeeded(cleanSubject)}")
         writeLine("MIME-Version: 1.0")
         writeLine("Content-Type: multipart/mixed; boundary=\"$outerBoundary\"")
@@ -1167,16 +1223,16 @@ object AirMailTransport {
         writeLine("--$outerBoundary--")
       } else {
         // Default OFF mode: clean pure-IMAP draft with FLEX Q1 armor and optional chunk attachment
-        val senderDomain = cfg.email.substringAfter("@", "mail.local").ifBlank { "mail.local" }
-        val refTag = "ref.am.${req.envelope.blindTag}@$senderDomain"
+        val senderDomain = sanitizeHeaderToken(safeEmail.substringAfter("@", "mail.local"), "mail.local")
+        val refTag = "ref.am.$safeBlindTag@$senderDomain"
         val armored = AirMailCryptoEngine.armorEnvelope(req.envelope)
         val cleanPrefix = req.subjectPrefix.replace("\r", " ").replace("\n", " ").trim().ifBlank { "Sync notes" }
 
-        writeLine("From: <${cfg.email}>")
+        writeLine("From: <$safeEmail>")
         writeLine("Date: ${dateFmt.format(Date())}")
-        writeLine("Message-ID: <${req.messageId}>")
+        writeLine("Message-ID: <$safeMessageId>")
         writeLine("References: <$refTag>")
-        writeLine("Subject: $cleanPrefix [AM:${req.envelope.blindTag}]")
+        writeLine("Subject: ${encodeHeaderIfNeeded("$cleanPrefix [AM:$safeBlindTag]")}")
         writeLine("MIME-Version: 1.0")
 
         if (!hasBlob) {
@@ -1199,8 +1255,8 @@ object AirMailTransport {
           }
           writeLine("")
           writeLine("--$boundary")
-          writeLine("Content-Type: application/octet-stream; name=\"${req.blobName}\"")
-          writeLine("Content-Disposition: attachment; filename=\"${req.blobName}\"")
+          writeLine("Content-Type: application/octet-stream; name=\"$safeBlobName\"")
+          writeLine("Content-Disposition: attachment; filename=\"$safeBlobName\"")
           writeLine("Content-Transfer-Encoding: base64")
           writeLine("")
           writeBase64File(req.encryptedBlobFile!!, lineLen = 76)
@@ -1260,14 +1316,21 @@ object AirMailTransport {
     return null
   }
 
+  private fun decodeBase64Bounded(b64: String, maxDecodedBytes: Int): ByteArray? {
+    // Base64 expands data by ~4/3; reject obviously oversized bodies before allocating
+    val maxEncodedChars = ((maxDecodedBytes.toLong() * 4L) / 3L) + (maxDecodedBytes.toLong() / 16L) + 1024L
+    if (b64.length.toLong() > maxEncodedChars) return null
+    val bytes = runCatching { Base64.getMimeDecoder().decode(b64) }.getOrNull() ?: return null
+    return bytes.takeIf { it.isNotEmpty() && it.size <= maxDecodedBytes }
+  }
+
   private fun extractBinaryAttachmentPart(uid: Long, rawMessage: String, blobDir: File): Pair<String, File>? {
     val leafParts = mutableListOf<MimeLeafPart>()
     collectBase64LeafParts(rawMessage, leafParts, depth = 0)
     for (part in leafParts) {
       val ct = part.contentType.lowercase(Locale.US)
       if (ct.startsWith("text/")) continue
-      val bytes = runCatching { Base64.getMimeDecoder().decode(part.base64Body) }.getOrNull() ?: continue
-      if (bytes.isEmpty()) continue
+      val bytes = decodeBase64Bounded(part.base64Body, MAX_DECODED_ATTACHMENT_BYTES) ?: continue
       blobDir.mkdirs()
       val safeName = (part.fileName ?: "blob_${uid}.bin").replace(Regex("[^a-zA-Z0-9._-]"), "_")
       val dest = File(blobDir, "bin_rx_${uid}_$safeName")
@@ -1293,19 +1356,21 @@ object AirMailTransport {
 
     var foundEnvelope: AirMailOuterEnvelope? = null
     var carrierIndex = -1
-    val decodedParts = ArrayList<Pair<MimeLeafPart, ByteArray>>(leafParts.size)
 
+    // Pass 1: find the small PNG carrier without holding large attachment byte arrays in RAM
     for (i in leafParts.indices) {
       val part = leafParts[i]
-      val bytes = runCatching { Base64.getMimeDecoder().decode(part.base64Body) }.getOrNull() ?: continue
-      decodedParts.add(part to bytes)
-      if (foundEnvelope == null && isPngBytes(bytes)) {
+      val ct = part.contentType.lowercase(Locale.US)
+      if (ct.startsWith("text/")) continue
+      val bytes = decodeBase64Bounded(part.base64Body, 2 * 1024 * 1024) ?: continue
+      if (isPngBytes(bytes)) {
         val rawPayload = AirMailStealthL1.tryExtractPayloadFromPng(bytes)
         if (rawPayload != null) {
           val env = unpackStealthL1Envelope(rawPayload)
           if (env != null) {
             foundEnvelope = env
-            carrierIndex = decodedParts.lastIndex
+            carrierIndex = i
+            break
           }
         }
       }
@@ -1313,13 +1378,15 @@ object AirMailTransport {
 
     val envelope = foundEnvelope ?: return null
 
+    // Pass 2: decode at most one companion binary attachment
     var blobFile: File? = null
     var blobName: String? = null
-    for (i in decodedParts.indices) {
+    for (i in leafParts.indices) {
       if (i == carrierIndex) continue
-      val (part, bytes) = decodedParts[i]
+      val part = leafParts[i]
       val ct = part.contentType.lowercase(Locale.US)
-      if (ct.startsWith("text/") || bytes.isEmpty()) continue
+      if (ct.startsWith("text/")) continue
+      val bytes = decodeBase64Bounded(part.base64Body, MAX_DECODED_ATTACHMENT_BYTES) ?: continue
 
       blobDir.mkdirs()
       val safeName = (part.fileName ?: "blob_${System.currentTimeMillis()}.bin")
@@ -1345,7 +1412,7 @@ object AirMailTransport {
   }
 
   private fun collectBase64LeafParts(rawPart: String, out: MutableList<MimeLeafPart>, depth: Int) {
-    if (depth > 6) return
+    if (depth > 6 || out.size >= MAX_MIME_PARTS) return
     val sepIdxCrlf = rawPart.indexOf("\r\n\r\n")
     val sepIdxLf = rawPart.indexOf("\n\n")
     val (headerBlock, bodyBlock) = when {
@@ -1383,7 +1450,7 @@ object AirMailTransport {
 
       val delimiter = "--$boundary"
       var searchPos = bodyBlock.indexOf(delimiter)
-      while (searchPos >= 0) {
+      while (searchPos >= 0 && out.size < MAX_MIME_PARTS) {
         val afterDelim = searchPos + delimiter.length
         if (afterDelim + 1 < bodyBlock.length && bodyBlock[afterDelim] == '-' && bodyBlock[afterDelim + 1] == '-') {
           break
@@ -1475,18 +1542,19 @@ object AirMailTransport {
   }
 
   private fun formatFromHeader(displayName: String, email: String): String {
-    val clean = displayName.replace(Regex("[\\r\\n\"<>]"), " ").trim()
-    if (clean.isEmpty()) return "<$email>"
+    val clean = displayName.replace(Regex("[\\r\\n\\u0000\"<>]"), " ").trim()
+    val safeEmail = sanitizeHeaderToken(email, "user@mail.local")
+    if (clean.isEmpty()) return "<$safeEmail>"
     return if (clean.all { it.code in 32..126 }) {
-      "\"$clean\" <$email>"
+      "\"$clean\" <$safeEmail>"
     } else {
       val b64 = Base64.getEncoder().encodeToString(clean.toByteArray(StandardCharsets.UTF_8))
-      "=?UTF-8?B?$b64?= <$email>"
+      "=?UTF-8?B?$b64?= <$safeEmail>"
     }
   }
 
   private fun encodeHeaderIfNeeded(value: String): String {
-    val clean = value.replace("\r", " ").replace("\n", " ").trim()
+    val clean = value.replace(Regex("[\\r\\n\\u0000]"), " ").trim()
     return if (clean.all { it.code in 32..126 }) {
       clean
     } else {
@@ -1509,7 +1577,7 @@ object AirMailTransport {
       } else {
         if (t.isEmpty()) continue
         if (t.startsWith("--")) {
-          if (sb.length > 64) {
+          if (sb.length in 65..1_048_576) {
             val decoded = runCatching { String(Base64.getDecoder().decode(sb.toString()), StandardCharsets.UTF_8) }.getOrNull()
             if (decoded != null) {
               AirMailCryptoEngine.unarmorEnvelope(decoded)?.let { return it }
@@ -1517,12 +1585,14 @@ object AirMailTransport {
           }
           sb.setLength(0)
           inB64 = false
-        } else if (t.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '=' }) {
+        } else if (sb.length < 1_048_576 &&
+          t.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '=' }
+        ) {
           sb.append(t)
         }
       }
     }
-    if (sb.length > 64) {
+    if (sb.length in 65..1_048_576) {
       val decoded = runCatching { String(Base64.getDecoder().decode(sb.toString()), StandardCharsets.UTF_8) }.getOrNull()
       if (decoded != null) {
         return AirMailCryptoEngine.unarmorEnvelope(decoded)
@@ -1568,19 +1638,23 @@ object AirMailTransport {
 
     val cleanB64 = rawBody.substring(headerEnd + 5, eIdx).replace(Regex("\\s"), "")
     if (cleanB64.isEmpty()) return null
+    val bytes = decodeBase64Bounded(cleanB64, MAX_DECODED_ATTACHMENT_BYTES) ?: return null
 
     targetDir.mkdirs()
     val safeName = blobName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "blob_${System.currentTimeMillis()}.bin" }
     val dest = File(targetDir, safeName)
     return runCatching {
-      val bytes = Base64.getDecoder().decode(cleanB64)
       dest.writeBytes(bytes)
       blobName to dest
     }.getOrNull()
   }
 
-  private fun imapQuote(s: String): String =
-    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+  private fun imapQuote(s: String): String {
+    require(s.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+      "Invalid control characters in IMAP quoted string"
+    }
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+  }
 
   private class LineByteReader(private val input: BufferedInputStream) {
     fun readLineAscii(): String? {
@@ -1591,20 +1665,26 @@ object AirMailTransport {
           return if (baos.size() == 0) null else String(baos.toByteArray(), StandardCharsets.UTF_8)
         }
         if (b == '\n'.code) break
-        if (b != '\r'.code) baos.write(b)
+        if (b != '\r'.code) {
+          if (baos.size() >= MAX_IMAP_LINE_BYTES) {
+            error("IMAP response line exceeds safety limit")
+          }
+          baos.write(b)
+        }
       }
       return String(baos.toByteArray(), StandardCharsets.UTF_8)
     }
 
     fun readExactBytes(count: Int): ByteArray {
+      require(count in 0..MAX_IMAP_LITERAL_BYTES) { "IMAP literal size out of bounds ($count)" }
       val buf = ByteArray(count)
       var offset = 0
       while (offset < count) {
         val read = input.read(buf, offset, count - offset)
-        if (read == -1) break
+        if (read == -1) error("IMAP unexpected EOF in literal ($offset/$count)")
         offset += read
       }
-      return if (offset == count) buf else buf.copyOf(offset)
+      return buf
     }
   }
 }
