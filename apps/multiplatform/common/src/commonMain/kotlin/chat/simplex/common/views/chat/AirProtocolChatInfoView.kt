@@ -947,208 +947,222 @@ private fun openAirMailFileTransportServerModal(
 
     val enabledState = remember(isVerifying) { mutableStateOf(!isVerifying) }
 
-    Column(
+    Box(
       modifier = Modifier
         .fillMaxSize()
+        .imePadding()
         .verticalScroll(rememberScrollState())
         .padding(DEFAULT_PADDING),
-      verticalArrangement = Arrangement.spacedBy(12.dp)
+      contentAlignment = Alignment.Center
     ) {
-      Text(
-        text = "File Transport Server",
-        style = MaterialTheme.typography.h1,
-        fontWeight = FontWeight.SemiBold
-      )
-      Text(
-        text = "Connect a Cloud Storage (WebDAV) disk for file transfers with $contactName. All files are encrypted with FLEX Q1 (2-Tier PQE + Double Ratchet) and auto-deleted from the cloud as soon as the recipient downloads them.",
-        style = MaterialTheme.typography.body2,
-        color = MaterialTheme.colors.secondary
-      )
-
-      SectionView("Cloud Storage") {
-        ExposedDropDownSettingRow(
-          "Provider",
-          presetOptions,
-          presetState,
-          icon = painterResource(MR.images.ic_share_filled),
-          enabled = enabledState,
-          onSelected = { preset ->
-            presetState.value = preset
-            statusError = null
-            if (preset.defaultWebdavUrl.isNotEmpty()) {
-              webdavUrl = preset.defaultWebdavUrl
-            }
-          }
-        )
-      }
-
-      if (presetState.value == AirMailCloudStoragePreset.NEXTCLOUD ||
-        presetState.value == AirMailCloudStoragePreset.CUSTOM_WEBDAV
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 460.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)
       ) {
+        Text(
+          text = "File Transport Server",
+          style = MaterialTheme.typography.h1,
+          fontWeight = FontWeight.SemiBold,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+          text = "Connect a Cloud Storage (WebDAV) disk for file transfers with $contactName. All files are encrypted with FLEX Q1 (2-Tier PQE + Double Ratchet) and auto-deleted from the cloud as soon as the recipient downloads them.",
+          style = MaterialTheme.typography.body2,
+          color = MaterialTheme.colors.secondary,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.fillMaxWidth()
+        )
+
+        SectionView("Cloud Storage") {
+          ExposedDropDownSettingRow(
+            "Provider",
+            presetOptions,
+            presetState,
+            icon = painterResource(MR.images.ic_share_filled),
+            enabled = enabledState,
+            onSelected = { preset ->
+              presetState.value = preset
+              statusError = null
+              if (preset.defaultWebdavUrl.isNotEmpty()) {
+                webdavUrl = preset.defaultWebdavUrl
+              }
+            }
+          )
+        }
+
+        if (presetState.value == AirMailCloudStoragePreset.NEXTCLOUD ||
+          presetState.value == AirMailCloudStoragePreset.CUSTOM_WEBDAV
+        ) {
+          OutlinedTextField(
+            value = webdavUrl,
+            onValueChange = {
+              webdavUrl = it
+              statusError = null
+            },
+            label = { Text("WebDAV URL (https://.../remote.php/dav/files/user)") },
+            singleLine = true,
+            enabled = !isVerifying,
+            modifier = Modifier.fillMaxWidth()
+          )
+        }
+
         OutlinedTextField(
-          value = webdavUrl,
+          value = username,
           onValueChange = {
-            webdavUrl = it
+            username = it
             statusError = null
           },
-          label = { Text("WebDAV URL (https://.../remote.php/dav/files/user)") },
+          label = { Text("Username / Email") },
           singleLine = true,
           enabled = !isVerifying,
           modifier = Modifier.fillMaxWidth()
         )
-      }
 
-      OutlinedTextField(
-        value = username,
-        onValueChange = {
-          username = it
-          statusError = null
-        },
-        label = { Text("Username / Email") },
-        singleLine = true,
-        enabled = !isVerifying,
-        modifier = Modifier.fillMaxWidth()
-      )
-
-      OutlinedTextField(
-        value = appPassword,
-        onValueChange = {
-          appPassword = it
-          statusError = null
-        },
-        label = { Text("App Password") },
-        singleLine = true,
-        enabled = !isVerifying,
-        visualTransformation = PasswordVisualTransformation(),
-        modifier = Modifier.fillMaxWidth()
-      )
-
-      OutlinedTextField(
-        value = remoteDir,
-        onValueChange = {
-          remoteDir = it
-          statusError = null
-        },
-        label = { Text("Drop Folder Path") },
-        singleLine = true,
-        enabled = !isVerifying,
-        modifier = Modifier.fillMaxWidth()
-      )
-
-      SectionView {
-        SectionItemViewSpaceBetween(
-          click = {
-            if (!isVerifying) {
-              autoDelete = !autoDelete
-              RichHaptics.perform(if (autoDelete) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
-            }
-          }
-        ) {
-          Text(
-            text = "Auto-delete from cloud on receive",
-            modifier = Modifier.weight(1f).padding(end = 12.dp)
-          )
-          DefaultSwitch(
-            checked = autoDelete,
-            onCheckedChange = {
-              autoDelete = it
-              RichHaptics.perform(if (it) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
-            },
-            enabled = !isVerifying
-          )
-        }
-
-        SectionItemViewSpaceBetween(
-          click = {
-            if (!isVerifying) {
-              syncWithPeer = !syncWithPeer
-              RichHaptics.perform(if (syncWithPeer) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
-            }
-          }
-        ) {
-          Text(
-            text = "Share server config with peer (FLEX Q1)",
-            modifier = Modifier.weight(1f).padding(end = 12.dp)
-          )
-          DefaultSwitch(
-            checked = syncWithPeer,
-            onCheckedChange = {
-              syncWithPeer = it
-              RichHaptics.perform(if (it) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
-            },
-            enabled = !isVerifying
-          )
-        }
-      }
-
-      if (statusError != null) {
-        Text(
-          text = statusError!!,
-          fontSize = 13.sp,
-          color = MaterialTheme.colors.error
+        OutlinedTextField(
+          value = appPassword,
+          onValueChange = {
+            appPassword = it
+            statusError = null
+          },
+          label = { Text("App Password") },
+          singleLine = true,
+          enabled = !isVerifying,
+          visualTransformation = PasswordVisualTransformation(),
+          modifier = Modifier.fillMaxWidth()
         )
-      }
 
-      Button(
-        onClick = {
-          if (isVerifying) return@Button
-          isVerifying = true
-          statusError = null
-          val cfg = AirMailFileTransportServerConfig(
-            mode = AirMailFileTransportMode.CLOUD_STORAGE,
-            preset = presetState.value,
-            webdavUrl = webdavUrl.trim(),
-            username = username.trim(),
-            appPassword = appPassword.trim(),
-            remoteDir = remoteDir.trim().ifEmpty { "/simplex_flex_files" },
-            autoDeleteOnReceive = autoDelete,
-            syncConfigWithPeer = syncWithPeer
-          )
-          AirMailManager.setFileTransportServer(sessionId, cfg, verifyBeforeSave = true) { res ->
-            isVerifying = false
-            res.onSuccess {
-              RichHaptics.perform(HapticPattern.SUCCESS)
-              showToast("Cloud Storage active (FLEX Q1 + Auto-Delete)")
-              close()
-            }.onFailure { err ->
-              RichHaptics.perform(HapticPattern.ERROR)
-              statusError = err.message ?: "Cloud Storage verification failed"
+        OutlinedTextField(
+          value = remoteDir,
+          onValueChange = {
+            remoteDir = it
+            statusError = null
+          },
+          label = { Text("Drop Folder Path") },
+          singleLine = true,
+          enabled = !isVerifying,
+          modifier = Modifier.fillMaxWidth()
+        )
+
+        SectionView {
+          SectionItemViewSpaceBetween(
+            click = {
+              if (!isVerifying) {
+                autoDelete = !autoDelete
+                RichHaptics.perform(if (autoDelete) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+              }
             }
+          ) {
+            Text(
+              text = "Auto-delete from cloud on receive",
+              modifier = Modifier.weight(1f).padding(end = 12.dp)
+            )
+            DefaultSwitch(
+              checked = autoDelete,
+              onCheckedChange = {
+                autoDelete = it
+                RichHaptics.perform(if (it) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+              },
+              enabled = !isVerifying
+            )
           }
-        },
-        enabled = !isVerifying && username.isNotBlank() && appPassword.isNotBlank(),
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp)
-      ) {
-        Text(if (isVerifying) "Verifying Cloud Storage..." else "Verify & Save")
-      }
 
-      if (currentConfig.isCloudStorageActive()) {
-        OutlinedButton(
+          SectionItemViewSpaceBetween(
+            click = {
+              if (!isVerifying) {
+                syncWithPeer = !syncWithPeer
+                RichHaptics.perform(if (syncWithPeer) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+              }
+            }
+          ) {
+            Text(
+              text = "Share server config with peer (FLEX Q1)",
+              modifier = Modifier.weight(1f).padding(end = 12.dp)
+            )
+            DefaultSwitch(
+              checked = syncWithPeer,
+              onCheckedChange = {
+                syncWithPeer = it
+                RichHaptics.perform(if (it) HapticPattern.TOGGLE_ON else HapticPattern.TOGGLE_OFF)
+              },
+              enabled = !isVerifying
+            )
+          }
+        }
+
+        if (statusError != null) {
+          Text(
+            text = statusError!!,
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center,
+            color = MaterialTheme.colors.error,
+            modifier = Modifier.fillMaxWidth()
+          )
+        }
+
+        Button(
           onClick = {
-            if (isVerifying) return@OutlinedButton
-            RichHaptics.perform(HapticPattern.CLICK)
-            AirMailManager.setFileTransportServer(
-              sessionId = sessionId,
-              config = currentConfig.copy(mode = AirMailFileTransportMode.IMAP_CHUNKS),
-              verifyBeforeSave = false
-            ) {
-              showToast("Switched back to IMAP Drafts Chunks")
-              close()
+            if (isVerifying) return@Button
+            isVerifying = true
+            statusError = null
+            val cfg = AirMailFileTransportServerConfig(
+              mode = AirMailFileTransportMode.CLOUD_STORAGE,
+              preset = presetState.value,
+              webdavUrl = webdavUrl.trim(),
+              username = username.trim(),
+              appPassword = appPassword.trim(),
+              remoteDir = remoteDir.trim().ifEmpty { "/simplex_flex_files" },
+              autoDeleteOnReceive = autoDelete,
+              syncConfigWithPeer = syncWithPeer
+            )
+            AirMailManager.setFileTransportServer(sessionId, cfg, verifyBeforeSave = true) { res ->
+              isVerifying = false
+              res.onSuccess {
+                RichHaptics.perform(HapticPattern.SUCCESS)
+                showToast("Cloud Storage active (FLEX Q1 + Auto-Delete)")
+                close()
+              }.onFailure { err ->
+                RichHaptics.perform(HapticPattern.ERROR)
+                statusError = err.message ?: "Cloud Storage verification failed"
+              }
             }
           },
-          enabled = !isVerifying,
+          enabled = !isVerifying && username.isNotBlank() && appPassword.isNotBlank(),
           modifier = Modifier.fillMaxWidth(),
           shape = RoundedCornerShape(14.dp)
         ) {
-          Text("Disable Cloud Storage (Use IMAP Drafts)")
+          Text(if (isVerifying) "Verifying Cloud Storage..." else "Verify & Save")
+        }
+
+        if (currentConfig.isCloudStorageActive()) {
+          OutlinedButton(
+            onClick = {
+              if (isVerifying) return@OutlinedButton
+              RichHaptics.perform(HapticPattern.CLICK)
+              AirMailManager.setFileTransportServer(
+                sessionId = sessionId,
+                config = currentConfig.copy(mode = AirMailFileTransportMode.IMAP_CHUNKS),
+                verifyBeforeSave = false
+              ) {
+                showToast("Switched back to IMAP Drafts Chunks")
+                close()
+              }
+            },
+            enabled = !isVerifying,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp)
+          ) {
+            Text("Disable Cloud Storage (Use IMAP Drafts)")
+          }
         }
       }
-
-      SectionBottomSpacer()
     }
   }
 }
+
 
 private fun openAirVerifyCodeModal(
   contactName: String,
