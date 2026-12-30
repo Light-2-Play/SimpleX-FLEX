@@ -41,6 +41,7 @@ import SectionItemView
 import chat.simplex.common.views.helpers.*
 import chat.simplex.common.platform.*
 import chat.simplex.common.views.call.Call
+import chat.simplex.common.views.chat.AirMailQrRouter
 import chat.simplex.common.views.chat.item.*
 import chat.simplex.common.views.chat.topPaddingToContent
 import chat.simplex.common.views.badges.*
@@ -67,15 +68,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.LocalIndication
 import chat.simplex.common.views.ai.*
-import chat.simplex.p2p.*
 import chat.simplex.common.views.call.CallMediaType
 import chat.simplex.common.views.chat.startChatCall
 import chat.simplex.common.views.usersettings.AirMailChatListRow
-import chat.simplex.common.views.usersettings.openAirMailHub
 import chat.simplex.p2p.mail.AirMailBridge
 import chat.simplex.p2p.mail.AirMailManager
 import chat.simplex.p2p.mail.AirMailProfilePayload
-
 
 // Векторная иконка щита в щите с молнией (кэшируется в памяти)
 val ShieldIcon: ImageVector by lazy {
@@ -514,7 +512,7 @@ private fun ConnectBannerCard() {
         .height(IntrinsicSize.Min)
         .clip(RoundedCornerShape(18.dp))
     ) {
-            Column(
+      Column(
         Modifier.weight(1f).clickable {
           ModalManager.start.showModalCloseable { close ->
             NewChatView(chatModel.currentRemoteHost.value, NewChatOption.INVITE, close = close)
@@ -581,7 +579,6 @@ private fun ConnectBannerCard() {
 
 @Composable
 private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFieldValue>, listState: LazyListState) {
-
   val backdropState = LocalChatBackdrop.current
   if (chatModel.chatRunning.value == null) {
     Box(Modifier.fillMaxSize().captureChatBackdrop(backdropState).background(MaterialTheme.colors.background)) {
@@ -595,7 +592,7 @@ private fun BoxScope.ChatListWithLoadingScreen(searchText: MutableState<TextFiel
     if (!chatModel.desktopNoUserNoRemote) {
       ChatList(searchText = searchText, listState)
     }
-       if (chatModel.chats.value.isEmpty() && AirMailManager.chatsFlow.value.isEmpty() && !chatModel.switchingUsersAndHosts.value && !chatModel.desktopNoUserNoRemote) {
+    if (chatModel.chats.value.isEmpty() && AirMailManager.chatsFlow.value.isEmpty() && !chatModel.switchingUsersAndHosts.value && !chatModel.desktopNoUserNoRemote) {
       Text(stringResource(MR.strings.you_have_no_chats), Modifier.align(Alignment.Center), color = MaterialTheme.colors.secondary)
     }
   }
@@ -888,7 +885,7 @@ private fun ChatListToolbar(
         )
         val vpnInteraction = remember { MutableInteractionSource() }
 
-         IconButton(
+        IconButton(
           onClick = {
             RichHaptics.perform(if (isVpnActive) HapticPattern.TICK else HapticPattern.CLICK)
             val handler = ByeDpiBridge.showDialog
@@ -900,8 +897,7 @@ private fun ChatListToolbar(
           },
           interactionSource = vpnInteraction,
           modifier = Modifier.expressivePress(vpnInteraction, targetScale = 0.88f)
-        )
-          {
+        ) {
           Icon(
             imageVector = ShieldIcon,
             contentDescription = "VLESS Proxy Settings",
@@ -1062,35 +1058,19 @@ expect fun ActiveCallInteractiveArea(call: Call)
 
 fun connectIfOpenedViaUri(rhId: Long?, uri: String, chatModel: ChatModel) {
   Log.d(TAG, "connectIfOpenedViaUri: opened via link")
-  if (FlexPqeCrypto.isAirMessageUri(uri)) {
-    AirMessageManager.ensureLoaded()
-    AirMessageManager.connectFromInviteUri(uri.trim()) { chatId ->
-      ModalManager.closeAllModalsEverywhere()
-      openAirMessageChat(chatId)
-    }
-    return
-  }
-
-  if (AirMailManager.isAirMailInviteUri(uri)) {
+  val airMailUri = AirMailQrRouter.extractAirMailUri(uri)
+  if (airMailUri != null) {
     AirMailBridge.ensureBridgeStarted()
-    AirMailManager.connectFromInviteUri(uri.trim())
-      .onSuccess { session ->
-        ModalManager.closeAllModalsEverywhere()
-        AirMailBridge.openNativeChat(session.sessionId)
-      }
-      .onFailure {
-        openAirMailHub()
-      }
+    AirMailQrRouter.tryHandleScannedUri(
+      rawScanned = airMailUri,
+      onConnected = { ModalManager.closeAllModalsEverywhere() }
+    )
     return
   }
 
-  
-    if (chatModel.currentUser.value == null) {
+  if (chatModel.currentUser.value == null) {
     chatModel.appOpenUrl.value = rhId to uri
-    // ... остальной код без изменений ...
   } else if (isAppLink(uri)) {
-    // branched on the scheme before the connection dispatch, which an app link must never reach
-    // an app link must not tear down a redemption in flight
     if (!isBadgeLinkIssuing()) openAppLink(rhId, uri)
   } else {
     withBGApi {
@@ -1100,22 +1080,17 @@ fun connectIfOpenedViaUri(rhId: Long?, uri: String, chatModel: ChatModel) {
   }
 }
 
-// the app's own scheme, for every link that is not a connection link, which stays on simplex:
 internal const val appLinkScheme = "simplexchat"
 internal const val connectionLinkScheme = "simplex"
 private const val badgeLinkPath = "/badge/code/"
 
-// the prefix of the raw text, not a parsed URI: a link that does not parse is still an app link
 fun isAppLink(uri: String): Boolean =
   uri.startsWith("$appLinkScheme:", ignoreCase = true)
 
 fun isConnectionLink(uri: String): Boolean =
   uri.startsWith("$connectionLinkScheme:", ignoreCase = true)
 
-// a link type added in a later version reaches this build too, so an unknown path asks for an update
 private fun openAppLink(rhId: Long?, uri: String) {
-  // a link that does not parse is dropped, as iOS never receives one; one that parses without
-  // a path, such as simplexchat:badge/code/X, is an unknown link on both platforms
   val parsed = uriCreateOrNull(uri) ?: return
   val path = parsed.path ?: ""
   if (path.startsWith(badgeLinkPath)) {
@@ -1205,25 +1180,13 @@ private fun ChatListSearchBar(
       LaunchedEffect(Unit) {
         snapshotFlow { searchText.value.text }
           .distinctUntilChanged()
-         .collectLatest {
-            if (FlexPqeCrypto.isAirMessageUri(it)) {
+          .collectLatest {
+            val airMailUri = AirMailQrRouter.extractAirMailUri(it)
+            if (airMailUri != null) {
               hideKeyboard(view)
-              val airUri = it.trim()
-              searchText.value = TextFieldValue()
-              AirMessageManager.connectFromInviteUri(airUri) { chatId ->
-                openAirMessageChat(chatId)
-              }
-              return@collectLatest
-            }
-
-              if (AirMailManager.isAirMailInviteUri(it)) {
-              hideKeyboard(view)
-              val mailUri = it.trim()
               searchText.value = TextFieldValue()
               AirMailBridge.ensureBridgeStarted()
-              AirMailManager.connectFromInviteUri(mailUri)
-                .onSuccess { session -> AirMailBridge.openNativeChat(session.sessionId) }
-                .onFailure { openAirMailHub() }
+              AirMailQrRouter.tryHandleScannedUri(rawScanned = airMailUri)
               return@collectLatest
             }
 
@@ -1233,7 +1196,7 @@ private fun ChatListSearchBar(
               searchChatFilteredBySimplexLink.value = emptySet()
               return@collectLatest
             }
-            
+
             val target = strConnectTarget(it.trim())
             if (target is ConnectTarget.Link) {
               hideKeyboard(view)
@@ -1417,19 +1380,11 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
   }
 
-      LaunchedEffect(Unit) {
+  LaunchedEffect(Unit) {
     FlexAiManager.ensureLoaded()
     FlexWebAiStore.ensureLoaded()
     LocalNumberManager.ensureLoaded()
-    AirMessageManager.setLocalProfileProvider {
-      val p = chatModel.currentUser.value?.profile
-      AirProfile(
-        displayName = p?.displayName?.trim().orEmpty().ifEmpty { "SimpleX User" },
-        fullName = p?.fullName?.trim().orEmpty(),
-        image = p?.image
-      )
-    }
-           AirMailManager.setLocalProfileProvider {
+    AirMailManager.setLocalProfileProvider {
       val p = chatModel.currentUser.value?.profile
       AirMailProfilePayload(
         displayName = p?.displayName?.trim().orEmpty().ifEmpty { "SimpleX User" },
@@ -1439,12 +1394,8 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
     }
     AirMailBridge.ensureBridgeStarted()
     AirMailManager.ensureLoaded()
-    AirMessageManager.ensureLoaded()
-    AirMessageBridge.ensureBridgeStarted()
   }
 
-
-  val airState by AirMessageManager.state.collectAsState()
   val webAiConfig = FlexWebAiStore.configState.value
   val showAiChatRow = remember(searchText.value.text, activeFilter.value, webAiConfig.activeProvider) {
     val q = searchText.value.text.trim().lowercase()
@@ -1533,7 +1484,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-         if (showAiChatRow) {
+      if (showAiChatRow) {
         item(key = "flex_ai_chat_entry") {
           val openPrimary = {
             RichHaptics.perform(HapticPattern.CLICK)
@@ -1562,9 +1513,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
 
-
       itemsIndexed(chats, key = { _, chat -> chat.remoteHostId to chat.id }) { index, chat ->
-
         val nextChatSelected = remember(chat.id, chats) { derivedStateOf {
           chatModel.chatId.value != null && chats.getOrNull(index + 1)?.id == chatModel.chatId.value
         } }
@@ -1576,28 +1525,9 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           rimWidth = 8.dp,
           backgroundColor = chatCardColor
         ) {
-               MaterialTheme(colors = chatCardColors) {
-          val airChat = AirMessageBridge.airChatFor(chat.chatInfo)
-          val airMailChat = AirMailBridge.airMailChatFor(chat.chatInfo)
-          when {
-            airChat != null -> {
-              AirMessageChatListRow(
-                chat = airChat,
-                onClick = {
-                  RichHaptics.perform(HapticPattern.CLICK)
-                  openAirMessageChat(airChat.id)
-                },
-                onLongClick = {
-                  RichHaptics.perform(HapticPattern.HEAVY_CLICK)
-                  AlertManager.shared.showAlertMsg(
-                    title = "Delete AirMessage chat?",
-                    text = "Remove local AirMessage chat with ${airChat.displayName}?",
-                    onConfirm = { AirMessageManager.deleteChat(airChat.id) }
-                  )
-                }
-              )
-            }
-            airMailChat != null -> {
+          MaterialTheme(colors = chatCardColors) {
+            val airMailChat = AirMailBridge.airMailChatFor(chat.chatInfo)
+            if (airMailChat != null) {
               AirMailChatListRow(
                 chat = airMailChat,
                 onClick = {
@@ -1613,10 +1543,10 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
                   )
                 }
               )
+            } else {
+              ChatListNavLinkView(chat, nextChatSelected)
             }
-            else -> ChatListNavLinkView(chat, nextChatSelected)
           }
-        }
         }
       }
       if (!addressCreationCardShown.value) {
@@ -1667,7 +1597,7 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
         }
       }
   ) {
-       Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth()) {
       val localNumberBanner: @Composable () -> Unit = {
         LocalNumberSearchCallBanner(
           query = searchText.value.text,
@@ -2268,7 +2198,6 @@ fun filteredChats(
     }
   }
 }
-
 
 private fun filtered(chat: Chat, activeFilter: ActiveFilter?): Boolean =
   when (activeFilter) {
