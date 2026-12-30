@@ -63,9 +63,7 @@ import java.io.File
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import chat.simplex.common.views.helpers.SmartLinkQRCode
-import chat.simplex.p2p.*
 import chat.simplex.p2p.mail.*
-
 
 @Composable
 fun ChatInfoView(
@@ -85,16 +83,6 @@ fun ChatInfoView(
   val currentUser = remember { chatModel.currentUser }.value
   val connStats = remember(contact.id, connectionStats) { mutableStateOf(connectionStats) }
   val developerTools = chatModel.controller.appPrefs.developerTools.get()
-  val airChat = remember(chat?.chatInfo) { chat?.let { AirMessageBridge.airChatFor(it.chatInfo) } }
-  if (chat != null && airChat != null) {
-    AirMessageNativeChatInfoView(
-      chatId = chat.id,
-      airChatId = airChat.id,
-      close = close,
-      onSearchClicked = onSearchClicked
-    )
-    return
-  }
 
   val airMailSummary = remember(chat?.chatInfo) { chat?.let { AirMailBridge.airMailChatFor(it.chatInfo) } }
   if (chat != null && airMailSummary != null) {
@@ -446,7 +434,7 @@ fun ChatInfoLayout(
 
     val conn = contact.activeConn
     if (conn != null) {
-     val sq1States = FlexSq1Manager.chatStatesFlow.collectAsState().value
+      val sq1States = FlexSq1Manager.chatStatesFlow.collectAsState().value
       val sq1State = remember(chat.id, sq1States) {
         sq1States[chat.id] ?: FlexSq1Manager.getChatUiState(chat.id)
       }
@@ -546,7 +534,6 @@ fun ChatInfoLayout(
 
     if (contact.contactLink != null) {
       SectionView(stringResource(MR.strings.address_section_title)) {
-        // --- НОВЫЙ EXPRESSIVE QR КОД ---
         Box(
           modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
           contentAlignment = Alignment.Center
@@ -555,7 +542,6 @@ fun ChatInfoLayout(
             uri = simplexChatLink(contact.contactLink)
           )
         }
-        // -------------------------------
 
         val clipboard = LocalClipboardManager.current
         ShareAddressButton { clipboard.shareText(simplexChatLink(contact.contactLink)) }
@@ -630,9 +616,6 @@ fun ChatInfoLayout(
   }
 }
 
-// =====================================================================
-// ЗАГОЛОВОК ПРОФИЛЯ С ЦЕНТРИРОВАНИЕМ АВАТАРКИ И ИМЕНИ
-// =====================================================================
 @Composable
 fun ChatInfoHeader(cInfo: ChatInfo, contact: Contact) {
   val allStories by TemporaryContentManager.items.collectAsState()
@@ -735,9 +718,6 @@ fun ChatInfoHeader(cInfo: ChatInfo, contact: Contact) {
   }
 }
 
-// =====================================================================
-// РАЗДЕЛ TEMPORARY CONTENT КОНТАКТА В ПРОФИЛЕ
-// =====================================================================
 @Composable
 fun ContactStoriesSection(contactId: Long, contactDisplayName: String) {
   val allItems by TemporaryContentManager.items.collectAsState()
