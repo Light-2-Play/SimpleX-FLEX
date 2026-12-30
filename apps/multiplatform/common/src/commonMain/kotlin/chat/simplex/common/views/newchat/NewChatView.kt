@@ -48,6 +48,7 @@ import chat.simplex.res.*
 import kotlinx.coroutines.*
 import androidx.compose.ui.text.style.TextAlign
 import chat.simplex.p2p.*
+import chat.simplex.common.views.chat.AirMailQrRouter
 
 
 // ИМПОРТ НОВОГО КОМПОНЕНТА
@@ -915,6 +916,12 @@ fun AddContactLearnMoreButton() {
 
 @Composable
 private fun ConnectView(rhId: Long?, showQRCodeScanner: MutableState<Boolean>, pastedLink: MutableState<String>, close: () -> Unit, onboarding: Boolean = false) {
+  LaunchedEffect(Unit) {
+    AirMailQrRouter.onAirMessageChatReady = { chatId ->
+      openAirMessageChat(chatId)
+    }
+  }
+
   DisposableEffect(Unit) {
     onDispose {
       connectProgressManager.cancelConnectProgress()
@@ -979,30 +986,52 @@ private fun ConnectView(rhId: Long?, showQRCodeScanner: MutableState<Boolean>, p
       elevation = 0.dp
     ) {
       Box(modifier = Modifier.padding(12.dp)) {
-                QRCodeScanner(showQRCodeScanner) { text ->
-          if (text != null && FlexPqeCrypto.isAirMessageUri(text)) {
-            showQRCodeScanner.value = false
-            AirMessageManager.ensureLoaded()
-            AirMessageManager.connectFromInviteUri(text.trim()) { chatId ->
-              close()
-              openAirMessageChat(chatId)
+        QRCodeScanner(showQRCodeScanner) { text ->
+          val airMailUri = AirMailQrRouter.extractAirMailUri(text)
+          if (airMailUri != null) {
+            withContext(Dispatchers.Main) {
+              showQRCodeScanner.value = false
+              AirMailQrRouter.tryHandleScannedUri(
+                rawScanned = airMailUri,
+                onDismissScanner = { showQRCodeScanner.value = false },
+                onConnected = { close() }
+              )
             }
             true
           } else {
-            val linkVerified = verifyOnly(text)
-            if (!linkVerified) {
-              AlertManager.shared.showAlertMsg(
-                title = generalGetString(MR.strings.invalid_qr_code),
-                text = generalGetString(MR.strings.code_you_scanned_is_not_simplex_link_qr_code)
-              )
+            val airMsgUri = AirMailQrRouter.extractAirMsgUri(text)
+            if (airMsgUri != null) {
+              val parsed = runCatching { FlexPqeCrypto.parseInvite(airMsgUri) }
+              withContext(Dispatchers.Main) {
+                showQRCodeScanner.value = false
+                parsed.onFailure { err ->
+                  RichHaptics.perform(HapticPattern.ERROR)
+                  showToast(err.message ?: "Invalid or legacy AirMessage link")
+                }.onSuccess {
+                  AirMessageManager.ensureLoaded()
+                  AirMessageManager.connectFromInviteUri(airMsgUri) { chatId ->
+                    close()
+                    openAirMessageChat(chatId)
+                  }
+                }
+              }
+              true
+            } else {
+              val linkVerified = verifyOnly(text)
+              if (!linkVerified) {
+                AlertManager.shared.showAlertMsg(
+                  title = generalGetString(MR.strings.invalid_qr_code),
+                  text = generalGetString(MR.strings.code_you_scanned_is_not_simplex_link_qr_code)
+                )
+              }
+              verifyAndConnect(rhId, text, close)
             }
-           verifyAndConnect(rhId, text, close)
           }
-        } // 1. QRCodeScanner
-      }   // 2. Box
-    }     // 3. Surface
-  }       // 4. if (appPlatform.isAndroid)
-}         // 5. ConnectView
+        }
+      }
+    }
+  }
+}
 
 @Composable
 private fun PasteLinkView(rhId: Long?, pastedLink: MutableState<String>, showQRCodeScanner: MutableState<Boolean>, close: () -> Unit) {
@@ -1010,18 +1039,40 @@ private fun PasteLinkView(rhId: Long?, pastedLink: MutableState<String>, showQRC
     val clipboard = LocalClipboardManager.current
     SectionItemView({
       val str = clipboard.getText()?.text ?: return@SectionItemView
-            if (FlexPqeCrypto.isAirMessageUri(str)) {
-        val airUri = str.trim()
-        pastedLink.value = airUri
+
+      val airMailUri = AirMailQrRouter.extractAirMailUri(str)
+      if (airMailUri != null) {
+        showQRCodeScanner.value = false
+        AirMailQrRouter.tryHandleScannedUri(
+          rawScanned = airMailUri,
+          onDismissScanner = { showQRCodeScanner.value = false },
+          onConnected = {
+            pastedLink.value = ""
+            close()
+          }
+        )
+        return@SectionItemView
+      }
+
+      val airMsgUri = AirMailQrRouter.extractAirMsgUri(str)
+      if (airMsgUri != null) {
+        val parsed = runCatching { FlexPqeCrypto.parseInvite(airMsgUri) }
+        if (parsed.isFailure) {
+          RichHaptics.perform(HapticPattern.ERROR)
+          showToast(parsed.exceptionOrNull()?.message ?: "Invalid or legacy AirMessage link")
+          return@SectionItemView
+        }
+        pastedLink.value = airMsgUri
         showQRCodeScanner.value = false
         AirMessageManager.ensureLoaded()
-        AirMessageManager.connectFromInviteUri(airUri) { chatId ->
+        AirMessageManager.connectFromInviteUri(airMsgUri) { chatId ->
           pastedLink.value = ""
           close()
           openAirMessageChat(chatId)
         }
         return@SectionItemView
       }
+
       when (val target = strConnectTarget(str.trim())) {
         is ConnectTarget.Link -> {
           pastedLink.value = target.text
