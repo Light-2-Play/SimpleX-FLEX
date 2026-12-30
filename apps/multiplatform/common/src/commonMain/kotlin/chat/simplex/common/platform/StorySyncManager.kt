@@ -104,6 +104,11 @@ object StorySyncManager {
       chatModel.chatRunning.value == true &&
       chatModel.controller.hasChatCtrl()
 
+  private fun isExcludedAirProtocolChat(chatInfo: ChatInfo): Boolean =
+    chatInfo.isAirMail ||
+      chatInfo.isAirMessage ||
+      (chatInfo is ChatInfo.Direct && chatInfo.contact.contactId <= 0L)
+
   suspend fun pauseForDbOperation() {
     pausedForDbOperation = true
     scanMutex.withLock {}
@@ -214,7 +219,7 @@ object StorySyncManager {
     val openChatId = chatModel.chatId.value
     val chats = chatModel.chats.value.filter {
       val ci = it.chatInfo
-      it.remoteHostId == activeRhId && ci is ChatInfo.Direct && !ci.isAirMessage && ci.contact.active
+      it.remoteHostId == activeRhId && ci is ChatInfo.Direct && !isExcludedAirProtocolChat(ci) && ci.contact.active
     }
 
     for (chat in chats) {
@@ -1174,11 +1179,17 @@ object StorySyncManager {
           added = added
         )
       } else {
+        if (authorId <= 0L) return@launch
         val originalStoryId = item.id.removePrefix("story_${authorId}_")
         val activeRh = chatModel.remoteHostId()
         val targetChat = chatModel.chats.value.firstOrNull { chat ->
           val ci = chat.chatInfo
-          chat.remoteHostId == activeRh && ci is ChatInfo.Direct && !ci.isAirMessage && ci.contact.contactId == authorId && ci.contact.active && ci.sendMsgEnabled
+          chat.remoteHostId == activeRh &&
+            ci is ChatInfo.Direct &&
+            !isExcludedAirProtocolChat(ci) &&
+            ci.contact.contactId == authorId &&
+            ci.contact.active &&
+            ci.sendMsgEnabled
         } ?: return@launch
 
         sendTechnicalMessage(chatModel, targetChat, "$REACT_TAG_PREFIX$originalStoryId|$emoji|$addedFlag]")
@@ -1209,7 +1220,7 @@ object StorySyncManager {
       val ci = chat.chatInfo
       chat.remoteHostId == activeRh &&
         ci is ChatInfo.Direct &&
-        !ci.isAirMessage &&
+        !isExcludedAirProtocolChat(ci) &&
         ci.contact.contactId in loadedContacts &&
         (story.audience != TemporaryAudience.PRIVATE_SHARE || ci.contact.contactId in story.targetContactIds) &&
         ci.contact.contactId != excludeContactId &&
@@ -1224,7 +1235,7 @@ object StorySyncManager {
   }
 
   private suspend fun sendTechnicalMessage(chatModel: ChatModel, chat: Chat, text: String): Boolean {
-    if (chat.chatInfo.isAirMessage || !isChatReadyForApi(chatModel)) return false
+    if (isExcludedAirProtocolChat(chat.chatInfo) || !isChatReadyForApi(chatModel)) return false
     return try {
       val cInfo = chat.chatInfo
       val sent = chatModel.controller.apiSendMessages(
@@ -1330,7 +1341,7 @@ object StorySyncManager {
     item: ChatItem,
     delayDbDeleteMs: Long = 0L
   ) {
-    if (chat.chatInfo.isAirMessage) return
+    if (isExcludedAirProtocolChat(chat.chatInfo)) return
     val now = System.currentTimeMillis()
     val prev = deletingItemAt[item.id]
     if (prev != null && now - prev < (delayDbDeleteMs + 1500L)) return
@@ -1402,7 +1413,7 @@ object StorySyncManager {
     val activeRh = chatModel.remoteHostId()
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-      if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || ci.isAirMessage) return@filter false
+      if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || isExcludedAirProtocolChat(ci)) return@filter false
       if (knownRecipients.isNotEmpty() && ci.contact.contactId !in knownRecipients) return@filter false
       ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
     }
@@ -1440,9 +1451,10 @@ object StorySyncManager {
       }
 
       val activeRh = chatModel.remoteHostId()
+      val validTargetIds = item.targetContactIds.filter { it > 0L }.toSet()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-        if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || ci.isAirMessage) return@filter false
+        if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || isExcludedAirProtocolChat(ci)) return@filter false
         val contact = ci.contact
 
         when (item.audience) {
@@ -1450,7 +1462,7 @@ object StorySyncManager {
             try { if (!contact.verified) return@filter false } catch (_: Exception) {}
           }
           TemporaryAudience.PRIVATE_SHARE -> {
-            if (contact.contactId !in item.targetContactIds) return@filter false
+            if (contact.contactId !in validTargetIds) return@filter false
           }
           TemporaryAudience.CONTACTS -> {}
         }
@@ -1637,7 +1649,7 @@ object StorySyncManager {
         val ci = chat.chatInfo
         chat.remoteHostId == activeRh &&
           ci is ChatInfo.Direct &&
-          !ci.isAirMessage &&
+          !isExcludedAirProtocolChat(ci) &&
           ci.contact.active &&
           ci.contact.ready &&
           ci.contact.sndReady &&
@@ -1705,7 +1717,7 @@ object StorySyncManager {
         val ci = chat.chatInfo
         chat.remoteHostId == activeRh &&
           ci is ChatInfo.Direct &&
-          !ci.isAirMessage &&
+          !isExcludedAirProtocolChat(ci) &&
           ci.contact.active &&
           ci.contact.ready &&
           ci.sendMsgEnabled
@@ -1717,7 +1729,7 @@ object StorySyncManager {
   }
 
   fun sharePortalEntry(chatModel: ChatModel, chatInfo: ChatInfo, entry: PortalMessageEntry) {
-    if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage || entry.chatId != chatInfo.id) return
+    if (chatInfo !is ChatInfo.Direct || isExcludedAirProtocolChat(chatInfo) || entry.chatId != chatInfo.id) return
     MessagePortalManager.markSharedByMe(chatInfo.id, entry)
     val encoded = MessagePortalManager.encodeSharedWirePayload(entry) ?: return
     scope.launch {
@@ -1727,7 +1739,7 @@ object StorySyncManager {
         val ci = chat.chatInfo
         chat.remoteHostId == activeRh &&
           ci is ChatInfo.Direct &&
-          !ci.isAirMessage &&
+          !isExcludedAirProtocolChat(ci) &&
           ci.id == chatInfo.id &&
           ci.contact.active &&
           ci.sendMsgEnabled
@@ -1737,7 +1749,7 @@ object StorySyncManager {
   }
 
   fun unsharePortalEntry(chatModel: ChatModel, chatInfo: ChatInfo, shareId: String) {
-    if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage) return
+    if (chatInfo !is ChatInfo.Direct || isExcludedAirProtocolChat(chatInfo)) return
     MessagePortalManager.unmarkSharedByMe(chatInfo.id, shareId)
     scope.launch {
       if (!isChatReadyForApi(chatModel)) return@launch
@@ -1746,7 +1758,7 @@ object StorySyncManager {
         val ci = chat.chatInfo
         chat.remoteHostId == activeRh &&
           ci is ChatInfo.Direct &&
-          !ci.isAirMessage &&
+          !isExcludedAirProtocolChat(ci) &&
           ci.id == chatInfo.id &&
           ci.contact.active &&
           ci.sendMsgEnabled
@@ -1768,7 +1780,7 @@ object StorySyncManager {
       val ci = chat.chatInfo
       chat.remoteHostId == activeRh &&
         ci is ChatInfo.Direct &&
-        !ci.isAirMessage &&
+        !isExcludedAirProtocolChat(ci) &&
         ci.contact.active &&
         ci.contact.ready &&
         !ci.contact.chatDeleted &&
@@ -1802,7 +1814,7 @@ object StorySyncManager {
   }
 
   fun clearMySharedPortal(chatModel: ChatModel, chatInfo: ChatInfo) {
-    if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage) return
+    if (chatInfo !is ChatInfo.Direct || isExcludedAirProtocolChat(chatInfo)) return
     MessagePortalManager.clearSharedByMeForChat(chatInfo.id)
     scope.launch {
       if (!isChatReadyForApi(chatModel)) return@launch
@@ -1811,7 +1823,7 @@ object StorySyncManager {
         val ci = chat.chatInfo
         chat.remoteHostId == activeRh &&
           ci is ChatInfo.Direct &&
-          !ci.isAirMessage &&
+          !isExcludedAirProtocolChat(ci) &&
           ci.id == chatInfo.id &&
           ci.contact.active &&
           ci.sendMsgEnabled
