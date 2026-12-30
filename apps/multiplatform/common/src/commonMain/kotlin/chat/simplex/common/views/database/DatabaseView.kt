@@ -206,14 +206,15 @@ fun DatabaseManagementView() {
                 generalGetString(MR.strings.migrate_from_device_exported_file_doesnt_exist)
               )
             } else {
-              src.inputStream().use { input ->
+               src.inputStream().use { input ->
                 to.outputStream().use { output ->
                   input.copyTo(output)
                   output.flush()
                 }
               }
-              showToast(generalGetString(MR.strings.chat_database_exported_title))
-            }
+              withContext(Dispatchers.Main) {
+                showToast(generalGetString(MR.strings.chat_database_exported_title))
+              }
           } catch (e: Throwable) {
             Log.e(TAG, "Error copying exported archive: ${e.stackTraceToString()}")
             AlertManager.shared.showAlertMsg(
