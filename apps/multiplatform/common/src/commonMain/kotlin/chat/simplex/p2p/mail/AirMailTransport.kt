@@ -326,27 +326,23 @@ object AirMailTransport {
    * Wraps the TCP socket in TLS with SNI and strict RFC 2818 hostname verification
    * to prevent MITM attacks on IMAP credentials.
    */
-  private fun wrapTls(raw: Socket, host: String, port: Int): SSLSocket {
+   private fun wrapTls(raw: Socket, host: String, port: Int): SSLSocket {
     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
     val ssl = factory.createSocket(raw, host, port, true) as SSLSocket
     ssl.soTimeout = READ_TIMEOUT_MS
     try {
-      runCatching {
-        val params = ssl.sslParameters
-        params.serverNames = listOf(SNIHostName(host))
-        params.endpointIdentificationAlgorithm = "HTTPS"
-        ssl.sslParameters = params
-      }
+      val params = ssl.sslParameters
+      params.serverNames = listOf(SNIHostName(host))
+      params.endpointIdentificationAlgorithm = "HTTPS"
+      ssl.sslParameters = params
       ssl.startHandshake()
-      check(HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.session)) {
-        "TLS hostname verification failed for $host"
-      }
       return ssl
     } catch (t: Throwable) {
       runCatching { ssl.close() }
       throw t
     }
   }
+
 
   private fun safeWorkDir(provided: File?, subName: String): File {
     val dir = if (provided != null) {
