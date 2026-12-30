@@ -1,54 +1,94 @@
 package chat.simplex.common.views.chat
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
+import chat.simplex.p2p.FlexPqeCrypto
+import chat.simplex.p2p.mail.AirMailBridge
 import chat.simplex.p2p.mail.AirMailManager
 import chat.simplex.p2p.mail.AirMailRatchetSession
+import kotlinx.coroutines.*
 
 object AirMailQrRouter {
-
-  fun normalizeScannedLink(raw: String?): String? {
-    val cleaned = raw
-      ?.replace("\r", "")
-      ?.replace("\n", "")
-      ?.trim()
-      ?: return null
-    return if (AirMailManager.isAirMailInviteUri(cleaned)) cleaned else null
-  }
+  private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
+  private val AIRMAIL_URI_REGEX = Regex("""airmail://v[123]#[^\s]+""", RegexOption.IGNORE_CASE)
+  private val AIRMSG_URI_REGEX = Regex("""airmsg://[^\s]+""", RegexOption.IGNORE_CASE)
 
   /**
-   * Call this at the top of SimpleX QR scanner / URI link handler.
-   * Returns true if the scanned QR belongs to AirMessage Mail (v1 / v2 / v3) and was handled.
+   * Optional hook for handling AirMessage Onion v3 P2P links (`airmsg://...`).
+   * Register once from AirMessageManager / AirMessageBridge initialization.
+   */
+  @Volatile
+  var airMessageUriHandler: ((uri: String, onDone: () -> Unit) -> Unit)? = null
+
+  fun extractAirMailUri(raw: String?): String? {
+    val compact = raw?.replace("\r", "")?.replace("\n", "")?.trim() ?: return null
+    if (AirMailManager.isAirMailInviteUri(compact)) return compact
+    return AIRMAIL_URI_REGEX.find(compact)?.value
+  }
+
+  fun extractAirMsgUri(raw: String?): String? {
+    val compact = raw?.replace("\r", "")?.replace("\n", "")?.trim() ?: return null
+    if (FlexPqeCrypto.isAirMessageUri(compact)) return compact
+    return AIRMSG_URI_REGEX.find(compact)?.value
+  }
+
+  fun normalizeScannedLink(raw: String?): String? =
+    extractAirMailUri(raw) ?: extractAirMsgUri(raw)
+
+  /**
+   * Entry point for QR scanner and "Connect via link".
+   * Returns true if the link belongs to AirMessage Mail (v1/v2/v3) or AirMessage P2P (`airmsg://`).
    */
   fun tryHandleScannedUri(
     rawScanned: String?,
     onDismissScanner: (() -> Unit)? = null,
     onConnected: (AirMailRatchetSession) -> Unit = {}
   ): Boolean {
-    val uri = normalizeScannedLink(rawScanned) ?: return false
-    onDismissScanner?.invoke()
-
-    if (AirMailManager.isInvitePassphraseRequired(uri)) {
-      openUnlockCodeModal(uri = uri, onConnected = onConnected)
+    val airMailUri = extractAirMailUri(rawScanned)
+    if (airMailUri != null) {
+      onDismissScanner?.invoke()
+      if (AirMailManager.isInvitePassphraseRequired(airMailUri)) {
+        openUnlockCodeModal(uri = airMailUri, onConnected = onConnected)
+      } else {
+        connectWithMailboxGuard(
+          uri = airMailUri,
+          passphrase = null,
+          replaceExistingAccount = false,
+          onConnected = onConnected
+        )
+      }
       return true
     }
 
-    connectWithMailboxGuard(
-      uri = uri,
-      passphrase = null,
-      replaceExistingAccount = false,
-      onConnected = onConnected
-    )
-    return true
+    val airMsgUri = extractAirMsgUri(rawScanned)
+    if (airMsgUri != null) {
+      onDismissScanner?.invoke()
+      val handler = airMessageUriHandler
+      if (handler != null) {
+        handler.invoke(airMsgUri) {
+          ModalManager.start.closeModals()
+          ModalManager.end.closeModals()
+        }
+      } else {
+        showToast("AirMessage P2P link detected — connect handler not bound yet")
+      }
+      return true
+    }
+
+    return false
   }
 
   private fun connectWithMailboxGuard(
@@ -57,36 +97,40 @@ object AirMailQrRouter {
     replaceExistingAccount: Boolean,
     onConnected: (AirMailRatchetSession) -> Unit
   ) {
-    val res = AirMailManager.connectFromInviteUri(
-      rawUri = uri,
-      passphrase = passphrase,
-      replaceExistingAccount = replaceExistingAccount
-    )
-
-    res.onSuccess { session ->
-      RichHaptics.perform(HapticPattern.SUCCESS)
-      showToast("Connected: ${session.peerDisplayName} (AirMessage Mail)")
-      onConnected(session)
-    }.onFailure { err ->
-      val msg = err.message.orEmpty()
-      if (!replaceExistingAccount && msg.contains("Confirm switching mailbox", ignoreCase = true)) {
-        AlertManager.shared.showAlertDialog(
-          title = "Switch AirMessage Mail mailbox?",
-          text = msg,
-          confirmText = "Switch & Connect",
-          onConfirm = {
-            connectWithMailboxGuard(
-              uri = uri,
-              passphrase = passphrase,
-              replaceExistingAccount = true,
-              onConnected = onConnected
+    ioScope.launch {
+      val res = AirMailManager.connectFromInviteUri(
+        rawUri = uri,
+        passphrase = passphrase,
+        replaceExistingAccount = replaceExistingAccount
+      )
+      withContext(Dispatchers.Main) {
+        res.onSuccess { session ->
+          RichHaptics.perform(HapticPattern.SUCCESS)
+          showToast("Connected: ${session.peerDisplayName} (AirMessage Mail)")
+          onConnected(session)
+          AirMailBridge.openNativeChat(session.sessionId)
+        }.onFailure { err ->
+          val msg = err.message.orEmpty()
+          if (!replaceExistingAccount && msg.contains("Confirm switching mailbox", ignoreCase = true)) {
+            AlertManager.shared.showAlertDialog(
+              title = "Switch AirMessage Mail mailbox?",
+              text = msg,
+              confirmText = "Switch & Connect",
+              onConfirm = {
+                connectWithMailboxGuard(
+                  uri = uri,
+                  passphrase = passphrase,
+                  replaceExistingAccount = true,
+                  onConnected = onConnected
+                )
+              },
+              destructive = true
             )
-          },
-          destructive = true
-        )
-      } else {
-        RichHaptics.perform(HapticPattern.ERROR)
-        showToast(msg.ifBlank { "Failed to connect AirMessage Mail invite" })
+          } else {
+            RichHaptics.perform(HapticPattern.ERROR)
+            showToast(msg.ifBlank { "Failed to connect AirMessage Mail invite" })
+          }
+        }
       }
     }
   }
@@ -98,76 +142,104 @@ object AirMailQrRouter {
     ModalManager.end.showModalCloseable { close ->
       var code by remember { mutableStateOf("") }
       var errorText by remember { mutableStateOf<String?>(null) }
+      var isDecrypting by remember { mutableStateOf(false) }
 
-      Column(
+      Box(
         modifier = Modifier
           .fillMaxSize()
+          .imePadding()
+          .verticalScroll(rememberScrollState())
           .padding(DEFAULT_PADDING),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentAlignment = Alignment.Center
       ) {
-        Text(
-          text = "FLEX SQ1 Invite Code",
-          style = MaterialTheme.typography.h1,
-          fontWeight = FontWeight.SemiBold
-        )
-        Text(
-          text = "This AirMessage Mail v3 link is protected. Enter the unlock code shared by the sender.",
-          style = MaterialTheme.typography.body2,
-          color = MaterialTheme.colors.secondary
-        )
-
-        OutlinedTextField(
-          value = code,
-          onValueChange = {
-            code = it
-            errorText = null
-          },
-          label = { Text("Unlock code (e.g. K7M9-P4X2)") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth()
-        )
-
-        if (errorText != null) {
-          Text(
-            text = errorText!!,
-            fontSize = 13.sp,
-            color = MaterialTheme.colors.error
-          )
-        }
-
-        Button(
-          onClick = {
-            val res = AirMailManager.connectFromInviteUri(
-              rawUri = uri,
-              passphrase = code.trim(),
-              replaceExistingAccount = false
-            )
-            res.onSuccess { session ->
-              RichHaptics.perform(HapticPattern.SUCCESS)
-              showToast("Connected: ${session.peerDisplayName} (AirMessage Mail)")
-              close()
-              onConnected(session)
-            }.onFailure { err ->
-              val msg = err.message.orEmpty()
-              if (msg.contains("Confirm switching mailbox", ignoreCase = true)) {
-                close()
-                connectWithMailboxGuard(
-                  uri = uri,
-                  passphrase = code.trim(),
-                  replaceExistingAccount = false,
-                  onConnected = onConnected
-                )
-              } else {
-                RichHaptics.perform(HapticPattern.ERROR)
-                errorText = msg.ifBlank { "Invalid unlock code" }
-              }
-            }
-          },
-          enabled = code.isNotBlank(),
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(14.dp)
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 460.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-          Text("Decrypt & Connect")
+          Text(
+            text = "FLEX SQ1 Invite Code",
+            style = MaterialTheme.typography.h1,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+          )
+          Text(
+            text = "This AirMessage Mail v3 link is protected. Enter the unlock code shared by the sender.",
+            style = MaterialTheme.typography.body2,
+            color = MaterialTheme.colors.secondary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+          )
+
+          OutlinedTextField(
+            value = code,
+            onValueChange = {
+              code = it
+              errorText = null
+            },
+            label = { Text("Unlock code (e.g. K7M9-P4X2-R8Q3)") },
+            singleLine = true,
+            enabled = !isDecrypting,
+            modifier = Modifier.fillMaxWidth()
+          )
+
+          if (errorText != null) {
+            Text(
+              text = errorText!!,
+              fontSize = 13.sp,
+              textAlign = TextAlign.Center,
+              color = MaterialTheme.colors.error,
+              modifier = Modifier.fillMaxWidth()
+            )
+          }
+
+          Button(
+            onClick = {
+              if (isDecrypting) return@Button
+              isDecrypting = true
+              errorText = null
+              val trimmedCode = code.trim()
+              ioScope.launch {
+                val res = AirMailManager.connectFromInviteUri(
+                  rawUri = uri,
+                  passphrase = trimmedCode,
+                  replaceExistingAccount = false
+                )
+                withContext(Dispatchers.Main) {
+                  isDecrypting = false
+                  res.onSuccess { session ->
+                    RichHaptics.perform(HapticPattern.SUCCESS)
+                    showToast("Connected: ${session.peerDisplayName} (AirMessage Mail)")
+                    close()
+                    onConnected(session)
+                    AirMailBridge.openNativeChat(session.sessionId)
+                  }.onFailure { err ->
+                    val msg = err.message.orEmpty()
+                    if (msg.contains("Confirm switching mailbox", ignoreCase = true)) {
+                      close()
+                      connectWithMailboxGuard(
+                        uri = uri,
+                        passphrase = trimmedCode,
+                        replaceExistingAccount = false,
+                        onConnected = onConnected
+                      )
+                    } else {
+                      RichHaptics.perform(HapticPattern.ERROR)
+                      errorText = msg.ifBlank { "Invalid unlock code" }
+                    }
+                  }
+                }
+              }
+            },
+            enabled = !isDecrypting && code.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp)
+          ) {
+            Text(if (isDecrypting) "Decrypting..." else "Decrypt & Connect")
+          }
         }
       }
     }
