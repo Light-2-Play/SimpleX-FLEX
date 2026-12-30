@@ -38,7 +38,6 @@ import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.usersettings.*
-import chat.simplex.p2p.*
 import chat.simplex.p2p.mail.*
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
@@ -52,302 +51,6 @@ private val AIR_TTL_CHOICES = listOf(
   86_400 to "24 hours",
   604_800 to "7 days"
 )
-
-/**
- * Native SimpleX ChatInfoView layout adapted for AirMessage (Tor Onion v3 P2P) chats.
- */
-@Composable
-fun AirMessageNativeChatInfoView(
-  chatId: String,
-  airChatId: String,
-  close: () -> Unit,
-  onSearchClicked: (() -> Unit)? = null,
-  onDeleted: (() -> Unit)? = null
-) {
-  BackHandler(onBack = close)
-  val airState by AirMessageManager.state.collectAsState()
-  val airChat = airState.chats.firstOrNull { it.id == airChatId }
-
-  if (airChat == null) {
-    LaunchedEffect(Unit) { close() }
-    return
-  }
-
-  val clipboard = LocalClipboardManager.current
-  val scrollState = rememberScrollState()
-  val refreshPainter = rememberVectorPainter(Icons.Default.Refresh)
-  val ttlState = remember(airChat.disappearingSeconds) { mutableStateOf(airChat.disappearingSeconds) }
-  val ttlValues = remember(airChat.disappearingSeconds) {
-    if (AIR_TTL_CHOICES.any { it.first == airChat.disappearingSeconds }) AIR_TTL_CHOICES
-    else AIR_TTL_CHOICES + (airChat.disappearingSeconds to "${airChat.disappearingSeconds}s")
-  }
-  val privateKeyboardEnabled = PrivateKeyboardManager.isEnabledState(chatId)
-  val targetNtfMode = if (airChat.isMuted) {
-    ChatSettings.defaults.enableNtfs
-  } else {
-    ChatSettings.defaults.enableNtfs.nextMode(false)
-  }
-
-  Column(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(MaterialTheme.colors.background)
-      .statusBarsPadding()
-      .verticalScroll(scrollState),
-    horizontalAlignment = Alignment.CenterHorizontally
-  ) {
-    AirProfileTopBackBar(close = close)
-
-    AirProtocolProfileHeader(
-      avatar = airChat.peerAvatar,
-      displayName = airChat.displayName,
-      fullName = airChat.peerFullName,
-      subtitle = if (airChat.isConnected) "AirMessage • Connected (Onion v3)" else "AirMessage • ${airChat.statusLabel}",
-      verified = airChat.isVerified,
-      badgeContent = {
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(MaterialTheme.colors.primary.copy(alpha = 0.16f))
-            .border(0.7.dp, MaterialTheme.colors.primary.copy(alpha = 0.45f), RoundedCornerShape(percent = 50))
-            .padding(horizontal = 8.dp, vertical = 2.dp)
-        ) {
-          Text(
-            text = "AIR P2P",
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colors.primary
-          )
-        }
-      }
-    )
-
-    LocalAliasEditor(
-      chatId = chatId,
-      initialValue = airChat.displayName,
-      updateValue = { newAlias ->
-        if (newAlias.isNotBlank() && newAlias.trim() != airChat.displayName) {
-          AirMessageManager.renameChat(airChat.id, newAlias)
-        }
-      }
-    )
-
-    if (airChat.keyChangedWarning) {
-      SectionDividerSpaced()
-      SectionView {
-        SectionItemView(click = {
-          openAirVerifyCodeModal(
-            contactName = airChat.displayName,
-            fingerprint = AirMessageManager.securityFingerprint(airChat),
-            verified = airChat.isVerified,
-            onVerifyInput = { input -> AirMessageManager.verifySafetyCodeInput(airChat.id, input) },
-            onSetVerified = { AirMessageManager.setVerified(airChat.id, it) }
-          )
-        }) {
-          Icon(
-            painterResource(MR.images.ic_warning),
-            contentDescription = null,
-            tint = WarningOrange
-          )
-          Spacer(Modifier.width(12.dp))
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "Peer encryption key changed",
-              color = WarningOrange,
-              fontWeight = FontWeight.SemiBold
-            )
-            Text(
-              text = "Tap to re-verify safety code or dismiss",
-              fontSize = 12.5.sp,
-              color = MaterialTheme.colors.secondary
-            )
-          }
-          TextButton(onClick = { AirMessageManager.dismissKeyChangedWarning(airChat.id) }) {
-            Text("Dismiss")
-          }
-        }
-      }
-    }
-
-    SectionDividerSpaced()
-
-    // Quick action buttons matching ChatInfoLayout
-    Box(
-      Modifier.fillMaxWidth(),
-      contentAlignment = Alignment.Center
-    ) {
-      Row(
-        Modifier
-          .widthIn(max = 460.dp)
-          .fillMaxWidth()
-          .padding(horizontal = DEFAULT_PADDING),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        val searchDisabled = onSearchClicked == null || airChat.messages.isEmpty()
-        InfoViewActionButton(
-          modifier = Modifier.weight(1f),
-          icon = painterResource(MR.images.ic_search),
-          title = generalGetString(MR.strings.info_view_search_button),
-          disabled = searchDisabled,
-          disabledLook = searchDisabled,
-          onClick = {
-            if (appPlatform.isAndroid) close()
-            onSearchClicked?.invoke()
-          }
-        )
-        InfoViewActionButton(
-          modifier = Modifier.weight(1f),
-          icon = refreshPainter,
-          title = "Reconnect",
-          disabled = false,
-          disabledLook = false,
-          onClick = {
-            AirMessageManager.reconnectChat(airChat.id)
-            showToast("Reconnecting Onion v3...")
-          }
-        )
-        InfoViewActionButton(
-          modifier = Modifier.weight(1f),
-          icon = painterResource(targetNtfMode.icon),
-          title = stringResource(targetNtfMode.text(false)),
-          disabled = false,
-          disabledLook = false,
-          onClick = {
-            AirMessageManager.toggleMute(airChat.id)
-          }
-        )
-      }
-    }
-
-    SectionDividerSpaced()
-
-    // Security, Sync & Chat settings section (matching ChatInfoLayout)
-    SectionView {
-      VerifyCodeButton(
-        contactVerified = airChat.isVerified,
-        onClick = {
-          openAirVerifyCodeModal(
-            contactName = airChat.displayName,
-            fingerprint = AirMessageManager.securityFingerprint(airChat),
-            verified = airChat.isVerified,
-            onVerifyInput = { input -> AirMessageManager.verifySafetyCodeInput(airChat.id, input) },
-            onSetVerified = { AirMessageManager.setVerified(airChat.id, it) }
-          )
-        }
-      )
-
-      SettingsActionItem(
-        painterResource(MR.images.ic_double_check),
-        "Sync my profile",
-        click = {
-          AirMessageManager.syncLocalProfile(airChat.id)
-          showToast("Profile update sent")
-        },
-        disabled = !airChat.isConnected
-      )
-
-      AirPrivateKeyboardRow(
-        chatId = chatId,
-        enabled = privateKeyboardEnabled
-      )
-    }
-
-    SectionDividerSpaced()
-
-    // Disappearing messages (TTL)
-    SectionView {
-      ExposedDropDownSettingRow(
-        "Disappearing messages",
-        ttlValues,
-        ttlState,
-        icon = painterResource(MR.images.ic_timer),
-        enabled = remember { mutableStateOf(true) },
-        onSelected = { secs ->
-          ttlState.value = secs
-          AirMessageManager.setDisappearingTimer(airChat.id, secs)
-        }
-      )
-    }
-    SectionTextFooter(stringResource(MR.strings.chat_ttl_options_footer))
-
-    SectionDividerSpaced()
-
-    // Encryption & Tor transport details
-    SectionView(title = stringResource(MR.strings.conn_stats_section_title_servers)) {
-      InfoRow("E2E encryption", "Quantum resistant (PQE)")
-      InfoRow("Transport", if (airChat.isHost) "Tor Onion v3 (Host)" else "Tor Onion v3 (Client)")
-      InfoRowEllipsis("Status", airChat.statusLabel) {
-        clipboard.setText(AnnotatedString(airChat.statusLabel))
-        showToast(generalGetString(MR.strings.copied))
-      }
-      if (!airChat.peerAddr.isNullOrBlank()) {
-        InfoRowEllipsis("Peer address", airChat.peerAddr) {
-          clipboard.setText(AnnotatedString(airChat.peerAddr))
-          showToast(generalGetString(MR.strings.copied))
-        }
-      }
-    }
-
-    if (airChat.inviteUri.isNotBlank()) {
-      SectionDividerSpaced()
-      SectionView(stringResource(MR.strings.address_section_title)) {
-        Box(
-          modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
-          contentAlignment = Alignment.Center
-        ) {
-          SmartLinkQRCode(uri = airChat.inviteUri)
-        }
-        ShareAddressButton {
-          clipboard.shareText(airChat.inviteUri)
-        }
-      }
-    }
-
-    SectionDividerSpaced()
-
-    // Clear & Delete section
-    SectionView {
-      ClearChatButton {
-        AlertManager.shared.showAlertDialog(
-          title = generalGetString(MR.strings.clear_chat_question),
-          text = "${airChat.displayName}\n\n${generalGetString(MR.strings.clear_chat_warning)}",
-          confirmText = generalGetString(MR.strings.clear_verb),
-          onConfirm = {
-            AirMessageManager.clearHistory(airChat.id)
-            showToast("Chat cleared")
-          },
-          destructive = true
-        )
-      }
-      SettingsActionItem(
-        painterResource(MR.images.ic_delete),
-        stringResource(MR.strings.button_delete_contact),
-        click = {
-          AlertManager.shared.showAlertDialog(
-            title = generalGetString(MR.strings.delete_contact_question),
-            text = "${airChat.displayName}\n\n${generalGetString(MR.strings.delete_contact_cannot_undo_warning)}",
-            confirmText = generalGetString(MR.strings.button_delete_contact),
-            onConfirm = {
-              AirMessageManager.deleteChat(airChat.id)
-              if (chatModel.chatId.value == chatId) {
-                chatModel.chatId.value = null
-                ModalManager.end.closeModals()
-              }
-              ntfManager.cancelNotificationsForChat(chatId)
-              onDeleted?.invoke() ?: close()
-            },
-            destructive = true
-          )
-        },
-        textColor = Color.Red,
-        iconColor = Color.Red
-      )
-    }
-
-    SectionBottomSpacer()
-  }
-}
 
 /**
  * Native SimpleX ChatInfoView layout adapted for AirMessage Mail (2-Tier PQE Email) chats.
@@ -376,7 +79,7 @@ fun AirMailNativeChatInfoView(
   val refreshPainter = rememberVectorPainter(Icons.Default.Refresh)
   val account = remember { AirMailManager.currentAccount() }
   val fingerprint = remember(sessionId) { AirMailManager.safetyFingerprintFor(sessionId) }
- var myInvite by remember(sessionId) { mutableStateOf<AirMailGeneratedInvite?>(null) }
+  var myInvite by remember(sessionId) { mutableStateOf<AirMailGeneratedInvite?>(null) }
   var showInviteQr by remember(sessionId) { mutableStateOf(false) }
 
   fun ensureInviteGenerated(): AirMailGeneratedInvite? {
@@ -631,7 +334,7 @@ fun AirMailNativeChatInfoView(
       "Optional Cloud Storage server for file delivery in this chat. Every file is encrypted with FLEX Q1 (2-Tier PQE + Double Ratchet) and deleted from Cloud Storage immediately after the peer receives it."
     )
 
-        if (account != null) {
+    if (account != null) {
       SectionDividerSpaced()
       SectionView(stringResource(MR.strings.address_section_title)) {
         SettingsActionItem(
@@ -679,7 +382,6 @@ fun AirMailNativeChatInfoView(
         }
       }
     }
-
 
     SectionDividerSpaced()
 
@@ -1163,7 +865,6 @@ private fun openAirMailFileTransportServerModal(
   }
 }
 
-
 private fun openAirVerifyCodeModal(
   contactName: String,
   fingerprint: String,
@@ -1285,4 +986,3 @@ private fun openAirVerifyCodeModal(
     }
   }
 }
-
