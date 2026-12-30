@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.sp
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
+import chat.simplex.p2p.AirMessageManager
 import chat.simplex.p2p.FlexPqeCrypto
 import chat.simplex.p2p.mail.AirMailBridge
 import chat.simplex.p2p.mail.AirMailManager
@@ -27,11 +28,11 @@ object AirMailQrRouter {
   private val AIRMSG_URI_REGEX = Regex("""airmsg://[^\s]+""", RegexOption.IGNORE_CASE)
 
   /**
-   * Optional hook for handling AirMessage Onion v3 P2P links (`airmsg://...`).
-   * Register once from AirMessageManager / AirMessageBridge initialization.
+   * Optional UI hook to immediately open an AirMessage Onion v3 chat once created
+   * (e.g. bind `AirMessageBridge::openNativeChat` at app startup if available).
    */
   @Volatile
-  var airMessageUriHandler: ((uri: String, onDone: () -> Unit) -> Unit)? = null
+  var onAirMessageChatReady: ((chatId: String) -> Unit)? = null
 
   fun extractAirMailUri(raw: String?): String? {
     val compact = raw?.replace("\r", "")?.replace("\n", "")?.trim() ?: return null
@@ -49,8 +50,8 @@ object AirMailQrRouter {
     extractAirMailUri(raw) ?: extractAirMsgUri(raw)
 
   /**
-   * Entry point for QR scanner and "Connect via link".
-   * Returns true if the link belongs to AirMessage Mail (v1/v2/v3) or AirMessage P2P (`airmsg://`).
+   * Unified entry point for QR scanner and "Connect via link".
+   * Handles AirMessage Mail (`airmail://v1#`, `v2#`, `v3#`) and AirMessage Onion v3 (`airmsg://`).
    */
   fun tryHandleScannedUri(
     rawScanned: String?,
@@ -76,15 +77,23 @@ object AirMailQrRouter {
     val airMsgUri = extractAirMsgUri(rawScanned)
     if (airMsgUri != null) {
       onDismissScanner?.invoke()
-      val handler = airMessageUriHandler
-      if (handler != null) {
-        handler.invoke(airMsgUri) {
+      val parsed = runCatching { FlexPqeCrypto.parseInvite(airMsgUri) }
+      parsed.onFailure { err ->
+        RichHaptics.perform(HapticPattern.ERROR)
+        showToast(err.message ?: "Invalid or legacy AirMessage link")
+        return true
+      }
+
+      RichHaptics.perform(HapticPattern.SUCCESS)
+      showToast("Connecting AirMessage Onion v3...")
+      AirMessageManager.connectFromInviteUri(
+        inviteUri = airMsgUri,
+        onChatReady = { chatId ->
           ModalManager.start.closeModals()
           ModalManager.end.closeModals()
+          onAirMessageChatReady?.invoke(chatId)
         }
-      } else {
-        showToast("AirMessage P2P link detected — connect handler not bound yet")
-      }
+      )
       return true
     }
 
