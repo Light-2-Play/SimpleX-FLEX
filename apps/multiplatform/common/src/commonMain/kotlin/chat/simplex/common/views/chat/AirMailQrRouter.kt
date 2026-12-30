@@ -15,8 +15,6 @@ import androidx.compose.ui.unit.sp
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
-import chat.simplex.p2p.AirMessageManager
-import chat.simplex.p2p.FlexPqeCrypto
 import chat.simplex.p2p.mail.AirMailBridge
 import chat.simplex.p2p.mail.AirMailManager
 import chat.simplex.p2p.mail.AirMailRatchetSession
@@ -25,14 +23,6 @@ import kotlinx.coroutines.*
 object AirMailQrRouter {
   private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
   private val AIRMAIL_URI_REGEX = Regex("""airmail://v[123]#[^\s]+""", RegexOption.IGNORE_CASE)
-  private val AIRMSG_URI_REGEX = Regex("""airmsg://[^\s]+""", RegexOption.IGNORE_CASE)
-
-  /**
-   * Optional UI hook to immediately open an AirMessage Onion v3 chat once created
-   * (e.g. bind `AirMessageBridge::openNativeChat` at app startup if available).
-   */
-  @Volatile
-  var onAirMessageChatReady: ((chatId: String) -> Unit)? = null
 
   fun extractAirMailUri(raw: String?): String? {
     val compact = raw?.replace("\r", "")?.replace("\n", "")?.trim() ?: return null
@@ -40,64 +30,26 @@ object AirMailQrRouter {
     return AIRMAIL_URI_REGEX.find(compact)?.value
   }
 
-  fun extractAirMsgUri(raw: String?): String? {
-    val compact = raw?.replace("\r", "")?.replace("\n", "")?.trim() ?: return null
-    if (FlexPqeCrypto.isAirMessageUri(compact)) return compact
-    return AIRMSG_URI_REGEX.find(compact)?.value
-  }
+  fun normalizeScannedLink(raw: String?): String? = extractAirMailUri(raw)
 
-  fun normalizeScannedLink(raw: String?): String? =
-    extractAirMailUri(raw) ?: extractAirMsgUri(raw)
-
-  /**
-   * Unified entry point for QR scanner and "Connect via link".
-   * Handles AirMessage Mail (`airmail://v1#`, `v2#`, `v3#`) and AirMessage Onion v3 (`airmsg://`).
-   */
   fun tryHandleScannedUri(
     rawScanned: String?,
     onDismissScanner: (() -> Unit)? = null,
     onConnected: (AirMailRatchetSession) -> Unit = {}
   ): Boolean {
-    val airMailUri = extractAirMailUri(rawScanned)
-    if (airMailUri != null) {
-      onDismissScanner?.invoke()
-      if (AirMailManager.isInvitePassphraseRequired(airMailUri)) {
-        openUnlockCodeModal(uri = airMailUri, onConnected = onConnected)
-      } else {
-        connectWithMailboxGuard(
-          uri = airMailUri,
-          passphrase = null,
-          replaceExistingAccount = false,
-          onConnected = onConnected
-        )
-      }
-      return true
-    }
-
-    val airMsgUri = extractAirMsgUri(rawScanned)
-    if (airMsgUri != null) {
-      onDismissScanner?.invoke()
-      val parsed = runCatching { FlexPqeCrypto.parseInvite(airMsgUri) }
-      parsed.onFailure { err ->
-        RichHaptics.perform(HapticPattern.ERROR)
-        showToast(err.message ?: "Invalid or legacy AirMessage link")
-        return true
-      }
-
-      RichHaptics.perform(HapticPattern.SUCCESS)
-      showToast("Connecting AirMessage Onion v3...")
-      AirMessageManager.connectFromInviteUri(
-        inviteUri = airMsgUri,
-        onChatReady = { chatId ->
-          ModalManager.start.closeModals()
-          ModalManager.end.closeModals()
-          onAirMessageChatReady?.invoke(chatId)
-        }
+    val airMailUri = extractAirMailUri(rawScanned) ?: return false
+    onDismissScanner?.invoke()
+    if (AirMailManager.isInvitePassphraseRequired(airMailUri)) {
+      openUnlockCodeModal(uri = airMailUri, onConnected = onConnected)
+    } else {
+      connectWithMailboxGuard(
+        uri = airMailUri,
+        passphrase = null,
+        replaceExistingAccount = false,
+        onConnected = onConnected
       )
-      return true
     }
-
-    return false
+    return true
   }
 
   private fun connectWithMailboxGuard(
