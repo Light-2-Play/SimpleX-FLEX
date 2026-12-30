@@ -7,17 +7,24 @@ import chat.simplex.common.views.helpers.*
 import chat.simplex.p2p.mail.AirMailBridge
 import kotlinx.coroutines.*
 import kotlinx.datetime.Instant
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 
 object AirMessageBridge {
   private const val AIR_CONTACT_ID_BASE = -100_000L
   private const val AIR_CONN_PREFIX = "airmsg:"
   private const val AIR_BANNER_ITEM_ID = -10_000L
+  private const val MAX_PREVIEW_CACHE_ENTRIES = 300
+  private const val STREAM_BUF_SIZE = 32 * 1024
 
   private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
 
+  private val contactIdLock = Any()
+  private val airIdToContactId = ConcurrentHashMap<String, Long>()
   private val contactIdToAirId = ConcurrentHashMap<Long, String>()
   private val msgIdToItemId = ConcurrentHashMap<String, Long>()
   private val itemIdToMsgId = ConcurrentHashMap<Long, String>()
@@ -28,6 +35,47 @@ object AirMessageBridge {
   @Volatile private var activeSearchQuery: String = ""
   @Volatile private var activeContentTag: MsgContentTag? = null
   private var typingJob: Job? = null
+
+  private val appFilesCanonicalRoot: String by lazy {
+    runCatching { File(getAppFilePath("")).canonicalPath }.getOrDefault("")
+  }
+
+  private fun isInsideAppDir(file: File): Boolean {
+    val root = appFilesCanonicalRoot
+    if (root.isEmpty()) return false
+    return runCatching {
+      val path = file.canonicalPath
+      path == root || path.startsWith(root + File.separator)
+    }.getOrDefault(false)
+  }
+
+  private sealed class BoundedReadResult {
+    data class Ok(val bytes: ByteArray) : BoundedReadResult()
+    object TooLarge : BoundedReadResult()
+    object Failed : BoundedReadResult()
+  }
+
+  private fun readInputStreamBounded(input: InputStream?, maxBytes: Long): BoundedReadResult {
+    if (input == null) return BoundedReadResult.Failed
+    return try {
+      val baos = ByteArrayOutputStream(minOf(maxBytes, 64L * 1024L).toInt())
+      var total = 0L
+      BufferedInputStream(input, STREAM_BUF_SIZE).use { inp ->
+        val buf = ByteArray(STREAM_BUF_SIZE)
+        while (true) {
+          val r = inp.read(buf)
+          if (r <= 0) break
+          total += r
+          if (total > maxBytes) return BoundedReadResult.TooLarge
+          baos.write(buf, 0, r)
+        }
+      }
+      val bytes = baos.toByteArray()
+      if (bytes.isEmpty()) BoundedReadResult.Failed else BoundedReadResult.Ok(bytes)
+    } catch (_: Throwable) {
+      BoundedReadResult.Failed
+    }
+  }
 
   fun ensureBridgeStarted() {
     if (bridgeStarted) return
@@ -43,9 +91,20 @@ object AirMessageBridge {
   }
 
   fun contactIdFor(airChatId: String): Long {
-    val cid = AIR_CONTACT_ID_BASE - ((airChatId.hashCode().toLong() and 0x3FFFFFFFL) + 1L)
-    contactIdToAirId[cid] = airChatId
-    return cid
+    airIdToContactId[airChatId]?.let { return it }
+    synchronized(contactIdLock) {
+      airIdToContactId[airChatId]?.let { return it }
+      var candidate = AIR_CONTACT_ID_BASE - ((airChatId.hashCode().toLong() and 0x3FFFFFFFL) + 1L)
+      while (true) {
+        val owner = contactIdToAirId[candidate]
+        if (owner == null || owner == airChatId) {
+          contactIdToAirId[candidate] = airChatId
+          airIdToContactId[airChatId] = candidate
+          return candidate
+        }
+        candidate--
+      }
+    }
   }
 
   fun chatIdFor(airChatId: String): String = "@${contactIdFor(airChatId)}"
@@ -180,6 +239,8 @@ object AirMessageBridge {
     val airId = airChat.id
     val cleanText = msgText.trim()
     val ttlSec = ttl ?: 0
+    val maxBytes = AirMessageManager.MAX_ATTACHMENT_BYTES
+    val limitMb = maxBytes / (1024L * 1024L)
 
     val ctx = cs.contextItem
     if (ctx is ComposeContextItem.EditingItem) {
@@ -197,10 +258,22 @@ object AirMessageBridge {
         withContext(Dispatchers.IO) {
           preview.content.forEachIndexed { idx, item ->
             val cap = if (idx == preview.content.lastIndex) cleanText else ""
+            val previewStr = preview.images.getOrNull(idx)
             when (item) {
               is UploadContent.SimpleImage -> {
-                val bytes = runCatching { resizeImageFileToDataSize(item.uri, 512_000L) }.getOrNull()
-                  ?: runCatching { item.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
+                val resized = runCatching { resizeImageFileToDataSize(item.uri, 512_000L) }.getOrNull()
+                val bytes = if (resized != null && resized.isNotEmpty() && resized.size <= maxBytes) {
+                  resized
+                } else {
+                  when (val res = readInputStreamBounded(runCatching { item.uri.inputStream() }.getOrNull(), maxBytes)) {
+                    is BoundedReadResult.Ok -> res.bytes
+                    BoundedReadResult.TooLarge -> {
+                      withContext(Dispatchers.Main) { showToast("Image exceeds $limitMb MB AirMessage P2P limit") }
+                      null
+                    }
+                    BoundedReadResult.Failed -> null
+                  }
+                }
                 if (bytes != null && bytes.isNotEmpty()) {
                   val name = getFileName(item.uri) ?: "photo_${System.currentTimeMillis()}.jpg"
                   val sent = AirMessageManager.sendBinaryAttachment(
@@ -212,52 +285,61 @@ object AirMessageBridge {
                     caption = cap,
                     ttlSeconds = ttlSec
                   )
-                  val previewStr = preview.images.getOrNull(idx)
                   if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
-                    imagePreviewCache[sent.attachmentPath] = previewStr
+                    putImagePreview(sent.attachmentPath, previewStr)
                   }
                   if (sent != null) lastSent = sent
                 }
               }
+
               is UploadContent.AnimatedImage -> {
-                val bytes = runCatching { item.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) {
-                  val name = getFileName(item.uri) ?: "anim_${System.currentTimeMillis()}.gif"
-                  val sent = AirMessageManager.sendBinaryAttachment(
-                    chatId = airId,
-                    kind = AirMessageManager.CHUNK_IMAGE,
-                    fileName = name,
-                    mimeType = "image/gif",
-                    bytes = bytes,
-                    caption = cap,
-                    ttlSeconds = ttlSec
-                  )
-                  val previewStr = preview.images.getOrNull(idx)
-                  if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
-                    imagePreviewCache[sent.attachmentPath] = previewStr
+                when (val res = readInputStreamBounded(runCatching { item.uri.inputStream() }.getOrNull(), maxBytes)) {
+                  is BoundedReadResult.Ok -> {
+                    val name = getFileName(item.uri) ?: "anim_${System.currentTimeMillis()}.gif"
+                    val sent = AirMessageManager.sendBinaryAttachment(
+                      chatId = airId,
+                      kind = AirMessageManager.CHUNK_IMAGE,
+                      fileName = name,
+                      mimeType = "image/gif",
+                      bytes = res.bytes,
+                      caption = cap,
+                      ttlSeconds = ttlSec
+                    )
+                    if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
+                      putImagePreview(sent.attachmentPath, previewStr)
+                    }
+                    if (sent != null) lastSent = sent
                   }
-                  if (sent != null) lastSent = sent
+                  BoundedReadResult.TooLarge -> {
+                    withContext(Dispatchers.Main) { showToast("GIF exceeds $limitMb MB AirMessage P2P limit") }
+                  }
+                  BoundedReadResult.Failed -> {}
                 }
               }
+
               is UploadContent.Video -> {
-                val bytes = runCatching { item.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) {
-                  val name = getFileName(item.uri) ?: "video_${System.currentTimeMillis()}.mp4"
-                  val sent = AirMessageManager.sendBinaryAttachment(
-                    chatId = airId,
-                    kind = AirMessageManager.CHUNK_VIDEO,
-                    fileName = name,
-                    mimeType = "video/mp4",
-                    bytes = bytes,
-                    caption = cap,
-                    durationMs = item.duration * 1000,
-                    ttlSeconds = ttlSec
-                  )
-                  val previewStr = preview.images.getOrNull(idx)
-                  if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
-                    imagePreviewCache[sent.attachmentPath] = previewStr
+                when (val res = readInputStreamBounded(runCatching { item.uri.inputStream() }.getOrNull(), maxBytes)) {
+                  is BoundedReadResult.Ok -> {
+                    val name = getFileName(item.uri) ?: "video_${System.currentTimeMillis()}.mp4"
+                    val sent = AirMessageManager.sendBinaryAttachment(
+                      chatId = airId,
+                      kind = AirMessageManager.CHUNK_VIDEO,
+                      fileName = name,
+                      mimeType = "video/mp4",
+                      bytes = res.bytes,
+                      caption = cap,
+                      durationMs = item.duration * 1000,
+                      ttlSeconds = ttlSec
+                    )
+                    if (sent?.attachmentPath != null && !previewStr.isNullOrEmpty()) {
+                      putImagePreview(sent.attachmentPath, previewStr)
+                    }
+                    if (sent != null) lastSent = sent
                   }
-                  if (sent != null) lastSent = sent
+                  BoundedReadResult.TooLarge -> {
+                    withContext(Dispatchers.Main) { showToast("Video exceeds $limitMb MB AirMessage P2P limit") }
+                  }
+                  BoundedReadResult.Failed -> {}
                 }
               }
             }
@@ -271,38 +353,53 @@ object AirMessageBridge {
           runCatching { RecorderInterface.stopRecording?.invoke() }
           runCatching { AudioPlayer.stop(preview.voice) }
           val f = File(preview.voice)
-          val bytes = runCatching { f.readBytes() }.getOrNull()
-          val sent = if (bytes != null && bytes.isNotEmpty()) {
-            AirMessageManager.sendBinaryAttachment(
-              chatId = airId,
-              kind = AirMessageManager.CHUNK_VOICE,
-              fileName = f.name,
-              mimeType = "audio/mp4",
-              bytes = bytes,
-              caption = cleanText,
-              durationMs = preview.durationMs,
-              ttlSeconds = ttlSec
-            )
-          } else null
-          runCatching { f.delete() }
-          sent
+          try {
+            if (!f.exists() || f.length() <= 0L) {
+              null
+            } else if (f.length() > maxBytes) {
+              withContext(Dispatchers.Main) { showToast("Voice message exceeds $limitMb MB AirMessage P2P limit") }
+              null
+            } else {
+              val bytes = runCatching { f.readBytes() }.getOrNull()
+              if (bytes != null && bytes.isNotEmpty()) {
+                AirMessageManager.sendBinaryAttachment(
+                  chatId = airId,
+                  kind = AirMessageManager.CHUNK_VOICE,
+                  fileName = f.name,
+                  mimeType = "audio/mp4",
+                  bytes = bytes,
+                  caption = cleanText,
+                  durationMs = preview.durationMs,
+                  ttlSeconds = ttlSec
+                )
+              } else null
+            }
+          } finally {
+            runCatching { f.delete() }
+          }
         }
       }
 
       is ComposePreview.FilePreview -> {
         withContext(Dispatchers.IO) {
-          val bytes = runCatching { preview.uri.inputStream()?.use { it.toByteArray() } }.getOrNull()
-          if (bytes != null && bytes.isNotEmpty()) {
-            AirMessageManager.sendBinaryAttachment(
-              chatId = airId,
-              kind = AirMessageManager.CHUNK_FILE,
-              fileName = preview.fileName,
-              mimeType = "application/octet-stream",
-              bytes = bytes,
-              caption = cleanText,
-              ttlSeconds = ttlSec
-            )
-          } else null
+          when (val res = readInputStreamBounded(runCatching { preview.uri.inputStream() }.getOrNull(), maxBytes)) {
+            is BoundedReadResult.Ok -> {
+              AirMessageManager.sendBinaryAttachment(
+                chatId = airId,
+                kind = AirMessageManager.CHUNK_FILE,
+                fileName = preview.fileName,
+                mimeType = "application/octet-stream",
+                bytes = res.bytes,
+                caption = cleanText,
+                ttlSeconds = ttlSec
+              )
+            }
+            BoundedReadResult.TooLarge -> {
+              withContext(Dispatchers.Main) { showToast("File exceeds $limitMb MB AirMessage P2P limit") }
+              null
+            }
+            BoundedReadResult.Failed -> null
+          }
         }
       }
 
@@ -493,13 +590,13 @@ object AirMessageBridge {
     }
 
     val attPath = msg.attachmentPath
-    val attFile = attPath?.let { File(it) }
+    val attFile = attPath?.let { File(it) }?.takeIf { it.exists() && it.isFile && isInsideAppDir(it) }
     val ciFile: CIFile? = if (!msg.isDeleted && msg.attachmentKind != 0.toByte() && attFile != null) {
-      val storedInAppDir = runCatching { attFile.parentFile?.canonicalPath == File(getAppFilePath("")).canonicalPath }.getOrDefault(false)
+      val storedInAppDir = runCatching { attFile.parentFile?.canonicalPath == appFilesCanonicalRoot }.getOrDefault(false)
       val sourcePath = if (storedInAppDir) attFile.name else attFile.absolutePath
       CIFile(
         fileId = itemId,
-        fileName = attFile.name,
+        fileName = msg.attachmentName ?: attFile.name,
         fileSize = runCatching { attFile.length() }.getOrDefault(0L),
         fileSource = CryptoFile.plain(sourcePath),
         fileStatus = if (msg.isOutgoing) CIFileStatus.SndComplete else CIFileStatus.RcvComplete,
@@ -593,17 +690,25 @@ object AirMessageBridge {
     )
   }
 
+  private fun putImagePreview(path: String, preview: String) {
+    if (imagePreviewCache.size >= MAX_PREVIEW_CACHE_ENTRIES) {
+      val firstKey = imagePreviewCache.keys.firstOrNull()
+      if (firstKey != null) imagePreviewCache.remove(firstKey)
+    }
+    imagePreviewCache[path] = preview
+  }
+
   private fun getOrLoadImagePreview(path: String): String {
     imagePreviewCache[path]?.let { return it }
     if (previewJobs.putIfAbsent(path, true) == null) {
       ioScope.launch {
         val f = File(path)
-        if (f.exists()) {
+        if (f.exists() && f.isFile && isInsideAppDir(f)) {
           val preview = runCatching {
             resizeImageFileToStrSize(f.toURI(), maxDataSize = 14000)
           }.getOrNull()
           if (!preview.isNullOrEmpty()) {
-            imagePreviewCache[path] = preview
+            putImagePreview(path, preview)
             withContext(Dispatchers.Main) {
               syncChatsToModel(AirMessageManager.state.value)
             }
