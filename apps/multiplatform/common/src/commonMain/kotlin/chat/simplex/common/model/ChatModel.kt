@@ -1946,11 +1946,11 @@ data class Contact(
   val uiThemes: ThemeModeOverrides? = null,
   val chatLayout: ChatLayoutMode? = null,
 ): SomeChat, NamedChat {
-    val isAirP2pContact: Boolean
+     val isAirP2pContact: Boolean
     get() = activeConn?.agentConnId?.startsWith("airmsg:") == true
 
   val isAirMailContact: Boolean
-    get() = activeConn?.agentConnId?.startsWith("airmail:") == true
+    get() = activeConn?.agentConnId?.startsWith("airmail:") == true || contactId <= -1_000_000_000L
 
   val isAirMessageContact: Boolean
     get() = isAirP2pContact || isAirMailContact
