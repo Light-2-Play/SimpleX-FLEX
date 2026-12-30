@@ -47,11 +47,7 @@ import chat.simplex.common.BuildConfigCommon
 import chat.simplex.res.*
 import kotlinx.coroutines.*
 import androidx.compose.ui.text.style.TextAlign
-import chat.simplex.p2p.*
 import chat.simplex.common.views.chat.AirMailQrRouter
-
-
-// ИМПОРТ НОВОГО КОМПОНЕНТА
 import chat.simplex.common.views.helpers.SmartLinkQRCode
 
 enum class NewChatOption {
@@ -319,7 +315,7 @@ fun NfcShareButton(
         text = hint.first,
         fontSize = 11.5.sp,
         color = hint.second,
-        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        textAlign = TextAlign.Center,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp)
       )
     }
@@ -432,7 +428,6 @@ fun ExpressiveQRCodeCard(
     }
   }
 }
-
 
 @Composable
 private fun PrepareAndInviteView(rhId: Long?, contactConnection: MutableState<PendingContactConnection?>, connLinkInvitation: CreatedConnLink, creatingConnReq: MutableState<Boolean>, onboarding: Boolean = false) {
@@ -621,9 +616,8 @@ fun ActiveProfilePicker(
           }
         }
       },
-        image = { ProfileImage(size = 35.dp, image = user.image, modifier = Modifier.centeredIn(42.dp)) },
-        badge = user.profile.localBadge
-
+      image = { ProfileImage(size = 35.dp, image = user.image, modifier = Modifier.centeredIn(42.dp)) },
+      badge = user.profile.localBadge
     )
   }
 
@@ -753,8 +747,7 @@ private fun InviteView(rhId: Long?, connLinkInvitation: CreatedConnLink, contact
       Modifier.fillMaxWidth().padding(horizontal = DEFAULT_PADDING, vertical = DEFAULT_PADDING_HALF),
       style = MaterialTheme.typography.body1
     )
-    
-       // ВНЕДРЕНИЕ НОВОГО QR-КОДА ДЛЯ ОНБОРДИНГА
+
     ExpressiveQRCodeCard(
       nfcShareUri = linkUri,
       onNfcShare = { chatModel.markShowingInvitationUsed() }
@@ -764,7 +757,6 @@ private fun InviteView(rhId: Long?, connLinkInvitation: CreatedConnLink, contact
         modifier = Modifier.padding(16.dp)
       )
     }
-
   } else {
     Text(
       stringResource(MR.strings.share_this_1_time_link),
@@ -777,7 +769,6 @@ private fun InviteView(rhId: Long?, connLinkInvitation: CreatedConnLink, contact
 
     Spacer(Modifier.height(10.dp))
 
-       // ВНЕДРЕНИЕ НОВОГО QR-КОДА ДЛЯ ОБЫЧНОГО ЭКРАНА
     ExpressiveQRCodeCard(
       title = stringResource(MR.strings.or_show_this_qr_code),
       titleButton = if (connLinkInvitation.connShortLink != null) {
@@ -852,7 +843,6 @@ private fun InviteView(rhId: Long?, connLinkInvitation: CreatedConnLink, contact
             painter = painterResource(MR.images.ic_arrow_forward_ios),
             contentDescription = stringResource(MR.strings.new_chat_share_profile),
             tint = MaterialTheme.colors.secondary,
-
           )
           Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             Icon(
@@ -916,12 +906,6 @@ fun AddContactLearnMoreButton() {
 
 @Composable
 private fun ConnectView(rhId: Long?, showQRCodeScanner: MutableState<Boolean>, pastedLink: MutableState<String>, close: () -> Unit, onboarding: Boolean = false) {
-  LaunchedEffect(Unit) {
-    AirMailQrRouter.onAirMessageChatReady = { chatId ->
-      openAirMessageChat(chatId)
-    }
-  }
-
   DisposableEffect(Unit) {
     onDispose {
       connectProgressManager.cancelConnectProgress()
@@ -999,33 +983,14 @@ private fun ConnectView(rhId: Long?, showQRCodeScanner: MutableState<Boolean>, p
             }
             true
           } else {
-            val airMsgUri = AirMailQrRouter.extractAirMsgUri(text)
-            if (airMsgUri != null) {
-              val parsed = runCatching { FlexPqeCrypto.parseInvite(airMsgUri) }
-              withContext(Dispatchers.Main) {
-                showQRCodeScanner.value = false
-                parsed.onFailure { err ->
-                  RichHaptics.perform(HapticPattern.ERROR)
-                  showToast(err.message ?: "Invalid or legacy AirMessage link")
-                }.onSuccess {
-                  AirMessageManager.ensureLoaded()
-                  AirMessageManager.connectFromInviteUri(airMsgUri) { chatId ->
-                    close()
-                    openAirMessageChat(chatId)
-                  }
-                }
-              }
-              true
-            } else {
-              val linkVerified = verifyOnly(text)
-              if (!linkVerified) {
-                AlertManager.shared.showAlertMsg(
-                  title = generalGetString(MR.strings.invalid_qr_code),
-                  text = generalGetString(MR.strings.code_you_scanned_is_not_simplex_link_qr_code)
-                )
-              }
-              verifyAndConnect(rhId, text, close)
+            val linkVerified = verifyOnly(text)
+            if (!linkVerified) {
+              AlertManager.shared.showAlertMsg(
+                title = generalGetString(MR.strings.invalid_qr_code),
+                text = generalGetString(MR.strings.code_you_scanned_is_not_simplex_link_qr_code)
+              )
             }
+            verifyAndConnect(rhId, text, close)
           }
         }
       }
@@ -1051,25 +1016,6 @@ private fun PasteLinkView(rhId: Long?, pastedLink: MutableState<String>, showQRC
             close()
           }
         )
-        return@SectionItemView
-      }
-
-      val airMsgUri = AirMailQrRouter.extractAirMsgUri(str)
-      if (airMsgUri != null) {
-        val parsed = runCatching { FlexPqeCrypto.parseInvite(airMsgUri) }
-        if (parsed.isFailure) {
-          RichHaptics.perform(HapticPattern.ERROR)
-          showToast(parsed.exceptionOrNull()?.message ?: "Invalid or legacy AirMessage link")
-          return@SectionItemView
-        }
-        pastedLink.value = airMsgUri
-        showQRCodeScanner.value = false
-        AirMessageManager.ensureLoaded()
-        AirMessageManager.connectFromInviteUri(airMsgUri) { chatId ->
-          pastedLink.value = ""
-          close()
-          openAirMessageChat(chatId)
-        }
         return@SectionItemView
       }
 
