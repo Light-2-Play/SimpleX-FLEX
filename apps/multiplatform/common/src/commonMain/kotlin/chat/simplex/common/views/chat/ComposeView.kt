@@ -62,9 +62,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import chat.simplex.common.views.ai.*
-import chat.simplex.p2p.*
 import chat.simplex.p2p.mail.*
-
 
 const val MAX_NUMBER_OF_MENTIONS = 3
 
@@ -148,7 +146,6 @@ data class ComposeState(
   val progressByTimeout: Boolean = false,
   val useLinkPreviews: Boolean,
   val mentions: MentionedMembers = emptyMap(),
-  // the max file size the user may attach, raised by their active badge unless the chat is incognito; kept in sync on chat switch
   val maxFileSize: Long = getMaxFileSize(FileProtocol.XFTP),
   val sendIncognito: Boolean = false
 ) {
@@ -343,8 +340,6 @@ private fun isVideoUri(uri: URI): Boolean {
 
 private fun isWebmUri(uri: URI): Boolean = getFileName(uri)?.lowercase()?.endsWith(".webm") == true
 
-// A badge only helps below the largest badge's limit, and not in incognito chats, so outside that
-// the alert is informational as before.
 fun showLargeFileAlert(fileSize: Long, incognito: Boolean, senderProfile: LocalProfile?) {
   val title = generalGetString(MR.strings.large_file)
   val text = largeFileMessage(fileSize, incognito, expiredBadgeReason(fileSize, senderProfile))
@@ -393,7 +388,6 @@ suspend fun MutableState<ComposeState>.processPickedMedia(uris: List<URI>, text:
     val uploadContent: UploadContent? = when {
       !isVideo && isImage(uri) -> {
         val drawable = getDrawableFromUri(uri)
-        // Do not show alert in case it's already shown from the function above
         fun bitmapPreview() = getBitmapFromUri(uri, withAlertOnException = !AlertManager.shared.hasAlertsShown())?.let { resizeImageToStrSize(it, maxDataSize = 14000) }
         if (isAnimImage(uri, drawable)) {
           val fileSize = getFileSize(uri)
@@ -416,9 +410,6 @@ suspend fun MutableState<ComposeState>.processPickedMedia(uris: List<URI>, text:
         UploadContent.Video(uri, durationMs?.div(1000)?.toInt() ?: 0)
       }
     }
-    // content and imagesPreview must stay index-aligned and equal-length: both consumers
-    // (ComposeImageView and sendMessageAsync) cross-index one list by the other's index.
-    // Only pair them when a preview exists; otherwise skip the media entirely.
     if (preview != null && uploadContent != null) {
       content.add(uploadContent)
       imagesPreview.add(preview)
@@ -637,9 +628,9 @@ fun ComposeView(
     }
   }
 
-   fun wrapWithFlexSq1IfEnabled(targetChat: Chat, mc: MsgContent, isLive: Boolean): Result<MsgContent> {
+  fun wrapWithFlexSq1IfEnabled(targetChat: Chat, mc: MsgContent, isLive: Boolean): Result<MsgContent> {
     val cInfo = targetChat.chatInfo
-    if (cInfo !is ChatInfo.Direct || cInfo.isAirMessage) return Result.success(mc)
+    if (cInfo !is ChatInfo.Direct || cInfo.isAirMail) return Result.success(mc)
     if (FlexSq1Manager.getMode(targetChat.id) != FlexSmpCipherMode.FLEX_SQ1) return Result.success(mc)
 
     fun encryptText(plain: String): Result<String> {
@@ -661,7 +652,7 @@ fun ComposeView(
 
   suspend fun send(chat: Chat, mc: MsgContent, quoted: Long?, file: CryptoFile? = null, live: Boolean = false, ttl: Int?, mentions: Map<String, Long>, sign: Boolean = false): ChatItem? {
     val wrappedRes = wrapWithFlexSq1IfEnabled(chat, mc, live)
-        if (wrappedRes.isFailure) {
+    if (wrappedRes.isFailure) {
       if (!live) {
         val reason = wrappedRes.exceptionOrNull()?.message ?: "FLEX SQ1 encryption failed"
         withContext(Dispatchers.Main) {
@@ -898,7 +889,7 @@ fun ComposeView(
       if (oldMsgContent != null) {
         val rawUpdated = updateMsgContent(oldMsgContent)
         val wrapped = wrapWithFlexSq1IfEnabled(chat, rawUpdated, live)
-                if (wrapped.isFailure) {
+        if (wrapped.isFailure) {
           if (!live) {
             withContext(Dispatchers.Main) {
               AlertManager.shared.showAlertMsg("FLEX SQ1", wrapped.exceptionOrNull()?.message ?: "Encryption failed")
@@ -935,8 +926,8 @@ fun ComposeView(
       clearCurrentDraft(toChat)
     }
 
-    if (toChat.chatInfo.isAirMessage) {
-      val sentAir = AirMessageBridge.handleComposeSend(toChat.chatInfo, cs, msgText, ttl)
+    if (toChat.chatInfo.isAirMail) {
+      val sentAir = AirMailBridge.handleComposeSend(toChat.chatInfo, cs, msgText, ttl)
       withContext(Dispatchers.Main) {
         val chatIsOpen = composeIsForSend() && chatModel.chatId.value == chat.id
         if (chatIsOpen) {
@@ -1113,12 +1104,10 @@ fun ComposeView(
   }
 
   fun sendMessage(ttl: Int?, sign: Boolean = false, toChat: Chat = chat, composed: ComposeState? = null) {
-    // 1. Мгновенная тактильная отдача при нажатии на отправку:
     RichHaptics.perform(HapticPattern.SEND_MESSAGE)
     withLongRunningApi(slow = 120_000) {
       val sent = sendMessageAsync(null, false, ttl, sign, toChat, composed ?: composeState.value)
       if (sent != null) {
-        // 2. Успешное завершение отправки:
         RichHaptics.perform(HapticPattern.SUCCESS)
       } else {
         RichHaptics.perform(HapticPattern.ERROR)
@@ -1159,9 +1148,6 @@ fun ComposeView(
         hasSimplexLink.value = s.text.isNotEmpty() && !chat.groupFeatureEnabled(GroupFeature.SimplexLinks) && getMessageLinks(parsedMessage).second
         if (composeState.value.linkPreviewAllowed) composeState.value = composeState.value.copy(preview = ComposePreview.NoPreview)
       }
-    }
-    if (chat.chatInfo.isAirMessage && s.text.isNotBlank()) {
-      AirMessageBridge.notifyTyping(chat.chatInfo)
     }
   }
 
@@ -1228,7 +1214,7 @@ fun ComposeView(
     return acc
   }
 
-    suspend fun sendLiveMessage() {
+  suspend fun sendLiveMessage() {
     if (chat.chatInfo.isAirMail) return
     val cs = composeState.value
     val typedMsg = cs.message.text
@@ -1264,8 +1250,6 @@ fun ComposeView(
       }
     }
   }
-
-
 
   fun editPrevMessage() {
     if (composeState.value.contextItem != ComposeContextItem.NoContextItem || composeState.value.preview != ComposePreview.NoPreview) return
@@ -1464,7 +1448,6 @@ fun ComposeView(
               RichHaptics.perform(HapticPattern.HEAVY_CLICK)
               aiHelperController.onPaperclipLongPress()
             } else if (finishedBeforeTimeout != null && aiHelperController.isOpen) {
-              // Короткий тап по скрепке или по иконке Portal в её слоте — закрываем AI Helper
               aiHelperController.close()
             }
           }
@@ -1577,8 +1560,14 @@ fun ComposeView(
 
   LaunchedEffect(chat.chatInfo) {
     val incognito = if (chat.chatInfo.profileChangeProhibited) chat.chatInfo.incognito else chatModel.controller.appPrefs.incognito.get()
+    val airMailChat = if (chat.chatInfo.isAirMail) AirMailBridge.airMailChatFor(chat.chatInfo) else null
+    val airMailMaxFileSize = if (airMailChat?.fileTransportServer?.isCloudStorageActive() == true) {
+      AirMailFileTransportServer.MAX_CLOUD_FILE_BYTES
+    } else {
+      AirMailFileCrypto.MAX_SINGLE_MAIL_FILE_BYTES
+    }
     composeState.value = composeState.value.copy(
-      maxFileSize = if (chat.chatInfo.isAirMessage) AirMessageManager.MAX_ATTACHMENT_BYTES
+      maxFileSize = if (chat.chatInfo.isAirMail) airMailMaxFileSize
         else getMaxFileSize(FileProtocol.XFTP, if (incognito) null else chatModel.currentUser.value?.profile),
       sendIncognito = incognito
     )
@@ -1650,7 +1639,7 @@ fun ComposeView(
           sendMessage(null, sign = true)
           resetLinkPreview()
         },
-       sendLiveMessage = if (chat.chatInfo.chatType != ChatType.Local && !chat.chatInfo.isAirMail) ::sendLiveMessage else null,
+        sendLiveMessage = if (chat.chatInfo.chatType != ChatType.Local && !chat.chatInfo.isAirMail) ::sendLiveMessage else null,
         updateLiveMessage = ::updateLiveMessage,
         cancelLiveMessage = {
           composeState.value = composeState.value.copy(liveMessage = null)
@@ -1839,7 +1828,7 @@ fun ComposeView(
       )
     }
 
-       val gInfo = (chat.chatInfo as? ChatInfo.Group)?.groupInfo
+    val gInfo = (chat.chatInfo as? ChatInfo.Group)?.groupInfo
     if (gInfo != null && gInfo.useRelays
       && gInfo.membership.memberStatus !in listOf(GroupMemberStatus.MemRejected, GroupMemberStatus.MemLeft, GroupMemberStatus.MemRemoved, GroupMemberStatus.MemGroupDeleted)
     ) {
