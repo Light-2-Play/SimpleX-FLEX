@@ -38,7 +38,6 @@ import kotlin.collections.ArrayList
 import kotlinx.coroutines.*
 import androidx.compose.runtime.saveable.rememberSaveable
 
-
 @Composable
 fun DatabaseView() {
   val m = chatModel
@@ -187,7 +186,7 @@ fun DatabaseManagementView() {
   val prefs = m.controller.appPrefs
   val useKeychain = remember { mutableStateOf(prefs.storeDBPassphrase.get()) }
   val chatLastStart = remember { mutableStateOf(prefs.chatLastStart.get()) }
-     val chatArchiveFile = rememberSaveable { mutableStateOf<String?>(null) }
+  val chatArchiveFile = rememberSaveable { mutableStateOf<String?>(null) }
   val restartChatAfterExport = rememberSaveable { mutableStateOf(false) }
   val stopped = m.chatRunning.value == false
   val saveArchiveLauncher = rememberFileChooserLauncher(false) { to: URI? ->
@@ -241,7 +240,6 @@ fun DatabaseManagementView() {
     }
   }
 
-
   val appFilesCountAndSize = remember { mutableStateOf(directoryFileCountAndSize(appFilesDir.absolutePath)) }
   val importArchiveLauncher = rememberFileChooserLauncher(true) { to: URI? ->
     if (to != null) {
@@ -288,7 +286,7 @@ fun DatabaseManagementView() {
             disabled = operationsDisabled
           )
         }
-               SettingsActionItem(
+        SettingsActionItem(
           painterResource(MR.images.ic_ios_share),
           stringResource(MR.strings.export_database),
           click = {
@@ -474,10 +472,12 @@ fun startChat(
       }
       val user = m.currentUser.value
       if (user == null) {
+        StorySyncManager.resumeAfterDbOperation()
         ModalManager.closeAllModalsEverywhere()
         return@withLongRunningApi
       } else {
         m.controller.startChat(user)
+        StorySyncManager.resumeAfterDbOperation()
       }
       val ts = Clock.System.now()
       m.controller.appPrefs.chatLastStart.set(ts)
@@ -551,6 +551,7 @@ private fun stopChat(m: ChatModel, progressIndicator: MutableState<Boolean>? = n
       stoppedOk = true
     } catch (e: Throwable) {
       m.chatRunning.value = true
+      StorySyncManager.resumeAfterDbOperation()
       AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error_stopping_chat), e.toString())
     } finally {
       if (!stoppedOk || onStop == null) {
@@ -564,8 +565,9 @@ private fun stopChat(m: ChatModel, progressIndicator: MutableState<Boolean>? = n
 }
 
 suspend fun stopChatAsync(m: ChatModel) {
-  m.controller.apiStopChat()
   m.chatRunning.value = false
+  StorySyncManager.pauseForDbOperation()
+  m.controller.apiStopChat()
   controller.appPrefs.chatStopped.set(true)
 }
 
@@ -608,7 +610,6 @@ fun stopChatRunBlockStartChat(
     }
   }
 }
-
 
 suspend fun deleteChatAsync(m: ChatModel) {
   m.controller.apiDeleteStorage()
@@ -677,12 +678,17 @@ private suspend fun exportArchive(
   return try {
     val (archiveFile, archiveErrors) = exportChatArchive(m, null, chatArchiveFile)
     chatArchiveFile.value = archiveFile
+    val fileName = archiveFile.substringAfterLast(File.separator)
     if (archiveErrors.isEmpty()) {
-      saveArchiveLauncher.launch(archiveFile.substringAfterLast(File.separator))
+      withContext(Dispatchers.Main) {
+        saveArchiveLauncher.launch(fileName)
+      }
     } else {
       showArchiveExportedWithErrorsAlert(generalGetString(MR.strings.chat_database_exported_save), archiveErrors) {
         withLongRunningApi {
-          saveArchiveLauncher.launch(archiveFile.substringAfterLast(File.separator))
+          withContext(Dispatchers.Main) {
+            saveArchiveLauncher.launch(fileName)
+          }
         }
       }
     }
@@ -743,7 +749,7 @@ fun deleteOldChatArchive() {
   }
 }
 
-private fun importArchiveAlert(onConfirm: () -> Unit, ) {
+private fun importArchiveAlert(onConfirm: () -> Unit) {
   AlertManager.shared.showAlertDialog(
     title = generalGetString(MR.strings.import_database_question),
     text = generalGetString(MR.strings.your_current_chat_database_will_be_deleted_and_replaced_with_the_imported_one),
@@ -756,7 +762,8 @@ private fun importArchiveAlert(onConfirm: () -> Unit, ) {
 fun showArchiveImportedWithErrorsAlert(archiveErrors: List<ArchiveError>) {
   AlertManager.shared.showAlertMsg(
     title = generalGetString(MR.strings.chat_database_imported),
-    text = generalGetString(MR.strings.restart_the_app_to_use_imported_chat_database) + "\n\n" + generalGetString(MR.strings.non_fatal_errors_occured_during_import) + archiveErrorsText(archiveErrors))
+    text = generalGetString(MR.strings.restart_the_app_to_use_imported_chat_database) + "\n\n" + generalGetString(MR.strings.non_fatal_errors_occured_during_import) + archiveErrorsText(archiveErrors)
+  )
 }
 
 fun showArchiveExportedWithErrorsAlert(description: String, archiveErrors: List<ArchiveError>, onConfirm: () -> Unit) {
@@ -858,7 +865,6 @@ private fun saveArchiveFromURI(importedArchiveURI: URI): String? {
     null
   }
 }
-
 
 private fun deleteChatAlert(onConfirm: () -> Unit) {
   AlertManager.shared.showAlertDialog(
