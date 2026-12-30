@@ -1,6 +1,8 @@
 package chat.simplex.p2p
 
 import chat.simplex.common.platform.getAppFilePath
+import chat.simplex.p2p.mail.AirMailLocalStateCrypto
+import chat.simplex.p2p.mail.FlexMemory
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -8,7 +10,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.*
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -80,6 +86,12 @@ data class AirMessageState(
   val chats: List<AirMessageChat> = emptyList()
 )
 
+@Serializable
+private data class EncryptedBinaryEnvelope(
+  val v: Int = 1,
+  val b: String
+)
+
 object AirMessageManager {
   private const val FRAME_TEXT: Byte = 0x01
   private const val FRAME_RENAME: Byte = 0x02
@@ -103,10 +115,39 @@ object AirMessageManager {
   const val CHUNK_FILE: Byte = 4
   const val CHUNK_VIDEO: Byte = 5
   const val MAX_ATTACHMENT_BYTES: Long = 8L * 1024L * 1024L
+  private const val MAX_AVATAR_BYTES: Int = 256 * 1024
   private const val CHUNK_SIZE_BYTES = 16 * 1024
+  private const val MAX_INCOMING_CHUNK_SLICE_BYTES = 64 * 1024
+  private const val MAX_INCOMING_CHUNKS_COUNT = 540
+  private const val MAX_CONCURRENT_CHUNK_TRANSFERS = 16
+  private const val STALE_CHUNK_TRANSFER_MS = 5L * 60L * 1000L
 
+  private val storageJson = Json { ignoreUnknownKeys = true }
   private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+
+  private val appFilesCanonicalRoot: String by lazy {
+    runCatching { File(getAppFilePath("")).canonicalPath }.getOrDefault("")
+  }
+
+  private fun isInsideAppDir(file: File): Boolean {
+    val root = appFilesCanonicalRoot
+    if (root.isEmpty()) return false
+    return runCatching {
+      val path = file.canonicalPath
+      path == root || path.startsWith(root + File.separator)
+    }.getOrDefault(false)
+  }
+
+  private fun deleteAttachmentIfSafe(path: String?) {
+    if (path.isNullOrBlank()) return
+    runCatching {
+      val f = File(path)
+      if (f.exists() && f.isFile && isInsideAppDir(f)) {
+        f.delete()
+      }
+    }
+  }
 
   private fun resolveBaseDir(): File =
     File(getAppFilePath("flex_settings_dir"), "air_message").apply { mkdirs() }
@@ -143,10 +184,13 @@ object AirMessageManager {
     val mimeType: String,
     val caption: String,
     val durationMs: Int,
-    val ttlSeconds: Int
+    val ttlSeconds: Int,
+    val maxTotalBytes: Long,
+    @Volatile var lastUpdatedMs: Long = System.currentTimeMillis()
   ) {
     val parts = arrayOfNulls<ByteArray>(totalChunks)
     var receivedCount = 0
+    var receivedBytes = 0L
   }
 
   fun setLocalProfileProvider(provider: () -> AirProfile) {
@@ -441,7 +485,10 @@ object AirMessageManager {
 
     scope.launch {
       val ok = if (msg.attachmentKind != 0.toByte() && !msg.attachmentPath.isNullOrEmpty()) {
-        val bytes = runCatching { File(msg.attachmentPath).readBytes() }.getOrNull()
+        val f = File(msg.attachmentPath)
+        val bytes = if (f.exists() && f.isFile && isInsideAppDir(f) && f.length() in 1L..MAX_ATTACHMENT_BYTES) {
+          runCatching { f.readBytes() }.getOrNull()
+        } else null
         if (bytes != null && bytes.isNotEmpty()) {
           sendChunkedBytes(
             node = node,
@@ -500,39 +547,14 @@ object AirMessageManager {
   }
 
   fun deleteMessage(chatId: String, msgId: String, forEveryone: Boolean) {
-    updateChat(chatId, persist = true) { cur ->
-      val updatedMsgs = if (forEveryone) {
-        cur.messages.map { m ->
-          if (m.id == msgId) m.copy(
-            text = "",
-            isDeleted = true,
-            myReactions = emptySet(),
-            peerReactions = emptySet(),
-            attachmentName = null,
-            attachmentPath = null,
-            attachmentKind = 0
-          ) else m
-        }
-      } else {
-        cur.messages.filterNot { it.id == msgId }
-      }
-      cur.copy(messages = updatedMsgs)
-    }
-
-    if (forEveryone) {
-      val node = torTransport ?: return
-      scope.launch {
-        val payload = encodeFrame(FRAME_DELETE) { out ->
-          writeString(out, msgId)
-        }
-        runCatching { node.sendReliableMessage(chatId, payload) }
-      }
-    }
+    deleteMessages(chatId, setOf(msgId), forEveryone)
   }
 
   fun deleteMessages(chatId: String, msgIds: Set<String>, forEveryone: Boolean) {
     if (msgIds.isEmpty()) return
+    val pathsToDelete = mutableListOf<String?>()
     updateChat(chatId, persist = true) { cur ->
+      cur.messages.filter { it.id in msgIds }.forEach { pathsToDelete.add(it.attachmentPath) }
       val updatedMsgs = if (forEveryone) {
         cur.messages.map { m ->
           if (m.id in msgIds) m.copy(
@@ -550,6 +572,7 @@ object AirMessageManager {
       }
       cur.copy(messages = updatedMsgs)
     }
+    scope.launch { pathsToDelete.forEach { deleteAttachmentIfSafe(it) } }
     if (forEveryone) {
       val node = torTransport ?: return
       scope.launch {
@@ -654,7 +677,9 @@ object AirMessageManager {
   }
 
   fun clearHistory(chatId: String) {
+    val paths = _state.value.chats.firstOrNull { it.id == chatId }?.messages?.mapNotNull { it.attachmentPath }.orEmpty()
     updateChat(chatId, persist = true) { it.copy(messages = emptyList(), unreadCount = 0) }
+    scope.launch { paths.forEach { deleteAttachmentIfSafe(it) } }
   }
 
   fun safetyCodeFor(chat: AirMessageChat): AirMessageSecurity.SafetyCode? {
@@ -702,9 +727,10 @@ object AirMessageManager {
     val node = torTransport ?: return null
     if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES) return null
     val msgId = UUID.randomUUID().toString()
-    val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "attachment" }
+    val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80).ifBlank { "attachment" }
     val savedFile = File(getAppFilePath("air_${msgId}_$safeName"))
-    runCatching { savedFile.writeBytes(bytes) }
+    if (!isInsideAppDir(savedFile)) return null
+    runCatching { savedFile.writeBytes(bytes) }.onFailure { return null }
 
     val cleanCaption = caption.trim()
     val msg = AirMessageItem(
@@ -752,13 +778,18 @@ object AirMessageManager {
   }
 
   fun deleteChat(chatId: String) {
+    val paths = _state.value.chats.firstOrNull { it.id == chatId }?.messages?.mapNotNull { it.attachmentPath }.orEmpty()
     torTransport?.unregisterHostChannel(chatId)
     activeTranscriptHashes.remove(chatId)
     reconnectAttempts.remove(chatId)
     reconnectNextAtMs.remove(chatId)
+    incomingChunks.keys.removeAll { it.startsWith("$chatId|") }
     val updated = _state.value.chats.filterNot { it.id == chatId }
     _state.update { it.copy(chats = updated) }
-    scope.launch { saveChats(updated) }
+    scope.launch {
+      paths.forEach { deleteAttachmentIfSafe(it) }
+      saveChats(updated)
+    }
   }
 
   fun setOpenChat(chatId: String?) {
@@ -810,9 +841,11 @@ object AirMessageManager {
     runCatching { node.sendReliableMessage(chatId, payload) }
 
     val img = profile.image
-    if (!img.isNullOrEmpty() && img.length > 4096 && img.length <= 256 * 1024) {
+    if (!img.isNullOrEmpty() && img.length > 4096 && img.length <= MAX_AVATAR_BYTES) {
       val bytes = img.toByteArray(Charsets.UTF_8)
-      sendChunkedBytes(node, chatId, CHUNK_AVATAR, "avatar", "avatar.txt", "text/plain", bytes)
+      if (bytes.size <= MAX_AVATAR_BYTES) {
+        sendChunkedBytes(node, chatId, CHUNK_AVATAR, "avatar", "avatar.txt", "text/plain", bytes)
+      }
     }
   }
 
@@ -853,7 +886,7 @@ object AirMessageManager {
     return true
   }
 
-    private suspend fun connectClientChannel(
+  private suspend fun connectClientChannel(
     node: FlexTorTransport,
     chat: AirMessageChat,
     peer: FlexPqeCrypto.AirInvite,
@@ -980,12 +1013,12 @@ object AirMessageManager {
       while (isActive) {
         runCatching {
           pruneExpiredMessages()
+          pruneStaleIncomingChunks()
 
           val currentChats = _state.value.chats
           val hostChats = currentChats.filter { it.isHost }
           hostChats.forEach { node.registerHostChannel(it.id, it.dhtSecret) }
 
-          // Поддерживаем Tor Hidden Service v3 активным (и подхватываем Orbot/Tor, если он запущен позже)
           val onion = node.ensureOnionServiceHosted(_state.value.torSocksPort, _state.value.torControlPort)
           refreshTorStateLabel(node, onion)
 
@@ -1000,7 +1033,6 @@ object AirMessageManager {
             }
           }
 
-          // Авто-реконнект клиентских чатов через Tor Onion v3
           val now = System.currentTimeMillis()
           val clientChats = currentChats.filter { !it.isHost }
           for (chat in clientChats) {
@@ -1038,6 +1070,11 @@ object AirMessageManager {
     }
   }
 
+  private fun pruneStaleIncomingChunks() {
+    val cutoff = System.currentTimeMillis() - STALE_CHUNK_TRANSFER_MS
+    incomingChunks.entries.removeAll { it.value.lastUpdatedMs < cutoff }
+  }
+
   private fun handleIncomingFrame(channelId: String, remoteLabel: String, raw: ByteArray) {
     val statusStr = "PQE Onion v3 ($remoteLabel)"
     when (raw[0]) {
@@ -1059,7 +1096,7 @@ object AirMessageManager {
       }
 
       FRAME_RENAME -> {
-        val name = raw.copyOfRange(1, raw.size).toString(Charsets.UTF_8).trim()
+        val name = raw.copyOfRange(1, raw.size).toString(Charsets.UTF_8).trim().take(128)
         if (name.isNotEmpty()) {
           updateChat(channelId, persist = true) { it.copy(displayName = name) }
         }
@@ -1070,6 +1107,7 @@ object AirMessageManager {
           val remoteEd = readBytes(inp)
           val remoteX = readBytes(inp)
           val sig = readBytes(inp)
+          if (remoteEd.size != 32 || remoteX.size != 32 || sig.size != 64) return
           val transcriptHash = activeTranscriptHashes[channelId]
             ?: torTransport?.getSessionTranscriptHash(channelId)
             ?: return
@@ -1105,9 +1143,9 @@ object AirMessageManager {
 
       FRAME_PROFILE -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
-          val remoteName = readString(inp).trim()
-          val remoteFullName = readString(inp).trim()
-          val remoteAvatar = readString(inp).ifEmpty { null }
+          val remoteName = readString(inp).trim().take(128)
+          val remoteFullName = readString(inp).trim().take(128)
+          val remoteAvatar = readString(inp).takeIf { it.isNotEmpty() && it.length <= MAX_AVATAR_BYTES }
           updateChat(channelId, persist = true) { cur ->
             cur.copy(
               isConnected = true,
@@ -1123,7 +1161,8 @@ object AirMessageManager {
 
       FRAME_MSG_V2 -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
-          val msgId = readString(inp)
+          val msgId = readString(inp).take(128)
+          if (msgId.isBlank()) return
           val text = readString(inp)
           val replyId = readString(inp).ifEmpty { null }
           val replyText = readString(inp).ifEmpty { null }
@@ -1165,7 +1204,8 @@ object AirMessageManager {
           updateChat(channelId, persist = true) { cur ->
             cur.copy(
               messages = cur.messages.map { m ->
-                if (m.id == msgId && !m.isDeleted) m.copy(text = newText, editedAtMs = editedAt) else m
+                // Peer can only edit their own incoming messages
+                if (m.id == msgId && !m.isOutgoing && !m.isDeleted) m.copy(text = newText, editedAtMs = editedAt) else m
               }
             )
           }
@@ -1175,7 +1215,9 @@ object AirMessageManager {
       FRAME_DELETE -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
           val msgId = readString(inp)
+          val pathsToDelete = mutableListOf<String?>()
           updateChat(channelId, persist = true) { cur ->
+            cur.messages.filter { it.id == msgId }.forEach { pathsToDelete.add(it.attachmentPath) }
             cur.copy(
               messages = cur.messages.map { m ->
                 if (m.id == msgId) m.copy(
@@ -1190,14 +1232,16 @@ object AirMessageManager {
               }
             )
           }
+          pathsToDelete.forEach { deleteAttachmentIfSafe(it) }
         }
       }
 
       FRAME_REACTION -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
           val msgId = readString(inp)
-          val emoji = readString(inp)
+          val emoji = readString(inp).take(16)
           val added = inp.readBoolean()
+          if (emoji.isEmpty()) return
           updateChat(channelId, persist = true) { cur ->
             cur.copy(
               messages = cur.messages.map { m ->
@@ -1253,39 +1297,77 @@ object AirMessageManager {
 
       FRAME_CHUNK -> {
         DataInputStream(ByteArrayInputStream(raw, 1, raw.size - 1)).use { inp ->
-          val transferId = readString(inp)
+          val transferId = readString(inp).take(128)
           val kind = inp.readByte()
-          val msgId = readString(inp)
-          val fileName = readString(inp)
-          val mimeType = readString(inp)
+          val msgId = readString(inp).take(128)
+          val fileName = readString(inp).take(160)
+          val mimeType = readString(inp).take(128)
           val chunkIdx = inp.readInt()
-          val totalChunks = inp.readInt().coerceIn(1, 2048)
+          val totalChunks = inp.readInt()
           val slice = readBytes(inp)
           val caption = if (inp.available() >= 4) readString(inp) else ""
           val durationMs = if (inp.available() >= 4) inp.readInt().coerceAtLeast(0) else 0
           val ttl = if (inp.available() >= 4) inp.readInt().coerceAtLeast(0) else 0
 
-          val buf = incomingChunks.computeIfAbsent(transferId) {
-            ChunkBuffer(totalChunks, kind, msgId, fileName, mimeType, caption, durationMs, ttl)
-          }
-          if (chunkIdx in 0 until buf.totalChunks && buf.parts[chunkIdx] == null) {
-            buf.parts[chunkIdx] = slice
-            buf.receivedCount++
-          }
-          if (buf.receivedCount >= buf.totalChunks) {
-            incomingChunks.remove(transferId)
-            val baos = ByteArrayOutputStream()
-            for (part in buf.parts) {
-              if (part != null) baos.write(part)
+          if (transferId.isBlank() || msgId.isBlank()) return
+          if (totalChunks !in 1..MAX_INCOMING_CHUNKS_COUNT || chunkIdx !in 0 until totalChunks) return
+          if (slice.size > MAX_INCOMING_CHUNK_SLICE_BYTES) return
+
+          val maxAllowedBytes = if (kind == CHUNK_AVATAR) MAX_AVATAR_BYTES.toLong() else MAX_ATTACHMENT_BYTES
+          val scopedKey = "$channelId|$transferId"
+
+          if (!incomingChunks.containsKey(scopedKey)) {
+            pruneStaleIncomingChunks()
+            if (incomingChunks.size >= MAX_CONCURRENT_CHUNK_TRANSFERS) {
+              val oldestKey = incomingChunks.entries.minByOrNull { it.value.lastUpdatedMs }?.key
+              if (oldestKey != null) incomingChunks.remove(oldestKey)
             }
-            val fullBytes = baos.toByteArray()
-            if (buf.kind == CHUNK_AVATAR) {
-              val avatarStr = fullBytes.toString(Charsets.UTF_8)
-              updateChat(channelId, persist = true) { it.copy(peerAvatar = avatarStr) }
+          }
+
+          val buf = incomingChunks.computeIfAbsent(scopedKey) {
+            ChunkBuffer(totalChunks, kind, msgId, fileName, mimeType, caption, durationMs, ttl, maxAllowedBytes)
+          }
+
+          val assembledBytes: ByteArray? = synchronized(buf) {
+            if (buf.totalChunks != totalChunks || buf.kind != kind) return
+            buf.lastUpdatedMs = System.currentTimeMillis()
+            if (buf.parts[chunkIdx] == null) {
+              if (buf.receivedBytes + slice.size > buf.maxTotalBytes) {
+                incomingChunks.remove(scopedKey, buf)
+                return
+              }
+              buf.parts[chunkIdx] = slice
+              buf.receivedCount++
+              buf.receivedBytes += slice.size
+            }
+            if (buf.receivedCount >= buf.totalChunks) {
+              incomingChunks.remove(scopedKey, buf)
+              val baos = ByteArrayOutputStream(buf.receivedBytes.toInt().coerceAtLeast(0))
+              for (part in buf.parts) {
+                if (part != null) baos.write(part)
+              }
+              baos.toByteArray()
             } else {
-              val safeName = buf.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file" }
-              val outFile = File(getAppFilePath("air_${buf.msgId}_$safeName"))
-              runCatching { outFile.writeBytes(fullBytes) }
+              null
+            }
+          }
+
+          if (assembledBytes != null) {
+            if (buf.kind == CHUNK_AVATAR) {
+              if (assembledBytes.size <= MAX_AVATAR_BYTES) {
+                val avatarStr = assembledBytes.toString(Charsets.UTF_8)
+                updateChat(channelId, persist = true) { it.copy(peerAvatar = avatarStr) }
+              }
+            } else {
+              // Sanitize BOTH msgId and fileName + verify canonicalPath stays inside app storage
+              val safeMsgId = buf.msgId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+                .ifBlank { UUID.randomUUID().toString() }
+              val safeName = buf.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80)
+                .ifBlank { "file.bin" }
+              val outFile = File(getAppFilePath("air_${safeMsgId}_$safeName"))
+              if (!isInsideAppDir(outFile)) return
+              runCatching { outFile.writeBytes(assembledBytes) }.onFailure { return }
+
               val msg = AirMessageItem(
                 id = buf.msgId,
                 text = buf.caption,
@@ -1322,25 +1404,31 @@ object AirMessageManager {
     val now = System.currentTimeMillis()
     var changed = false
     var snapshot: List<AirMessageChat>? = null
+    val expiredPaths = mutableListOf<String?>()
+
     _state.update { cur ->
       val updated = cur.chats.map { c ->
-        val kept = c.messages.filter { m ->
+        val kept = ArrayList<AirMessageItem>(c.messages.size)
+        for (m in c.messages) {
           val effTtl = when {
             m.ttlSeconds > 0 && c.disappearingSeconds > 0 -> minOf(m.ttlSeconds, c.disappearingSeconds)
             m.ttlSeconds > 0 -> m.ttlSeconds
             else -> c.disappearingSeconds
           }
-          effTtl <= 0 || m.timestampMs >= now - effTtl * 1000L
+          if (effTtl > 0 && m.timestampMs < now - effTtl * 1000L) {
+            changed = true
+            expiredPaths.add(m.attachmentPath)
+          } else {
+            kept.add(m)
+          }
         }
-        if (kept.size != c.messages.size) {
-          changed = true
-          c.copy(messages = kept)
-        } else c
+        if (kept.size != c.messages.size) c.copy(messages = kept) else c
       }
       snapshot = updated
       if (changed) cur.copy(chats = updated) else cur
     }
     if (changed) {
+      expiredPaths.forEach { deleteAttachmentIfSafe(it) }
       snapshot?.let { saveChats(it) }
     }
   }
@@ -1370,154 +1458,200 @@ object AirMessageManager {
     return baos.toByteArray()
   }
 
-  private fun loadOrCreateIdentity(): FlexPqeCrypto.NodeIdentity {
-    val existing = runCatching {
-      val f = identityFile
-      if (!f.exists() || f.length() == 0L) return@runCatching null
-      DataInputStream(BufferedInputStream(f.inputStream())).use { inp ->
-        if (inp.readByte().toInt() != 2) return@use null
-        FlexPqeCrypto.NodeIdentity(
-          x25519Pub = readBytes(inp),
-          x25519Priv = readBytes(inp),
-          ed25519Pub = readBytes(inp),
-          ed25519Priv = readBytes(inp)
-        )
+  private fun readEncryptedBinaryBlob(file: File, purpose: String): Pair<ByteArray, Boolean>? {
+    if (!file.exists() || file.length() == 0L) return null
+    val decryptedJson = AirMailLocalStateCrypto.readStateText(file, purpose)
+    if (!decryptedJson.isNullOrBlank()) {
+      val env = runCatching {
+        storageJson.decodeFromString(EncryptedBinaryEnvelope.serializer(), decryptedJson)
+      }.getOrNull()
+      if (env != null) {
+        val raw = runCatching { Base64.getDecoder().decode(env.b) }.getOrNull()
+        if (raw != null && raw.isNotEmpty()) return raw to false
       }
-    }.getOrNull()
-    if (existing != null) return existing
+    }
+    // Seamless migration from legacy plaintext binary file
+    val raw = runCatching { file.readBytes() }.getOrNull() ?: return null
+    if (raw.isEmpty() || AirMailLocalStateCrypto.isEncryptedContainer(raw)) return null
+    return raw to true
+  }
+
+  private fun writeEncryptedBinaryBlob(file: File, purpose: String, plainBinary: ByteArray) {
+    val encoded = Base64.getEncoder().encodeToString(plainBinary)
+    val payloadJson = storageJson.encodeToString(EncryptedBinaryEnvelope(b = encoded))
+    AirMailLocalStateCrypto.writeStateText(file, purpose, payloadJson)
+  }
+
+  private fun loadOrCreateIdentity(): FlexPqeCrypto.NodeIdentity {
+    val loadedPair = readEncryptedBinaryBlob(identityFile, purpose = "airmsg_identity_v2.bin")
+    if (loadedPair != null) {
+      val (raw, needsMigration) = loadedPair
+      val existing = runCatching {
+        DataInputStream(ByteArrayInputStream(raw)).use { inp ->
+          if (inp.readByte().toInt() != 2) return@use null
+          FlexPqeCrypto.NodeIdentity(
+            x25519Pub = readBytes(inp),
+            x25519Priv = readBytes(inp),
+            ed25519Pub = readBytes(inp),
+            ed25519Priv = readBytes(inp)
+          )
+        }
+      }.getOrNull()
+      if (existing != null) {
+        if (needsMigration) {
+          runCatching { writeEncryptedBinaryBlob(identityFile, "airmsg_identity_v2.bin", raw) }
+        }
+        FlexMemory.zeroize(raw)
+        return existing
+      }
+      FlexMemory.zeroize(raw)
+    }
 
     val fresh = FlexPqeCrypto.generateIdentity()
     runCatching {
-      val tmp = File(resolveBaseDir(), "identity_v2.bin.tmp")
-      DataOutputStream(BufferedOutputStream(tmp.outputStream())).use { out ->
+      val baos = ByteArrayOutputStream()
+      DataOutputStream(baos).use { out ->
         out.writeByte(2)
         writeBytes(out, fresh.x25519Pub)
         writeBytes(out, fresh.x25519Priv)
         writeBytes(out, fresh.ed25519Pub)
         writeBytes(out, fresh.ed25519Priv)
       }
-      if (identityFile.exists()) identityFile.delete()
-      tmp.renameTo(identityFile)
+      val bytes = baos.toByteArray()
+      try {
+        writeEncryptedBinaryBlob(identityFile, "airmsg_identity_v2.bin", bytes)
+      } finally {
+        FlexMemory.zeroize(bytes)
+      }
     }
     return fresh
   }
 
   private fun loadChats(): List<AirMessageChat> = runCatching {
-    val f = chatsFile
-    if (!f.exists() || f.length() == 0L) return@runCatching emptyList()
-    DataInputStream(BufferedInputStream(f.inputStream())).use { inp ->
-      val version = inp.readByte().toInt()
-      if (version !in 2..6) return@use emptyList()
-      val count = inp.readInt().coerceIn(0, 500)
-      val result = ArrayList<AirMessageChat>(count)
-      repeat(count) {
-        val id = readString(inp)
-        val displayName = readString(inp)
-        val isHost = inp.readBoolean()
-        val inviteUri = readString(inp)
-        val dhtSecret = readBytes(inp)
-        val peerEd = readBytes(inp)
-        val peerX = readBytes(inp)
-        val peerAddr = readString(inp).ifEmpty { null }
-        val updatedAtMs = inp.readLong()
-        val peerFullName = if (version >= 3) readString(inp) else ""
-        val peerAvatar = if (version >= 3) readString(inp).ifEmpty { null } else null
-        val disappearingSeconds = if (version >= 3) inp.readInt().coerceAtLeast(0) else 0
-        val isVerified = if (version >= 5) inp.readBoolean() else false
-        val isMuted = if (version >= 5) inp.readBoolean() else false
-        val keyChangedWarning = if (version >= 6) inp.readBoolean() else false
+    val loadedPair = readEncryptedBinaryBlob(chatsFile, purpose = "airmsg_chats_v2.bin")
+      ?: return@runCatching emptyList()
+    val (raw, needsMigration) = loadedPair
+    try {
+      val parsed = DataInputStream(ByteArrayInputStream(raw)).use { inp ->
+        val version = inp.readByte().toInt()
+        if (version !in 2..6) return@use emptyList()
+        val count = inp.readInt().coerceIn(0, 500)
+        val result = ArrayList<AirMessageChat>(count)
+        repeat(count) {
+          val id = readString(inp)
+          val displayName = readString(inp)
+          val isHost = inp.readBoolean()
+          val inviteUri = readString(inp)
+          val dhtSecret = readBytes(inp)
+          val peerEd = readBytes(inp)
+          val peerX = readBytes(inp)
+          val peerAddr = readString(inp).ifEmpty { null }
+          val updatedAtMs = inp.readLong()
+          val peerFullName = if (version >= 3) readString(inp) else ""
+          val peerAvatar = if (version >= 3) readString(inp).ifEmpty { null } else null
+          val disappearingSeconds = if (version >= 3) inp.readInt().coerceAtLeast(0) else 0
+          val isVerified = if (version >= 5) inp.readBoolean() else false
+          val isMuted = if (version >= 5) inp.readBoolean() else false
+          val keyChangedWarning = if (version >= 6) inp.readBoolean() else false
 
-        val msgCount = inp.readInt().coerceIn(0, 5000)
-        val messages = ArrayList<AirMessageItem>(msgCount)
-        repeat(msgCount) {
-          val mId = readString(inp)
-          val mText = readString(inp)
-          val mOut = inp.readBoolean()
-          val mTs = inp.readLong()
-          val mStatus = AirDeliveryStatus.entries.getOrElse(inp.readByte().toInt()) { AirDeliveryStatus.DELIVERED }
-          if (version >= 3) {
-            val replyId = readString(inp).ifEmpty { null }
-            val replyText = readString(inp).ifEmpty { null }
-            val replySender = readString(inp).ifEmpty { null }
-            val editedAt = inp.readLong().takeIf { it > 0L }
-            val isDeleted = inp.readBoolean()
-            val myReactCount = inp.readInt().coerceIn(0, 32)
-            val myReacts = LinkedHashSet<String>(myReactCount)
-            repeat(myReactCount) { myReacts.add(readString(inp)) }
-            val peerReactCount = inp.readInt().coerceIn(0, 32)
-            val peerReacts = LinkedHashSet<String>(peerReactCount)
-            repeat(peerReactCount) { peerReacts.add(readString(inp)) }
-            val attName = readString(inp).ifEmpty { null }
-            val attMime = readString(inp).ifEmpty { null }
-            val attPath = readString(inp).ifEmpty { null }
-            val attKind = inp.readByte()
-            val attDur = if (version >= 4) inp.readInt().coerceAtLeast(0) else 0
-            val ttlSec = if (version >= 4) inp.readInt().coerceAtLeast(0) else 0
-            messages.add(
-              AirMessageItem(
-                id = mId,
-                text = mText,
-                isOutgoing = mOut,
-                timestampMs = mTs,
-                status = mStatus,
-                replyToId = replyId,
-                replyToText = replyText,
-                replyToSender = replySender,
-                editedAtMs = editedAt,
-                isDeleted = isDeleted,
-                myReactions = myReacts,
-                peerReactions = peerReacts,
-                attachmentName = attName,
-                attachmentMime = attMime,
-                attachmentPath = attPath,
-                attachmentKind = attKind,
-                attachmentDurationMs = attDur,
-                ttlSeconds = ttlSec
+          val msgCount = inp.readInt().coerceIn(0, 5000)
+          val messages = ArrayList<AirMessageItem>(msgCount)
+          repeat(msgCount) {
+            val mId = readString(inp)
+            val mText = readString(inp)
+            val mOut = inp.readBoolean()
+            val mTs = inp.readLong()
+            val mStatus = AirDeliveryStatus.entries.getOrElse(inp.readByte().toInt()) { AirDeliveryStatus.DELIVERED }
+            if (version >= 3) {
+              val replyId = readString(inp).ifEmpty { null }
+              val replyText = readString(inp).ifEmpty { null }
+              val replySender = readString(inp).ifEmpty { null }
+              val editedAt = inp.readLong().takeIf { it > 0L }
+              val isDeleted = inp.readBoolean()
+              val myReactCount = inp.readInt().coerceIn(0, 32)
+              val myReacts = LinkedHashSet<String>(myReactCount)
+              repeat(myReactCount) { myReacts.add(readString(inp)) }
+              val peerReactCount = inp.readInt().coerceIn(0, 32)
+              val peerReacts = LinkedHashSet<String>(peerReactCount)
+              repeat(peerReactCount) { peerReacts.add(readString(inp)) }
+              val attName = readString(inp).ifEmpty { null }
+              val attMime = readString(inp).ifEmpty { null }
+              val attPath = readString(inp).ifEmpty { null }
+              val attKind = inp.readByte()
+              val attDur = if (version >= 4) inp.readInt().coerceAtLeast(0) else 0
+              val ttlSec = if (version >= 4) inp.readInt().coerceAtLeast(0) else 0
+              messages.add(
+                AirMessageItem(
+                  id = mId,
+                  text = mText,
+                  isOutgoing = mOut,
+                  timestampMs = mTs,
+                  status = mStatus,
+                  replyToId = replyId,
+                  replyToText = replyText,
+                  replyToSender = replySender,
+                  editedAtMs = editedAt,
+                  isDeleted = isDeleted,
+                  myReactions = myReacts,
+                  peerReactions = peerReacts,
+                  attachmentName = attName,
+                  attachmentMime = attMime,
+                  attachmentPath = attPath,
+                  attachmentKind = attKind,
+                  attachmentDurationMs = attDur,
+                  ttlSeconds = ttlSec
+                )
               )
-            )
-          } else {
-            messages.add(
-              AirMessageItem(
-                id = mId,
-                text = mText,
-                isOutgoing = mOut,
-                timestampMs = mTs,
-                status = mStatus
+            } else {
+              messages.add(
+                AirMessageItem(
+                  id = mId,
+                  text = mText,
+                  isOutgoing = mOut,
+                  timestampMs = mTs,
+                  status = mStatus
+                )
               )
-            )
+            }
           }
-        }
-        result.add(
-          AirMessageChat(
-            id = id,
-            displayName = displayName,
-            isHost = isHost,
-            inviteUri = inviteUri,
-            dhtSecret = dhtSecret,
-            peerEd25519Pub = peerEd,
-            peerX25519Pub = peerX,
-            peerAddr = peerAddr,
-            statusLabel = if (isHost) "Waiting for peer on Onion v3..." else "Reconnecting via Tor Onion v3...",
-            updatedAtMs = updatedAtMs,
-            messages = messages,
-            peerFullName = peerFullName,
-            peerAvatar = peerAvatar,
-            disappearingSeconds = disappearingSeconds,
-            isVerified = isVerified,
-            isMuted = isMuted,
-            keyChangedWarning = keyChangedWarning
+          result.add(
+            AirMessageChat(
+              id = id,
+              displayName = displayName,
+              isHost = isHost,
+              inviteUri = inviteUri,
+              dhtSecret = dhtSecret,
+              peerEd25519Pub = peerEd,
+              peerX25519Pub = peerX,
+              peerAddr = peerAddr,
+              statusLabel = if (isHost) "Waiting for peer on Onion v3..." else "Reconnecting via Tor Onion v3...",
+              updatedAtMs = updatedAtMs,
+              messages = messages,
+              peerFullName = peerFullName,
+              peerAvatar = peerAvatar,
+              disappearingSeconds = disappearingSeconds,
+              isVerified = isVerified,
+              isMuted = isMuted,
+              keyChangedWarning = keyChangedWarning
+            )
           )
-        )
+        }
+        result
       }
-      result
+      if (needsMigration) {
+        runCatching { writeEncryptedBinaryBlob(chatsFile, "airmsg_chats_v2.bin", raw) }
+      }
+      parsed
+    } finally {
+      FlexMemory.zeroize(raw)
     }
   }.getOrDefault(emptyList())
 
   @Synchronized
   private fun saveChats(chats: List<AirMessageChat>) {
     runCatching {
-      val tmp = File(resolveBaseDir(), "chats_v2.bin.tmp")
-      DataOutputStream(BufferedOutputStream(tmp.outputStream())).use { out ->
+      val baos = ByteArrayOutputStream()
+      DataOutputStream(baos).use { out ->
         out.writeByte(6)
         out.writeInt(chats.size)
         for (c in chats) {
@@ -1531,7 +1665,8 @@ object AirMessageManager {
           writeString(out, c.peerAddr.orEmpty())
           out.writeLong(c.updatedAtMs)
           writeString(out, c.peerFullName)
-          writeString(out, c.peerAvatar.orEmpty())
+          val safeAvatar = c.peerAvatar?.takeIf { it.length <= MAX_AVATAR_BYTES }.orEmpty()
+          writeString(out, safeAvatar)
           out.writeInt(c.disappearingSeconds)
           out.writeBoolean(c.isVerified)
           out.writeBoolean(c.isMuted)
@@ -1563,8 +1698,12 @@ object AirMessageManager {
           }
         }
       }
-      if (chatsFile.exists()) chatsFile.delete()
-      tmp.renameTo(chatsFile)
+      val rawBytes = baos.toByteArray()
+      try {
+        writeEncryptedBinaryBlob(chatsFile, "airmsg_chats_v2.bin", rawBytes)
+      } finally {
+        FlexMemory.zeroize(rawBytes)
+      }
     }
   }
 
