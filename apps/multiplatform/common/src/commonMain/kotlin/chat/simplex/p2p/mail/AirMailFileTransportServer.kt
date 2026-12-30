@@ -473,16 +473,11 @@ object AirMailFileTransportServer {
     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
     val sslSock = (factory.createSocket(rawSock, url.host, port, true) as SSLSocket).apply {
       soTimeout = READ_TIMEOUT_MS
-      runCatching {
-        val params = sslParameters
-        params.serverNames = listOf(SNIHostName(url.host))
-        params.endpointIdentificationAlgorithm = "HTTPS"
-        sslParameters = params
-      }
+      val params = sslParameters
+      params.serverNames = listOf(SNIHostName(url.host))
+      params.endpointIdentificationAlgorithm = "HTTPS"
+      sslParameters = params
       startHandshake()
-      check(HttpsURLConnection.getDefaultHostnameVerifier().verify(url.host, session)) {
-        "TLS hostname verification failed for ${url.host}"
-      }
     }
 
     try {
