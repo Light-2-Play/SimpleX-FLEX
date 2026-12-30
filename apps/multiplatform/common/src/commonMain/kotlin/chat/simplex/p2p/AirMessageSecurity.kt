@@ -31,7 +31,7 @@ object AirMessageSecurity {
     val digest: ByteArray,
     val numeric60: String,      // 12 групп по 5 цифр (формат Signal/SimpleX)
     val emojiSas: String,       // 6 эмодзи для быстрой сверки (36 бит)
-    val hexFingerprint: String, // 8 групп по 4 hex-символа
+    val hexFingerprint: String, // 8 групп по 4 hex-символа (128 бит)
     val qrVerifyUri: String,    // airverify://v1/<hex> для сверки через QR
     val sessionBound: Boolean   // true, если привязан хэш активного ML-KEM-768 handshake
   )
@@ -56,7 +56,7 @@ object AirMessageSecurity {
   ): SafetyCode? {
     if (myEd25519Pub.size != 32 || myX25519Pub.size != 32) return null
     if (peerEd25519Pub.size != 32 || peerX25519Pub.size != 32) return null
-    if (dhtSecret.isEmpty()) return null
+    if (dhtSecret.size < 32) return null
 
     val myBlob = myEd25519Pub + myX25519Pub
     val peerBlob = peerEd25519Pub + peerX25519Pub
@@ -103,6 +103,9 @@ object AirMessageSecurity {
     incomingEd25519Pub: ByteArray,
     incomingX25519Pub: ByteArray
   ): KeyPinCheck {
+    if (incomingEd25519Pub.size != 32 || incomingX25519Pub.size != 32) {
+      return KeyPinCheck.CHANGED
+    }
     if (savedEd25519Pub.isEmpty() && savedX25519Pub.isEmpty()) {
       return KeyPinCheck.FIRST_SEEN
     }
@@ -112,24 +115,39 @@ object AirMessageSecurity {
   }
 
   /**
-   * Проверяет отсканированный QR или вставленную строку airverify://v1/... в constant-time.
+   * Проверяет отсканированный QR или вставленную строку в constant-time:
+   * - `airverify://v1/<64 hex>` (256 бит)
+   * - 60-значный цифровой код (`numeric60`)
+   * - 32-символьный hex-отпечаток (`hexFingerprint`, 128 бит)
    */
   fun verifyScannedCode(localCode: SafetyCode, scannedText: String): Boolean {
     val trimmed = scannedText.trim()
     if (trimmed.startsWith(VERIFY_URI_PREFIX, ignoreCase = true)) {
       val hexPart = trimmed.substring(VERIFY_URI_PREFIX.length).trim()
-      val remoteDigest = fromHexOrNull(hexPart) ?: return false
+      val remoteDigest = fromHexOrNull(hexPart, expectedBytes = 32) ?: return false
       return MessageDigest.isEqual(localCode.digest, remoteDigest)
     }
-    // Поддержка вставки 60-значного цифрового кода вручную (игнорируем пробелы и переносы)
+
     val digitsOnly = trimmed.filter { it.isDigit() }
     val localDigits = localCode.numeric60.filter { it.isDigit() }
-    if (digitsOnly.length == 60) {
+    if (digitsOnly.length == 60 && trimmed.all { it.isDigit() || it.isWhitespace() || it == '-' }) {
       return MessageDigest.isEqual(
         digitsOnly.toByteArray(Charsets.US_ASCII),
         localDigits.toByteArray(Charsets.US_ASCII)
       )
     }
+
+    val hexOnly = trimmed.filter { it.isLetterOrDigit() }
+    if (hexOnly.length == 32) {
+      val remotePrefix = fromHexOrNull(hexOnly, expectedBytes = 16) ?: return false
+      return MessageDigest.isEqual(localCode.digest.copyOf(16), remotePrefix)
+    }
+
+    if (hexOnly.length == 64) {
+      val remoteFull = fromHexOrNull(hexOnly, expectedBytes = 32) ?: return false
+      return MessageDigest.isEqual(localCode.digest, remoteFull)
+    }
+
     return false
   }
 
@@ -145,11 +163,10 @@ object AirMessageSecurity {
   }
 
   private fun formatNumeric60(digest: ByteArray): String {
-    // Расширяем 32-байтный дайджест до 64 байт (2 блока SHA-256 с индексами)
     val md = MessageDigest.getInstance("SHA-256")
     val b1 = md.digest(digest + byteArrayOf(0x01))
     val b2 = md.digest(digest + byteArrayOf(0x02))
-    val expanded = b1 + b2 // 64 байта >= 12 * 5 = 60 байт
+    val expanded = b1 + b2
 
     val groups = ArrayList<String>(12)
     for (i in 0 until 12) {
@@ -187,10 +204,13 @@ object AirMessageSecurity {
   private fun toHex(bytes: ByteArray): String =
     bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 
-  private fun fromHexOrNull(hex: String): ByteArray? {
-    if (hex.length != 64) return null
+  private fun isHexChar(c: Char): Boolean =
+    (c in '0'..'9') || (c in 'a'..'f') || (c in 'A'..'F')
+
+  private fun fromHexOrNull(hex: String, expectedBytes: Int): ByteArray? {
+    if (hex.length != expectedBytes * 2 || !hex.all(::isHexChar)) return null
     return runCatching {
-      ByteArray(32) { i ->
+      ByteArray(expectedBytes) { i ->
         hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
       }
     }.getOrNull()
