@@ -31,7 +31,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
 import java.io.File
-import kotlin.random.Random
 
 data class TemporaryChatRecord(
   val chatId: String,
@@ -57,6 +56,9 @@ object TemporaryChatManager {
 
   val isCreating = mutableStateOf(false)
   private val version = mutableIntStateOf(0)
+
+  private fun isChatReadyForApi(model: ChatModel): Boolean =
+    model.chatRunning.value == true && model.controller.hasChatCtrl()
 
   fun startBackgroundObserver(model: ChatModel) {
     ensureLoaded()
@@ -97,12 +99,12 @@ object TemporaryChatManager {
     return (rec.lastActivityMs + rec.ttlMs - nowMs()).coerceAtLeast(0L)
   }
 
-       fun createTemporaryChat(
+  fun createTemporaryChat(
     model: ChatModel,
     rhId: Long?,
     contact: Contact,
   ) {
-    if (isCreating.value) return
+    if (isCreating.value || !isChatReadyForApi(model)) return
     if (contact.contactConnIncognito) {
       showProhibitedToInviteIncognitoAlertDialog()
       return
@@ -184,7 +186,6 @@ object TemporaryChatManager {
     }
   }
 
-
   fun syncOpenChatActivity(chatInfo: ChatInfo?, items: List<ChatItem>) {
     if (chatInfo !is ChatInfo.Group) return
     ensureLoaded()
@@ -246,12 +247,14 @@ object TemporaryChatManager {
   }
 
   private suspend fun tick(model: ChatModel) {
+    if (!isChatReadyForApi(model)) return
     ensureLoaded()
     val chats = model.chats.value
     val now = nowMs()
     val existingChatIds = HashSet<String>(chats.size)
 
     for (chat in chats) {
+      if (!isChatReadyForApi(model)) return
       existingChatIds.add(chat.id)
       val cInfo = chat.chatInfo
       if (cInfo !is ChatInfo.Group) continue
@@ -292,6 +295,7 @@ object TemporaryChatManager {
       }
 
       if (now - currentRecord.lastActivityMs >= currentRecord.ttlMs) {
+        if (!isChatReadyForApi(model)) return
         deleteTemporaryChat(model, chat)
       }
     }
@@ -308,6 +312,7 @@ object TemporaryChatManager {
   }
 
   private suspend fun deleteTemporaryChat(model: ChatModel, chat: Chat) {
+    if (!isChatReadyForApi(model)) return
     val chatInfo = chat.chatInfo as? ChatInfo.Group ?: return
     val groupInfo = chatInfo.groupInfo
     val canProceed = synchronized(lock) {
@@ -323,12 +328,14 @@ object TemporaryChatManager {
     try {
       // Если мы не владелец и всё ещё состоим в группе — сначала выходим, чтобы можно было удалить локально
       if (!groupInfo.isOwner && !groupInfo.canDelete && groupInfo.membership.memberCurrent) {
+        if (!isChatReadyForApi(model)) return
         runCatching {
           model.controller.leaveGroup(chat.remoteHostId, groupInfo.groupId)
         }
         delay(500L)
       }
 
+      if (!isChatReadyForApi(model)) return
       val deleted = runCatching {
         model.controller.apiDeleteChat(chat.remoteHostId, chatInfo.chatType, chatInfo.apiId)
       }.getOrDefault(false)
@@ -351,7 +358,7 @@ object TemporaryChatManager {
     }
   }
 
-    private fun hasMarker(chatInfo: ChatInfo.Group): Boolean {
+  private fun hasMarker(chatInfo: ChatInfo.Group): Boolean {
     val profileName = chatInfo.groupInfo.groupProfile.displayName
     val localName = chatInfo.groupInfo.localDisplayName
     val fullName = chatInfo.fullName.ifEmpty { chatInfo.groupInfo.groupProfile.fullName }
@@ -361,8 +368,6 @@ object TemporaryChatManager {
       fullName.contains(TEMP_MARKER, ignoreCase = true) ||
       shortDescr?.contains(TEMP_MARKER, ignoreCase = true) == true
   }
-
-
 
   private fun registerOrUpdateRecord(record: TemporaryChatRecord) {
     synchronized(lock) {
