@@ -88,6 +88,19 @@ private val VIDEO_RESOLUTIONS = TemporaryVideoResolution.values().toList()
 private val DURATIONS_ROWS = TemporaryDuration.values().toList().chunked(3)
 private val REACTION_OPTIONS = listOf(true to "Allows Reactions", false to "Restrict Reactions")
 
+/**
+ * Temporary Content (фото/видео) поддерживается только для нативных SimpleX-контактов.
+ * Чаты протокола AirMessage Mail исключаются полностью.
+ */
+private fun isEligibleTemporaryContentDirectChat(chat: Chat, activeRhId: Long?): Contact? {
+  if (chat.remoteHostId != activeRhId) return null
+  val ci = chat.chatInfo as? ChatInfo.Direct ?: return null
+  if (ci.isAirMail || ci.isAirMessage) return null
+  val contact = ci.contact
+  if (contact.contactId <= 0L || contact.isAirMailContact || contact.isAirMessageContact) return null
+  return contact
+}
+
 private class AnchorOffsetHolder {
   var center: Offset = Offset.Zero
 }
@@ -1305,6 +1318,22 @@ private fun AddTemporaryContentOverlay(
                     enabled = canPublish
                   ) {
                     val rawPath = selectedFilePath ?: return@clickable
+                    val activeRhId = chatModel.remoteHostId()
+                    val eligiblePrivateIds = if (selectedAudience == TemporaryAudience.PRIVATE_SHARE) {
+                      chatModel.chats.value
+                        .mapNotNull { isEligibleTemporaryContentDirectChat(it, activeRhId) }
+                        .filter { it.contactId in selectedPrivateContactIds && it.active && it.ready && !it.chatDeleted }
+                        .map { it.contactId }
+                        .toSet()
+                    } else {
+                      emptySet()
+                    }
+                    if (selectedAudience == TemporaryAudience.PRIVATE_SHARE && eligiblePrivateIds.isEmpty()) {
+                      RichHaptics.perform(HapticPattern.WARNING)
+                      showToast("Select at least one active SimpleX contact")
+                      return@clickable
+                    }
+
                     RichHaptics.perform(HapticPattern.CLICK)
 
                     val newItem = TemporaryContentManager.addContentFromFilePath(
@@ -1314,7 +1343,7 @@ private fun AddTemporaryContentOverlay(
                       caption = captionState.value.trim(),
                       audience = selectedAudience,
                       allowReactions = allowReactions,
-                      targetContactIds = selectedPrivateContactIds
+                      targetContactIds = eligiblePrivateIds
                     ) ?: return@clickable
 
                     val exportOpts = TemporaryVideoExportOptions(
@@ -1454,7 +1483,7 @@ private fun AddTemporaryContentOverlay(
       visible = showPrivateContactsPopup,
       title = "Private Share",
       subtitle = if (selectedPrivateContactIds.isEmpty()) {
-        "Choose who will receive this Temporary Content"
+        "Choose SimpleX contacts to receive this Temporary Content"
       } else {
         "${selectedPrivateContactIds.size} contact(s) selected"
       },
@@ -1554,10 +1583,11 @@ private fun PrivateShareRecipientsSummaryBar(
   val primary = MaterialTheme.colors.primary
   val isLight = MaterialTheme.colors.isLight
   val chats = chatModel.chats.value
-  val selectedNames = remember(chats, selectedContactIds) {
+  val activeRhId = chatModel.remoteHostId()
+  val selectedNames = remember(chats, activeRhId, selectedContactIds) {
     if (selectedContactIds.isEmpty()) emptyList()
     else chats
-      .mapNotNull { (it.chatInfo as? ChatInfo.Direct)?.contact }
+      .mapNotNull { isEligibleTemporaryContentDirectChat(it, activeRhId) }
       .filter { it.contactId in selectedContactIds }
       .distinctBy { it.contactId }
       .map { it.displayName }
@@ -1631,9 +1661,10 @@ private fun PrivateShareContactsPickerContent(
   val primary = MaterialTheme.colors.primary
   val isLight = MaterialTheme.colors.isLight
   val chats = chatModel.chats.value
-  val availableContacts = remember(chats) {
+  val activeRhId = chatModel.remoteHostId()
+  val availableContacts = remember(chats, activeRhId) {
     chats
-      .mapNotNull { (it.chatInfo as? ChatInfo.Direct)?.contact }
+      .mapNotNull { isEligibleTemporaryContentDirectChat(it, activeRhId) }
       .filter { it.active && it.ready && it.sndReady && !it.chatDeleted }
       .distinctBy { it.contactId }
       .sortedBy { it.displayName.lowercase() }
@@ -1652,7 +1683,7 @@ private fun PrivateShareContactsPickerContent(
         contentAlignment = Alignment.Center
       ) {
         Text(
-          text = "No active contacts available",
+          text = "No active SimpleX contacts available",
           fontSize = 13.5.sp,
           color = MaterialTheme.colors.onSurface.copy(alpha = 0.65f)
         )
@@ -2159,7 +2190,7 @@ fun TemporaryContentStoryViewer(
           }
         }
 
-               Box(Modifier.fillMaxSize().captureChatBackdrop(storyBackdropState)) {
+        Box(Modifier.fillMaxSize().captureChatBackdrop(storyBackdropState)) {
           if (currentItem.mediaType == TemporaryMediaType.VIDEO) {
             val videoPlayer = LocalStoryVideoPlayer.current
             if (isFileReady) {
@@ -2188,7 +2219,6 @@ fun TemporaryContentStoryViewer(
             }
           }
         }
-
 
         Box(
           modifier = Modifier
@@ -2605,7 +2635,7 @@ fun AllStoriesFeedView(close: () -> Unit) {
     items.filter { it.authorContactId == null }.sortedBy { it.createdAtMillis }
   }
   val contactStories = remember(items) {
-    items.filter { it.authorContactId != null }
+    items.filter { val id = it.authorContactId; id != null && id > 0L }
       .groupBy { it.authorContactId }
       .values.map { list -> list.sortedBy { it.createdAtMillis } }
       .sortedByDescending { it.last().createdAtMillis }
