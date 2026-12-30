@@ -34,6 +34,7 @@ import chat.simplex.common.model.*
 import chat.simplex.common.model.ChatController.appPrefs
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.*
+import chat.simplex.common.views.chat.AirMailQrRouter
 import chat.simplex.common.views.chat.item.CIFileViewScope
 import chat.simplex.common.views.chat.topPaddingToContent
 import chat.simplex.common.views.chatlist.*
@@ -47,16 +48,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.text.style.TextOverflow
-import chat.simplex.p2p.*
 import chat.simplex.common.views.usersettings.AirMailNewChatActionRow
-import chat.simplex.common.views.usersettings.openAirMailHub
 import chat.simplex.p2p.mail.AirMailBridge
-import chat.simplex.p2p.mail.AirMailManager
-
 
 private const val FLEX_FORK_CONTACT_URI =
   "https://smp15.simplex.im/a#Bff1fHubt8TbTPQAWJnq6R-kMzROAwXOobA33k-OGLc"
-
 
 @Composable
 fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
@@ -83,14 +79,12 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
     ) {
       val closeAll = { ModalManager.start.closeModals() }
 
-           NewChatSheetLayout(
-            addContact = {
+      NewChatSheetLayout(
+        addContact = {
           ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ ->
             NewChatView(chatModel.currentRemoteHost.value, NewChatOption.INVITE, close = closeAll)
           }
         },
-
-
         scanPaste = {
           ModalManager.start.showModalCloseable(endButtons = { AddContactLearnMoreButton() }) { _ -> NewChatView(chatModel.currentRemoteHost.value, NewChatOption.CONNECT, showQRCodeScanner = appPlatform.isAndroid, close = closeAll) }
         },
@@ -110,7 +104,6 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
         rh = rh,
         close = close
       )
-
 
       if (!oneHandUI.value) {
         Row(
@@ -162,20 +155,18 @@ fun ModalData.NewChatSheet(rh: RemoteHostInfo?, close: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
           ) {
-            // 1. Остров «Назад»
             LiquidGlassSurface(
               modifier = Modifier.size(48.dp),
               shape = RoundedCornerShape(percent = 50),
               cornerRadius = 24.dp,
               contentAlignment = Alignment.Center
             ) {
-             NavigationButtonBack(onButtonClicked = {
+              NavigationButtonBack(onButtonClicked = {
                 RichHaptics.perform(HapticPattern.CLICK)
                 close()
               })
             }
 
-            // 2. Остров «New chat»
             LiquidGlassSurface(
               modifier = Modifier
                 .weight(1f)
@@ -315,7 +306,7 @@ private fun ModalData.NewChatSheetLayout(
   )
 
   var floatingSearchHeight by remember { mutableStateOf(64.dp) }
-    val showFlexForkCard = remember(searchText.value.text, searchShowingSimplexLink.value) {
+  val showFlexForkCard = remember(searchText.value.text, searchShowingSimplexLink.value) {
     val q = searchText.value.text.trim().lowercase()
     !searchShowingSimplexLink.value && (
       q.isEmpty() ||
@@ -335,7 +326,7 @@ private fun ModalData.NewChatSheetLayout(
     }
   }
 
-   val nfcPainter = rememberNfcPainter()
+  val nfcPainter = rememberNfcPainter()
   val actionButtonsOriginal = buildList {
     add(
       Triple(
@@ -351,9 +342,6 @@ private fun ModalData.NewChatSheetLayout(
         scanPaste,
       )
     )
-
-    
-    
     if (scanNfc != null) {
       add(
         Triple(
@@ -379,12 +367,11 @@ private fun ModalData.NewChatSheetLayout(
     )
   }
 
-
   @Composable
   fun DeletedChatsItem(actionButtons: List<Triple<Painter, String, () -> Unit>>) {
     if (searchText.value.text.isEmpty()) {
       Spacer(Modifier.padding(bottom = 6.dp))
-           Column(
+      Column(
         modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
       ) {
@@ -404,7 +391,6 @@ private fun ModalData.NewChatSheetLayout(
           AirMailNewChatActionRow(onCloseSheet = close)
         }
       }
-
 
       if (deletedChats.isNotEmpty()) {
         Spacer(Modifier.height(6.dp))
@@ -461,7 +447,6 @@ private fun ModalData.NewChatSheetLayout(
     }
   }
 
-
   @Composable
   fun OneHandLazyColumn() {
     val blankSpaceSize = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + AppBarHeight * fontSizeSqrtMultiplier
@@ -469,14 +454,14 @@ private fun ModalData.NewChatSheetLayout(
       state = listState,
       reverseLayout = oneHandUI.value
     ) {
-     item {
+      item {
         val imeDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
         Spacer(Modifier.height(maxOf(blankSpaceSize + floatingSearchHeight, imeDp + floatingSearchHeight + 8.dp)))
       }
       item {
         DeletedChatsItem(actionButtonsOriginal.asReversed())
       }
-            if (showFlexForkCard) {
+      if (showFlexForkCard) {
         item(key = "flex_fork_pinned_chat") {
           AskFlexForkPinnedCard(
             cardColor = cardColor,
@@ -574,7 +559,6 @@ private fun ModalData.NewChatSheetLayout(
         }
       }
 
-      
       item {
         if (filteredContactChats.isNotEmpty() && searchText.value.text.isEmpty()) {
           Box(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)) {
@@ -622,13 +606,12 @@ private fun ModalData.NewChatSheetLayout(
     }
   }
 
- val toolbarHeight = 60.dp
+  val toolbarHeight = 60.dp
   val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
   val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
   val bottomOverlayOffset = maxOf(imeBottomDp + 6.dp, navBottomDp + toolbarHeight)
 
   Box(Modifier.fillMaxSize()) {
-    // 1. Захватываемая лента кнопок и контактов
     Box(
       Modifier
         .fillMaxSize()
@@ -642,12 +625,10 @@ private fun ModalData.NewChatSheetLayout(
       }
     }
 
-    // 2. Динамические отражающие ободки на кнопках и контактах
     if (settingsState != null) {
       LiquidSettingsRimOverlay(settingsState)
     }
 
-    // 3. Плавающая жидкая строка поиска поверх ленты
     AnimatedVisibility(
       visible = showFloatingSearch,
       enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { if (oneHandUI.value) it / 2 else -it / 2 },
@@ -855,7 +836,6 @@ private fun AskFlexForkPinnedCard(
   }
 }
 
-
 @Composable
 private fun ContactsSearchBar(
   listState: LazyListState,
@@ -944,24 +924,19 @@ private fun ContactsSearchBar(
     }
   }
   val view = LocalMultiplatformView()
-    LaunchedEffect(Unit) {
+  LaunchedEffect(Unit) {
     snapshotFlow { searchText.value.text }
       .distinctUntilChanged()
       .collect {
-       if (AirMailManager.isAirMailInviteUri(it)) {
+        val airMailUri = AirMailQrRouter.extractAirMailUri(it)
+        if (airMailUri != null) {
           hideKeyboard(view)
-          val mailUri = it.trim()
           searchText.value = TextFieldValue()
           AirMailBridge.ensureBridgeStarted()
-          AirMailManager.connectFromInviteUri(mailUri)
-            .onSuccess { session ->
-              close()
-              AirMailBridge.openNativeChat(session.sessionId)
-            }
-            .onFailure {
-              close()
-              openAirMailHub()
-            }
+          AirMailQrRouter.tryHandleScannedUri(
+            rawScanned = airMailUri,
+            onConnected = { close() }
+          )
           return@collect
         }
 
@@ -1135,7 +1110,7 @@ private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats
       val topPaddingToContent = topPaddingToContent(false)
       val toolbarHeight = 60.dp
 
-     Box(
+      Box(
         Modifier
           .fillMaxSize()
           .captureChatBackdrop(backdropState)
@@ -1209,12 +1184,10 @@ private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats
 
       LiquidSettingsRimOverlay(settingsState)
 
-      // Плавающий поиск
-   val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+      val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
       val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
       val bottomOverlayOffset = maxOf(imeBottomDp + 6.dp, navBottomDp + toolbarHeight)
 
-      // Плавающий поиск
       Box(
         modifier = Modifier
           .align(if (oneHandUI.value) Alignment.BottomCenter else Alignment.TopCenter)
@@ -1260,7 +1233,7 @@ private fun ModalData.DeletedContactsView(rh: RemoteHostInfo?, closeDeletedChats
               cornerRadius = 24.dp,
               contentAlignment = Alignment.Center
             ) {
-             NavigationButtonBack(onButtonClicked = {
+              NavigationButtonBack(onButtonClicked = {
                 RichHaptics.perform(HapticPattern.CLICK)
                 closeDeletedChats()
               })
@@ -1455,28 +1428,18 @@ private fun NfcScanContactView(
     }
   }
 
-    LaunchedEffect(nfcState) {
+  LaunchedEffect(nfcState) {
     if (nfcState is NfcState.ContactReceived && handledUri != nfcState.uri) {
       handledUri = nfcState.uri
       RichHaptics.perform(HapticPattern.TOGGLE_ON)
       val received = nfcState.uri.trim()
-                 if (FlexPqeCrypto.isAirMessageUri(received)) {
-        AirMessageManager.ensureLoaded()
-        AirMessageManager.connectFromInviteUri(received) { chatId ->
-          closeAll()
-          openAirMessageChat(chatId)
-        }
-      } else if (AirMailManager.isAirMailInviteUri(received)) {
+      val airMailUri = AirMailQrRouter.extractAirMailUri(received)
+      if (airMailUri != null) {
         AirMailBridge.ensureBridgeStarted()
-        AirMailManager.connectFromInviteUri(received)
-          .onSuccess { session ->
-            closeAll()
-            AirMailBridge.openNativeChat(session.sessionId)
-          }
-          .onFailure {
-            closeAll()
-            openAirMailHub()
-          }
+        AirMailQrRouter.tryHandleScannedUri(
+          rawScanned = airMailUri,
+          onConnected = { closeAll() }
+        )
       } else {
         withBGApi {
           planAndConnect(
@@ -1490,7 +1453,6 @@ private fun NfcScanContactView(
       }
     }
   }
-
 
   val cardBg = if (dynamic != null) {
     if (isLight) dynamic.surfaceContainerLowest else dynamic.surfaceContainer
@@ -1608,8 +1570,6 @@ private fun NfcScanContactView(
     }
   }
 }
-
-
 
 @Preview
 @Composable
