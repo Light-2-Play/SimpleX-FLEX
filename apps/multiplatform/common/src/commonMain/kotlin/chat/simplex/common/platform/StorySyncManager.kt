@@ -68,6 +68,7 @@ object StorySyncManager {
   private val scanMutex = Mutex()
   private val localNumberSyncMutex = Mutex()
   private var observerJob: Job? = null
+  @Volatile private var pausedForDbOperation: Boolean = false
 
   private val importedItemIds = ConcurrentHashMap.newKeySet<Long>()
   private val processedServiceItemIds = ConcurrentHashMap.newKeySet<Long>()
@@ -98,7 +99,22 @@ object StorySyncManager {
   private val reactionDebounceJobs = ConcurrentHashMap<String, Job>()
   private val sentLoadedStoryIds: MutableSet<String> by lazy { loadSentLoadedStoryIds() }
 
-   fun isTechnicalText(text: String?): Boolean {
+  private fun isChatReadyForApi(chatModel: ChatModel): Boolean =
+    !pausedForDbOperation &&
+      chatModel.chatRunning.value == true &&
+      chatModel.controller.hasChatCtrl()
+
+  suspend fun pauseForDbOperation() {
+    pausedForDbOperation = true
+    scanMutex.withLock {}
+    localNumberSyncMutex.withLock {}
+  }
+
+  fun resumeAfterDbOperation() {
+    pausedForDbOperation = false
+  }
+
+  fun isTechnicalText(text: String?): Boolean {
     val trimmed = text?.trimStart() ?: return false
     if (trimmed.isEmpty()) return false
     return trimmed.startsWith(STORY_TAG_PREFIX) ||
@@ -106,7 +122,6 @@ object StorySyncManager {
       trimmed.startsWith(AVATAR_GIF_TAG_PREFIX) ||
       LocalNumberManager.isLocalNumberPacket(trimmed)
   }
-
 
   fun isTechnicalChatItem(item: ChatItem): Boolean = isTechnicalText(item.content.text)
 
@@ -147,7 +162,7 @@ object StorySyncManager {
       while (isActive) {
         try {
           val user = chatModel.currentUser.value
-          if (user != null) {
+          if (user != null && isChatReadyForApi(chatModel)) {
             scanAndProcessStories(chatModel, user, forceFullScan = false)
           }
         } catch (e: Exception) {
@@ -160,6 +175,7 @@ object StorySyncManager {
 
   suspend fun syncAllStoriesNow(chatModel: ChatModel) = withContext(Dispatchers.IO) {
     val user = chatModel.currentUser.value ?: return@withContext
+    if (!isChatReadyForApi(chatModel)) return@withContext
     scanAndProcessStories(chatModel, user, forceFullScan = true)
   }
 
@@ -185,6 +201,7 @@ object StorySyncManager {
     user: User,
     forceFullScan: Boolean
   ) = scanMutex.withLock {
+    if (!isChatReadyForApi(chatModel)) return@withLock
     ensureActiveHostScope(chatModel)
 
     val now = System.currentTimeMillis()
@@ -195,12 +212,13 @@ object StorySyncManager {
 
     val activeRhId = chatModel.remoteHostId()
     val openChatId = chatModel.chatId.value
-        val chats = chatModel.chats.value.filter {
+    val chats = chatModel.chats.value.filter {
       val ci = it.chatInfo
       it.remoteHostId == activeRhId && ci is ChatInfo.Direct && !ci.isAirMessage && ci.contact.active
     }
 
     for (chat in chats) {
+      if (!isChatReadyForApi(chatModel)) return@withLock
       val directContact = (chat.chatInfo as? ChatInfo.Direct)?.contact ?: continue
       val lastCachedItem = chat.chatItems.lastOrNull()
       val signature = "${lastCachedItem?.id}_${lastCachedItem?.file?.fileStatus?.let { it::class.simpleName }}_${chat.chatItems.size}"
@@ -394,7 +412,6 @@ object StorySyncManager {
         cleanupServiceItem(lnItem)
       }
 
-      
       // 4.5. ОБРАБОТКА HD GIF-АВАТАРОК КОНТАКТОВ (ДО 4 МБ ПО XFTP)
       val avatarDeleteItems = items.filter { it.content.text.startsWith(AVATAR_GIF_DELETE_TAG) }
       for (delItem in avatarDeleteItems) {
@@ -674,11 +691,12 @@ object StorySyncManager {
     }
 
     if (doFullSweep) {
+      if (!isChatReadyForApi(chatModel)) return@withLock
       syncLocalNumberPending(chatModel)
     }
 
-    
     // 6. СИНХРОНИЗАЦИЯ PORTAL И TEMPORARY CONTENT ДЛЯ USE WITH DESKTOP (ЧЕРЕЗ CHATINFO.LOCAL)
+    if (!isChatReadyForApi(chatModel)) return@withLock
     if (now >= localSyncBackoffUntilMs && (
         forceFullScan ||
           (now - lastLocalSyncMs >= LOCAL_SYNC_INTERVAL_MS) ||
@@ -698,6 +716,7 @@ object StorySyncManager {
     activeRhId: Long?,
     now: Long
   ) {
+    if (!isChatReadyForApi(chatModel)) return
     val localChat = chatModel.chats.value.firstOrNull { chat ->
       val ci = chat.chatInfo
       ci is ChatInfo.Local && ci.noteFolder.ready && chat.remoteHostId == activeRhId
@@ -977,6 +996,7 @@ object StorySyncManager {
     if (!isRemoteHost) {
       val activeLocalStories = TemporaryContentManager.items.value.filter { it.expiresAtMillis > now }
       for (story in activeLocalStories) {
+        if (!isChatReadyForApi(chatModel)) return
         if (mirroredStoryItems.containsKey(story.id)) continue
         if (story.id in remoteDeletedIds) continue
         if (!mirroringStoryIds.add(story.id)) continue
@@ -1051,6 +1071,7 @@ object StorySyncManager {
     // 6. Синхронизируем изменённые реакции по сторис в обе стороны
     val dirtyReactions = TemporaryContentManager.consumeDirtyReactionStoryIds()
     for (storyId in dirtyReactions) {
+      if (!isChatReadyForApi(chatModel)) return
       val story = TemporaryContentManager.items.value.firstOrNull { it.id == storyId } ?: continue
       val rev = maxOf((appliedStoryReactRev[storyId] ?: 0L) + 1L, now)
       val b64 = Base64.getUrlEncoder().withoutPadding()
@@ -1089,6 +1110,7 @@ object StorySyncManager {
     localChat: Chat,
     composedMessages: List<ComposedMessage>,
   ): List<AChatItem>? {
+    if (!isChatReadyForApi(chatModel)) return null
     return chatModel.controller.apiCreateChatItems(
       rh = localChat.remoteHostId,
       noteFolderId = localChat.chatInfo.apiId,
@@ -1120,6 +1142,7 @@ object StorySyncManager {
     downloadAttemptCount[itemId] = attempts + 1
 
     scope.launch {
+      if (!isChatReadyForApi(chatModel)) return@launch
       try {
         chatModel.controller.receiveFile(chat.remoteHostId, user, fileId)
       } catch (e: Exception) {
@@ -1137,6 +1160,7 @@ object StorySyncManager {
     reactionDebounceJobs[key]?.cancel()
     reactionDebounceJobs[key] = scope.launch {
       delay(450L)
+      if (!isChatReadyForApi(chatModel)) return@launch
       val addedFlag = if (added) "1" else "0"
       val authorId = item.authorContactId
       if (authorId == null) {
@@ -1171,6 +1195,7 @@ object StorySyncManager {
     added: Boolean,
     excludeContactId: Long? = null
   ) {
+    if (!isChatReadyForApi(chatModel)) return
     val story = TemporaryContentManager.items.value.firstOrNull { it.id == originalStoryId } ?: return
     val loadedContacts = story.loadedByContactIds
     if (loadedContacts.isEmpty()) return
@@ -1182,7 +1207,7 @@ object StorySyncManager {
 
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-            chat.remoteHostId == activeRh &&
+      chat.remoteHostId == activeRh &&
         ci is ChatInfo.Direct &&
         !ci.isAirMessage &&
         ci.contact.contactId in loadedContacts &&
@@ -1198,8 +1223,8 @@ object StorySyncManager {
     }
   }
 
-   private suspend fun sendTechnicalMessage(chatModel: ChatModel, chat: Chat, text: String): Boolean {
-    if (chat.chatInfo.isAirMessage) return false
+  private suspend fun sendTechnicalMessage(chatModel: ChatModel, chat: Chat, text: String): Boolean {
+    if (chat.chatInfo.isAirMessage || !isChatReadyForApi(chatModel)) return false
     return try {
       val cInfo = chat.chatInfo
       val sent = chatModel.controller.apiSendMessages(
@@ -1299,7 +1324,7 @@ object StorySyncManager {
     }
   }
 
-   private fun removeStoryItemFromChat(
+  private fun removeStoryItemFromChat(
     chatModel: ChatModel,
     chat: Chat,
     item: ChatItem,
@@ -1323,6 +1348,7 @@ object StorySyncManager {
         if (delayDbDeleteMs > 0L) {
           delay(delayDbDeleteMs)
         }
+        if (!isChatReadyForApi(chatModel)) return@launch
         try {
           chatModel.controller.apiDeleteChatItems(
             chat.remoteHostId,
@@ -1358,6 +1384,7 @@ object StorySyncManager {
     storyId: String,
     storySnapshot: TemporaryContentItem? = null
   ) = withContext(Dispatchers.IO) {
+    if (!isChatReadyForApi(chatModel)) return@withContext
     val story = storySnapshot ?: TemporaryContentManager.items.value.firstOrNull { it.id == storyId }
     if (story != null && story.expiresAtMillis <= System.currentTimeMillis()) {
       return@withContext
@@ -1375,7 +1402,7 @@ object StorySyncManager {
     val activeRh = chatModel.remoteHostId()
     val recipients = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
-          if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || ci.isAirMessage) return@filter false
+      if (chat.remoteHostId != activeRh || ci !is ChatInfo.Direct || ci.isAirMessage) return@filter false
       if (knownRecipients.isNotEmpty() && ci.contact.contactId !in knownRecipients) return@filter false
       ci.contact.active && ci.contact.ready && ci.sendMsgEnabled
     }
@@ -1395,6 +1422,7 @@ object StorySyncManager {
       onProgress(pct, status)
     }
 
+    if (!isChatReadyForApi(chatModel)) return@withContext false
     if (!file.exists() || file.length() == 0L) {
       Log.e(TAG, "Publish error: source file missing")
       return@withContext false
@@ -1477,6 +1505,7 @@ object StorySyncManager {
       val total = recipients.size
 
       recipients.forEachIndexed { index, chat ->
+        if (!isChatReadyForApi(chatModel)) return@forEachIndexed
         try {
           val cryptoFile = if (chat.remoteHostId != null) {
             chatModel.controller.storeRemoteFile(
@@ -1602,10 +1631,11 @@ object StorySyncManager {
   fun broadcastGifAvatar(chatModel: ChatModel, gifFile: File, avatarKey: String, staticPreviewBase64: String) {
     if (!gifFile.exists() || gifFile.length() <= 64L || gifFile.length() > MAX_GIF_AVATAR_BYTES + 65536L) return
     scope.launch {
+      if (!isChatReadyForApi(chatModel)) return@launch
       val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
-               chat.remoteHostId == activeRh &&
+        chat.remoteHostId == activeRh &&
           ci is ChatInfo.Direct &&
           !ci.isAirMessage &&
           ci.contact.active &&
@@ -1621,6 +1651,7 @@ object StorySyncManager {
         image = safePreview
       )
       recipients.forEach { chat ->
+        if (!isChatReadyForApi(chatModel)) return@forEach
         try {
           val xftpFileName = "avatar_${System.currentTimeMillis()}_${chat.chatInfo.apiId}.gif"
           val appFile = File(getAppFilePath(xftpFileName))
@@ -1666,8 +1697,9 @@ object StorySyncManager {
     }
   }
 
-    fun broadcastGifAvatarDeletion(chatModel: ChatModel) {
+  fun broadcastGifAvatarDeletion(chatModel: ChatModel) {
     scope.launch {
+      if (!isChatReadyForApi(chatModel)) return@launch
       val activeRh = chatModel.remoteHostId()
       val recipients = chatModel.chats.value.filter { chat ->
         val ci = chat.chatInfo
@@ -1689,6 +1721,7 @@ object StorySyncManager {
     MessagePortalManager.markSharedByMe(chatInfo.id, entry)
     val encoded = MessagePortalManager.encodeSharedWirePayload(entry) ?: return
     scope.launch {
+      if (!isChatReadyForApi(chatModel)) return@launch
       val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
@@ -1707,6 +1740,7 @@ object StorySyncManager {
     if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage) return
     MessagePortalManager.unmarkSharedByMe(chatInfo.id, shareId)
     scope.launch {
+      if (!isChatReadyForApi(chatModel)) return@launch
       val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
@@ -1728,6 +1762,7 @@ object StorySyncManager {
   }
 
   private suspend fun syncLocalNumberPending(chatModel: ChatModel) = localNumberSyncMutex.withLock {
+    if (!isChatReadyForApi(chatModel)) return@withLock
     val activeRh = chatModel.remoteHostId()
     val directChats = chatModel.chats.value.filter { chat ->
       val ci = chat.chatInfo
@@ -1758,6 +1793,7 @@ object StorySyncManager {
 
     val actions = LocalNumberManager.computePendingSyncActions(targets)
     for (action in actions) {
+      if (!isChatReadyForApi(chatModel)) return@withLock
       val targetChat = chatByContactId[action.contactId] ?: continue
       if (sendTechnicalMessage(chatModel, targetChat, action.payload)) {
         LocalNumberManager.markSynced(action.contactId, action.targetStateSignature)
@@ -1765,11 +1801,11 @@ object StorySyncManager {
     }
   }
 
-  
   fun clearMySharedPortal(chatModel: ChatModel, chatInfo: ChatInfo) {
     if (chatInfo !is ChatInfo.Direct || chatInfo.isAirMessage) return
     MessagePortalManager.clearSharedByMeForChat(chatInfo.id)
     scope.launch {
+      if (!isChatReadyForApi(chatModel)) return@launch
       val activeRh = chatModel.remoteHostId()
       val targetChat = chatModel.chats.value.firstOrNull { chat ->
         val ci = chat.chatInfo
