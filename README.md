@@ -1,3 +1,10 @@
+### Providers & Trademark Notice
+
+This fork supports external LLM APIs and aggregators (such as **OpenRouter**) and may reference **Gemini**, **ChatGPT**, **Claude**, **DeepSeek**, **Grok**, **Perplexity**, and **Le Chat** in model selectors or presets.
+
+This project is an independent fork and is **not affiliated with, endorsed by, or sponsored by** Google, OpenAI, Anthropic, DeepSeek, xAI, Perplexity, Mistral AI, OpenRouter, or the upstream messenger maintainers. All trademarks and brand names belong to their respective owners and are used solely for identification. Users supply their own API keys/credentials (BYOK).
+
+
 SimpleX FLEX is my fork of SimpleX Chat.
 This fork have a Material You colors, Video Messages 1:1, Transcription Voice Messages and In-App VPN.
 Just how i see this app for myself.
